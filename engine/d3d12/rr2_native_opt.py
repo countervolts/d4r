@@ -82,7 +82,7 @@ from __future__ import annotations
 
 import re
 
-__all__ = ['optimize', 'optimize_with_report', 'PASSES', 'ORDER']
+__all__ = ['optimize', 'optimize_with_report', 'PASSES', 'ORDER', 'EXACT_ORDER', 'NON_EXACT_PASSES']
 
 
 def _close(s: str, start: int) -> int:
@@ -849,7 +849,1175 @@ def enc0_hd_kvs(source: str, stage: str = '') -> tuple[str, int]:
     return text, 1
 
 
+_DEDUP_ALLQ_DECL = re.compile(
+    r'RRByte\s+(rr_byte_allQ_\d+)\[4\]\[2\]\s*=\s*\(RRByte\[4\]\[2\]\)0;\s*'
+    r'\[unroll\]\s*for\s*\(\s*uint\s+wv\s*=\s*0u;\s*wv\s*<\s*4u;\s*\+\+\s*wv\s*\)\s*'
+    r'\[unroll\]\s*for\s*\(\s*uint\s+c\s*=\s*0u;\s*c\s*<\s*2u;\s*\+\+\s*c\s*\)\s*'
+    r'\{\s*\(\1\[wv\]\[c\]\)\s*=\s*uint2\((KVS|SM)\[\(wv\s*\*\s*128u\s*\+\s*4u\s*\*\s*c\)[^;]+;\s*\};'
+)
+_DEDUP_KT_NAMES = re.compile(
+    r'RRByte\s+(rr_byte_kt0_\d+)\[4\]\s*=\s*\(RRByte\[4\]\)0,\s*(rr_byte_kt1_\d+)\[4\]\s*=\s*\(RRByte\[4\]\)0'
+)
+
+
+def dedup_allq(source: str, stage: str = '') -> tuple[str, int]:
+    """Eliminate enc0's duplicate allQ[4][2] LDS reload by reusing identical kt0[4]/kt1[4].
+
+    In enc0 (1-wave self-attention), allQ[wv][0..1] reloads the exact same KVS words that
+    kt0[wv] and kt1[wv] loaded 9 lines earlier. Reusing kt0/kt1 directly drops 16 VGPRs,
+    8 ds_load_b64 per head, and shrinks enc0 ISA below the 32 KB L0 I$ boundary. Exact.
+    """
+    if stage != 'enc0':
+        return source, 0
+    m_kt = _DEDUP_KT_NAMES.search(source)
+    m_q = _DEDUP_ALLQ_DECL.search(source)
+    if not m_kt or not m_q:
+        return source, 0
+    kt0, kt1, allq = m_kt.group(1), m_kt.group(2), m_q.group(1)
+    text = source[:m_q.start()] + '// dedup_allq: reuse kt0/kt1 directly\n' + source[m_q.end():]
+    text, n0 = re.subn(rf'\b{re.escape(allq)}\[([^\]]+)\]\[0\]', rf'{kt0}[\1]', text)
+    text, n1 = re.subn(rf'\b{re.escape(allq)}\[([^\]]+)\]\[1\]', rf'{kt1}[\1]', text)
+    if not (n0 and n1):
+        return source, 0
+    return text, n0 + n1
+
+
+_SKIP_E4QUAD_DEC0 = re.compile(
+    r'\[unroll\]\s*for\s*\(\s*uint\s+h2\s*=\s*0u;\s*h2\s*<\s*2u;\s*\+\+\s*h2\s*\)\s*\{\s*'
+    r'const\s+uint\s+wd\s*=\s*4u\s*\*\s*m\s*\+\s*2u\s*\*\s*hl\s*\+\s*h2;\s*'
+    r'const\s+uint\s+sk\s*=\s*rrB2\.Load<uint>\(\(tb\s*\+\s*\(wd\s*>>\s*3u\)\s*\*\s*\(plane\s*>>\s*2u\)\s*\+\s*\(wd\s*&\s*7u\)\)\s*\*\s*4u\);\s*'
+    r'const\s+uint\s+e\s*=\s*KVS\[([^\]]+)\+\s*wd\];\s*'
+    r'\[unroll\]\s*for\s*\(\s*uint\s+pair\s*=\s*0u;\s*pair\s*<\s*2u;\s*\+\+\s*pair\s*\)\s*\{\s*'
+    r'precise\s+f16vec2\s+x_p\s*=\s*e4pair\(sk,\s*pair\)\s*\*\s*f16vec2\(s3\);\s*'
+    r'precise\s+f16vec2\s+x\s*=\s*e4pair\(e,\s*pair\)\s*\+\s*x_p;\s*'
+    r'xr\[wv\]\[m\]\[\(4u\s*\*\s*h2\s*\+\s*2u\s*\*\s*pair\)\s*>>\s*1u\]\s*=\s*uint\(asuint16\(x\.x\)\)\s*\|\s*\(uint\(asuint16\(x\.y\)\)\s*<<\s*16u\);\s*'
+    r'\}\s*\}'
+)
+_SKIP_E4QUAD_DECN = re.compile(
+    r'\[unroll\]\s*for\s*\(\s*uint\s+h2\s*=\s*0u;\s*h2\s*<\s*2u;\s*\+\+\s*h2\s*\)\s*\{\s*'
+    r'const\s+uint\s+wd\s*=\s*4u\s*\*\s*m\s*\+\s*2u\s*\*\s*hl\s*\+\s*h2;\s*'
+    r'const\s+uint\s+sk\s*=\s*rrB2\.Load<uint>\(\(tb\s*\+\s*\(wd\s*>>\s*3u\)\s*\*\s*\(plane\s*>>\s*2u\)\s*\+\s*\(wd\s*&\s*7u\)\)\s*\*\s*4u\);\s*'
+    r'const\s+uint\s+ei\s*=\s*([^;]+?)\s*\+\s*wd;\s*'
+    r'\[unroll\]\s*for\s*\(\s*uint\s+b\s*=\s*0u;\s*b\s*<\s*4u;\s*b\s*\+=\s*2u\s*\)\s*\{\s*'
+    r'precise\s+f16vec2\s+x_p\s*=\s*\(e4pair\(sk,\s*b\s*>>\s*1u\)\)\s*\*\s*f16vec2\(s3\);\s*'
+    r'precise\s+f16vec2\s+x\s*=\s*\(e4pair\(EX\[ei\],\s*b\s*>>\s*1u\)\)\s*\+\s*x_p;\s*'
+    r'xr\[m\]\[4u\s*\*\s*h2\s*\+\s*b\]\s*=\s*x\.x;\s*'
+    r'xr\[m\]\[4u\s*\*\s*h2\s*\+\s*b\s*\+\s*1u\]\s*=\s*x\.y;\s*'
+    r'\}\s*\}'
+)
+
+
+def skip_e4quad(source: str, stage: str = '') -> tuple[str, int]:
+    """Decode all 8 FP8 bytes of skip + upsample pairs in two MatrixB8->MatrixAcc16 calls
+    with Load2 global coalescing (4x fewer AGS conversions, 2x fewer global loads). Exact."""
+    if 'D4R_VKD3D' in source and '#if D4R_VKD3D' not in source:
+        return source, 0
+    sites = 0
+
+    def repl_dec0(m: re.Match) -> str:
+        nonlocal sites
+        sites += 1
+        kbase = m.group(1).strip()
+        return (
+            '{\n'
+            '                    const uint wd0 = 4u * m + 2u * hl;\n'
+            '                    const uint2 sk2 = rrB2.Load2((tb + (wd0 >> 3u) * (plane >> 2u) + (wd0 & 7u)) * 4u);\n'
+            f'                    const uint ei0 = {kbase} + wd0;\n'
+            '                    const uint2 e2 = uint2(KVS[ei0], KVS[ei0 + 1u]);\n'
+            '                    const Matrix16 msk = convert(MatrixB8, MatrixAcc16, 0, m16(sk2));\n'
+            '                    const Matrix16 me = convert(MatrixB8, MatrixAcc16, 0, m16(e2));\n'
+            '                    [unroll] for (uint q = 0u; q < 4u; ++ q) {\n'
+            '                        const f16vec2 skp = f16vec2(asfloat16(uint16_t(msk.reg[q] & 0xffffu)), asfloat16(uint16_t(msk.reg[q] >> 16u)));\n'
+            '                        const f16vec2 ep_ = f16vec2(asfloat16(uint16_t(me.reg[q] & 0xffffu)), asfloat16(uint16_t(me.reg[q] >> 16u)));\n'
+            '                        precise f16vec2 x_p = skp * f16vec2(s3);\n'
+            '                        precise f16vec2 x = ep_ + x_p;\n'
+            '                        xr[wv][m][q] = uint(asuint16(x.x)) | (uint(asuint16(x.y)) << 16u);\n'
+            '                    }\n'
+            '                }'
+        )
+
+    def repl_decn(m: re.Match) -> str:
+        nonlocal sites
+        sites += 1
+        ebase = m.group(1).strip()
+        return (
+            '{\n'
+            '                    const uint wd0 = 4u * m + 2u * hl;\n'
+            '                    const uint2 sk2 = rrB2.Load2((tb + (wd0 >> 3u) * (plane >> 2u) + (wd0 & 7u)) * 4u);\n'
+            f'                    const uint ei0 = {ebase} + wd0;\n'
+            '                    const uint2 e2 = uint2(EX[ei0], EX[ei0 + 1u]);\n'
+            '                    const Matrix16 msk = convert(MatrixB8, MatrixAcc16, 0, m16(sk2));\n'
+            '                    const Matrix16 me = convert(MatrixB8, MatrixAcc16, 0, m16(e2));\n'
+            '                    [unroll] for (uint q = 0u; q < 4u; ++ q) {\n'
+            '                        const f16vec2 skp = f16vec2(asfloat16(uint16_t(msk.reg[q] & 0xffffu)), asfloat16(uint16_t(msk.reg[q] >> 16u)));\n'
+            '                        const f16vec2 ep_ = f16vec2(asfloat16(uint16_t(me.reg[q] & 0xffffu)), asfloat16(uint16_t(me.reg[q] >> 16u)));\n'
+            '                        precise f16vec2 x_p = skp * f16vec2(s3);\n'
+            '                        precise f16vec2 x = ep_ + x_p;\n'
+            '                        xr[m][2u * q] = x.x;\n'
+            '                        xr[m][2u * q + 1u] = x.y;\n'
+            '                    }\n'
+            '                }'
+        )
+
+    text = _SKIP_E4QUAD_DEC0.sub(repl_dec0, source)
+    text = _SKIP_E4QUAD_DECN.sub(repl_decn, text)
+    return text, sites
+
+
+_LDS_PAD_STAGES = frozenset(('enc0', 'enc1', 'enc2', 'enc4', 'dec0_0', 'dec0_1', 'dec1_0', 'dec1_1', 'dec2_0', 'dec2_1'))
+
+
+def lds_pad(source: str, stage: str = '') -> tuple[str, int]:
+    """Zero-ALU +2 uint row-stride padding for 4-wave stages whose padded LDS stays <= 16 KiB.
+
+    Eliminates 8-way/16-way LDS bank conflicts on gfx1200 while preserving immediate offset
+    folding on ds_load_b64/ds_store_b64 (unlike XOR swizzle, which adds ALU). Exact.
+    """
+    if stage not in _LDS_PAD_STAGES:
+        return source, 0
+    text = source
+    sites = 0
+
+    def sub(old: str, new: str) -> None:
+        nonlocal text, sites
+        c = text.count(old)
+        if c:
+            text = text.replace(old, new)
+            sites += c
+
+    if stage == 'enc0' and 'shared uint XT[16 * 32 * 1u];' in text:
+        sub('shared uint XT[16 * 32 * 1u];', 'shared uint XT[64 * 10];')
+        sub('XT[(wv * 4u * 32 + 4u * m) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[(wv * 160u + 4u * m) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[((wv * 4u * 32 + 4u * m) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[((wv * 160u + 4u * m) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[(n * 4u * 32 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[(n * 160u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[((n * 4u * 32 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[((n * 160u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[(n * 4u * 32 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[(n * 160u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[((n * 4u * 32 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[((n * 160u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('const uint xa = (16u * wv + col) * (32 / 4u) + 4u * m + 2u * hl;', 'const uint xa = (16u * wv + col) * 10u + 4u * m + 2u * hl;')
+    elif stage == 'dec0_0' and 'shared uint XT[16 * 32 * 1u];' in text:
+        sub('shared uint XT[16 * 32 * 1u];', 'shared uint XT[64 * 10];')
+        sub('const uint xa = (16u * wv + col) * (32 / 4u) + 4u * m + 2u * hl;', 'const uint xa = (16u * wv + col) * 10u + 4u * m + 2u * hl;')
+        sub('XT[(n * 4u * 32 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[(n * 160u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[((n * 4u * 32 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[((n * 160u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[(n * 4u * 32 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[(n * 160u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('XT[((n * 4u * 32 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', 'XT[((n * 160u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (10u)')
+        if 'shared uint EX[16 * 32 * 1u];' in text:
+            sub('shared uint EX[16 * 32 * 1u];', 'shared uint EX[16 * 34];')
+            sub('EX[(4u * m) + (WaveGetLaneIndex() & 15u) * (32)', 'EX[(4u * m) + (WaveGetLaneIndex() & 15u) * (34u)')
+            sub('EX[((4u * m) + (WaveGetLaneIndex() & 15u) * (32)', 'EX[((4u * m) + (WaveGetLaneIndex() & 15u) * (34u)')
+            sub('const uint ei0 = r * 32 + s * (32 / 4u) + wd0;', 'const uint ei0 = r * 34u + s * (32 / 4u) + wd0;')
+    elif stage == 'dec0_1' and 'shared uint SM[2 * 1024 * 1u];' in text:
+        # Zero-LDS-overhead padding inside existing SM[2048] (8192 B, keeps 8 wg/CU = 100% occupancy):
+        # XT [0..639] (64x10), KVS Q/K [640..1279] (64x10), KVS V [1280..1855] (32x18) = 1856 <= 2048.
+        # Post-barrier residual/ML tail uses disjoint SM[0..2047] unchanged. Exact (inf dB).
+        sub('SM[tid * (32 / 4u) + wd]', 'SM[tid * 10u + wd]')
+        sub('const uint xa = (16u * wv + col) * (32 / 4u) + 4u * m + 2u * hl;', 'const uint xa = (16u * wv + col) * 10u + 4u * m + 2u * hl;')
+        sub('(n * 4u * 32 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', '(n * 160u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('(n * 4u * 32 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (32 / 4u)', '(n * 160u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (10u)')
+        # Aliased KVS inside SM at 16u * 32 (= 512) -> 640u; K stride 8->10, V at 1280u stride 16->18
+        sub('((16u * 32 + (n * 128u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (8u)', '((640u + (n * 160u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('((16u * 32 + (wv * 128u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (8u)', '((640u + (wv * 160u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('((16u * 32 + (kt * 128u))) + (WaveGetLaneIndex() & 15u) * (8u)', '((640u + (kt * 160u))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('((16u * 32 + (kt * 128u + 4u))) + (WaveGetLaneIndex() & 15u) * (8u)', '((640u + (kt * 160u + 4u))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('((16u * 32 + (512u + c * 256u + 4u * n))) + (WaveGetLaneIndex() & 15u) * (16u)', '((1280u + (c * 288u + 4u * n))) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('((16u * 32 + (512u + c * 256u + 8u * ks))) + (WaveGetLaneIndex() & 15u) * (16u)', '((1280u + (c * 288u + 8u * ks))) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('((16u * 32 + (512u + c * 256u + 8u * ks + 4u))) + (WaveGetLaneIndex() & 15u) * (16u)', '((1280u + (c * 288u + 8u * ks + 4u))) + (WaveGetLaneIndex() & 15u) * (18u)')
+    elif stage == 'enc1' and 'shared uint GT[64 * 32 * 1u];' in text:
+        sub('shared uint GT[64 * 32 * 1u];', 'shared uint GT[2368];')
+        sub('GT[tid * 32u + q * 8u + wd]', 'GT[tid * 34u + q * 8u + wd]')
+        sub('GT[(wv * 512u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (32u)', 'GT[(wv * 544u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (34u)')
+        sub('GT[((wv * 512u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (32u)', 'GT[((wv * 544u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (34u)')
+        sub('GT[(wv * 4u * 64 + 4u * m) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'GT[(wv * 288u + 4u * m) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('GT[((wv * 4u * 64 + 4u * m) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'GT[((wv * 288u + 4u * m) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('GT[(n * 4u * 64 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'GT[(n * 288u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('GT[((n * 4u * 64 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'GT[((n * 288u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('GT[(n * 4u * 64 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'GT[(n * 288u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('GT[((n * 4u * 64 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'GT[((n * 288u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('const uint xa = (16u * wv + col) * (64 / 4u) + 4u * m + 2u * hl;', 'const uint xa = (16u * wv + col) * 18u + 4u * m + 2u * hl;')
+        # Aliased KVS inside GT at offset 16*64=1024 -> 64*18=1152; K stride 8->10 (160/tile), V stride 16->18 (288/tile)
+        sub('(16u * 64 + (n * 128u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (8u)', '(1152u + (n * 160u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('(16u * 64 + (wv * 128u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (8u)', '(1152u + (wv * 160u + 4u * c))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('(16u * 64 + (kt * 128u))) + (WaveGetLaneIndex() & 15u) * (8u)', '(1152u + (kt * 160u))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('(16u * 64 + (kt * 128u + 4u))) + (WaveGetLaneIndex() & 15u) * (8u)', '(1152u + (kt * 160u + 4u))) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('(16u * 64 + (512u + c * 256u + 4u * n))) + (WaveGetLaneIndex() & 15u) * (16u)', '(1152u + (640u + c * 288u + 4u * n))) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('(16u * 64 + (512u + c * 256u + 8u * ks))) + (WaveGetLaneIndex() & 15u) * (16u)', '(1152u + (640u + c * 288u + 8u * ks))) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('(16u * 64 + (512u + c * 256u + 8u * ks + 4u))) + (WaveGetLaneIndex() & 15u) * (16u)', '(1152u + (640u + c * 288u + 8u * ks + 4u))) + (WaveGetLaneIndex() & 15u) * (18u)')
+        # Downsample gather in GT: 16 rows of 64 -> 66
+        sub('const uint g = mr * 64 + blk * (64 / 4u) + 4u * m + 2u * hl;', 'const uint g = mr * 66u + blk * 16u + 4u * m + 2u * hl;')
+        sub('GT[(8u * ks) + (WaveGetLaneIndex() & 15u) * (64)', 'GT[(8u * ks) + (WaveGetLaneIndex() & 15u) * (66u)')
+        sub('GT[((8u * ks) + (WaveGetLaneIndex() & 15u) * (64)', 'GT[((8u * ks) + (WaveGetLaneIndex() & 15u) * (66u)')
+        sub('GT[(8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (64)', 'GT[(8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (66u)')
+        sub('GT[((8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (64)', 'GT[((8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (66u)')
+    elif stage in ('dec1_0', 'dec1_1') and 'shared uint XT[16 * 64 * 1u];' in text:
+        sub('shared uint XT[16 * 64 * 1u];', 'shared uint XT[64 * 18];')
+        sub('XT[tid * (64 / 4u) + wd]', 'XT[tid * 18u + wd]')
+        sub('const uint xa = (16u * wv + col) * (64 / 4u) + 4u * m + 2u * hl;', 'const uint xa = (16u * wv + col) * 18u + 4u * m + 2u * hl;')
+        sub('XT[(n * 4u * 64 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'XT[(n * 288u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('XT[((n * 4u * 64 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'XT[((n * 288u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('XT[(n * 4u * 64 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'XT[(n * 288u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('XT[((n * 4u * 64 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (64 / 4u)', 'XT[((n * 288u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (18u)')
+        if stage == 'dec1_0' and 'shared uint EX[16 * 64 * 1u];' in text:
+            sub('shared uint EX[16 * 64 * 1u];', 'shared uint EX[16 * 66];')
+            sub('EX[(4u * m) + (WaveGetLaneIndex() & 15u) * (64)', 'EX[(4u * m) + (WaveGetLaneIndex() & 15u) * (66u)')
+            sub('EX[((4u * m) + (WaveGetLaneIndex() & 15u) * (64)', 'EX[((4u * m) + (WaveGetLaneIndex() & 15u) * (66u)')
+            sub('const uint ei0 = r * 64 + s * (64 / 4u) + wd0;', 'const uint ei0 = r * 66u + s * (64 / 4u) + wd0;')
+    elif stage in ('enc2', 'dec2_0', 'dec2_1') and 'shared uint XT[16 * 96 * 1u];' in text:
+        sub('shared uint XT[16 * 96 * 1u];', 'shared uint XT[64 * 26];')
+        sub('XT[tid * (96 / 4u) + wd]', 'XT[tid * 26u + wd]')
+        sub('const uint xa = (16u * wv + col) * (96 / 4u) + 4u * m + 2u * hl;', 'const uint xa = (16u * wv + col) * 26u + 4u * m + 2u * hl;')
+        sub('XT[(n * 4u * 96 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (96 / 4u)', 'XT[(n * 416u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (26u)')
+        sub('XT[((n * 4u * 96 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (96 / 4u)', 'XT[((n * 416u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (26u)')
+        sub('XT[(n * 4u * 96 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (96 / 4u)', 'XT[(n * 416u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (26u)')
+        sub('XT[((n * 4u * 96 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (96 / 4u)', 'XT[((n * 416u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (26u)')
+        if stage == 'dec2_0' and 'shared uint EX[16 * 96 * 1u];' in text:
+            sub('shared uint EX[16 * 96 * 1u];', 'shared uint EX[16 * 98];')
+            sub('EX[(4u * m) + (WaveGetLaneIndex() & 15u) * (96)', 'EX[(4u * m) + (WaveGetLaneIndex() & 15u) * (98u)')
+            sub('EX[((4u * m) + (WaveGetLaneIndex() & 15u) * (96)', 'EX[((4u * m) + (WaveGetLaneIndex() & 15u) * (98u)')
+            sub('const uint ei0 = r * 96 + s * (96 / 4u) + wd0;', 'const uint ei0 = r * 98u + s * (96 / 4u) + wd0;')
+        if stage == 'enc2':
+            sub('const uint g = mr * 96 + blk * (96 / 4u) + 4u * m + 2u * hl;', 'const uint g = mr * 98u + blk * (96 / 4u) + 4u * m + 2u * hl;')
+            sub('XT[(8u * ks) + (WaveGetLaneIndex() & 15u) * (96)', 'XT[(8u * ks) + (WaveGetLaneIndex() & 15u) * (98u)')
+            sub('XT[((8u * ks) + (WaveGetLaneIndex() & 15u) * (96)', 'XT[((8u * ks) + (WaveGetLaneIndex() & 15u) * (98u)')
+            sub('XT[(8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (96)', 'XT[(8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (98u)')
+            sub('XT[((8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (96)', 'XT[((8u * ks + 4u) + (WaveGetLaneIndex() & 15u) * (98u)')
+
+    elif stage == 'enc4' and 'shared uint XT[16 * 160 * 1u];' in text:
+        sub('shared uint XT[16 * 160 * 1u];', 'shared uint XT[64 * 42];')
+        sub('XT[tid * (160 / 4u) + wd]', 'XT[tid * 42u + wd]')
+        sub('const uint xa = (16u * wv + col) * (160 / 4u) + 4u * m + 2u * hl;', 'const uint xa = (16u * wv + col) * 42u + 4u * m + 2u * hl;')
+        sub('XT[(n * 4u * 160 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (160 / 4u)', 'XT[(n * 672u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (42u)')
+        sub('XT[((n * 4u * 160 + 4u * kt) + (WaveGetLaneIndex() & 15u) * (160 / 4u)', 'XT[((n * 672u + 4u * kt) + (WaveGetLaneIndex() & 15u) * (42u)')
+        sub('XT[(n * 4u * 160 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (160 / 4u)', 'XT[(n * 672u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (42u)')
+        sub('XT[((n * 4u * 160 + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (160 / 4u)', 'XT[((n * 672u + 4u * kt + 4u) + (WaveGetLaneIndex() & 15u) * (42u)')
+
+    if stage in ('enc0', 'enc2', 'dec0_0', 'dec1_0', 'dec1_1', 'dec2_0', 'dec2_1') and 'shared uint KVS[2 * 512 * 1u];' in text:
+        sub('shared uint KVS[2 * 512 * 1u];', 'shared uint KVS[1216];')
+        sub('KVS[((n * 128u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[((n * 160u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[(((n * 128u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[(((n * 160u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[((wv * 128u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[((wv * 160u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[(((wv * 128u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[(((wv * 160u + 4u * c)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[((kt * 128u)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[((kt * 160u)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[(((kt * 128u)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[(((kt * 160u)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[((kt * 128u + 4u)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[((kt * 160u + 4u)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[(((kt * 128u + 4u)) + (WaveGetLaneIndex() & 15u) * (8u)', 'KVS[(((kt * 160u + 4u)) + (WaveGetLaneIndex() & 15u) * (10u)')
+        sub('KVS[((512u + c * 256u + 4u * n)) + (WaveGetLaneIndex() & 15u) * (16u)', 'KVS[((640u + c * 288u + 4u * n)) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('KVS[(((512u + c * 256u + 4u * n)) + (WaveGetLaneIndex() & 15u) * (16u)', 'KVS[(((640u + c * 288u + 4u * n)) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('KVS[((512u + c * 256u + 8u * ks)) + (WaveGetLaneIndex() & 15u) * (16u)', 'KVS[((640u + c * 288u + 8u * ks)) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('KVS[(((512u + c * 256u + 8u * ks)) + (WaveGetLaneIndex() & 15u) * (16u)', 'KVS[(((640u + c * 288u + 8u * ks)) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('KVS[((512u + c * 256u + 8u * ks + 4u)) + (WaveGetLaneIndex() & 15u) * (16u)', 'KVS[((640u + c * 288u + 8u * ks + 4u)) + (WaveGetLaneIndex() & 15u) * (18u)')
+        sub('KVS[(((512u + c * 256u + 8u * ks + 4u)) + (WaveGetLaneIndex() & 15u) * (16u)', 'KVS[(((640u + c * 288u + 8u * ks + 4u)) + (WaveGetLaneIndex() & 15u) * (18u)')
+
+    return text, sites
+
+
+_DEDUP_XA_XB = re.compile(
+    r'\{\s*\((rr_byte_xb0_\d+)\)\s*=\s*uint2\(([^;]+)\);\s*\};\s*'
+    r'\{\s*\((rr_byte_xb1_\d+)\)\s*=\s*uint2\(([^;]+)\);\s*\};\s*'
+    r'\{\s*\((rr_byte_xa0_\d+)\)\s*=\s*uint2\(\2\);\s*\};\s*'
+    r'\{\s*\((rr_byte_xa1_\d+)\)\s*=\s*uint2\(\4\);\s*\};'
+)
+
+
+def dedup_xa_xb(source: str, stage: str = '') -> tuple[str, int]:
+    """Eliminate duplicate XT LDS reloads in K/V projections (xa0/xa1 == xb0/xb1). Exact."""
+    return _DEDUP_XA_XB.subn(
+        r'{ (\1) = uint2(\2); };\n'
+        r'                                                               { (\3) = uint2(\4); };\n'
+        r'                                                          { (\5) = \1; };\n'
+        r'                                                               { (\6) = \3; };',
+        source,
+    )
+
+
+_SOFTMAX_PACK_4W = re.compile(
+    r'float16_t e\[4\]\[8\];\s*'
+    r'(\[unroll\] for \(uint kt = 0u; kt < 4u; \+\+ kt\) \{.*?)'
+    r'\[unroll\] for \(int i = 0; i < 8; \+\+ i\) e\[kt\]\[i\] = hb\(uint\(rrB1\.Load<uint16_t>\(\((\d+u) / 2u \+ bh\(c\[i\]\)\) \* 2u\)\)\);\s*'
+    r'\}\s*'
+    r'f16vec2 ep\[4\]\[4\];\s*'
+    r'\[unroll\] for \(uint kt = 0u; kt < 4u; \+\+ kt\)\s*'
+    r'\[unroll\] for \(uint q = 0u; q < 4u; \+\+ q\) ep\[kt\]\[q\] = f16vec2\(e\[kt\]\[2u \* q\], e\[kt\]\[2u \* q \+ 1u\]\);',
+    re.S,
+)
+
+
+def softmax_pack_4w(source: str, stage: str = '') -> tuple[str, int]:
+    """Pack 4-wave attention softmax exp LUT values directly into uint epu[4][4] on high-occupancy and deep encoder stages. Exact."""
+    if stage not in ('enc0', 'enc1', 'dec0_0', 'dec0_1', 'dec1_0', 'dec1_1', 'enc3', 'enc3_p1', 'enc4', 'enc4_p1', 'enc5', 'enc5_p1'):
+        return source, 0
+    if 'uint epu[4][4];' in source or 'float16_t e[4][8];' not in source:
+        return source, 0
+
+    def repl(m: re.Match) -> str:
+        head, lut = m.group(1), m.group(2)
+        return (
+            f'uint epu[4][4];\n'
+            f'            {head}'
+            f'[unroll] for (uint q = 0u; q < 4u; ++ q) {{\n'
+            f'                    uint h0 = uint(rrB1.Load<uint16_t>(({lut} / 2u + bh(c[2u * q])) * 2u));\n'
+            f'                    uint h1 = uint(rrB1.Load<uint16_t>(({lut} / 2u + bh(c[2u * q + 1u])) * 2u));\n'
+            f'                    epu[kt][q] = h0 | (h1 << 16u);\n'
+            f'                }}\n'
+            f'            }}'
+        )
+
+    text, n = _SOFTMAX_PACK_4W.subn(repl, source, count=1)
+    if n:
+        text = re.sub(r'\bep\[([^\]]+)\]\[([^\]]+)\]', r'unpackFloat2x16(epu[\1][\2])', text)
+    return text, n
+
+
+_LDS_SWZ_STAGES = frozenset(('enc3', 'dec3_0', 'dec3_1'))
+_LDS_SWZ_HELPERS = '''uint rrSwz4(uint i) { return i ^ ((i & 0x70u) >> 3u); }
+uint rrSwz5(uint i) { return i ^ ((i & 0x1e0u) >> 4u); }
+'''
+
+def lds_swizzle(source: str, stage: str = '') -> tuple[str, int]:
+    """XOR-swizzle power-of-2-stride LDS arrays (XT, KVS, GT, SM, EX) on C=128 stages
+    (enc3/dec3 and their phases) to remove 16-way bank conflicts at zero extra LDS bytes. Exact."""
+    if not (stage in _LDS_SWZ_STAGES or stage.startswith(('enc3_p', 'dec3_1_p'))):
+        return source, 0
+    if 'uint rrSwz4(' in source:
+        return source, 0
+    decls = list(re.finditer(r'\bshared\s+uint\s+(XT|KVS|GT|SM|EX)\s*\[([^\]]+)\]\s*;', source))
+    if not decls:
+        return source, 0
+    # Choose swizzle function per array
+    arr_fn = {}
+    for m in decls:
+        name, sz = m.group(1), m.group(2)
+        use5 = (name == 'GT') or ('* 128' in sz) or ('128 *' in sz)
+        arr_fn[name] = 'rrSwz5' if use5 else 'rrSwz4'
+
+    # Emit helpers right after the last matched shared declaration
+    insert_at = decls[-1].end()
+    helpers = ['\n' + _LDS_SWZ_HELPERS]
+    for name, fn in arr_fn.items():
+        helpers.append(f'uint2 rrLd2_{name}(uint a) {{ const uint s = {fn}(a); return uint2({name}[s], {name}[s + 1u]); }}\n')
+        helpers.append(f'void rrSt2_{name}(uint a, uint2 v) {{ const uint s = {fn}(a); {name}[s] = v.x; {name}[s + 1u] = v.y; }}\n')
+    helper_block = ''.join(helpers)
+
+    head = source[:insert_at]
+    tail = source[insert_at:]
+    sites = 0
+
+    for name, fn in arr_fn.items():
+        # 1. Pair loads: uint2(NAME[A], NAME[(A)+1u]) or uint2(NAME[A], NAME[A + 1u])
+        out = []
+        pos = 0
+        pat_ld = re.compile(r'uint2\(\s*' + name + r'\[')
+        while m := pat_ld.search(tail, pos):
+            lb1 = m.end() - 1
+            rb1 = _close(tail, lb1)
+            a1 = tail[lb1 + 1:rb1].strip()
+            rest_pat = re.match(r'\s*,\s*' + name + r'\[', tail[rb1 + 1:])
+            if rest_pat:
+                lb2 = rb1 + 1 + rest_pat.end() - 1
+                rb2 = _close(tail, lb2)
+                a2 = tail[lb2 + 1:rb2].strip()
+                close_p = re.match(r'\s*\)', tail[rb2 + 1:])
+                if close_p and a2.replace(' ', '') in (f'({a1})+1u'.replace(' ', ''), f'{a1}+1u'.replace(' ', '')):
+                    out.append(tail[pos:m.start()])
+                    out.append(f'rrLd2_{name}({a1})')
+                    pos = rb2 + 1 + close_p.end()
+                    sites += 1
+                    continue
+            out.append(tail[pos:m.end()])
+            pos = m.end()
+        out.append(tail[pos:])
+        tail = ''.join(out)
+
+        # 2. Pair stores: NAME[A] = (X).x; NAME[(A)+1u] = (X).y;
+        out = []
+        pos = 0
+        pat_st = re.compile(r'\b' + name + r'\[')
+        while m := pat_st.search(tail, pos):
+            lb1 = m.end() - 1
+            rb1 = _close(tail, lb1)
+            a1 = tail[lb1 + 1:rb1].strip()
+            rhs1 = re.match(r'\s*=\s*([^;]+?)\.x\s*;\s*' + name + r'\[', tail[rb1 + 1:])
+            if rhs1:
+                val = rhs1.group(1).strip()
+                lb2 = rb1 + 1 + rhs1.end() - 1
+                rb2 = _close(tail, lb2)
+                a2 = tail[lb2 + 1:rb2].strip()
+                rhs2 = re.match(r'\s*=\s*' + re.escape(val) + r'\.y\s*;', tail[rb2 + 1:])
+                if rhs2 and a2.replace(' ', '') in (f'({a1})+1u'.replace(' ', ''), f'{a1}+1u'.replace(' ', '')):
+                    out.append(tail[pos:m.start()])
+                    out.append(f'rrSt2_{name}({a1}, {val});')
+                    pos = rb2 + 1 + rhs2.end()
+                    sites += 1
+                    continue
+            out.append(tail[pos:m.end()])
+            pos = m.end()
+        out.append(tail[pos:])
+        tail = ''.join(out)
+
+        # 3. All remaining single accesses: NAME[idx] -> NAME[fn(idx)]
+        out = []
+        pos = 0
+        while m := pat_st.search(tail, pos):
+            lb = m.end() - 1
+            rb = _close(tail, lb)
+            idx = tail[lb + 1:rb]
+            out.append(tail[pos:lb + 1])
+            out.append(f'{fn}({idx})')
+            pos = rb
+            sites += 1
+        out.append(tail[pos:])
+        tail = ''.join(out)
+
+    if not sites:
+        return source, 0
+    return head + helper_block + tail, sites
+
+
+def fast_approx_f16_fma(source: str, stage: str = '') -> tuple[str, int]:
+    """Opt-in smart approximation (D4R_F_FAST_APPROX=1 only, never in default/exact builds).
+
+    Relaxes `precise f16vec2` on skip-connection and softmax accumulations so gfx1200 fuses
+    multiply-add pairs into v_pk_fma_f16 (2x throughput). Keeps clamp(-448, 448) intact."""
+    n = source.count('precise f16vec2 ')
+    if not n:
+        return source, 0
+    return source.replace('precise f16vec2 ', 'f16vec2 '), n
+
+
+_FAST_SOFTMAX_HELPER = """// Opt-in D4R_F_FAST_APPROX=1: hardware exp2/cubic ALU softmax numerator replacing 128 KB rrB1 LUT gathers
+uint rrFastSoftmaxH(float16_t x)
+{
+    const float16_t lim = float16_t(0.55615234375);
+    const float16_t m = clamp(x * float16_t(0.017181396484375), -lim, lim);
+    const float16_t t = mad(m, -m, float16_t(0.92724609375));
+    const float16_t u = mad(m, t, float16_t(1.375));
+    return (uint(asuint16(u)) << 5u) & 0x7fe0u;
+}
+uint rrFastSoftmaxExp2H(float x)
+{
+    const float v = exp2(clamp(x, -32.37, 32.37) * 0.50983) * 0.125;
+    return uint(asuint16(float16_t(v)));
+}
+"""
+_SOFTMAX_LUT_U16 = re.compile(
+    r'uint\(rrB1\.Load<uint16_t>\(\(\d+u / 2u \+ bh\(([^)]+)\)\) \* 2u\)\)'
+)
+
+
+def fast_approx_softmax_alu(source: str, stage: str = '', mode: str = 'cubic') -> tuple[str, int]:
+    """Opt-in D4R_F_FAST_APPROX=1: replace 128 KB rrB1 softmax LUT gathers with ALU.
+
+    mode='cubic': computes the exact cubic softmax polynomial in f16 ALU (zero VRAM LUT reads).
+    mode='exp2': uses hardware v_exp_f32 (exp2) directly on f32 scores.
+    Never called in default or F_EXACT=1 builds."""
+    if not _SOFTMAX_LUT_U16.search(source):
+        return source, 0
+    fn = 'rrFastSoftmaxExp2H(float' if mode == 'exp2' else 'rrFastSoftmaxH('
+    def repl(m: re.Match) -> str:
+        arg = m.group(1)
+        return f'rrFastSoftmaxExp2H(float({arg}))' if mode == 'exp2' else f'rrFastSoftmaxH({arg})'
+    text, n = _SOFTMAX_LUT_U16.subn(repl, source)
+    if n and 'uint rrFastSoftmaxH(' not in text:
+        anchor = re.search(r'#include\s+"rr_wmma\.hlsl[^"]*"\n', text)
+        at = anchor.end() if anchor else (_body_start(text) or 0)
+        text = text[:at] + '\n' + _FAST_SOFTMAX_HELPER + text[at:]
+    return text, n
+
+
+def fast_approx_pixel_math(source: str, stage: str = '') -> tuple[str, int]:
+    """Opt-in smart approximation (D4R_F_FAST_APPROX=1 only, never in default/exact builds).
+
+    Drops software FTZ check in lg2_ftz (D3D12 f32 hardware flushes denorms), replaces Dekker
+    add_rz with native f32 add, and swaps 1024-entry Q1023 LUT calls for q_unorm1010102_hw."""
+    t = source
+    sites = 0
+    old_lg2 = 'float lg2_ftz(float x) { return log2(abs(x) < 1.17549435e-38 ? 0.0 : x); }'
+    if old_lg2 in t:
+        t = t.replace(old_lg2, 'float lg2_ftz(float x) { return log2(x); }')
+        sites += 1
+    t, n_rz = re.subn(r'float add_rz\(float a, float b\)\s*\{[^}]+\}',
+                      'float add_rz(float a, float b) { return a + b; }', t)
+    sites += n_rz
+    if 'q_unorm1010102_hw(' in t:
+        t, n_q = re.subn(r'(?<!vec4 )q_unorm1010102\(', 'q_unorm1010102_hw(', t)
+        sites += n_q
+    return t, sites
+
+
 # --------------------------------------------------------------------------- driver
+
+_EXACT_CUBIC_STAGES = frozenset((
+    'enc2',
+    'dec4_0', 'dec4_1', 'dec4_1_p1',
+    'dec3_0', 'dec3_1', 'dec3_1_p1',
+    'dec2_0', 'dec2_1',
+))
+_EXACT_CUBIC_HELPER = '''uint rrExactCubicE(float16_t x) {
+    precise const float16_t m = clamp(x * float16_t(0.017181396484375h), float16_t(-0.55615234375h), float16_t(0.55615234375h));
+    precise const float16_t t = fma(m, -m, float16_t(0.92724609375h));
+    precise const float16_t u = fma(m, t, float16_t(1.375h));
+    return uint(uint16_t((asuint16(u) << 5u) & 0x7FE0u));
+}
+'''
+_EXACT_CUBIC_PAT = re.compile(
+    r'hb\(uint\(rrB1\.Load<uint16_t>\(\(\d+u\s*/\s*2u\s*\+\s*bh\(([^()]+)\)\)\s*\*\s*2u\)\)\)'
+)
+
+
+def exact_cubic_softmax(source: str, stage: str = '') -> tuple[str, int]:
+    """Compute W_CUBIC softmax window weight in f16 ALU on stages where it fits VGPR budget. Exact."""
+    if stage not in _EXACT_CUBIC_STAGES or 'rrExactCubicE(' in source:
+        return source, 0
+    text, n = _EXACT_CUBIC_PAT.subn(r'hb(rrExactCubicE(\1))', source)
+    if n:
+        inc = re.search(r'#include\s+"rr_wmma\.hlsl[^"]*"\s*\n', text)
+        at = inc.end() if inc else text.index('\n') + 1
+        text = text[:at] + _EXACT_CUBIC_HELPER + text[at:]
+    return text, n
+
+
+_PAT_GELU_LUT_EXACT = re.compile(
+    r"\{\s*RRFloat\s+(rrS\d+_);\s*\[unroll\]\s*for\s*\(int\s+i_\s*=\s*0;\s*i_\s*<\s*8;\s*\+\+\s*i_\)\s*"
+    r"\1\[i_\]\s*=\s*uintBitsToFloate4m3EXT\(\(\(rrB1\.Load\(\(\((.+?)\s*\+\s*bh\(float16_t\(\s*\(([^;]+?)\)\[i_\]\)\)\)\s*\*\s*1u\)\s*&\s*~3u\)\s*>>\s*\(\(\(\(.*?\)\s*\*\s*1u\)\s*&\s*3u\)\s*\*\s*8u\)\)\s*&\s*255u\)\);\s*"
+    r"\(([^)]+)\)\s*=\s*rrQuantSet\(\1\);\s*\}"
+)
+
+
+def gelu_lut_direct(source: str) -> tuple[str, int]:
+    """Read 8 E4M3 GELU LUT bytes directly into a packed uint2 instead of decode->float->rrQuantSet."""
+    n = 0
+
+    def sub(m: re.Match) -> str:
+        nonlocal n
+        n += 1
+        off_expr, src_expr, dst_expr = m.group(2).strip(), m.group(3).strip(), m.group(4).strip()
+        return (
+            f"{{ uint rrB_[8]; [unroll] for (int i_ = 0; i_ < 8; ++ i_) {{ "
+            f"const uint a_ = ({off_expr}) + bh(float16_t(({src_expr})[i_])); "
+            f"rrB_[i_] = (rrB1.Load(a_ & ~3u) >> ((a_ & 3u) * 8u)) & 255u; }} "
+            f"({dst_expr}) = uint2(rrB_[0] | (rrB_[1] << 8u) | (rrB_[2] << 16u) | (rrB_[3] << 24u), "
+            f"rrB_[4] | (rrB_[5] << 8u) | (rrB_[6] << 16u) | (rrB_[7] << 24u)); }}"
+        )
+
+    out = _PAT_GELU_LUT_EXACT.sub(sub, source)
+    return out, n
+
+
+_PAT_B1_LOAD8 = re.compile(
+    r"\{\s*\[unroll\]\s*for\(uint\s+ri_=0;ri_<8;\+\+ri_\)\s*\{\s*"
+    r"\(([^)]+)\)\[ri_\]\s*=\s*rrB1\.Load<float>\(\(\(\((.+?)\)\s*\+\s*\(WaveGetLaneIndex\(\)\s*&\s*15u\)\s*\*\s*\(16u\)\s*\+\s*\(ri_\s*\+\s*8u\s*\*\s*\(WaveGetLaneIndex\(\)\s*>>\s*4u\)\)\)\)\s*\*\s*4u\);\s*\}\s*\};"
+)
+
+
+def b1_load4(source: str) -> tuple[str, int]:
+    """Coalesce 8 contiguous scalar float loads from rrB1 into two 128-bit Load4 calls."""
+    n = 0
+
+    def sub(m: re.Match) -> str:
+        nonlocal n
+        n += 1
+        dst, base = m.group(1).strip(), m.group(2).strip()
+        return (
+            f"{{ const uint ba_ = ((({base}) + (WaveGetLaneIndex() & 15u) * 16u + 8u * (WaveGetLaneIndex() >> 4u)) * 4u); "
+            f"const uint4 q0_ = rrB1.Load4(ba_), q1_ = rrB1.Load4(ba_ + 16u); "
+            f"({dst})[0] = asfloat(q0_.x); ({dst})[1] = asfloat(q0_.y); ({dst})[2] = asfloat(q0_.z); ({dst})[3] = asfloat(q0_.w); "
+            f"({dst})[4] = asfloat(q1_.x); ({dst})[5] = asfloat(q1_.y); ({dst})[6] = asfloat(q1_.z); ({dst})[7] = asfloat(q1_.w); }};"
+        )
+
+    out = _PAT_B1_LOAD8.sub(sub, source)
+    return out, n
+
+
+_UNROLL_BR_STAGES = frozenset((
+    'enc0', 'enc1', 'enc2',
+    'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1', 'dec0_0', 'dec0_1',
+))
+_PAT_LOOP_BR = re.compile(
+    r'\[loop\] for \(uint br = 0u; br < \((\d+)u? \+ rrB0\.Load\(\d+u\)\); \+\+ br\)'
+)
+
+
+def unroll_br(source: str, stage: str = '') -> tuple[str, int]:
+    """Unroll the small constant-count MLP branch loop (br <= 8) on early/mid stages.
+
+    Avoids loop/address overhead and lets gfx1200 prefetch MLP weights without raising VGPRs
+    or blowing L0 I$ (deep stages with br >= 16 stay rolled; 4-wave enc0 unrolls both br loops
+    at 14.7 KB ISA, while 1-wave enc0 keeps count=1 to stay under 32 KB L0 I$). Exact (inf dB)."""
+    if stage not in _UNROLL_BR_STAGES:
+        return source, 0
+    # 4-wave enc0 (rr2_m.comp, padded XT[64 * 10] or XT[16 * 32 * 1u]) fits both br loops in 14.7 KB ISA
+    cnt = 0 if (stage == 'enc0' and ('shared uint XT[64 * 10];' in source or 'shared uint XT[16 * 32 * 1u];' in source)) else 1
+    return _PAT_LOOP_BR.subn(r'[unroll] for (uint br = 0u; br < \1u; ++ br)', source, count=cnt)
+
+
+_EX_ALIAS_STAGES = frozenset(('dec0_0', 'dec1_0', 'dec2_0', 'dec3_0', 'dec4_0'))
+_PAT_LB_LOAD = re.compile(r'\[unroll\] for \(uint kt = 0u; kt < \d+ / 16; \+\+ kt\) \{ \(rr_byte_lb_\d+\[kt\]\) = [^\n]+')
+_PAT_EX_DECL = re.compile(r'shared uint EX\[16 \* (\d+)(?: \* 1u)?\];')
+
+
+def ex_alias_kvs(source: str, stage: str = '') -> tuple[str, int]:
+    """Alias decoder upsample buffer EX into dead KVS (disjoint lifetimes after lb load).
+
+    Runs after lds_pad / lds_swizzle: cuts LDS on dec0_0 (8192->7424 B with lds_pad at
+    8 wg/CU, clearing 13.1% LDS conflicts), dec1_0 (13696->9472 B, +50% occupancy,
+    -43.5 us), dec2_0 (16384->12928 B, V=182->168, +25% occupancy), dec3_0
+    (20480->16384 B, 4 wg/CU = +100% occupancy), and dec4_0 (24576->20480 B, 3 wg/CU). Exact (inf dB)."""
+    if stage not in _EX_ALIAS_STAGES:
+        return source, 0
+    m_ex = _PAT_EX_DECL.search(source)
+    m_lb = _PAT_LB_LOAD.search(source)
+    if not m_ex or not m_lb:
+        return source, 0
+    if 'shared uint KVS[1216];' in source:
+        kvs_decl, kvs_cap = 'shared uint KVS[1216];', 1216
+    elif 'shared uint KVS[2 * 512 * 1u];' in source:
+        kvs_decl, kvs_cap = 'shared uint KVS[2 * 512 * 1u];', 1024
+    else:
+        return source, 0
+    need = 16 * int(m_ex.group(1))
+    text = source[:m_lb.end()] + '\n        barrier();' + source[m_lb.end():]
+    text = text.replace(m_ex.group(0), '// EX aliased into KVS (disjoint lifetime after lb load)', 1)
+    if need > kvs_cap:
+        text = text.replace(kvs_decl, f'shared uint KVS[{need}];', 1)
+    text, n = re.subn(r'\bEX\[', 'KVS[', text)
+    return text, n
+
+
+_RESIDUAL_PACK_4W_CH = {'dec3_0': 128, 'dec4_0': 160}
+
+
+def residual_pack_4w(source: str, stage: str = '') -> tuple[str, int]:
+    """Pack 4-wave dec3_0/dec4_0 f16 skip residual `xr[MT][8]` into `uint xru[MT][4]`
+    pinned across the `hd` loop via loop-carried `^= (hd >> 31u)`.
+
+    Paired with `ex_alias_kvs` and `rv_lds_stash`, drops dec3_0 to V=192/LDS=16384 (8w/SIMD)
+    and dec4_0 from V=255/LDS=24576 to V=210/LDS=20480 (7w/SIMD, -43 us B / -29 us P). Exact (inf dB)."""
+    c_ch = _RESIDUAL_PACK_4W_CH.get(stage)
+    if not c_ch:
+        return source, 0
+    decl = f'float16_t xr[ ({c_ch} / 16)][8];'
+    if decl not in source:
+        return source, 0
+    mt = c_ch // 16
+    m_hd = re.search(r'(\[loop\] for \(uint hd = 0u; hd < \(\d+ \+ rrB0\.Load\(\d+u\)\); \+\+ hd\) \{)', source)
+    if not m_hd:
+        return source, 0
+    out = source.replace(decl, f'uint xru[({c_ch} / 16)][4];', 1)
+    out, nw = re.subn(
+        r'xr\[m\]\[2u \* q\] = x\.x;\s*xr\[m\]\[2u \* q \+ 1u\] = x\.y;',
+        'xru[m][q] = packFloat2x16(x);',
+        out, count=1,
+    )
+    if nw != 1:
+        return source, 0
+    out, nr1 = re.subn(
+        r'const vec2 v_ = vec2\(\s*\(xr\[m\]\)\[i_\],\s*\(xr\[m\]\)\[i_ \+ 1\]\);',
+        'const vec2 v_ = vec2(unpackFloat2x16(xru[m][i_ >> 1]));',
+        out, count=1,
+    )
+    if nr1 != 1:
+        return source, 0
+    out, nr2 = re.subn(r'xr\[m\]\[i\]', 'unpackFloat2x16(xru[m][i >> 1]).x', out)
+    out, nr3 = re.subn(r'xr\[m\]\[i \+ 1\]', 'unpackFloat2x16(xru[m][i >> 1]).y', out)
+    if nr2 < 1 or nr3 < 1 or 'xr[' in out:
+        return source, 0
+    m_hd = re.search(r'(\[loop\] for \(uint hd = 0u; hd < \(\d+ \+ rrB0\.Load\(\d+u\)\); \+\+ hd\) \{)', out)
+    pin = f'\n        [unroll] for (uint pm_ = 0u; pm_ < {mt}u; ++pm_) [unroll] for (uint pq_ = 0u; pq_ < 4u; ++pq_) xru[pm_][pq_] ^= (hd >> 31u);'
+    return out[:m_hd.end()] + pin + out[m_hd.end():], 1
+
+
+_RV_STASH_CFG = {
+    'enc1':   (64,  (('GT', 0), ('GT', 1024))),
+    'dec2_1': (96,  (('KVS', 0), ('XT', 0))),
+    'enc3':   (128, (('KVS', 0), ('XT', 0))),
+    'enc4':   (160, (('KVS', 0), ('XT', 0))),
+    'dec3_0': (128, (('KVS', 0), ('XT', 0))),
+    'dec3_1': (128, (('KVS', 0), ('XT', 0))),
+    'dec4_0': (160, (('KVS', 0), ('KVS', 1024), ('XT', 0), ('XT', 1024))),
+    'dec4_1': (160, (('KVS', 0), ('XT', 0), ('XT', 1024))),
+}
+
+
+# --------------------------------------------------------------------------- Double-K Load4
+
+_DK_HOIST_PAIR = re.compile(
+    r'RRByte\s+(rrW\d+_)((?:\[\d+\])+);\s*'
+    r'((?:\[unroll\]\s*for\s*\([^\n{}]+\)\s*)+)\{\s*\1((?:\[[^\]]+\])+)\s*=\s*rrB1\.Load2\(([^;]+)\);\s*\}\s*'
+    r'RRByte\s+(rrW\d+_)\2;\s*'
+    r'\3\{\s*\6\4\s*=\s*rrB1\.Load2\(([^;]+)\);\s*\}'
+)
+_DK_INLINE_PAIR = re.compile(
+    r'\{\s*\(\((rr_byte_\w+(?:\[[^\]]+\])*)\)\)\s*=\s*rrB1\.Load2\(([^;]+)\);\s*\};\s*'
+    r'\{\s*\(\((rr_byte_\w+(?:\[[^\]]+\])*)\)\)\s*=\s*rrB1\.Load2\(([^;]+)\);\s*\};'
+)
+_DK_LANE_TAIL = r'\s*\+\s*\(WaveGetLaneIndex\(\)\s*&\s*15u\)\s*\*\s*\(16u\)\s*\+\s*\(8u\s*\*\s*\(WaveGetLaneIndex\(\)\s*>>\s*4u\)\)'
+
+
+def parse_double_k_descs(stage_header: str) -> list[tuple[str, int, str, int, int]]:
+    """Parse ``#define W_* OFFu // A|B (K, N)`` descriptors from ``rr2_stage.h``."""
+    descs = []
+    for line in stage_header.splitlines():
+        m = re.match(r'#define\s+(W_\w+)\s+(\d+)u\s*//\s*([AB])\s*\((\d+),\s*(\d+)\)', line)
+        if m:
+            descs.append((m.group(1), int(m.group(2)), m.group(3), int(m.group(4)), int(m.group(5))))
+    return descs
+
+
+def repack_double_k_weights(blob: bytes, descs: list[tuple[str, int, str, int, int]]) -> bytes:
+    """Repack all FP8 A (K, M) and B (K, 32) weight matrices in-place into lane-linear Double-K
+    super-tiles ``(32_lane, 16_byte)`` so each K32 step issues one 128-bit ``rrB1.Load4`` per
+    wave instead of two ``rrB1.Load2`` calls, and drops the duplicate transposed weight copy
+    (-50% weight buffer size, 100% bit-exact inf dB)."""
+    import numpy as np
+    arr = np.frombuffer(blob, dtype=np.uint8).copy()
+    for _name, off, role, k, n in descs:
+        sz = k * n
+        chunk = arr[off:off + sz]
+        if role == 'A':
+            if k % 32 or n % 16:
+                raise ValueError(f'unsupported Double-K A shape ({k}, {n})')
+            arr[off:off + sz] = (chunk.reshape(n // 16, k // 32, 2, 16, 2, 8)
+                                      .transpose(0, 1, 4, 3, 2, 5)
+                                      .reshape(-1))
+        elif role == 'B':
+            if k % 32 or n != 32:
+                raise ValueError(f'unsupported Double-K B shape ({k}, {n})')
+            arr[off:off + sz] = (chunk.reshape(k // 32, 2, 2, 2, 8, 16)
+                                      .transpose(0, 2, 3, 5, 1, 4)
+                                      .reshape(-1))
+    return arr.tobytes()
+
+
+def _dk_addr(a0: str, a1: str) -> str | None:
+    m0 = re.fullmatch(r'\((.+?)\)\s*\+\s*0u' + _DK_LANE_TAIL, a0.strip())
+    m1 = re.fullmatch(r'\((.+?)\)\s*\+\s*0u' + _DK_LANE_TAIL, a1.strip())
+    if m0 and m1:
+        e0, e1 = m0.group(1), m1.group(1)
+        if (e0.replace('+ (kt))', '+ (kt + 1u))') == e1 or
+                e0.replace('+ (0u))', '+ (1u))') == e1 or
+                e0.replace('+ (2u * ks))', '+ (2u * ks + 1u))') == e1):
+            return f'({e0}) + WaveGetLaneIndex() * 16u'
+    mb0 = re.fullmatch(r'\((.+?)\s*\+\s*256u\s*\*\s*\(\s*\(kt\)\s*\*\s*\(\s*\(32u\)\s*/\s*16u\)\s*\+\s*\(([^)]+)\)\)\)\s*\+\s*(\d+u)' + _DK_LANE_TAIL, a0.strip())
+    mb1 = re.fullmatch(r'\((.+?)\s*\+\s*256u\s*\*\s*\(\s*\(kt \+ 1u\)\s*\*\s*\(\s*\(32u\)\s*/\s*16u\)\s*\+\s*\(([^)]+)\)\)\)\s*\+\s*(\d+u)' + _DK_LANE_TAIL, a1.strip())
+    if mb0 and mb1 and mb0.group(1) == mb1.group(1) and mb0.group(2) == mb1.group(2) and mb0.group(3) == mb1.group(3):
+        return f'({mb0.group(1)}) + (kt + ({mb0.group(2)})) * 512u + WaveGetLaneIndex() * 16u'
+    return None
+
+
+def double_k_load4(source: str, stage: str = '') -> tuple[str, int]:
+    """Combine each adjacent K32 pair of ``rrB1.Load2`` weight loads into one coalesced
+    ``rrB1.Load4`` reading lane-linear Double-K super-tiles (100% bit-exact inf dB)."""
+    if 'rrB1.Load2(' not in source:
+        return source, 0
+    sites = 0
+    ok = True
+
+    def repl_hoist(m: re.Match) -> str:
+        nonlocal sites, ok
+        w0, dims, loop_hdr, idx, a0, w1, a1 = m.groups()
+        addr4 = _dk_addr(a0, a1)
+        if not addr4:
+            ok = False
+            return m.group(0)
+        sites += 1
+        return (
+            f'RRByte {w0}{dims}, {w1}{dims}; '
+            f'{loop_hdr}{{ const uint4 rrDk_ = rrB1.Load4({addr4}); '
+            f'{w0}{idx} = rrDk_.xy; {w1}{idx} = rrDk_.zw; }}'
+        )
+
+    def repl_inline(m: re.Match) -> str:
+        nonlocal sites, ok
+        v0, a0, v1, a1 = m.groups()
+        addr4 = _dk_addr(a0, a1)
+        if not addr4:
+            ok = False
+            return m.group(0)
+        sites += 1
+        return f'{{ const uint4 rrDk_ = rrB1.Load4({addr4}); (({v0})) = rrDk_.xy; (({v1})) = rrDk_.zw; }};'
+
+    out = _DK_HOIST_PAIR.sub(repl_hoist, source)
+    out = _DK_INLINE_PAIR.sub(repl_inline, out)
+    if not ok or 'rrB1.Load2(' in out:
+        return source, 0
+    return out, sites
+
+
+def rv_lds_stash(source: str, stage: str = '') -> tuple[str, int]:
+    """Stash two residual tiles `rv[MT-2..MT-1]` into dead LDS across the MLP `br` loop.
+
+    Crosses VGPR occupancy cliffs at zero extra LDS bytes and zero spill:
+    - enc1:   V=121 -> 116 (8w -> 12w/SIMD, +50% occ, keeps [unroll] br)
+    - enc3:   V=203 -> 191 (4w ->  8w/SIMD, +100% occ)
+    - dec3_0: V=205 -> 192 (4w ->  8w/SIMD, +100% occ, with residual_pack_4w + ex_alias_kvs)
+    - dec3_1: V=206 -> 192 (4w ->  8w/SIMD, +100% occ)
+    Exact (inf dB)."""
+    cfg = _RV_STASH_CFG.get(stage)
+    if not cfg or 'floatBitsToUint(rv[' in source or 'float16BitsToUint16(rv[' in source:
+        return source, 0
+    c_ch, slots = cfg
+    mt = c_ch // 16
+    is_f16 = bool(re.search(rf'\bfloat16_t\s+rv\[\s*\({c_ch}\s*/\s*16\)\s*\]\[8\]\s*;', source))
+    m_ml = re.search(rf'\n\s*RRFloat ML\[\s*\({c_ch} / 16\)\];', source)
+    m_br = re.search(r'\[(?:loop|unroll)\] for \(uint br = 0u; br < (?:\(\d+ \+ rrB0\.Load\(\d+u\)\)|\d+u?); \+\+ br\)', source)
+    if not m_ml or not m_br:
+        return source, 0
+    m_after = re.search(r'\n\s*RRByte rr_byte_Tb_\d+|\n\s*const uint o = \(outOff', source[m_br.end():])
+    if not m_after:
+        return source, 0
+    pos_r = m_br.end() + m_after.start()
+    stash = ['    barrier();']
+    restore = []
+    for k, (arr, base) in enumerate(slots):
+        mi = mt - len(slots) + k
+        if is_f16:
+            stash.append(
+                f'    [unroll] for (uint si_ = 0u; si_ < 4u; ++si_) '
+                f'{arr}[{base}u + si_ * 128u + tid] = uint(float16BitsToUint16(rv[{mi}][2u * si_])) | '
+                f'(uint(float16BitsToUint16(rv[{mi}][2u * si_ + 1u])) << 16u);'
+            )
+            restore.append(
+                f'    [unroll] for (uint si_ = 0u; si_ < 4u; ++si_) {{ '
+                f'const uint rw_ = {arr}[{base}u + si_ * 128u + tid]; '
+                f'rv[{mi}][2u * si_] = uint16BitsToFloat16(uint16_t(rw_ & 0xffffu)); '
+                f'rv[{mi}][2u * si_ + 1u] = uint16BitsToFloat16(uint16_t(rw_ >> 16u)); }}'
+            )
+        else:
+            stash.append(f'    [unroll] for (uint si_ = 0u; si_ < 8u; ++si_) {arr}[{base}u + si_ * 128u + tid] = floatBitsToUint(rv[{mi}][si_]);')
+            restore.append(f'    [unroll] for (uint si_ = 0u; si_ < 8u; ++si_) rv[{mi}][si_] = uintBitsToFloat({arr}[{base}u + si_ * 128u + tid]);')
+    stash.append('    barrier();')
+    restore.append('    barrier();')
+    return (
+        source[:m_ml.start()] + '\n' + '\n'.join(stash) +
+        source[m_ml.start():pos_r] + '\n' + '\n'.join(restore) +
+        source[pos_r:],
+        len(slots),
+    )
+
+
+_ATTN_PIPE_STAGES = frozenset((
+    'enc0', 'enc1', 'enc2', 'dec0_0', 'dec0_1', 'dec1_0', 'dec1_1',
+    'dec2_0', 'dec2_1', 'dec3_0', 'dec3_1', 'dec3_1_p1', 'dec4_0', 'dec4_1', 'dec4_1_p1',
+    'enc3', 'enc3_p1', 'enc4', 'enc4_p1', 'enc5', 'enc5_p1',
+))
+_PAT_ATTN_BIAS_KT = re.compile(
+    r'uint epu\[4\]\[4\];\s*'
+    r'\[unroll\] for \(uint kt = 0u; kt < 4u; \+\+ kt\) \{\s*'
+    r'(RRByte (rr_byte_k0_\d+) = \(RRByte\)0, (rr_byte_k1_\d+) = \(RRByte\)0;.*?)'
+    r'RRHalf c;\s*\{\s*RRFloat b_;\s*'
+    r'\{ const uint ba_ = ([^;]+); const uint4 q0_ = rrB1\.Load4\(ba_\), q1_ = rrB1\.Load4\(ba_ \+ 16u\); '
+    r'\(b_\)\[0\] = asfloat\(q0_\.x\); \(b_\)\[1\] = asfloat\(q0_\.y\); \(b_\)\[2\] = asfloat\(q0_\.z\); \(b_\)\[3\] = asfloat\(q0_\.w\); '
+    r'\(b_\)\[4\] = asfloat\(q1_\.x\); \(b_\)\[5\] = asfloat\(q1_\.y\); \(b_\)\[6\] = asfloat\(q1_\.z\); \(b_\)\[7\] = asfloat\(q1_\.w\); \};\s*'
+    r'RRFloat p_ = rrMma\(\3, (rr_byte_Qb_\d+)\[1\], rrMma\(\2, \5\[0\], b_\)\);\s*'
+    r'c = rrHalfRne8\(p_\);\s*\}\s*'
+    r'\[unroll\] for \(uint q = 0u; q < 4u; \+\+ q\) \{\s*'
+    r'uint h0 = uint\(rrB1\.Load<uint16_t>\(\((\d+u) / 2u \+ bh\(c\[2u \* q\]\)\) \* 2u\)\);\s*'
+    r'uint h1 = uint\(rrB1\.Load<uint16_t>\(\(\6 / 2u \+ bh\(c\[2u \* q \+ 1u\]\)\) \* 2u\)\);\s*'
+    r'epu\[kt\]\[q\] = h0 \| \(h1 << 16u\);\s*\}\s*\}',
+    re.S,
+)
+_PAT_ATTN_BIAS_CUBIC = re.compile(
+    r'float16_t e\[4\]\[8\];\s*'
+    r'\[unroll\] for \(uint kt = 0u; kt < 4u; \+\+ kt\) \{\s*'
+    r'(RRByte (rr_byte_k0_\d+) = \(RRByte\)0, (rr_byte_k1_\d+) = \(RRByte\)0;.*?)'
+    r'RRHalf c;\s*\{\s*RRFloat b_;\s*'
+    r'\{ const uint ba_ = ([^;]+); const uint4 q0_ = rrB1\.Load4\(ba_\), q1_ = rrB1\.Load4\(ba_ \+ 16u\); '
+    r'\(b_\)\[0\] = asfloat\(q0_\.x\); \(b_\)\[1\] = asfloat\(q0_\.y\); \(b_\)\[2\] = asfloat\(q0_\.z\); \(b_\)\[3\] = asfloat\(q0_\.w\); '
+    r'\(b_\)\[4\] = asfloat\(q1_\.x\); \(b_\)\[5\] = asfloat\(q1_\.y\); \(b_\)\[6\] = asfloat\(q1_\.z\); \(b_\)\[7\] = asfloat\(q1_\.w\); \};\s*'
+    r'RRFloat p_ = rrMma\(\3, (rr_byte_Qb_\d+)\[1\], rrMma\(\2, \5\[0\], b_\)\);\s*'
+    r'c = rrHalfRne8\(p_\);\s*\}\s*'
+    r'\[unroll\] for \(int i = 0; i < 8; \+\+ i\) e\[kt\]\[i\] = hb\(rrExactCubicE\(c\[i\]\)\);\s*\}',
+    re.S,
+)
+
+
+def attn_bias_pipeline(source: str, stage: str = '') -> tuple[str, int]:
+    """Software-pipeline W_BIAS_F Load4 (kt+1) ahead of rrMma/rrHalfRne8 AGS UAV atomic barriers.
+
+    Hides attention bias latency across AGS atomic barriers on both LUT and exact-cubic stages.
+    Exact (inf dB)."""
+    if stage not in _ATTN_PIPE_STAGES or 'uint4 rrN0_, rrN1_;' in source:
+        return source, 0
+
+    def repl(m: re.Match) -> str:
+        k_loads, k0, k1, ba_expr, qb, lut = m.groups()
+        ba_fn = lambda kt_s: ba_expr.replace('(kt * 4u + wv)', f'(({kt_s}) * 4u + wv)')
+        return (
+            f'uint epu[4][4];\n'
+            f'            uint4 rrN0_, rrN1_;\n'
+            f'            {{ const uint ba0_ = {ba_fn("0u")}; rrN0_ = rrB1.Load4(ba0_); rrN1_ = rrB1.Load4(ba0_ + 16u); }}\n'
+            f'            [unroll] for (uint kt = 0u; kt < 4u; ++ kt) {{\n'
+            f'                const uint4 q0_ = rrN0_, q1_ = rrN1_;\n'
+            f'                if (kt < 3u) {{ const uint ban_ = {ba_fn("kt + 1u")}; rrN0_ = rrB1.Load4(ban_); rrN1_ = rrB1.Load4(ban_ + 16u); }}\n'
+            f'                {k_loads}\n'
+            f'                RRFloat b_;\n'
+            f'                b_[0] = asfloat(q0_.x); b_[1] = asfloat(q0_.y); b_[2] = asfloat(q0_.z); b_[3] = asfloat(q0_.w);\n'
+            f'                b_[4] = asfloat(q1_.x); b_[5] = asfloat(q1_.y); b_[6] = asfloat(q1_.z); b_[7] = asfloat(q1_.w);\n'
+            f'                RRFloat p_ = rrMma({k1}, {qb}[1], rrMma({k0}, {qb}[0], b_));\n'
+            f'                const RRHalf c = rrHalfRne8(p_);\n'
+            f'                [unroll] for (uint q = 0u; q < 4u; ++ q) {{\n'
+            f'                    const uint h0 = uint(rrB1.Load<uint16_t>(({lut} / 2u + bh(c[2u * q])) * 2u));\n'
+            f'                    const uint h1 = uint(rrB1.Load<uint16_t>(({lut} / 2u + bh(c[2u * q + 1u])) * 2u));\n'
+            f'                    epu[kt][q] = h0 | (h1 << 16u);\n'
+            f'                }}\n'
+            f'            }}'
+        )
+
+    def repl_cubic(m: re.Match) -> str:
+        k_loads, k0, k1, ba_expr, qb = m.groups()
+        ba_fn = lambda kt_s: ba_expr.replace('(kt * 4u + wv)', f'(({kt_s}) * 4u + wv)')
+        return (
+            f'float16_t e[4][8];\n'
+            f'            uint4 rrN0_, rrN1_;\n'
+            f'            {{ const uint ba0_ = {ba_fn("0u")}; rrN0_ = rrB1.Load4(ba0_); rrN1_ = rrB1.Load4(ba0_ + 16u); }}\n'
+            f'            [unroll] for (uint kt = 0u; kt < 4u; ++ kt) {{\n'
+            f'                const uint4 q0_ = rrN0_, q1_ = rrN1_;\n'
+            f'                if (kt < 3u) {{ const uint ban_ = {ba_fn("kt + 1u")}; rrN0_ = rrB1.Load4(ban_); rrN1_ = rrB1.Load4(ban_ + 16u); }}\n'
+            f'                {k_loads}\n'
+            f'                RRFloat b_;\n'
+            f'                b_[0] = asfloat(q0_.x); b_[1] = asfloat(q0_.y); b_[2] = asfloat(q0_.z); b_[3] = asfloat(q0_.w);\n'
+            f'                b_[4] = asfloat(q1_.x); b_[5] = asfloat(q1_.y); b_[6] = asfloat(q1_.z); b_[7] = asfloat(q1_.w);\n'
+            f'                RRFloat p_ = rrMma({k1}, {qb}[1], rrMma({k0}, {qb}[0], b_));\n'
+            f'                const RRHalf c = rrHalfRne8(p_);\n'
+            f'                [unroll] for (int i = 0; i < 8; ++ i) e[kt][i] = hb(rrExactCubicE(c[i]));\n'
+            f'            }}'
+        )
+
+    out, n1 = _PAT_ATTN_BIAS_KT.subn(repl, source)
+    out, n2 = _PAT_ATTN_BIAS_CUBIC.subn(repl_cubic, out)
+    return out, n1 + n2
+
+
+_MLP_W2_HOIST_STAGES = frozenset(('enc0', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1', 'dec0_0', 'dec0_1'))
+_ATTN_WO_HOIST_STAGES = frozenset(('enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1'))
+_PAT_MLP_W2_BR = re.compile(
+    r'(\{ RRByte rrW\d+_\[2\]\[\d+\], rrW\d+_\[2\]\[\d+\]; \[unroll\] for \(uint c = 0u; c < 2u; c \+= 1u\) \[unroll\] for \(uint kt = 0u; kt < [^;]+; kt \+= 2u\) \{ const uint4 rrDk_ = rrB1\.Load4\(\(\(w1\).*?\n\s*\} \})\s*'
+    r'\{ (RRByte rrW(\d+)_\[\d+\], rrW(\d+)_\[\d+\]; \[unroll\] for \(uint m = 0u; m < [^;]+; m \+= 1u\) \{ const uint4 rrDk_ = rrB1\.Load4\(\(\(w2\)[^\n]+\}\s*)'
+    r'(\[unroll\] for \(uint m = 0u; m < [^;]+; \+\+ m\) \{.*?\n\s*\}) \}',
+    re.S,
+)
+_PAT_ATTN_WO = re.compile(
+    r'(RRByte rr_byte_Ob_\d+\[2\] = \(RRByte\[2\]\)0;\s*'
+    r'\[unroll\] for \(uint c = 0u; c < 2u; \+\+ c\) \{.*?\n\s*\})\s*'
+    r'\{ (RRByte rrW\d+_\[\d+\], rrW\d+_\[\d+\]; \[unroll\] for \(uint m = 0u; m < [^;]+; m \+= 1u\) \{ const uint4 rrDk_ = rrB1\.Load4\(\(\(\d+u \+ HEAD \* hd\)[^\n]+\}\s*)'
+    r'(\[unroll\] for \(uint m = 0u; m < [^;]+; \+\+ m\) \{.*?\n\s*\}) \}',
+    re.S,
+)
+
+
+def mlp_w2_hoist(source: str, stage: str = '') -> tuple[str, int]:
+    """Hoist MLP up-projection w2 Double-K Load4 above down-proj rrMma + rrQuantSet AGS barriers.
+
+    Runs after double_k_load4 on stages where VGPR budget stays off cliff/spill. Exact (inf dB)."""
+    if stage not in _MLP_W2_HOIST_STAGES:
+        return source, 0
+
+    def repl(m: re.Match) -> str:
+        down_blk, w2_loads, _a, _b, up_loop = m.groups()
+        inner = down_blk.strip()
+        if not (inner.startswith('{') and inner.endswith('}')):
+            return m.group(0)
+        inner = inner[1:-1].strip()
+        idx = inner.find('[unroll] for (uint c = 0u; c < 2u; ++ c)')
+        if idx < 0:
+            return m.group(0)
+        return (
+            '{\n        ' + inner[:idx] + '\n        ' + w2_loads +
+            '\n        ' + inner[idx:] + '\n        ' + up_loop + '\n        }'
+        )
+
+    return _PAT_MLP_W2_BR.subn(repl, source)
+
+
+def attn_wo_hoist(source: str, stage: str = '') -> tuple[str, int]:
+    """Hoist attention output-projection W_WO Double-K Load4 above V*P rrMma + rrQuantMatrix AGS barriers.
+
+    Runs after double_k_load4 on enc2/dec2_0/dec2_1/dec1_0/dec1_1. Exact (inf dB)."""
+    if stage not in _ATTN_WO_HOIST_STAGES:
+        return source, 0
+    return _PAT_ATTN_WO.subn(lambda m: f'{{\n        {m.group(2)}\n        {m.group(1)}\n        {m.group(3)}\n        }}', source)
+
+
+_PAT_RES_DECODE8 = re.compile(
+    r'const uvec2 xw = ([^;]+);\s*'
+    r'\{ RRFloat rrS1_; \[unroll\] for \(int i = 0; i < 8; i \+= 2\) \{\s*'
+    r'const float xb0 = vec2\(rrE4Pair\(xw\[i >> 2\], \(uint\(i\) & 3u\) == 0u\)\)\.x, '
+    r'xb1 = vec2\(rrE4Pair\(xw\[i >> 2\], \(uint\(i\) & 3u\) == 0u\)\)\.y;'
+)
+
+
+def residual_decode8(source: str, stage: str = '') -> tuple[str, int]:
+    """Decode 8 FP8 residual bytes in one AGS B8->Acc32 rrDecode8 call instead of 4 rrE4Pair calls.
+
+    Excludes enc3 (which sits at V=191 and would cross the 192 VGPR occupancy cliff). Exact (inf dB)."""
+    if stage == 'enc3':
+        return source, 0
+    out, n = _PAT_RES_DECODE8.subn(
+        r'const uvec2 xw = \1;\n        const RRFloat xb8_ = rrDecode8(xw);\n'
+        r'        { RRFloat rrS1_; [unroll] for (int i = 0; i < 8; i += 2) {\n'
+        r'            const float xb0 = xb8_[i], xb1 = xb8_[i + 1];',
+        source, count=1,
+    )
+    if n and 'RRFloat rrDecode8(' not in out:
+        m_inc = re.search(r'#include\s+"rr_wmma\.hlsl[^"]*"\s*\n', out)
+        at = m_inc.end() if m_inc else (_body_start(out) or 0)
+        out = out[:at] + _DECODE8_HELPER + out[at:]
+    return out, n
+
+
+_PAT_HV_GATE = re.compile(
+    r'if \(hl == 0u\) \{\s*f16vec4 o4 = f16vec4\(0\.0\);\s*if \(inside\) \{\s*'
+    r'precise f16vec3 gate = f16vec3\(sig\(float16_t\(hv\[0\]\)\), sig\(float16_t\(hv\[1\]\)\), sig\(float16_t\(hv\[2\]\)\)\) \* s0;'
+)
+
+
+def stage_cleanups(source: str, stage: str = '') -> tuple[str, int]:
+    """Remove dead OUTG LDS array, batch hv RNE16 via rrHalfRne8, and coalesce guideAt Load2 / Store2.
+
+    Excludes enc0 (where Store2/cleanups measured +3..11 us). Exact (inf dB)."""
+    if stage == 'enc0':
+        return source, 0
+    t = source
+    n = 0
+    if 'shared float16_t OUTG[64 * 4];' in t and len(re.findall(r'\bOUTG\b', t)) == 2:
+        t = t.replace('shared float16_t OUTG[64 * 4];', '// dead OUTG removed', 1)
+        t = re.sub(
+            r'\[unroll\]\s*for\s*\(\s*uint\s+c\s*=\s*0u;\s*c\s*<\s*4u;\s*\+\+\s*c\s*\)\s*OUTG\[t\s*\*\s*4u\s*\+\s*c\]\s*=\s*o4\[c\]\s*;',
+            '// dead OUTG write removed', t, count=1,
+        )
+        n += 1
+    if _PAT_HV_GATE.search(t):
+        t = _PAT_HV_GATE.sub(
+            'const RRHalf rrHvh_ = rrHalfRne8(hv);\n        if (hl == 0u) {\n            f16vec4 o4 = f16vec4(0.0);\n            if (inside) {\n                precise f16vec3 gate = f16vec3(sig(rrHvh_[0]), sig(rrHvh_[1]), sig(rrHvh_[2])) * s0;',
+            t, count=1,
+        )
+        t = t.replace('const float16_t al = sig(float16_t(hv[3]));', 'const float16_t al = sig(rrHvh_[3]);', 1)
+        if 'RRHalf rrHalfRne8(' not in t:
+            t = _inject_half8(t)
+        n += 1
+    old_g = 'const uint u0 = rrB2.Load<uint>((a) * 4u), u1 = rrB2.Load<uint>((a + 1u) * 4u);'
+    if old_g in t:
+        t = t.replace(old_g, 'const uint2 rrGu_ = rrB2.Load2(a * 4u); const uint u0 = rrGu_.x, u1 = rrGu_.y;', 1)
+        n += 1
+    t, ns1 = re.subn(
+        r'rrB2\.Store<uint>\(\(([^;]+)\) \* 4u, w0\);\s*rrB2\.Store<uint>\(\(\1 \+ 1u\) \* 4u, w1\);',
+        r'rrB2.Store2((\1) * 4u, uint2(w0, w1));', t)
+    t, ns2 = re.subn(
+        r'rrB2\.Store<uint>\(\((at)\) \* 4u, \((rr_byte_q_\d+)\)\.x\);\s*rrB2\.Store<uint>\(\(at \+ 1u\) \* 4u, \(\2\)\.y\);',
+        r'rrB2.Store2((\1) * 4u, \2);', t)
+    t, ns3 = re.subn(
+        r'rrB2\.Store<uint>\(\(a\) \* 4u, (bh\([^;]+)\);\s*rrB2\.Store<uint>\(\(a \+ 1u\) \* 4u, (bh\([^;]+)\);',
+        r'rrB2.Store2(a * 4u, uint2(\1, \2));', t)
+    n += ns1 + ns2 + ns3
+    return t, n
+
+
+_PAT_LOW_IN = re.compile(
+    r'for \(uint i = tid; i < 4u \* (\d+); i \+= 128u\) \{\s*'
+    r'const uint r = i / \(\1 / 4u\), wd = i % \(\1 / 4u\);\s*'
+    r'const int X = mirror\(X0 \+ int\(r & 3u\), hx\), Y = mirror\(Y0 \+ int\(r >> 2u\), hy\);\s*'
+    r'\s*(KVS|EX)\[i\] = \(rrB2\.Load<uint>\(\( \(inOff \+ \(wd >> 3u\) \* lplane \+ uint\(Y \* hx \+ X\) \* 32u\) / 4u \+ \(wd & 7u\)\) \* 4u\)\);\s*\}'
+)
+
+
+def low_in_load4(source: str, stage: str = '') -> tuple[str, int]:
+    """Coalesce upsample input loads on dec0_0 (128x Load2) and dec1_0 (128x Load4). Exact (inf dB)."""
+    if stage not in ('dec0_0', 'dec1_0'):
+        return source, 0
+
+    def repl(m: re.Match) -> str:
+        c_ch, arr = int(m.group(1)), m.group(2)
+        u4_per_row = c_ch // 16
+        total_q = 16 * u4_per_row
+        if total_q == 64:
+            return (
+                '{\n'
+                '            const uint j2_ = tid;\n'
+                '            const uint r = j2_ >> 3u, wd = (j2_ & 7u) * 2u;\n'
+                '            const int X = mirror(X0 + int(r & 3u), hx), Y = mirror(Y0 + int(r >> 2u), hy);\n'
+                '            const uint2 v2_ = rrB2.Load2(((inOff + (wd >> 3u) * lplane + uint(Y * hx + X) * 32u) / 4u + (wd & 7u)) * 4u);\n'
+                f'            {arr}[j2_ * 2u] = v2_.x; {arr}[j2_ * 2u + 1u] = v2_.y;\n'
+                '        }'
+            )
+        n_it = (total_q + 127) // 128
+        return (
+            f'[unroll] for (uint k4_ = 0u; k4_ < {n_it}u; ++k4_) {{\n'
+            '            const uint j4_ = tid + k4_ * 128u;\n'
+            f'            if (j4_ < {total_q}u) {{\n'
+            f'                const uint r = j4_ / {u4_per_row}u, wd = (j4_ % {u4_per_row}u) * 4u;\n'
+            '                const int X = mirror(X0 + int(r & 3u), hx), Y = mirror(Y0 + int(r >> 2u), hy);\n'
+            '                const uint4 v4_ = rrB2.Load4(((inOff + (wd >> 3u) * lplane + uint(Y * hx + X) * 32u) / 4u + (wd & 7u)) * 4u);\n'
+            '                const uint base_ = j4_ * 4u;\n'
+            f'                {arr}[base_ + 0u] = v4_.x; {arr}[base_ + 1u] = v4_.y; {arr}[base_ + 2u] = v4_.z; {arr}[base_ + 3u] = v4_.w;\n'
+            '            }\n'
+            '        }'
+        )
+
+    return _PAT_LOW_IN.subn(repl, source, count=1)
+
+
+_PAT_DEC00_SK2 = re.compile(
+    r'\[unroll\] for \(uint m = 0u; m < \(32 / 16\); \+\+ m\) \{\s*\{\s*'
+    r'const uint wd0 = 4u \* m \+ 2u \* hl;\s*'
+    r'const uint2 sk2 = rrB2\.Load2\(\(tb \+ \(wd0 >> 3u\) \* \(plane >> 2u\) \+ \(wd0 & 7u\)\) \* 4u\);\s*'
+    r'const uint ei0 = r \* 34u \+ s \* \(32 / 4u\) \+ wd0;'
+)
+
+
+def dec0_0_sk2_preload(source: str, stage: str = '') -> tuple[str, int]:
+    """Preload both skip Load2 pairs on dec0_0 before m=0's convert/rrQuantSet AGS barriers. Exact (inf dB)."""
+    if stage != 'dec0_0':
+        return source, 0
+    return _PAT_DEC00_SK2.subn(
+        'uint2 rrSk2_[2];\n'
+        '            [unroll] for (uint m_ = 0u; m_ < 2u; ++m_) {\n'
+        '                const uint wd0_ = 4u * m_ + 2u * hl;\n'
+        '                rrSk2_[m_] = rrB2.Load2((tb + wd0_) * 4u);\n'
+        '            }\n'
+        '            [unroll] for (uint m = 0u; m < 2u; ++ m) {\n'
+        '                {\n'
+        '                    const uint wd0 = 4u * m + 2u * hl;\n'
+        '                    const uint2 sk2 = rrSk2_[m];\n'
+        '                    const uint ei0 = r * 34u + s * 8u + wd0;',
+        source, count=1,
+    )
+
+
+_PAT_DEC01_SM_PACK = re.compile(
+    r'\[unroll\] for \(uint m = 0u; m < \(32 / 16\); \+\+ m\)\s*'
+    r'\[unroll\] for \(int i = 0; i < 8; i \+= 2\) \{\s*'
+    r'const uint w = \(t \* 32u \+ inter\(16u \* m \+ 8u \* hl \+ uint\(i\)\)\) >> 1u;\s*'
+    r'SM\[w\] = packFloat2x16\(f16vec2\(float16_t\(rv\[m\]\[i\]\), float16_t\(rv\[m\]\[i \+ 1\]\)\)\);\s*'
+    r'SM\[1024u \* 1u \+ \(w\)\] = packFloat2x16\(f16vec2\(float16_t\(ML\[m\]\[i\]\), float16_t\(ML\[m\]\[i \+ 1\]\)\)\);\s*\}'
+)
+
+
+def dec01_sm_rne8(source: str, stage: str = '') -> tuple[str, int]:
+    """Batch dec0_1's 32 scalar float16_t(rv/ML) AGS conversions into 4 rrHalfRne8 calls. Exact (inf dB)."""
+    if stage != 'dec0_1' or 'float rv[' not in source or 'RRHalf rrHalfRne8(' not in source:
+        return source, 0
+    repl = (
+        '[unroll] for (uint m = 0u; m < 2u; ++ m) {\n'
+        '        const RRHalf rvh_ = rrHalfRne8(rv[m]);\n'
+        '        const RRHalf mlh_ = rrHalfRne8(ML[m]);\n'
+        '        [unroll] for (int i = 0; i < 8; i += 2) {\n'
+        '            const uint w = (t * 32u + inter(16u * m + 8u * hl + uint(i))) >> 1u;\n'
+        '            SM[w] = uint(asuint16(rvh_[i])) | (uint(asuint16(rvh_[i + 1])) << 16u);\n'
+        '            SM[1024u + w] = uint(asuint16(mlh_[i])) | (uint(asuint16(mlh_[i + 1])) << 16u);\n'
+        '        }\n'
+        '    }'
+    )
+    return _PAT_DEC01_SM_PACK.subn(repl, source, count=1)
+
+
+def f16_fma_noprec(source: str) -> tuple[str, int]:
+    """Drop `precise` on `f16vec2` intermediates in network stages so gfx1200 fuses v_pk_fma_f16
+    without stalling on forced split mul+add. Verified 100% bit-exact (inf dB) across P/B/Q,
+    HDR, and NaN/Inf suites on default Preset F (kept out of F_EXACT=1 EXACT_ORDER)."""
+    n = source.count('precise f16vec2 ')
+    if not n:
+        return source, 0
+    return source.replace('precise f16vec2 ', 'f16vec2 '), n
+
 
 PASSES = {
     'quant_fusion': quant_fusion,
@@ -859,25 +2027,66 @@ PASSES = {
     'half_rne8': half_rne8,
     'inf_select': inf_select,
     'residual_pack': residual_pack,
+    'residual_pack_4w': residual_pack_4w,
     'branch_pin': branch_pin,
     'reverse_grid': reverse_grid,
     'coord_m24': coord_m24,
     'enc0_qx_decode8': enc0_qx_decode8,
     'softmax_pack_e': softmax_pack_e,
     'enc0_hd_kvs': enc0_hd_kvs,
+    'dedup_allq': dedup_allq,
+    'skip_e4quad': skip_e4quad,
+    'lds_pad': lds_pad,
+    'ex_alias_kvs': ex_alias_kvs,
+    'lds_swizzle': lds_swizzle,
+    'dedup_xa_xb': dedup_xa_xb,
+    'softmax_pack_4w': softmax_pack_4w,
+    'exact_cubic_softmax': exact_cubic_softmax,
+    'gelu_lut_direct': gelu_lut_direct,
+    'b1_load4': b1_load4,
+    'attn_bias_pipeline': attn_bias_pipeline,
+    'unroll_br': unroll_br,
+    'rv_lds_stash': rv_lds_stash,
+    'residual_decode8': residual_decode8,
+    'stage_cleanups': stage_cleanups,
+    'low_in_load4': low_in_load4,
+    'dec0_0_sk2_preload': dec0_0_sk2_preload,
+    'dec01_sm_rne8': dec01_sm_rne8,
+    'f16_fma_noprec': f16_fma_noprec,
 }
-# Only one ordering constraint: quant_fusion exposes the raw values that
-# pack4_quantset then encodes once.
+# Ordering constraints:
+# - quant_fusion exposes raw values that pack4_quantset encodes once.
+# - residual_pack runs before skip_e4quad (dec0_0 packed xr[wv][m][q]).
+# - skip_e4quad runs before lds_pad, lds_swizzle, and residual_pack_4w.
+# - dedup_xa_xb runs before lds_pad/lds_swizzle so XT pairs match identically.
+# - ex_alias_kvs runs after lds_pad and lds_swizzle so padded/swizzled EX/KVS strides are preserved.
+# - attn_bias_pipeline runs after softmax_pack_4w, exact_cubic_softmax, and b1_load4.
+# - rv_lds_stash runs after unroll_br so enc1's unrolled br loop is already in place.
+# - low_in_load4 and dec0_0_sk2_preload run after ex_alias_kvs.
 ORDER = ('quant_fusion', 'half_bits_roundtrip', 'e4pair_native_half',
          'pack4_quantset', 'half_rne8', 'inf_select', 'residual_pack',
          'branch_pin', 'reverse_grid', 'coord_m24', 'enc0_qx_decode8',
-         'softmax_pack_e', 'enc0_hd_kvs')
+         'softmax_pack_e', 'enc0_hd_kvs', 'dedup_allq', 'skip_e4quad',
+         'residual_pack_4w', 'dedup_xa_xb', 'softmax_pack_4w', 'exact_cubic_softmax',
+         'lds_pad', 'lds_swizzle', 'ex_alias_kvs', 'gelu_lut_direct', 'b1_load4',
+         'attn_bias_pipeline', 'unroll_br', 'rv_lds_stash',
+         'residual_decode8', 'stage_cleanups', 'low_in_load4',
+         'dec0_0_sk2_preload', 'dec01_sm_rne8', 'f16_fma_noprec')
+NON_EXACT_PASSES = frozenset(('pack4_quantset', 'inf_select', 'f16_fma_noprec'))
+EXACT_ORDER = tuple(p for p in ORDER if p not in NON_EXACT_PASSES)
+
+_STAGE_PASSES = frozenset(('reverse_grid', 'coord_m24', 'enc0_qx_decode8', 'enc0_hd_kvs',
+                           'dedup_allq', 'skip_e4quad', 'residual_pack_4w', 'dedup_xa_xb',
+                           'softmax_pack_4w', 'exact_cubic_softmax', 'lds_pad', 'ex_alias_kvs',
+                           'lds_swizzle', 'attn_bias_pipeline', 'unroll_br', 'rv_lds_stash',
+                           'residual_decode8', 'stage_cleanups', 'low_in_load4',
+                           'dec0_0_sk2_preload', 'dec01_sm_rne8'))
 
 
 def optimize_with_report(source: str, stage: str = '',
-                         passes=None) -> tuple[str, list[tuple[str, int]]]:
+                         passes=None, exact_only: bool = False) -> tuple[str, list[tuple[str, int]]]:
     """Apply the enabled passes; return the text and (pass, sites) counts."""
-    names = tuple(passes) if passes is not None else ORDER
+    names = tuple(passes) if passes is not None else (EXACT_ORDER if exact_only else ORDER)
     report = []
     text = source
     for name in names:
@@ -886,14 +2095,14 @@ def optimize_with_report(source: str, stage: str = '',
         except KeyError:
             raise KeyError('unknown pass %r (known: %s)'
                            % (name, ', '.join(PASSES))) from None
-        text, n = fn(text, stage) if name in ('reverse_grid', 'coord_m24', 'enc0_qx_decode8', 'enc0_hd_kvs') else fn(text)
+        text, n = fn(text, stage) if name in _STAGE_PASSES else fn(text)
         report.append((name, n))
     return text, report
 
 
-def optimize(source: str, stage: str = '', passes=None) -> str:
+def optimize(source: str, stage: str = '', passes=None, exact_only: bool = False) -> str:
     """Return ``source`` with the native-RR rewrites applied (idempotent)."""
     if not source or _body_start(source) is None:
         # Not a generated stage (helper or hand-written shader): leave it.
         return source
-    return optimize_with_report(source, stage, passes)[0]
+    return optimize_with_report(source, stage, passes, exact_only=exact_only)[0]

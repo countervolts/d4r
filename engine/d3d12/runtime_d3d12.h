@@ -72,6 +72,7 @@ public:
     bool hasGameExposure() const;
     bool hasRgb10Output() const;
     bool hasDirectOrigins() const;      // nonzero texture rectangle origins (shader revision 1 and later)
+    unsigned linearLighting() const;    // 0, 50 or 100: share of the K reconstruction blended in linear light
     // The package's DXIL files that are missing ("" when complete).
     static std::string missingShaders(const std::string& directory);
 private:

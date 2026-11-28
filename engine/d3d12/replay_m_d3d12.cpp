@@ -270,7 +270,7 @@ int main(int argc, char** argv) try {
     Res layerP = d.buffer(512 * (MLayers + 2));     // L: slots 10 and 11 are the input and expansion stages' blocks
     Res expSums = d.buffer(UINT64((std::max(ow / 2, 256u) + 31) / 32) * ((std::max(oh / 2, 256u) + 31) / 32) * 4);
     Res expState = d.buffer(8), dummyIn = d.buffer(256), dummyOut = d.buffer(256), ags = d.buffer(256);
-    Res packed = d.buffer(UINT64(hw) * hh * 4);
+    Res packed = d.texture(hw, hh, DXGI_FORMAT_R32_UINT);
     auto tok = [&](unsigned scale, unsigned channels) { return d.buffer(UINT64(tw / scale) * (th / scale) * channels + 64); };
     Res tokens = tok(1, 64), skip1 = tok(1, 64), merged1 = tok(2, 96), skip2 = tok(2, 96), merged2 = tok(4, 128);
     Res tubeA = tok(4, 128), tubeB = tok(4, 128), dec2Out = tok(2, 96), dec1Out = tok(1, 64);
@@ -405,12 +405,12 @@ int main(int argc, char** argv) try {
             }
         }
         postT[i] = heap.table(dev, {raw(postP), tex(color), tex(mix), tex(gates), tex(cov), tex(hist[prev], true), tex(mvA[i]),
-                                    tex(mvB), tex(mvC, true), rwTex(hist[i]), rwTex(half[i]), rwStruct(packed, 4), tex(motion)});
+                                    tex(mvB), tex(mvC, true), rwTex(hist[i]), rwTex(half[i]), rwTex(packed), tex(motion)});
     }
     const Table exp0T = heap.table(dev, {rwStruct(expP, sizeof(ExposureParams)), tex(color), rwStruct(expSums, 4)});
     const Table exp1T = heap.table(dev, {rwStruct(expP, sizeof(ExposureParams)), rwStruct(expSums, 4), rwStruct(expState, 8),
                                          rwStruct(enc0P, 4), rwStruct(postP, 4), rwStruct(downP, 4)});
-    const Table downT = heap.table(dev, {raw(downP), tex(color), rwTex(output), rwStruct(packed, 4)});
+    const Table downT = heap.table(dev, {raw(downP), tex(color), rwTex(output), tex(packed)});
     Pipeline enc0, enc0L, enc0LX, dec0, post, postQ, postC, down, exp0, exp1, enc0Planes, dec0Planes, enc0LPlanes, dec0LPlanes;
     enc0.create(dev, model + "/" + (L ? std::string("enc0_lf") : inName) + ".dxil", enc0T[0].slots);
     dec0.create(dev, model + "/" + exName + ".dxil", dec0T[0].slots);
@@ -538,7 +538,7 @@ int main(int argc, char** argv) try {
                     dispatch(enc0, enc0T[i], (gw + 2 + 7) / 8, (gh + 2 + 7) / 8);
                     dispatch(enc0LPlanes, enc0LPlaneT[i], lbx, lby);
                 } else
-                    dispatch(enc0Planes, enc0PlaneT[i], (gw + 2 + 7) / 8, (gh + 2 + 7) / 8);
+                    dispatch(enc0Planes, enc0PlaneT[i], ((gw + 2 + 7) / 8 + 1) / 2, ((gh + 2 + 7) / 8 + 1) / 2);
                 stamp(query++);
                 d.submit();
                 hipNetwork->run();
@@ -553,7 +553,8 @@ int main(int argc, char** argv) try {
             } else {
                 if (lx) dispatch(enc0LX, enc0LXT[i], lbx, lby);
                 else {
-                    dispatch(enc0, enc0T[i], (gw + 2 + 7) / 8, (gh + 2 + 7) / 8);
+                    dispatch(enc0, enc0T[i], L ? ((gw + 2 + 7) / 8) : (((gw + 2 + 7) / 8 + 1) / 2),
+                             L ? ((gh + 2 + 7) / 8) : (((gh + 2 + 7) / 8 + 1) / 2));
                     if (L) dispatch(enc0L, enc0LT, lbx, lby);
                 }
                 stamp(query++);

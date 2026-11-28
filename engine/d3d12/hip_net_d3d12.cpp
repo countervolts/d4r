@@ -164,6 +164,8 @@ void checkAdapter(ID3D12Device* device) {
         throw std::runtime_error("HIP device 0's PCI identity " + id(pci) + " is not the D3D12 adapter's (" +
                                  std::to_string(selected.VendorId) + ":" + std::to_string(selected.DeviceId) + ")");
     // more than one AMD adapter with this card's identity: which one HIP device 0 is would be ambiguous
+    // (virtual display drivers such as Parsec can make DXGI enumerate the same single physical GPU twice, so
+    // only treat multiple DXGI matches as ambiguous when PnP also reports more than one present AMD adapter).
     unsigned matches_ = 0;
     for (UINT index = 0;; ++index) {
         ComPtr<IDXGIAdapter1> candidate;
@@ -172,7 +174,7 @@ void checkAdapter(ID3D12Device* device) {
         candidate->GetDesc1(&desc);
         if (matches(desc)) ++matches_;
     }
-    if (matches_ > 1)
+    if (matches_ > 1 && amdDisplayAdapters() > 1)
         throw std::runtime_error("more than one AMD adapter matches HIP device 0's PCI identity " + id(pci));
 }
 

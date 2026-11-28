@@ -9,7 +9,7 @@ typedef float RRFloat[8];
 typedef uint2 RRByte;
 // vkd3d-proton (D4R_VKD3D): dialect_hlsl.h's cast instead, which RADV rounds to
 // nearest even (this conversion would go through the AGS scalar-register adapter)
-#if D4R_RNE16_EXTERNAL && !D4R_VKD3D
+#if D4R_RNE16_EXTERNAL && !D4R_VKD3D && !D4R_RNE16_AGS_SCALAR
 // dialect_hlsl.h's binary16 rounding (ties to even), as the Vulkan conversions
 // round: AMD's D3D12 casts and f32tof16 truncate, the emulation costs about six
 // instructions per value, the AGS matrix conversion one per pair.
@@ -145,7 +145,10 @@ float16_t rrDecodeByteH(uint w, uint b) {
   return float16_t(asfloat(r.reg[b]));
 }
 #else
-float16_t rrDecodeByteH(uint w, uint b) { return rrDecodeH((w >> (8u * b)) & 0xffu); }
+float16_t rrDecodeByteH(uint w, uint b) {
+  const Matrix16 r = convert(MatrixB8, MatrixAcc16, 0, m16(uint2(w, 0u)));
+  return asfloat16(uint16_t(r.reg[b >> 1u] >> ((b & 1u) * 16u)));
+}
 #endif
 #if D4R_VKD3D
 float rrQuant(float x) { return float(rrDecodeH(rrCode(x))); }

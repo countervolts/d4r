@@ -455,7 +455,7 @@ def int_expr(x):
 
 
 def translate(source,weight_bytes=0,relaxed=False,speed=False,loop_zero_offset=None,precise=True,param_groups=False,
-              gfx11=False):
+              gfx11=False,exact_math=False):
     """gfx11: the RR_GFX11 (RDNA3) build of a stage (engine/rr/rr_gfx11.glsl): f16 A/B operands of 16 elements per lane
     and RADV's gfx11 register layouts, which AMD's D3D12 driver gives AGS's WMMA too (A/B: lane l holds row/column
     l & 15, element i = k i; accumulators: lane l holds column l & 15, element i = row 2i + (l >> 4)). No FP8 matrix
@@ -775,9 +775,13 @@ def translate(source,weight_bytes=0,relaxed=False,speed=False,loop_zero_offset=N
                       lambda m:m[1]+'('+m[2]+f' + rrB0.Load({loop_zero_offset}u));',result)
         # gfx11 takes the gfx12 build's relaxations too (RX 7700 XT, RR D 1024x576 -> 2048x1152 replay: 32.1 -> 27.4 ms;
         # 61-67 dB against the exact Vulkan gfx11 route either way); D4R_RR_GFX11_EXACT=1 keeps the exact stages
-        if not os.environ.get('D4R_TMP_STRICT') and not (gfx11 and os.environ.get('D4R_RR_GFX11_EXACT') == '1'): # TMP experiment
+        if exact_math:
+            # F_EXACT=1: keep rolled head/branch loops and hardware AGS RNE16 (D4R_RNE16_EXTERNAL=1),
+            # without RR_QUANT_CLAMPONLY, without replacing fma16/fma16q, and keeping all `precise` qualifiers.
+            result = '#define D4R_RNE16_EXTERNAL 1\n' + result
+        elif not os.environ.get('D4R_TMP_STRICT') and not (gfx11 and os.environ.get('D4R_RR_GFX11_EXACT') == '1'): # TMP experiment
             result=relaxed_math(result,precise)
-    return relaxed_math(result,precise) if relaxed and not speed else result
+    return relaxed_math(result,precise) if relaxed and not speed and not exact_math else result
 
 
 if __name__ == '__main__':

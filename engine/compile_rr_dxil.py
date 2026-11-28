@@ -51,25 +51,31 @@ _TARGET_DEFINES = []    # build()'s --d3d12-target
 # and F within 0.3%, RX 9070 XT) for 18 times the compile (D's dec4 164 s
 # against 5 s); for vkd3d-proton (RADV) D's dec3 took more than an hour at -O3
 _OPT = ['-O2']
+_F_O3_STAGES = frozenset((
+    'enc0g', 'enc0', 'dec0_0', 'dec0_1', 'post', 'post_1x', 'down', 'down_1x', 'downp', 'pooled',
+    'enc1', 'dec1_0', 'dec1_1',
+))
 
 
-def compile_dxil(hlsl, output, compiler, wave, name=None):
+def compile_dxil(hlsl, output, compiler, wave, name=None, extra_defs=(), opt=None):
     """Queue one HLSL file's compile, skipping an unchanged result (content stamp)."""
-    _JOBS.append(_POOL.submit(_compile_dxil, hlsl, output, compiler, wave, name))
+    _JOBS.append(_POOL.submit(_compile_dxil, hlsl, output, compiler, wave, name, tuple(extra_defs), opt))
 
 
-def _compile_dxil(hlsl, output, compiler, wave, name):
+def _compile_dxil(hlsl, output, compiler, wave, name, extra_defs=(), opt=None):
     name = name or hlsl.stem
     # The emitted HLSL already carries the translator's output; the key is its
     # text, the headers and the flags that change code generation (not the
     # Python scripts, whose unrelated edits would rebuild every shader).
-    key = f'cs_6_6|d4r_entry|2021|16bit|{_OPT[0][1:]}|M_EXACT=1|wave={wave}|{" ".join(_TARGET_DEFINES)}|'.encode()
+    opt_flag = opt or _OPT[0]
+    defs = list(_TARGET_DEFINES) + list(extra_defs)
+    key = f'cs_6_6|d4r_entry|2021|16bit|{opt_flag[1:]}|M_EXACT=1|wave={wave}|{" ".join(defs)}|'.encode()
     digest = hashlib.sha256(key + b''.join(p.read_bytes() for p in dxil_inputs(hlsl))).hexdigest()
     stamp = output/(name+'.dxil.sha256')
     if stamp.exists() and stamp.read_text()==digest and (output/(name+'.dxil')).exists():
         return
-    cmd=[compiler,'-nologo','-T','cs_6_6','-E','d4r_entry','-HV','2021','-enable-16bit-types',_OPT[0],
-         '-I',str(HERE),'-I',str(HERE/'d3d12'),f'-DD4R_WAVE_SIZE={wave}','-DM_EXACT=1',*_TARGET_DEFINES,
+    cmd=[compiler,'-nologo','-T','cs_6_6','-E','d4r_entry','-HV','2021','-enable-16bit-types',opt_flag,
+         '-I',str(HERE),'-I',str(HERE/'d3d12'),f'-DD4R_WAVE_SIZE={wave}','-DM_EXACT=1',*defs,
          str(hlsl),'-Fo',str(output/(name+'.dxil'))]
     subprocess.run(cmd,check=True)
     stamp.write_text(digest)
@@ -160,6 +166,10 @@ def build_de(model, output, lines, compiler, gfx11=False):
         if name=='dec0' and '-DD4R_VKD3D=1' in _TARGET_DEFINES:
             translated=re.sub(r'\[loop\] for \(uint (hd|br) = 0u; \1 < \((\d+)u \+ rrB0\.Load\(\d+u\)\); \+\+ \1\)',
                               r'[unroll] for (uint \1 = 0u; \1 < \2u; ++ \1)',translated)
+        if name=='enc0' and not gfx11:
+            from d3d12 import rr2_native_opt, rr2_pixel_opt
+            translated,_=rr2_native_opt.half_bits_roundtrip(translated)
+            translated=rr2_pixel_opt.optimize(translated,'enc0',exact_only=True)
         hlsl=output/(shader+'.hlsl');hlsl.write_text(translated)
         words=int(re.search(r'#define RR_SPILL_WORDS (\d+)',hlsl.read_text())[1])
         if words:scratch.append(f'scratch {name} {words}')
@@ -175,6 +185,11 @@ def glslang_path():
     return shutil.which('glslangValidator') or str(Path(os.environ.get('VULKAN_SDK','C:/VulkanSDK/1.4.341.1'))/'Bin/glslangValidator.exe')
 
 
+def _f_exact():
+    """True when F_EXACT=1 (or legacy D4R_TMP_EXACT_F) selects exact NVIDIA arithmetic for preset F."""
+    return os.environ.get('F_EXACT') == '1' or bool(os.environ.get('D4R_TMP_EXACT_F'))
+
+
 def preprocess_f(model, stem, stage, phase=None):
     """Preprocess a fresh compile_rr2.py model (no handoff preprocessed source).
 
@@ -184,8 +199,11 @@ def preprocess_f(model, stem, stage, phase=None):
     enc0/dec0_1/enc0g sources, or a generated output-pass source.
     """
     exe=glslang_path()
+    exact=_f_exact()
+    use_dec0_4w = (stage == 'dec0_0' and '-DD4R_VKD3D=1' not in _TARGET_DEFINES
+                   and os.environ.get('D4R_DEC0_1WAVE') != '1')
     build=model/(stem+'.build.json')
-    if build.is_file():
+    if build.is_file() and not exact and not use_dec0_4w:
         try:
             cmd=json.loads(build.read_text()).get('preprocess')
             if cmd:
@@ -196,9 +214,7 @@ def preprocess_f(model, stem, stage, phase=None):
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
             pass
     work=model/'native-work'/('enc0' if stage=='enc0g' else stage)
-    defs=['-DRR_EXACT_CONVERT','-DRR_RELAXED=2','-DRR_NATIVE']
-    exact=bool(os.environ.get('D4R_TMP_EXACT_F')) # TMP experiment: the reference's roundings
-    if exact:defs=['-DRR_EXACT_CONVERT']
+    defs=['-DRR_EXACT_CONVERT'] if exact else ['-DRR_EXACT_CONVERT','-DRR_RELAXED=2','-DRR_NATIVE']
     includes=[]
     if stage=='enc0' and (work/'enc0_m.comp').is_file():
         source=work/'enc0_m.comp';includes=[work,HERE/'rr']
@@ -207,11 +223,11 @@ def preprocess_f(model, stem, stage, phase=None):
     elif stage=='dec0_1' and (work/'dec0_1_m.comp').is_file():
         source=work/'dec0_1_m.comp';includes=[work,HERE/'rr']
     elif (work/'rr2_stage.h').is_file():
-        # Default compile_rr2 expression: dec0_0 is the one-wave kernel;
-        # every other native stage and every phase is rr2_m.comp.
+        # Windows D3D12 uses 4-wave rr2_m.comp on dec0_0 (V=93, LDS=8192, 16w/SIMD,
+        # inf dB bit-exact, -143 us vs 1-wave rr2_w.comp); vkd3d keeps rr2_w.comp.
         source=HERE/'rr'/'rr2_m.comp'
         if phase:defs.append(f'-DRR2_PHASE={phase}')
-        elif stage=='dec0_0' and not exact and not os.environ.get('D4R_TMP_DEC0_M'):source=HERE/'rr'/'rr2_w.comp'
+        elif stage=='dec0_0' and not exact and not use_dec0_4w:source=HERE/'rr'/'rr2_w.comp'
         includes=[work,HERE/'rr']
     elif (model/(stage+'.generated.comp')).is_file():
         source=model/(stage+'.generated.comp');defs=[]
@@ -254,12 +270,45 @@ def exposure_one_pass(source):
 def build_f(model, output, lines, compiler):
     import numpy as np
     from d3d12 import rr2_native_opt, rr2_pixel_opt
+    f_exact = _f_exact()
+    f_exact_unopt = os.environ.get('F_EXACT_UNOPT') == '1'
+    fast_approx = os.environ.get('D4R_F_FAST_APPROX') == '1'
+    safe_quant_none = os.environ.get('D4R_F_SAFE_QUANT_NONE') == '1'
+    unclamped_fp8 = os.environ.get('D4R_F_UNCLAMPED_FP8') == '1'
+    if (fast_approx or safe_quant_none or unclamped_fp8) and f_exact:
+        raise ValueError('D4R_F_FAST_APPROX / D4R_F_SAFE_QUANT_NONE / D4R_F_UNCLAMPED_FP8 cannot be combined with F_EXACT=1')
+    softmax_mode = os.environ.get('D4R_F_SOFTMAX_MODE', 'lut')
+    # Under opt-in D4R_F_SAFE_QUANT_NONE=1 or D4R_F_FAST_APPROX=1, RR_QUANT_NONE=1 removes per-element
+    # FP8 clamp(-448, 448) across the 16 downstream network stages while keeping enc0g clamped
+    # (RR_QUANT_CLAMPONLY=1). Verified 100% inf dB on all finite/HDR inputs (65504) and 0 non-finite
+    # outputs on rr_naninf_2f (-271 P / -353 B / -416 Q us). Default builds keep full clamping everywhere.
+    approx_unclamped_stages = frozenset(('enc0', 'enc1', 'enc2', 'enc3', 'enc4', 'enc5',
+                                         'dec4_0', 'dec4_1', 'dec3_0', 'dec3_1', 'dec2_0', 'dec2_1',
+                                         'dec1_0', 'dec1_1', 'dec0_0', 'dec0_1'))
+    net_extra = ('-DRR_QUANT_NONE=1',) if unclamped_fp8 else ()
+    # Verified bit-exact (inf dB) on Windows D3D12: scalar AGS v_cvt_f16_f32 avoids Matrix16
+    # register/fence overhead on post/down/pooled/enc0g/enc0 (enc0g VGPRs 109->96 = 16w/SIMD).
+    ags_scalar_stages = frozenset(('post', 'downp', 'down', 'pooled', 'enc0g', 'enc0'))
+    is_win = '-DD4R_VKD3D=1' not in _TARGET_DEFINES
     def optimize(source,stage):
-        if os.environ.get('D4R_TMP_EXACT_F'):return source # TMP
+        if f_exact and f_exact_unopt:
+            return source
         if stage!='enc0g' and stage not in F_UNGUARDED:
-            source=rr2_native_opt.optimize(source,stage)
+            source=rr2_native_opt.optimize(source,stage,exact_only=f_exact)
+            if fast_approx:
+                source,_=rr2_native_opt.fast_approx_f16_fma(source,stage)
+                if softmax_mode in ('cubic', 'exp2'):
+                    source,_=rr2_native_opt.fast_approx_softmax_alu(source,stage,mode=softmax_mode)
         if stage in ('enc0','dec0_1','enc0g') or stage in F_UNGUARDED:
-            source=rr2_pixel_opt.optimize(source,stage)
+            source=rr2_pixel_opt.optimize(source,stage,exact_only=f_exact,fast_approx=fast_approx)
+            if is_win and stage in ags_scalar_stages and not f_exact:
+                # D3D12 flushes f32 denorms to zero in hardware; verified bit-exact (inf dB)
+                source = source.replace(
+                    'float lg2_ftz(float x) { return log2(abs(x) < 1.17549435e-38 ? 0.0 : x); }',
+                    'float lg2_ftz(float x) { return log2(x); }',
+                )
+            if fast_approx:
+                source,_=rr2_native_opt.fast_approx_pixel_math(source,stage)
         return source
     stages={};phases={}
     for line in lines:
@@ -277,7 +326,8 @@ def build_f(model, output, lines, compiler):
     def source_of(spv, stage, phase=None):
         stem=Path(spv).stem
         pre=model/(stem+'.preprocessed.comp')
-        if pre.is_file() and not os.environ.get('D4R_TMP_EXACT_F') and not (os.environ.get('D4R_TMP_DEC0_M') and stage=='dec0_0'):return pre.read_text() # TMP
+        use_dec0_4w = (stage=='dec0_0' and is_win and os.environ.get('D4R_DEC0_1WAVE') != '1')
+        if pre.is_file() and not f_exact and not use_dec0_4w:return pre.read_text()
         return preprocess_f(model, stem, stage, phase)
     def tiled_weights(source, blob):
         # FP8 B operands loaded row-major from the weights need the transposed
@@ -285,6 +335,19 @@ def build_f(model, output, lines, compiler):
         return bool(blob) and len(blob)%256==0 and bool(re.search(
             r'coopMatLoad\s*\([^;]*\bw8\.w\b[^;]*gl_CooperativeMatrixLayoutRowMajor',source))
     scratch=[];written=0;exposure=[]
+    enc0_embed_offsets = None
+    enc0_embed_active = False
+    enc0_h = model/'native-work'/'enc0'/'rr2_stage.h'
+    if (is_win and not f_exact and 'enc0' in stages and 'enc0g' in stages and
+            enc0_h.is_file() and 'r1216' in stages['enc0g'] and
+            os.environ.get('D4R_NO_ENC0G_EMBED') != '1'):
+        h_txt = enc0_h.read_text()
+        def _hof(k):
+            m = re.search(rf'#define\s+{k}\s+(\d+)u\b', h_txt)
+            return int(m.group(1)) if m else None
+        vals = (_hof('W_EWD0'), _hof('W_EBD0_F'), _hof('W_EWU0'), _hof('W_EWD1'), _hof('W_EBU_F'))
+        if all(v is not None for v in vals):
+            enc0_embed_offsets = (vals[0], vals[1], vals[2], vals[3] - vals[0], vals[4])
     for name,f in stages.items():
         shader=f[2];wave=int(f[3]);weight=f[4];argfile=f[5]
         args=(model/argfile).stat().st_size
@@ -300,40 +363,98 @@ def build_f(model, output, lines, compiler):
         wb=len(blob) if tiled else 0
         hlsl=output/(Path(shader).stem+'.hlsl')
         translated=translate(source,wb,speed=True,loop_zero_offset=guard,
-                             precise=name not in unguarded,
-                             param_groups=1 if ('gl_NumWorkGroups.x' in source or 'gl_NumWorkGroups.y' in source) else False)
-        weight_file=None
-        if weight!='-':
-            weight_file=Path(weight).stem+'-dx.bin'
-            if tiled:
-                transposed=np.frombuffer(blob,np.uint8).reshape(-1,16,16).transpose(0,2,1).copy().tobytes()
-                translated,bias=vectorize_attention_bias(translated,blob)
-                (output/weight_file).write_bytes(blob+transposed+bias)
-            else:(output/weight_file).write_bytes(blob)
-            scratch.append(f'weights {name} {weight_file}')
+                             precise=True if f_exact else (name not in unguarded),
+                             param_groups=1 if ('gl_NumWorkGroups.x' in source or 'gl_NumWorkGroups.y' in source) else False,
+                             exact_math=f_exact)
+        bias=b''
+        if weight!='-' and tiled:
+            translated,bias=vectorize_attention_bias(translated,blob)
         translated=optimize(translated,name)
-        hlsl.write_text(translated)
-        words=int(re.search(r'#define RR_SPILL_WORDS (\d+)',hlsl.read_text())[1])
-        if words:scratch.append(f'scratch {name} {words}')
-        # the four-phase shaders share the stage's weights, arguments and regions
-        loads_zero=bool(re.search(rf'rrB0\.Load\({guard}u\)',translated))
+        # Prepare phase shaders together so Double-K weight repacking applies atomically to main + all phases.
         info=phases.get(name)
+        phase_items=[]
         for pshader in (info[2:6] if info else []):
             phlsl=output/(Path(pshader).stem+'.hlsl')
             phase=int(Path(pshader).stem.rsplit('_p',1)[1])
             scale=int(info[6]) if phase==1 else int(info[7]) if phase==3 else 1
             psrc=source_of(pshader,name,phase)
             ptrans=translate(psrc,wb,speed=True,loop_zero_offset=guard,precise=True,
-                             param_groups=scale if ('gl_NumWorkGroups.x' in psrc or 'gl_NumWorkGroups.y' in psrc) else False)
+                             param_groups=scale if ('gl_NumWorkGroups.x' in psrc or 'gl_NumWorkGroups.y' in psrc) else False,
+                             exact_math=f_exact)
             if tiled:ptrans,_=vectorize_attention_bias(ptrans,blob)
             ptrans=optimize(ptrans,Path(pshader).stem)
+            phase_items.append((phlsl, ptrans))
+        # Double-K Super-Tile In-Place Weight Packing + rrB1.Load4 (100% bit-exact inf dB, -50% weight bytes)
+        use_dk = False
+        dk_descs = []
+        stage_h = model/'native-work'/name/'rr2_stage.h'
+        if (is_win and tiled and not bias and not (f_exact and f_exact_unopt) and
+                stage_h.is_file() and os.environ.get('D4R_NO_DOUBLE_K') != '1'):
+            dk_descs = rr2_native_opt.parse_double_k_descs(stage_h.read_text())
+            if dk_descs:
+                t_dk, n_dk = rr2_native_opt.double_k_load4(translated, name)
+                p_dks = [rr2_native_opt.double_k_load4(pt, ph.stem) for ph, pt in phase_items]
+                if n_dk > 0 and all(pn > 0 for _, pn in p_dks):
+                    translated, _ = rr2_native_opt.mlp_w2_hoist(t_dk, name)
+                    translated, _ = rr2_native_opt.attn_wo_hoist(translated, name)
+                    phase_items = [(ph, pt_dk) for (ph, _), (pt_dk, _) in zip(phase_items, p_dks)]
+                    use_dk = True
+        if name == 'enc0' and use_dk and enc0_embed_offsets is not None:
+            translated_xt, ok_xt = rr2_pixel_opt.enc0_load_xt(translated, 'enc0')
+            if ok_xt:
+                translated = translated_xt
+                enc0_embed_active = True
+        elif name == 'enc0g' and enc0_embed_active:
+            translated_emb, ok_emb = rr2_pixel_opt.enc0g_micro_embed(translated, 'enc0g', enc0_embed_offsets)
+            if not ok_emb:
+                raise ValueError('enc0_load_xt enabled on enc0 but enc0g_micro_embed failed on enc0g')
+            translated = translated_emb
+            scratch.append('weights enc0g weights-enc0m-dx.bin')
+        weight_file=None
+        if weight!='-':
+            weight_file=Path(weight).stem+'-dx.bin'
+            if tiled:
+                if use_dk:
+                    (output/weight_file).write_bytes(rr2_native_opt.repack_double_k_weights(blob, dk_descs))
+                else:
+                    transposed=np.frombuffer(blob,np.uint8).reshape(-1,16,16).transpose(0,2,1).copy().tobytes()
+                    (output/weight_file).write_bytes(blob+transposed+bias)
+            else:(output/weight_file).write_bytes(blob)
+            scratch.append(f'weights {name} {weight_file}')
+        hlsl.write_text(translated)
+        words=int(re.search(r'#define RR_SPILL_WORDS (\d+)',hlsl.read_text())[1])
+        if words:scratch.append(f'scratch {name} {words}')
+        stage_net_extra = list(net_extra)
+        if (fast_approx or safe_quant_none) and name in approx_unclamped_stages and '-DRR_QUANT_NONE=1' not in stage_net_extra:
+            stage_net_extra.append('-DRR_QUANT_NONE=1')
+        # the four-phase shaders share the stage's weights, arguments and regions
+        loads_zero=bool(re.search(rf'rrB0\.Load\({guard}u\)',translated))
+        for phlsl, ptrans in phase_items:
             phlsl.write_text(ptrans)
             loads_zero=loads_zero or bool(re.search(rf'rrB0\.Load\({guard}u\)',ptrans))
-            compile_dxil(phlsl,output,compiler,wave)
+            compile_dxil(phlsl,output,compiler,wave,extra_defs=stage_net_extra)
         if loads_zero:scratch.append(f'loopzero {name} {guard}')
-        compile_dxil(hlsl, output, compiler, wave)
+        stage_extra = list(stage_net_extra) if (name not in F_UNGUARDED and (name != 'enc0g' or enc0_embed_active)) else []
+        if is_win and name in ags_scalar_stages and not (f_exact and f_exact_unopt):
+            stage_extra.append('-DD4R_RNE16_AGS_SCALAR=1')
+        stage_opt = '-O3' if (is_win and not (f_exact and f_exact_unopt) and name in _F_O3_STAGES) else None
+        compile_dxil(hlsl, output, compiler, wave, extra_defs=stage_extra, opt=stage_opt)
+        # Optional 1.0x output-scale shaders for runtime opt-in D4R_RR2_POST_SCALE=1 (no impact on default 1.5x).
+        if is_win and not f_exact and name == 'post':
+            post1x_src, ok_p1x = rr2_pixel_opt.post_1x_cache(translated)
+            if ok_p1x:
+                p1x_hlsl = output / 'post_1x.hlsl'
+                p1x_hlsl.write_text(post1x_src)
+                compile_dxil(p1x_hlsl, output, compiler, wave, name='post_1x', extra_defs=stage_extra, opt=stage_opt)
+        elif is_win and not f_exact and name == 'down':
+            down1x_src = HERE / 'd3d12' / 'down_1x.hlsl'
+            if down1x_src.is_file():
+                compile_dxil(down1x_src, output, compiler, wave, name='down_1x', opt=stage_opt)
         written+=1
         print(f'RR F {name}: HLSL' + (', four phases' if name in phases and phases[name] else ''),flush=True)
+    if enc0_embed_active:
+        rr_txt_out = output/'rr.txt'
+        rr_txt_out.write_text(re.sub(r'\br1216\b', 'r608', rr_txt_out.read_text()), newline='\n')
     for p in (0,1):
         hlsl=output/f'exposure_f{p}.hlsl'
         # The exposure passes are tiny and their pipelines do not bind the AGS
@@ -342,15 +463,18 @@ def build_f(model, output, lines, compiler):
         hlsl.write_text(translate(exposure_f_source(model,p),0,speed=False,precise=True))
         compile_dxil(hlsl,output,compiler,64 if '-DD4R_VKD3D=1' in _TARGET_DEFINES else 32)
         exposure.append(f'exposure_f{p}.dxil')
-    if '-DD4R_VKD3D=1' in _TARGET_DEFINES:
-        # vkd3d-proton: both passes in one with 64-bit atomics, the last block finishing, as the Vulkan build's
-        # exposure_f2.spv; the second pass's single workgroup cost as much as the first pass's grid
-        hlsl=output/'exposure_f2.hlsl'
-        hlsl.write_text(exposure_one_pass(translate(exposure_f_source(model,2),0,speed=False,precise=True)))
-        compile_dxil(hlsl,output,compiler,64 if '-DD4R_VKD3D=1' in _TARGET_DEFINES else 32)
-        exposure.append('exposure_f2.dxil')
+    # Single-pass 64-bit atomic exposure (exposure_f2.dxil): avoids the second single-workgroup
+    # pass + UAV barrier (verified bit-exact inf dB on Windows D3D12: exposure 49.0 -> 33.4 us).
+    hlsl=output/'exposure_f2.hlsl'
+    hlsl.write_text(exposure_one_pass(translate(exposure_f_source(model,2),0,speed=False,precise=True)))
+    compile_dxil(hlsl,output,compiler,64 if '-DD4R_VKD3D=1' in _TARGET_DEFINES else 32)
+    exposure.append('exposure_f2.dxil')
     (output/'rr-d3d12.txt').write_text('D4RRDX01\n'+'\n'.join(scratch)+'\n',newline='\n')
-    (output/'rr-d3d12.json').write_text(json.dumps({'preset':6,'format':'D4RR0002','arithmetic':'gfx12 relaxed',
+    arith = ('gfx12 exact' if f_exact else
+             'gfx12 fast_approx' if fast_approx else
+             'gfx12 safe_quant_none' if safe_quant_none else
+             'gfx12 relaxed')
+    (output/'rr-d3d12.json').write_text(json.dumps({'preset':6,'format':'D4RR0002','arithmetic':arith,
         'builder':'compile_rr_dxil.py','shader_model':'6.6','stages':list(stages),
         'phases':{k:{'shaders':v[2:6],'heads':int(v[6]),'branches':int(v[7]),'words':int(v[8])} for k,v in phases.items()},'exposure':exposure},indent=2)+'\n')
     print(f'RR F: {written} stages, {len(phases)} four-phase stages',flush=True)
