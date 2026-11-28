@@ -21,7 +21,7 @@ public final class NativeBridge {
 		}
 		StringBuilder tried = new StringBuilder();
 		for (Path dir : D4rConfig.searchDirs()) {
-			Path p = dir.resolve("libd4r_mc.so").toAbsolutePath().normalize();
+			Path p = dir.resolve(D4rPlatform.nativeLibName()).toAbsolutePath().normalize();
 			tried.append(' ').append(p);
 			if (Files.isRegularFile(p)) {
 				try {
@@ -35,12 +35,15 @@ public final class NativeBridge {
 				}
 			}
 		}
-		loadError = "libd4r_mc.so not found (set d4rDir / D4R_MC_DIR); tried:" + tried;
+		loadError = D4rPlatform.nativeLibName() + " not found (set d4rDir / D4R_MC_DIR); tried:" + tried;
 		return loadError;
 	}
 
 	/** Sets VK_ADD_LAYER_PATH, VK_INSTANCE_LAYERS and the NVXRT_* options; only effective before Minecraft creates its VkInstance. */
-	public static native String setupEnvironment(String layerDir, String kernelCache, boolean exact, String logFile);
+	public static native String setupEnvironment(String layerDir, String kernelCache, boolean exact, String logFile, String arch);
+
+	/** setenv() in the process (the JVM cannot); read later by the engine and the layer. */
+	public static native void setEnv(String key, String value);
 
 	public static native long create(long vkInstance, long vkPhysicalDevice, long vkDevice, long vkQueue, int queueFamily, int computeQueueFamily, String scriptDir,
 		String kernelCache, int width, int height);

@@ -3,6 +3,10 @@ plugins {
 	id 'maven-publish'
 }
 
+base {
+	archivesName = "d4r-fg"
+}
+
 repositories {
 	// Add repositories to retrieve artifacts from in here.
 	// You should only use this when depending on other mods because
@@ -38,6 +42,41 @@ dependencies {
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 }
+
+// The jar carries everything D4R needs at run time (native bridge, Vulkan layer, kernel translator, frame-generation scripts);
+// D4rSetup unpacks it to <gameDir>/d4r on first launch. Run scripts/build-native.sh first (it stages build/d4r).
+def bundleOut = layout.buildDirectory.dir("generated/d4r-bundle").get().asFile
+tasks.register('bundleRuntime') {
+	def native_ = file("build/d4r")
+	def dlssg = file("../fg/dlssg")
+	def scripts = file("src/main/resources/d4r/fg")
+	inputs.dir(native_).optional()
+	inputs.dir(dlssg.path + "/translator")
+	inputs.dir(dlssg.path + "/t1")
+	inputs.dir(scripts).optional()
+	outputs.dir(bundleOut)
+	doLast {
+		if (!new File(native_, "libd4r_mc.so").exists()) {
+			throw new GradleException("build/d4r/libd4r_mc.so missing: run scripts/build-native.sh first")
+		}
+		delete bundleOut
+		def root = new File(bundleOut, "d4r")
+		def b = new File(root, "bundle")
+		copy { from(native_); into(b) }
+		copy { from(dlssg.path + "/translator") { include "*.py", "rt.glsl" }; into(new File(b, "translator")) }
+		copy { from(dlssg.path + "/t1") { include "*.py" }; into(new File(b, "t1")) }
+		copy { from(dlssg.path + "/tools/dlssg_setup.py"); into(new File(b, "tools")) }
+		copy { from(dlssg.path + "/LICENSE", dlssg.path + "/NOTICE"); into(new File(b, "licenses/dlssg-amd")) }
+		def lines = []
+		b.eachFileRecurse { f -> if (f.isFile()) lines << "bundle/" + b.toPath().relativize(f.toPath()).toString() }
+		scripts.eachFileRecurse { f -> if (f.isFile()) lines << "fg/" + scripts.toPath().relativize(f.toPath()).toString() }
+		new File(root, "MANIFEST").text = lines.sort().join("\n") + "\n"
+	}
+}
+
+sourceSets.main.resources.srcDir(bundleOut)
+tasks.named('processResources') { dependsOn 'bundleRuntime' }
+tasks.matching { it.name == 'sourcesJar' }.configureEach { dependsOn 'bundleRuntime'; exclude 'd4r/bundle/**', 'd4r/MANIFEST' }
 
 processResources {
 	def version = project.version

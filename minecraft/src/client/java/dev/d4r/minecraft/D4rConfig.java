@@ -20,10 +20,14 @@ import net.fabricmc.loader.api.FabricLoader;
  * exact=false               true: bit-exact kernels (slower); false: d4r's fast mode
  * async=false               true: run the generation on the compute queue (restart to change)
  * d4rDir=/path/to/d4r       folder with libd4r_mc.so and layer/ (default: gameDir/d4r, then the dev build)
- * kernelCache=~/.cache/nvxrt-gfx11     kernel cache built by d4r's dlssg setup
- * scriptDir=~/.cache/d4r-mc-fg         scripts from scripts/build-fg-scripts.sh (WxH/mfcN)
+ * kernelCache=~/.cache/nvxrt-gfx11     kernel cache (nvxrt on RDNA4), built by the first-run setup
+ * scriptDir=<gameDir>/d4r/fg           frame-generation scripts (WxH/mfcN); the jar carries 16:9 sizes from 720p to 2160p
+ * dlssgDll=/path/nvngx_dlssg.dll       NVIDIA's DLSS-G 310.9.16 (default: found or downloaded by the first-run setup)
+ * acceptNvidiaLicense=false            true: download that DLL without asking (NVIDIA's Streamline license applies)
  * motionSign=1
- * overlay=false
+ * lowLatency=true             start each frame only when the presenter is ready (less input lag)
+ * generatedOnly=false        true: show only the generated frames (the real ones are skipped), to inspect generation quality
+ * overlay=off               off | on (FPS + status) | debug (on + pacing, CPU and GPU timings)
  * log=true
  * </pre>
  */
@@ -32,11 +36,14 @@ public final class D4rConfig {
 	private static long lastCheckNanos;
 	private static long lastModified = -1;
 
-	private final boolean enabled, exact, overlay, log, async, cap, mailbox;
+	private final int overlay;
+	private final boolean generatedOnly, lowLatency;
+	private final boolean enabled, exact, log, async, cap, mailbox;
 	private final int maxShown;
 	private final int factor;
 	private final float motionSign;
-	private final String d4rDir, kernelCache, scriptDir;
+	private final String d4rDir, kernelCache, scriptDir, dlssgDll;
+	private final boolean acceptLicense;
 
 	private D4rConfig(Properties p) {
 		String home = System.getProperty("user.home");
@@ -47,12 +54,16 @@ public final class D4rConfig {
 		this.cap = bool(p, "cap", false);
 		this.mailbox = bool(p, "mailbox", true);
 		this.maxShown = Integer.parseInt(get(p, "maxShownFps", "0"));
-		this.overlay = bool(p, "overlay", false);
+		this.generatedOnly = bool(p, "generatedOnly", false);
+		this.lowLatency = bool(p, "lowLatency", true);
+		this.overlay = overlayMode(get(p, "overlay", "off"));
 		this.log = bool(p, "log", true);
 		this.motionSign = Float.parseFloat(get(p, "motionSign", "1"));
 		this.d4rDir = get(p, "d4rDir", "");
-		this.kernelCache = get(p, "kernelCache", home + "/.cache/nvxrt-gfx11");
-		this.scriptDir = get(p, "scriptDir", home + "/.cache/d4r-mc-fg");
+		this.kernelCache = get(p, "kernelCache", D4rPlatform.defaultKernelCache());
+		this.scriptDir = get(p, "scriptDir", FabricLoader.getInstance().getGameDir().resolve("d4r").resolve("fg").toString());
+		this.dlssgDll = get(p, "dlssgDll", "");
+		this.acceptLicense = bool(p, "acceptNvidiaLicense", false);
 	}
 
 	private static String get(Properties p, String key, String fallback) {
@@ -169,7 +180,31 @@ public final class D4rConfig {
 	}
 
 	public boolean overlay() {
-		return overlay;
+		return overlay > 0;
+	}
+
+	public boolean lowLatency() {
+		return lowLatency;
+	}
+
+	public boolean generatedOnly() {
+		return generatedOnly;
+	}
+
+	public boolean overlayDebug() {
+		return overlay > 1;
+	}
+
+	private static int overlayMode(String v) {
+		return switch (v.trim().toLowerCase(Locale.ROOT)) {
+			case "debug", "on+debug", "on + debug", "2" -> 2;
+			case "on", "true", "1" -> 1;
+			default -> 0;
+		};
+	}
+
+	public String overlayName() {
+		return overlay > 1 ? "debug" : overlay > 0 ? "on" : "off";
 	}
 
 	public boolean log() {
@@ -186,6 +221,14 @@ public final class D4rConfig {
 
 	public String scriptDir() {
 		return scriptDir;
+	}
+
+	public String dlssgDll() {
+		return dlssgDll;
+	}
+
+	public boolean acceptNvidiaLicense() {
+		return acceptLicense;
 	}
 
 	/** Writes one key into the properties file (the file is re-read right away). Environment overrides still win. */

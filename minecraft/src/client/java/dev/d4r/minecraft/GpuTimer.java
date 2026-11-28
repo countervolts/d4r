@@ -56,7 +56,7 @@ public final class GpuTimer {
 
 	/** Writes stamp {@code which} (0 frame start, 1 world start, 2 HUD-less point, 3 GUI done / before generation, 4 after generation) for the current frame. */
 	public static void stamp(int which) {
-		if (!D4rConfig.get().overlay()) {
+		if (!D4rConfig.get().overlayDebug()) {
 			return;
 		}
 		VulkanDevice vk = VulkanAccess.device();

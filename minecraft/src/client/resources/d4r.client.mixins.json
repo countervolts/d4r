@@ -7,6 +7,8 @@
 		"VulkanDeviceAccessor",
 		"FrontendGpuDeviceAccessor",
 		"GameRendererAccessor",
+		"WindowAccessor",
+		"MinecraftMixin",
 		"GameRendererMixin",
 		"VulkanGpuSurfaceAccessor",
 		"VulkanGpuSurfaceMixin",

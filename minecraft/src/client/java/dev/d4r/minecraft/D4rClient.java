@@ -19,6 +19,11 @@ public final class D4rClient implements ClientModInitializer {
 		Overlay.register();
 		ClientTickEvents.END_CLIENT_TICK.register(mc -> {
 			AutoTest.tick();
+			FocusGuard.tick(mc);
+			if (D4rSetup.needsLicenseScreen() && mc.gui.screen() instanceof net.minecraft.client.gui.screens.TitleScreen title) {
+				D4rSetup.markScreenShown();
+				mc.gui.setScreen(new D4rSetupScreen(title));
+			}
 			while (settingsKey.consumeClick()) {
 				mc.gui.setScreen(new D4rScreen(mc.gui.screen()));
 			}

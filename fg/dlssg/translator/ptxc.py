@@ -2538,7 +2538,10 @@ def compile_glsl(comp_path, spv_path):
     open(spv_path, 'wb').write(struct.pack('<%dI' % len(words), *words))
     import os
     os.remove(spv_path + '.raw')
-    r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', '--scalar-block-layout', spv_path], capture_output=True, text=True)
+    try:
+        r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', '--scalar-block-layout', spv_path], capture_output=True, text=True)
+    except FileNotFoundError:
+        return   # validation is only a safety net: without spirv-val the translation is used as is
     if r.returncode != 0:
         raise Err('spirv-val: ' + (r.stdout + r.stderr).strip().splitlines()[0])
 

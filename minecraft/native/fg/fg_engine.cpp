@@ -81,7 +81,7 @@ FgEngine *fg_create(const FgVk &vk, const std::string &dir, const std::string &c
     f.GetPhysicalDeviceMemoryProperties(vk.phys, &e->mp);
     std::ifstream sf(dir + "/script.txt");
     if (!sf) { err = "no script.txt in " + dir; delete e; return nullptr; }
-    std::string line; int cur = -1; std::string initBuf, initFile; struct IC { std::string img; uint32_t c[4]; }; std::vector<IC> initClears;
+    std::string line; int cur = -1; std::string initBuf, initFile; struct Seg { uint64_t off, src, len; }; std::vector<Seg> initSegs; struct IC { std::string img; uint32_t c[4]; }; std::vector<IC> initClears;
     struct FuncDef { std::string hash, name; }; std::map<int, FuncDef> fdefs;
     while (std::getline(sf, line)) {
         std::istringstream is(line); std::string k; is >> k;
@@ -137,6 +137,7 @@ FgEngine *fg_create(const FgVk &vk, const std::string &dir, const std::string &c
             int i; FuncDef d; is >> i >> d.hash >> d.name; fdefs[i] = d;
         } else if (k == "initclear") { IC c; is >> c.img >> c.c[0] >> c.c[1] >> c.c[2] >> c.c[3]; initClears.push_back(c);
         } else if (k == "initdata") { is >> initBuf >> initFile;
+        } else if (k == "initseg") { Seg g; is >> initBuf >> g.off >> g.src >> g.len; initSegs.push_back(g);
         } else if (k == "frame") { is >> cur;
         } else if (k == "endframe") { cur = -1;
         } else if (k == "input" && cur >= 0) {
@@ -214,7 +215,17 @@ FgEngine *fg_create(const FgVk &vk, const std::string &dir, const std::string &c
     VkBuffer stg = 0; VkDeviceMemory stgm = 0;
     if (!initBuf.empty()) {
         std::vector<uint8_t> w;
-        if (!readfile(dir + "/" + initFile, w)) { err = "missing " + initFile; return nullptr; }
+        if (!initSegs.empty()) {
+            // weights are slices of the user's own nvngx_dlssg.dll (D4R_FG_DLL, else <script dir>/nvngx_dlssg.dll): nothing NVIDIA ships with the mod
+            const char *ev = getenv("D4R_FG_DLL"); std::string dp = ev && *ev ? ev : dir + "/nvngx_dlssg.dll";
+            std::vector<uint8_t> dll;
+            if (!readfile(dp, dll)) { err = "cannot read " + dp; return nullptr; }
+            w.assign(e->buffers[initBuf].size, 0);
+            for (auto &g : initSegs) {
+                if (g.src + g.len > dll.size() || g.off + g.len > w.size()) { err = "initseg out of range (wrong nvngx_dlssg.dll version?)"; return nullptr; }
+                memcpy(w.data() + g.off, dll.data() + g.src, g.len);
+            }
+        } else if (!readfile(dir + "/" + initFile, w)) { err = "missing " + initFile; return nullptr; }
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; ci.size = w.size(); ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         f.CreateBuffer(vk.device, &ci, nullptr, &stg); VkMemoryRequirements mr; f.GetBufferMemoryRequirements(vk.device, stg, &mr);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = mr.size;
