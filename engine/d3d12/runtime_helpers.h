@@ -197,9 +197,13 @@ struct Pipeline
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
         pso.pRootSignature = root.Get();
         pso.CS = {dxil.data(), dxil.size()};
-        if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&state))))
-            throw std::runtime_error("cannot create the pipeline of " + path +
-                                     " (AMD WMMA through AGS needs an AMD driver)");
+        if (const HRESULT hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&state)); FAILED(hr))
+        {
+            char code[16];
+            std::snprintf(code, sizeof(code), "0x%08lx", static_cast<unsigned long>(hr));
+            throw std::runtime_error("cannot create the pipeline of " + path + " (" + code +
+                                     "; AMD WMMA through AGS needs an AMD driver)");
+        }
         if (const char *directory = std::getenv("D4R_D3D12_DUMP_DIR"); directory && *directory)
         {
             std::filesystem::create_directories(directory);

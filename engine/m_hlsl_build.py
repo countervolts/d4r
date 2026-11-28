@@ -19,7 +19,7 @@ import hlsl_build
 HERE = Path(__file__).resolve().parent
 STAGES = {'enc0_m.comp', 'dec0_m.comp', 'post_m.comp', 'down_m.comp', 'layer_l_dot2.comp', 'merge_l_dot2.comp', 'enc0_l_features.comp', 'dec0_l_head.comp'}
 BUFFER = re.compile(r'layout\s*\(([^)]*)\)\s*(readonly|writeonly)?\s*buffer\s+(\w+)\s*\{([^}]+)\}\s*(\w+)\s*;', re.S)
-TEXTURE = re.compile(r'layout\s*\(([^)]*)\)\s*uniform\s+(writeonly\s+)?(sampler2D|image2D)\s+(\w+)\s*;')
+TEXTURE = re.compile(r'layout\s*\(([^)]*)\)\s*uniform\s+(writeonly\s+)?(sampler2D|u?image2D)\s+(\w+)\s*;')
 
 
 def convert(source):
@@ -77,7 +77,8 @@ static {typename} {name};'''
             return f'D4R_SAMPLER({name}, t{binding}, s{binding})'
         if not write: raise ValueError('only write-only images are supported')
         fmt = layout.split(',')[-1].strip()
-        value = 'float2' if fmt == 'rg16f' else 'float4'
+        # r32ui: the R9G9B9E5 output's encoded word (output_store.glsl OUTPUT_E5B9G9R9), copied raw by the runtime
+        value = 'uint' if kind == 'uimage2D' else 'float2' if fmt == 'rg16f' else 'float4'
         qualifier = 'unorm ' if fmt in ('rgba8', 'rgb10_a2') else 'snorm ' if fmt == 'rgba8_snorm' else ''
         bindings.append(dict(binding=binding, kind='rwtexture', format=fmt))
         return f'RWTexture2D<{qualifier}{value}> {name} : register(u{binding});'

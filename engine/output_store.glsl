@@ -64,7 +64,16 @@ vec4 finalOutputValue(vec4 value) {
 #undef FINAL_OUTPUT_IMAGE
 #define FINAL_OUTPUT_IMAGE uimage2D
 // The Vulkan specification's encoding, rounding to nearest. NaN and negative values store zero, overflow the maximum.
-uvec4 finalOutputValue(vec4 value) {
+// The D3D12 build stores into an R32_UINT view (RWTexture2D<uint>); the M/L runtimes copy it raw into the R9G9B9E5 output.
+#ifdef D4R_HLSL
+#define FINAL_OUTPUT_TYPE uint
+#define E5_WORD(w) (w)
+uint
+#else
+#define E5_WORD(w) uvec4((w), 0u, 0u, 0u)
+uvec4
+#endif
+finalOutputValue(vec4 value) {
     const float maxValue = float(511u << 16u); // (2^9 - 1) / 2^9 * 2^(31 - 15)
     const vec3 c = min(mix(max(value.rgb, vec3(0.0)), vec3(0.0), isnan(value.rgb)), vec3(maxValue));
     const float top = max(c.r, max(c.g, c.b));
@@ -74,7 +83,7 @@ uvec4 finalOutputValue(vec4 value) {
     float scale = ldexp(1.0, 9 + 15 - e);
     if (uint(floor(top * scale + 0.5)) == 512u) { e += 1; scale *= 0.5; }
     const uvec3 m = uvec3(floor(c * scale + 0.5));
-    return uvec4(m.r | (m.g << 9u) | (m.b << 18u) | (uint(e) << 27u), 0u, 0u, 0u);
+    return E5_WORD(m.r | (m.g << 9u) | (m.b << 18u) | (uint(e) << 27u));
 }
 #else
 #define FINAL_OUTPUT_FORMAT rgba16f

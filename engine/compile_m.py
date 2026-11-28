@@ -173,7 +173,8 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
         post_approx = ['-DM_AMD_POST_MATH=1', '-DM_AMD_HISTORY_HYBRID=1'] if fast_approx else []
         for out, flags in (('post_m', []), ('post_m_q', ['-DTILE_W=15', '-DTILE_H=15']), ('post_m_c', ['-DTILE_W=11', '-DTILE_H=11'])):
             hlsl_build.build(HERE / 'post_m.comp', output / (out + '.dxil'), flags + ldr_define + exact + native + rne_ags + post_approx, wave=64)
-    for out, flags in (('down_m', []), ('down_m_rgb10', ['-DOUTPUT_RGB10=1'])):
+    # down_m_e5: R9G9B9E5 outputs, encoded into R32_UINT and copied raw (runtime_m_d3d12.cpp; AMD's typed RGB9E5 store loses green)
+    for out, flags in (('down_m', []), ('down_m_rgb10', ['-DOUTPUT_RGB10=1']), ('down_m_e5', ['-DOUTPUT_E5B9G9R9=1'])):
         hlsl_build.build(HERE / 'down_m.comp', output / (out + '.dxil'), flags + ldr_define + native + rne_ags, wave=64)
     for p in '01':
         hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_m{p}.dxil', ['-DMODE=1', '-DPASS=' + p] + rne_ags,
