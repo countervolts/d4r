@@ -12,7 +12,9 @@ The codec and memory rewrites preserve values, saturation and NaN handling;
 divergent pixel work never uses the driver's unsafe AGS conversion lowering.
 """
 
+import math
 import re
+import struct
 
 __all__ = ['optimize']
 
@@ -429,10 +431,49 @@ _E4W_STMT = re.compile(
     r'^(\s*)([A-Za-z_]\w*)\s*=\s*(?:\(\s*)?(rrE4x2W\(([^;{}]+?)\))'
     r'(?:\s*&\s*0x[fF]{4}u)?(?:\s*\))?\s*;\s*$'
 )
+_E4W_ZERO = re.compile(r'^(\s*)([A-Za-z_]\w*)\s*=\s*0u?\s*;\s*$')
 _E4W_PACK = re.compile(
-    r'^(\s*)([A-Za-z_]\w*)\s*=\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\|\s*'
-    r'\(\s*([A-Za-z_]\w*)\s*<<\s*16u?\s*\)\s*;\s*$'
+    r'^(\s*)([A-Za-z_]\w*)\s*=\s*(?:uint\(\s*)?\(\s*([A-Za-z_]\w*)\s*\)\s*\|\s*'
+    r'\(\s*([A-Za-z_]\w*)\s*<<\s*16u?\s*\)\s*(?:\)\s*)?;\s*$'
 )
+_ZERO_ASSIGN = re.compile(
+    r'(?m)^\s*([A-Za-z_]\w*)\s*=\s*(?:0u?|H2\(0u?\)|f16vec2\(0\.0h?\))\s*;\s*$'
+)
+_ANY_ASSIGN = re.compile(r'(?m)^\s*([A-Za-z_]\w*)\s*(?:[+\-*/|&^]?=|<<=|>>=)')
+
+
+def _fold_zero_e4w(source):
+    """Replace rrE4x2W(zero_var) and rrE4x2W(rrH2U(zero_var)) with 0u when zero_var is strictly 0. Exact."""
+    if 'rrE4x2W(' not in source:
+        return source
+    assign_counts = {}
+    for m in _ANY_ASSIGN.finditer(source):
+        v = m.group(1)
+        assign_counts[v] = assign_counts.get(v, 0) + 1
+    zero_counts = {}
+    for m in _ZERO_ASSIGN.finditer(source):
+        v = m.group(1)
+        zero_counts[v] = zero_counts.get(v, 0) + 1
+    zero_vars = {
+        v for v, c in zero_counts.items()
+        if c == assign_counts.get(v, 0) and not re.search(rf'\b{re.escape(v)}\s*\.\s*[xyzw]\s*=', source)
+    }
+    if not zero_vars:
+        return source
+    alts = '|'.join(re.escape(v) for v in sorted(zero_vars))
+    pat = re.compile(
+        rf'rrE4x2W\(\s*(?:rrH2U\(\s*(?:{alts})\s*\)|(?:{alts}))\s*\)'
+    )
+    return pat.sub('0u', source)
+
+
+def _fold_unused_counters(source, stage):
+    """Fold unused NGX inter-stage barrier parameter pointers (guaranteed 0 in D4R) on post/down/downp. Exact."""
+    if stage == 'post':
+        source = re.sub(r'\bPARAM64\((?:256|264)u?\)', '0ul', source)
+    elif stage in ('down', 'downp'):
+        source = re.sub(r'\bPARAM64\((?:168|176)u?\)', '0ul', source)
+    return source
 _IDENT = re.compile(r'\b([A-Za-z_]\w*)\b')
 _DECL_LINE = re.compile(
     r'^\s*(?:uint|int|float|float16_t|f16vec2|bool)\s+[A-Za-z_]\w*\s*=\s*(?:0u?|0\.0h?|false)\b'
@@ -465,6 +506,7 @@ def _batch_e4_uniform(source):
         # Grow maximal straight-line run without aliasing LHS -> RHS or overwriting LHS.
         run_items = []
         run_assigned = set()
+        zero_vars_in_run = set()
         j = i
         while j < n:
             me = _E4W_STMT.match(lines[j])
@@ -475,6 +517,16 @@ def _batch_e4_uniform(source):
                     break
                 run_assigned.add(lhs)
                 run_items.append(('enc', me.group(1), lhs, arg, lines[j]))
+                j += 1
+                continue
+            mz = _E4W_ZERO.match(lines[j])
+            if mz:
+                lhs = mz.group(2)
+                if lhs in run_assigned:
+                    break
+                run_assigned.add(lhs)
+                zero_vars_in_run.add(lhs)
+                run_items.append(('zero', mz.group(1), lhs, lines[j]))
                 j += 1
                 continue
             mp = _E4W_PACK.match(lines[j])
@@ -505,8 +557,9 @@ def _batch_e4_uniform(source):
                 run_lhs_uses[item[4]] = run_lhs_uses.get(item[4], 0) + 1
 
         lhs_to_arg = {item[2]: ' '.join(item[3].split()) for item in run_items if item[0] == 'enc'}
+        zero_set = set(zero_vars_in_run)
         ext_live = {
-            lhs for lhs in lhs_to_arg
+            lhs for lhs in (set(lhs_to_arg) | zero_set)
             if (all_uses.get(lhs, 0) - run_toks.get(lhs, 0)) > 0
         }
 
@@ -516,33 +569,36 @@ def _batch_e4_uniform(source):
         arg_freq = {}
         for p in packs:
             for s in (p[3], p[4]):
+                if s in zero_set:
+                    continue
                 a = lhs_to_arg[s]
                 arg_freq[a] = arg_freq.get(a, 0) + 1
         for lhs in ext_live:
+            if lhs in zero_set:
+                continue
             a = lhs_to_arg[lhs]
             arg_freq[a] = arg_freq.get(a, 0) + 1
 
-        # Greedy direct 2-pack (= 4-word) emission when all 4 args are unique & not ext_live.
+        # Greedy direct 2-pack (= 4-word) emission when all 4 args are non-zero, unique & not ext_live.
         emitted_packs = set()
         rebuilt = []
         idx_p = 0
         while idx_p + 1 < len(packs):
             p0, p1 = packs[idx_p], packs[idx_p + 1]
             s4 = (p0[3], p0[4], p1[3], p1[4])
-            a4 = [lhs_to_arg[s] for s in s4]
-            if (not any(s in ext_live for s in s4)
-                    and len(set(a4)) == 4
-                    and all(arg_freq.get(a, 0) == 1 for a in a4)):
-                qvar = f'rr4_q{batch_seq}'
-                batch_seq += 1
-                rebuilt.append(f'{indent}const uint2 {qvar} = rrE4x2W4(uint4({a4[0]}, {a4[1]}, {a4[2]}, {a4[3]}));\n')
-                rebuilt.append(f'{p0[1]}{p0[2]} = {qvar}.x;\n')
-                rebuilt.append(f'{p1[1]}{p1[2]} = {qvar}.y;\n')
-                emitted_packs.add(id(p0))
-                emitted_packs.add(id(p1))
-                idx_p += 2
-            else:
-                idx_p += 1
+            if not any(s in zero_set or s in ext_live for s in s4):
+                a4 = [lhs_to_arg[s] for s in s4]
+                if len(set(a4)) == 4 and all(arg_freq.get(a, 0) == 1 for a in a4):
+                    qvar = f'rr4_q{batch_seq}'
+                    batch_seq += 1
+                    rebuilt.append(f'{indent}const uint2 {qvar} = rrE4x2W4(uint4({a4[0]}, {a4[1]}, {a4[2]}, {a4[3]}));\n')
+                    rebuilt.append(f'{p0[1]}{p0[2]} = {qvar}.x;\n')
+                    rebuilt.append(f'{p1[1]}{p1[2]} = {qvar}.y;\n')
+                    emitted_packs.add(id(p0))
+                    emitted_packs.add(id(p1))
+                    idx_p += 2
+                    continue
+            idx_p += 1
 
         # Gather remaining unique expressions needed (preserving appearance order).
         rem_args = []
@@ -587,11 +643,21 @@ def _batch_e4_uniform(source):
         for lhs in lhs_to_arg:
             if lhs in ext_live:
                 rebuilt.append(f'{indent}{lhs} = {arg_to_var[lhs_to_arg[lhs]]};\n')
+        for lhs in zero_vars_in_run:
+            if lhs in ext_live:
+                rebuilt.append(f'{indent}{lhs} = 0u;\n')
         for p in packs:
             if id(p) not in emitted_packs:
-                vlo = arg_to_var[lhs_to_arg[p[3]]]
-                vhi = arg_to_var[lhs_to_arg[p[4]]]
-                rebuilt.append(f'{p[1]}{p[2]} = ({vlo}) | ({vhi} << 16u);\n')
+                vlo = None if p[3] in zero_set else arg_to_var[lhs_to_arg[p[3]]]
+                vhi = None if p[4] in zero_set else arg_to_var[lhs_to_arg[p[4]]]
+                if vlo is None and vhi is None:
+                    rebuilt.append(f'{p[1]}{p[2]} = 0u;\n')
+                elif vhi is None:
+                    rebuilt.append(f'{p[1]}{p[2]} = {vlo};\n')
+                elif vlo is None:
+                    rebuilt.append(f'{p[1]}{p[2]} = ({vhi} << 16u);\n')
+                else:
+                    rebuilt.append(f'{p[1]}{p[2]} = ({vlo}) | ({vhi} << 16u);\n')
 
         out.extend(rebuilt)
         i = j
@@ -1298,6 +1364,90 @@ _DIV12_PTX = re.compile(
 )
 
 
+def _f32_hex_to_f16_hex(hex_str):
+    """Exact IEEE-754 RNE f32->f16 bit conversion (returns None if |x| > 65504 or non-finite)."""
+    u32 = int(hex_str, 16)
+    f32 = struct.unpack('<f', struct.pack('<I', u32))[0]
+    if not math.isfinite(f32) or abs(f32) > 65504.0:
+        return None
+    u16 = struct.unpack('<H', struct.pack('<e', f32))[0]
+    return f'0x{u16:04x}u'
+
+
+def _const_fold_f16(source, stage):
+    """Fold single-assignment f32 consts (and const ternaries) cast to float16_t -> H(0x...u). Exact."""
+    if stage not in ('post', 'down', 'downp'):
+        return source
+    assigns = {}
+    for m in re.finditer(r'(?m)^\s*([A-Za-z_]\w*)\s*=(?!=)\s*([^;]+);', source):
+        v = m.group(1)
+        assigns[v] = assigns.get(v, 0) + 1
+    const_f32 = {}
+    tern_f32 = {}
+    for m in re.finditer(r'(?m)^\s*(f\d+)\s*=\s*uintBitsToFloat\(\s*0x([0-9a-fA-F]+)u\s*\)\s*;', source):
+        v = m.group(1)
+        if assigns.get(v) == 1:
+            h = _f32_hex_to_f16_hex(m.group(2))
+            if h is not None:
+                const_f32[v] = h
+    for m in re.finditer(
+            r'(?m)^\s*(f\d+)\s*=\s*(p\d+)\s*\?\s*uintBitsToFloat\(\s*0x([0-9a-fA-F]+)u\s*\)\s*:\s*uintBitsToFloat\(\s*0x([0-9a-fA-F]+)u\s*\)\s*;',
+            source):
+        v = m.group(1)
+        if assigns.get(v) == 1:
+            h1 = _f32_hex_to_f16_hex(m.group(3))
+            h2 = _f32_hex_to_f16_hex(m.group(4))
+            if h1 is not None and h2 is not None:
+                tern_f32[v] = (m.group(2), h1, h2)
+    out = source
+    if const_f32:
+        alts = '|'.join(re.escape(k) for k in sorted(const_f32, key=len, reverse=True))
+        out = re.sub(rf'HU\(\s*\(\s*float16_t\(\s*\(\s*({alts})\s*\)\s*\)\s*\)\s*\)',
+                     lambda m: const_f32[m.group(1)], out)
+        out = re.sub(rf'\(?\s*float16_t\(\s*\(?\s*({alts})\s*\)?\s*\)\s*\)?',
+                     lambda m: f'H({const_f32[m.group(1)]})', out)
+    if tern_f32:
+        alts = '|'.join(re.escape(k) for k in sorted(tern_f32, key=len, reverse=True))
+        out = re.sub(rf'\(?\s*float16_t\(\s*\(?\s*({alts})\s*\)?\s*\)\s*\)?',
+                     lambda m: f'({tern_f32[m.group(1)][0]} ? H({tern_f32[m.group(1)][1]}) : H({tern_f32[m.group(1)][2]}))',
+                     out)
+    return out
+
+
+_SH_NEG_PAIR = re.compile(
+    r'^([ \t]*)([A-Za-z_]\w*)\s*=\s*\(sh\[\s*\(([A-Za-z_]\w*)\s*\+\s*-\s*(\d+)u\)\s*>>\s*2\]\s*&\s*0x[fF]{4}u\);\r?\n'
+    r'\1([A-Za-z_]\w*)\s*=\s*\(sh\[\s*\(\3\s*\+\s*-\s*(\d+)u\)\s*>>\s*2\]\s*>>\s*16u\);',
+    re.M,
+)
+
+
+def _sh_neg_pairs(source, stage):
+    """Coalesce adjacent negative-offset shared pairs in down/downp into one LDS read. Exact."""
+    if stage not in ('down', 'downp'):
+        return source
+    seq = 0
+
+    def repl(m):
+        nonlocal seq
+        indent, v0, base, off0, v1, off1 = m.groups()
+        o0, o1 = int(off0), int(off1)
+        if o0 - o1 != 2 or (o0 % 4) != 0 or v0 == v1:
+            return m.group(0)
+        tmp = f'rrShN{seq}_'
+        seq += 1
+        return f'{indent}const uint {tmp} = sh[({base} - {o0}u) >> 2];\n{indent}{v0} = {tmp} & 0xffffu;\n{indent}{v1} = {tmp} >> 16u;'
+
+    return _SH_NEG_PAIR.sub(repl, source)
+
+
+def _post_consts(source, stage):
+    """Fold constant log2(10.0) in post. Exact."""
+    if stage != 'post':
+        return source
+    return re.sub(r'f534 = uintBitsToFloat\(0x41200000u\);\s*f49 = lg2_ftz\(f534\);',
+                  'f534 = 10.0; f49 = asfloat(0x40549a78u);', source)
+
+
 def _fast_div_and_m24(source):
     """Replace small-range PTX 64-bit magic div28/div12 and mask quotient stride muls to u24."""
     qs = set()
@@ -1318,21 +1468,401 @@ def _fast_div_and_m24(source):
     return pat.sub(r'(\1 & 0xffffffu) * \2', out)
 
 
-def optimize(source, stage):
-    """Peephole-optimize translated F reconstruction HLSL (bindings unchanged).
+_DOWNP_DEAD_HANDLES = (56, 224, 240, 272, 280, 320, 328, 336, 352, 368, 376)
 
-    `stage` selects the context, but every rule is safe for any translated F
+
+def _downp_dead_handles(source, stage):
+    """Fold always-null texture/surface handles in `downp` to zero.
+
+    Neither runtime_rr2.inc nor runtime_rr2_d3d12.inc ever binds these slots
+    (resolve() returns empty, so handle == 0) or sets byte 312 (alpha upscaling
+    flag, 0 in downp.args). Folding them lets DXC prune ~1500 lines and 94 dead
+    image_loads, dropping downp from V=113/ISA=15.7KB (6w/SIMD) to V=57/ISA=6.9KB
+    (12w/SIMD, -158 us on 1440q+particles). Exact (inf dB).
+    """
+    if stage != 'downp':
+        return source
+    out = source
+    for off in _DOWNP_DEAD_HANDLES:
+        out = out.replace(f'PARAM64({off}u)', 'uint64_t(0)')
+    out = out.replace('PARAM8(312u)', '0u')
+    return out
+
+
+_POST_GAUSS_START = '    r685 = 4294967295u;\n    rs59 = float16_t(int(r685));\n    rs60 = (rs52 + rs59);\n'
+_POST_GAUSS_END = '    f24 = f503 + f446;\n    f25 = f504 + f447;\n'
+
+
+def _post_roll_gaussian(source, stage):
+    """Roll the outer 4x loop of post's 4x4 anisotropic Gaussian splat.
+
+    Unrolled across all 16 taps, LLPC hoists 19 ds_loads up front and spikes
+    post to 113 VGPRs (6 wave64/SIMD) solely in that region while the rest of
+    the shader stays <= 93 VGPRs. Rolling outer tx=0..3 (guarded by postBlocks
+    offset 276 == 0 in both Vulkan/D3D12 runtimes) with inner [unroll] ty=0..3
+    preserves exact FMA/add order (inf dB) and drops post to V=71 (10 wave64/SIMD,
+    +66.7% occupancy, -116..-132 us @ 1440q, -37 us @ 720p).
+    """
+    if stage != 'post':
+        return source
+    a = source.find(_POST_GAUSS_START)
+    b = source.find(_POST_GAUSS_END, a) if a >= 0 else -1
+    if a < 0 or b < 0:
+        return source
+    block = source[a:b + len(_POST_GAUSS_END)]
+    # Verify exact expected tap signatures before rewriting.
+    if (block.count('exp2(') != 32 or block.count('fma(') != 96 or
+            'sh[ (r894 + 312u) >> 2]' not in block or
+            'sh[ (r901 + 152u) >> 2]' not in block or
+            'rs178 = r880.y;' not in block):
+        return source
+    rolled = (
+        '    r685 = 4294967295u;\n'
+        '    r835 = 2u;\n'
+        '    r885 = r835 - r3;\n'
+        '    r785 = 1u;\n'
+        '    r886 = r785 - r4;\n'
+        '    r887 = r886 + r9;\n'
+        '    r888 = r887 * 96u;\n'
+        '    r889 = 0u;\n'
+        '    r890 = r889 + r888;\n'
+        '    r891 = r8 + r885;\n'
+        '    r892 = (r891) << (3u);\n'
+        '    r893 = r892 + 4294967288u;\n'
+        '    r894 = r890 + r893;\n'
+        '    r1092 = 0u;\n'
+        '    r895 = 2016u;\n'
+        '    r896 = r895 + r888;\n'
+        '    r897 = r896 + r893;\n'
+        '    r898 = 4032u;\n'
+        '    r899 = r887 * 48u + r898;\n'
+        '    r900 = (r891) << (2u);\n'
+        '    r901 = r899 + r900;\n'
+        '    r837 = f16vec2(rs53, rs508);\n'
+        '    f1744 = uintBitsToFloat(0x00000000u);\n'
+        '    const uint rrP4Base_ = r901 - 4u;\n'
+        '    f16vec2 rrA0_ = H2(0u), rrA1_ = H2(0u), rrA2_ = H2(0u), rrA3_ = H2(0u), rrA4_ = H2(0u), rrA5_ = H2(0u);\n'
+        '    f24 = 0.0; f25 = 0.0;\n'
+        '    [loop] for (uint tx_ = 0u; tx_ < (4u + rrB0.Load(276u)); ++tx_) {\n'
+        '        const float16_t dx_ = rs52 + float16_t(int(tx_) - 1);\n'
+        '        const float16_t dx2_ = dx_ * dx_;\n'
+        '        const f16vec2 dxv_ = f16vec2(dx_, dx_);\n'
+        '        [unroll] for (uint ty_ = 0u; ty_ < 4u; ++ty_) {\n'
+        '            const uint off8_ = tx_ * 8u + ty_ * 96u;\n'
+        '            const uint off4_ = tx_ * 4u + ty_ * 48u;\n'
+        '            const uint s0_ = sh[(r894 + off8_) >> 2];\n'
+        '            const uint s1_ = sh[(r894 + off8_ + 4u) >> 2];\n'
+        '            const uint s2_ = sh[(r897 + off8_) >> 2];\n'
+        '            const uint s3_ = sh[(r897 + off8_ + 4u) >> 2];\n'
+        '            const uint s4_ = sh[(rrP4Base_ + off4_) >> 2];\n'
+        '            const float16_t yo_ = float16_t(int(ty_) - 1);\n'
+        '            const f16vec2 dy_ = r837 + f16vec2(yo_, yo_);\n'
+        '            const f16vec2 a_ = (dy_ * dy_) * f16vec2(H(s4_ & 0xffffu), H(s4_ & 0xffffu));\n'
+        '            const float16_t bx_ = dx2_ * H(s3_ >> 16u);\n'
+        '            const f16vec2 c_ = f16vec2(bx_, bx_) + a_;\n'
+        '            const f16vec2 d_ = (dxv_ * dy_) * f16vec2(H(s4_ >> 16u), H(s4_ >> 16u));\n'
+        '            const f16vec2 e_ = c_ + d_;\n'
+        '            const float w0_ = exp2(float(e_.x));\n'
+        '            const float w1_ = exp2(float(e_.y));\n'
+        '            const f16vec2 wh_ = f16vec2(float16_t(w0_), float16_t(w1_));\n'
+        '            rrA0_ = fma(wh_, f16vec2(H(s0_ & 0xffffu), H(s0_ & 0xffffu)), rrA0_);\n'
+        '            rrA1_ = fma(wh_, f16vec2(H(s0_ >> 16u), H(s0_ >> 16u)), rrA1_);\n'
+        '            rrA2_ = fma(wh_, f16vec2(H(s1_ & 0xffffu), H(s1_ & 0xffffu)), rrA2_);\n'
+        '            rrA3_ = fma(wh_, f16vec2(H(s1_ >> 16u), H(s1_ >> 16u)), rrA3_);\n'
+        '            rrA4_ = fma(wh_, f16vec2(H(s2_ & 0xffffu), H(s2_ & 0xffffu)), rrA4_);\n'
+        '            rrA5_ = fma(wh_, f16vec2(H(s2_ >> 16u), H(s2_ >> 16u)), rrA5_);\n'
+        '            f24 = f24 + w0_;\n'
+        '            f25 = f25 + w1_;\n'
+        '        }\n'
+        '    }\n'
+        '    rs167 = rrA0_.x; rs170 = rrA0_.y;\n'
+        '    rs168 = rrA1_.x; rs171 = rrA1_.y;\n'
+        '    rs169 = rrA2_.x; rs172 = rrA2_.y;\n'
+        '    rs173 = rrA3_.x; rs176 = rrA3_.y;\n'
+        '    rs174 = rrA4_.x; rs177 = rrA4_.y;\n'
+        '    rs175 = rrA5_.x; rs178 = rrA5_.y;\n'
+    )
+    return source[:a] + rolled + source[b + len(_POST_GAUSS_END):]
+
+
+_ENC0G_DEAD_HANDLES = (208, 304, 320, 352, 1040, 1056, 1064)
+
+
+_ENC0G_2W_OLD_HALF2 = '    r242 = uint(r16275 + 32u);'
+_ENC0G_2W_OLD_HALF2_ALT = '    r242 = r16275 + 32u;'
+_ENC0G_2W_STORE_HEAD = '    if (rr2_valid) {\n        const uint l_ = gl_SubgroupInvocationID, g_ = l_ >> 2u, t_ = l_ & 3u;\n'
+_ENC0_OLD_SAVED = (
+    '            rs138 = uint16BitsToFloat16(uint16_t(rrB2.Load<uint>((rr2_rec + 1024u + 6u * l_ + 0u) * 4u)));\n'
+    '            rs139 = uint16BitsToFloat16(uint16_t(rrB2.Load<uint>((rr2_rec + 1024u + 6u * l_ + 1u) * 4u)));\n'
+    '            rs140 = uint16BitsToFloat16(uint16_t(rrB2.Load<uint>((rr2_rec + 1024u + 6u * l_ + 2u) * 4u)));\n'
+    '            rs253 = uint16BitsToFloat16(uint16_t(rrB2.Load<uint>((rr2_rec + 1024u + 6u * l_ + 3u) * 4u)));\n'
+    '            rs254 = uint16BitsToFloat16(uint16_t(rrB2.Load<uint>((rr2_rec + 1024u + 6u * l_ + 4u) * 4u)));\n'
+    '            rs255 = uint16BitsToFloat16(uint16_t(rrB2.Load<uint>((rr2_rec + 1024u + 6u * l_ + 5u) * 4u)));'
+)
+_ENC0_NEW_SAVED = (
+    '            const uint3 rrSv_ = rrB2.Load3((rr2_rec + 1024u + 3u * l_) * 4u);\n'
+    '            rs138 = uint16BitsToFloat16(uint16_t(rrSv_.x & 0xffffu));\n'
+    '            rs139 = uint16BitsToFloat16(uint16_t(rrSv_.x >> 16u));\n'
+    '            rs140 = uint16BitsToFloat16(uint16_t(rrSv_.y & 0xffffu));\n'
+    '            rs253 = uint16BitsToFloat16(uint16_t(rrSv_.y >> 16u));\n'
+    '            rs254 = uint16BitsToFloat16(uint16_t(rrSv_.z & 0xffffu));\n'
+    '            rs255 = uint16BitsToFloat16(uint16_t(rrSv_.z >> 16u));'
+)
+
+
+def _enc0g_2w_pack(source, stage):
+    """Split enc0g's 2x-unrolled 32-thread gather into 2 wave32/WG (64 threads)
+    with LDS-coalesced Store4 writes and packed saved-half record (192->96 words).
+
+    Folds 7 always-null PARAM64 handles, halves ISA (38.2->19.2 KB, fits 32 KB L0 I$),
+    drops VGPRs 103->74 (16w/SIMD), and replaces 34 scattered stores with 5 linear Store4s.
+    Paired with `_enc0_pack_saved` on `enc0`. Bit-exact (inf dB, -242 us on enc0 @ 1440q).
+    """
+    if stage != 'enc0g':
+        return source
+    if ('#define D4R_THREADS 32' not in source or
+            '#define D4R_WORKGROUP_SIZE (32), (1), (1)' not in source or
+            'shared uint sh[1];' not in source or
+            'r501 = uint( (gl_LocalInvocationIndex % 32u));' not in source):
+        return source
+    m_start = source.find(_ENC0G_2W_OLD_HALF2)
+    if m_start < 0:
+        m_start = source.find(_ENC0G_2W_OLD_HALF2_ALT)
+    m_end = source.find(_ENC0G_2W_STORE_HEAD, m_start) if m_start >= 0 else -1
+    tail_end = source.find('\n#define D4R_HLSL_INIT_CALL', m_end) if m_end >= 0 else -1
+    if m_start < 0 or m_end < 0 or tail_end < 0:
+        return source
+    store_blk = source[m_end:tail_end]
+    # Verify expected 16 half-1 feature registers and 3 saved half registers before rewriting.
+    if ('r241);' not in store_blk or 'float16BitsToUint16(rs138)' not in store_blk or
+            'float16BitsToUint16(rs255)' not in store_blk):
+        return source
+    out = source.replace('#define D4R_THREADS 32', '#define D4R_THREADS 64', 1)
+    out = out.replace('#define D4R_WORKGROUP_SIZE (32), (1), (1)', '#define D4R_WORKGROUP_SIZE (64), (1), (1)', 1)
+    out = out.replace('shared uint sh[1];', 'shared uint sh[1];\nshared uint rrXfSt_[1216];', 1)
+    out = out.replace(
+        'r501 = uint( (gl_LocalInvocationIndex % 32u));',
+        'const uint rr2_half = gl_LocalInvocationIndex >> 5u;\n    r501 = (gl_LocalInvocationIndex & 31u) + (rr2_half << 5u);',
+        1,
+    )
+    m_start = out.find(_ENC0G_2W_OLD_HALF2)
+    if m_start < 0:
+        m_start = out.find(_ENC0G_2W_OLD_HALF2_ALT)
+    tail_end = out.find('\n#define D4R_HLSL_INIT_CALL', m_start)
+    new_tail = (
+        '    }\n'
+        '    if (rr2_valid) {\n'
+        '        const uint l_ = gl_SubgroupInvocationID, g_ = l_ >> 2u, t_ = l_ & 3u, '
+        'h32_ = (gl_LocalInvocationIndex >> 5u) * 32u, h3_ = (gl_LocalInvocationIndex >> 5u) * 3u;\n'
+        '        const uint b0_ = rr2_uninter(h32_ + 0u + g_) * 16u + t_;\n'
+        '        const uint b1_ = rr2_uninter(h32_ + 8u + g_) * 16u + t_;\n'
+        '        const uint b2_ = rr2_uninter(h32_ + 16u + g_) * 16u + t_;\n'
+        '        const uint b3_ = rr2_uninter(h32_ + 24u + g_) * 16u + t_;\n'
+        '        rrXfSt_[b0_ + 0u] = r226; rrXfSt_[b1_ + 0u] = r227;\n'
+        '        rrXfSt_[b0_ + 4u] = r230; rrXfSt_[b1_ + 4u] = r231;\n'
+        '        rrXfSt_[b0_ + 8u] = r234; rrXfSt_[b1_ + 8u] = r235;\n'
+        '        rrXfSt_[b0_ + 12u] = r238; rrXfSt_[b1_ + 12u] = r239;\n'
+        '        rrXfSt_[b2_ + 0u] = r228; rrXfSt_[b3_ + 0u] = r229;\n'
+        '        rrXfSt_[b2_ + 4u] = r232; rrXfSt_[b3_ + 4u] = r233;\n'
+        '        rrXfSt_[b2_ + 8u] = r236; rrXfSt_[b3_ + 8u] = r237;\n'
+        '        rrXfSt_[b2_ + 12u] = r240; rrXfSt_[b3_ + 12u] = r241;\n'
+        '        rrXfSt_[1024u + 6u * l_ + h3_ + 0u] = uint(float16BitsToUint16(rs138));\n'
+        '        rrXfSt_[1024u + 6u * l_ + h3_ + 1u] = uint(float16BitsToUint16(rs139));\n'
+        '        rrXfSt_[1024u + 6u * l_ + h3_ + 2u] = uint(float16BitsToUint16(rs140));\n'
+        '    }\n'
+        '    barrier();\n'
+        '    if (rr2_valid) {\n'
+        '        const uint tid_ = gl_LocalInvocationIndex;\n'
+        '        [unroll] for (uint k_ = 0u; k_ < 4u; ++k_) {\n'
+        '            const uint w_ = (k_ * 64u + tid_) * 4u;\n'
+        '            rrB2.Store4((rr2_rec + w_) * 4u, uint4(rrXfSt_[w_], rrXfSt_[w_ + 1u], rrXfSt_[w_ + 2u], rrXfSt_[w_ + 3u]));\n'
+        '        }\n'
+        '        if (tid_ < 24u) {\n'
+        '            const uint s_ = 1024u + tid_ * 8u;\n'
+        '            const uint p0_ = rrXfSt_[s_ + 0u] | (rrXfSt_[s_ + 1u] << 16u);\n'
+        '            const uint p1_ = rrXfSt_[s_ + 2u] | (rrXfSt_[s_ + 3u] << 16u);\n'
+        '            const uint p2_ = rrXfSt_[s_ + 4u] | (rrXfSt_[s_ + 5u] << 16u);\n'
+        '            const uint p3_ = rrXfSt_[s_ + 6u] | (rrXfSt_[s_ + 7u] << 16u);\n'
+        '            rrB2.Store4((rr2_rec + 1024u + tid_ * 4u) * 4u, uint4(p0_, p1_, p2_, p3_));\n'
+        '        }\n'
+        '    }\n'
+        '}\n'
+    )
+    out = out[:m_start] + new_tail + out[tail_end:]
+    for off in _ENC0G_DEAD_HANDLES:
+        out = out.replace(f'PARAM64({off}u)', 'uint64_t(0)')
+    return out
+
+
+def _enc0_pack_saved(source, stage):
+    """Unpack the 6 saved halfs written by `_enc0g_2w_pack` via one `rrB2.Load3`."""
+    if stage != 'enc0' or _ENC0_OLD_SAVED not in source:
+        return source
+    return source.replace(_ENC0_OLD_SAVED, _ENC0_NEW_SAVED, 1)
+
+
+_ENC0G_2W_STORE_TAIL = (
+    '    barrier();\n'
+    '    if (rr2_valid) {\n'
+    '        const uint tid_ = gl_LocalInvocationIndex;\n'
+    '        [unroll] for (uint k_ = 0u; k_ < 4u; ++k_) {\n'
+    '            const uint w_ = (k_ * 64u + tid_) * 4u;\n'
+    '            rrB2.Store4((rr2_rec + w_) * 4u, uint4(rrXfSt_[w_], rrXfSt_[w_ + 1u], rrXfSt_[w_ + 2u], rrXfSt_[w_ + 3u]));\n'
+    '        }\n'
+    '        if (tid_ < 24u) {\n'
+    '            const uint s_ = 1024u + tid_ * 8u;\n'
+    '            const uint p0_ = rrXfSt_[s_ + 0u] | (rrXfSt_[s_ + 1u] << 16u);\n'
+    '            const uint p1_ = rrXfSt_[s_ + 2u] | (rrXfSt_[s_ + 3u] << 16u);\n'
+    '            const uint p2_ = rrXfSt_[s_ + 4u] | (rrXfSt_[s_ + 5u] << 16u);\n'
+    '            const uint p3_ = rrXfSt_[s_ + 6u] | (rrXfSt_[s_ + 7u] << 16u);\n'
+    '            rrB2.Store4((rr2_rec + 1024u + tid_ * 4u) * 4u, uint4(p0_, p1_, p2_, p3_));\n'
+    '        }\n'
+    '    }'
+)
+
+_ENC0_EMBED_BLK = re.compile(
+    r'\{\s*RRByte rr_byte_fb_\d+\[4\] = \(RRByte\[4\]\)0;.*?'
+    r'XT\[\(\(wv \* 160u \+ 4u \* m\)[^\n]+\n\s*\}\s*\}\s*barrier\(\);',
+    re.S,
+)
+
+
+def enc0g_micro_embed(source, stage, offsets=(0, 2304, 2560, 3584, 7424)):
+    """Move enc0's 16-WMMA embed (XF -> XT) into enc0g directly from LDS `rrXfSt_`,
+    writing 512 uint XT + 96 uint packed saved halfs (608 uint = 2,432 B vs 4,480 B,
+    -45.7% VRAM traffic, r1216 -> r608). Requires Double-K `weights-enc0m-dx.bin` bound
+    on enc0g and paired `enc0_load_xt` on enc0. 100% bit-exact (inf dB, -386 us Q / -244 us B / -131 us P)."""
+    if stage != 'enc0g' or _ENC0G_2W_STORE_TAIL not in source or 'rr2_base / 4u + 1216u *' not in source:
+        return source, False
+    w_ewd0, w_ebd0_f, w_ewu0, ebranch, w_ebu_f = offsets
+    out = source
+    if 'ByteAddressBuffer rrB1' not in out:
+        out = out.replace('RWByteAddressBuffer rrB2 : register(u2);',
+                          'ByteAddressBuffer rrB1 : register(t1);\nRWByteAddressBuffer rrB2 : register(u2);', 1)
+    new_tail = (
+        '    barrier();\n'
+        '    if (rr2_valid) {\n'
+        '        const uint tid_ = gl_LocalInvocationIndex;\n'
+        '        const uint wv_ = gl_SubgroupID, lane_ = gl_SubgroupInvocationID;\n'
+        '        const uint hl_ = lane_ >> 4u, col_ = lane_ & 15u;\n'
+        f'        const uint EBRANCH_ = {ebranch}u;\n'
+        '        [loop] for (uint sub_ = 0u; sub_ < (2u + (rrB0.Load(0u) >> 31u)); ++sub_) {\n'
+        '            const uint w_ = wv_ * 2u + sub_;\n'
+        '            RRByte fb_[4];\n'
+        '            [unroll] for (uint kt_ = 0u; kt_ < 4u; ++kt_) {\n'
+        '                const uint a_ = (w_ * 256u + 4u * kt_) + col_ * 16u + (hl_ * 2u);\n'
+        '                fb_[kt_] = uint2(rrXfSt_[a_], rrXfSt_[a_ + 1u]);\n'
+        '            }\n'
+        '            RRFloat X_[2];\n'
+        '            [unroll] for (uint m_ = 0u; m_ < 2u; ++m_)\n'
+        '                [unroll] for (uint i_ = 0u; i_ < 8u; ++i_)\n'
+        f'                    X_[m_][i_] = rrB1.Load<float>(({w_ebu_f}u / 4u + (16u * m_ + 8u * hl_ + i_)) * 4u);\n'
+        '            [unroll] for (uint br_ = 0u; br_ < 2u; ++br_) {\n'
+        '                RRByte Hb_[2];\n'
+        '                [unroll] for (uint c_ = 0u; c_ < 2u; ++c_) {\n'
+        '                    RRFloat h_;\n'
+        '                    [unroll] for (uint i_ = 0u; i_ < 8u; ++i_)\n'
+        f'                        h_[i_] = rrB1.Load<float>((({w_ebd0_f}u + EBRANCH_ * br_) / 4u + (16u * c_ + 8u * hl_ + i_)) * 4u);\n'
+        f'                    const uint4 d0_ = rrB1.Load4((({w_ewd0}u + EBRANCH_ * br_) + 256u * (c_ * 4u + 0u)) + lane_ * 16u);\n'
+        f'                    const uint4 d1_ = rrB1.Load4((({w_ewd0}u + EBRANCH_ * br_) + 256u * (c_ * 4u + 2u)) + lane_ * 16u);\n'
+        '                    h_ = rrMma(d0_.zw, fb_[1], rrMma(d0_.xy, fb_[0], h_));\n'
+        '                    h_ = rrMma(d1_.zw, fb_[3], rrMma(d1_.xy, fb_[2], h_));\n'
+        '                    RRFloat rrS_;\n'
+        '                    [unroll] for (uint i_ = 0u; i_ < 8u; i_ += 2u) {\n'
+        '                        const float2 xv_ = float2(h_[i_], h_[i_ + 1u]);\n'
+        '                        const float2 yv_ = clamp(xv_, float2(-2.0, -2.0), float2(2.0, 2.0));\n'
+        '                        const float2 gv_ = fma(yv_, fma(-abs(yv_), float2(0.0810546875, 0.0810546875), float2(0.412109375, 0.412109375)), float2(0.5, 0.5));\n'
+        '                        const float2 pv_ = xv_ * gv_;\n'
+        '                        rrS_[i_] = pv_.x; rrS_[i_ + 1u] = pv_.y;\n'
+        '                    }\n'
+        '                    Hb_[c_] = rrQuantSet(rrS_);\n'
+        '                }\n'
+        f'                const uint4 u0_ = rrB1.Load4((({w_ewu0}u + EBRANCH_ * br_) + 0u) + lane_ * 16u);\n'
+        f'                const uint4 u1_ = rrB1.Load4((({w_ewu0}u + EBRANCH_ * br_) + 512u) + lane_ * 16u);\n'
+        '                X_[0] = rrMma(u0_.zw, Hb_[1], rrMma(u0_.xy, Hb_[0], X_[0]));\n'
+        '                X_[1] = rrMma(u1_.zw, Hb_[1], rrMma(u1_.xy, Hb_[0], X_[1]));\n'
+        '            }\n'
+        '            const RRByte q0_ = rrQuantMatrix(X_[0], false);\n'
+        '            const RRByte q1_ = rrQuantMatrix(X_[1], false);\n'
+        '            rrB2.Store4((rr2_rec + w_ * 128u + lane_ * 4u) * 4u, uint4(q0_.x, q0_.y, q1_.x, q1_.y));\n'
+        '        }\n'
+        '        if (tid_ < 24u) {\n'
+        '            const uint s_ = 1024u + tid_ * 8u;\n'
+        '            const uint p0_ = rrXfSt_[s_ + 0u] | (rrXfSt_[s_ + 1u] << 16u);\n'
+        '            const uint p1_ = rrXfSt_[s_ + 2u] | (rrXfSt_[s_ + 3u] << 16u);\n'
+        '            const uint p2_ = rrXfSt_[s_ + 4u] | (rrXfSt_[s_ + 5u] << 16u);\n'
+        '            const uint p3_ = rrXfSt_[s_ + 6u] | (rrXfSt_[s_ + 7u] << 16u);\n'
+        '            rrB2.Store4((rr2_rec + 512u + tid_ * 4u) * 4u, uint4(p0_, p1_, p2_, p3_));\n'
+        '        }\n'
+        '    }'
+    )
+    out = out.replace(_ENC0G_2W_STORE_TAIL, new_tail, 1)
+    out = out.replace('rr2_base / 4u + 1216u *', 'rr2_base / 4u + 608u *', 1)
+    return out, True
+
+
+def enc0_load_xt(source, stage):
+    """Paired with `enc0g_micro_embed`: replace enc0's embed prologue with a single
+    coalesced `rrB2.Load4` into padded `XT[64 * 10]` and shrink record stride 1216 -> 608."""
+    if stage != 'enc0' or 'rr2_base / 4u + 1216u *' not in source:
+        return source, False
+    if 'rrB2.Load3((rr2_rec + 1024u + 3u * l_) * 4u)' not in source:
+        return source, False
+    m = _ENC0_EMBED_BLK.search(source)
+    if not m:
+        return source, False
+    new_emb = (
+        '{\n'
+        '        const uint4 rrXt_ = rrB2.Load4((rr2_xf + wv * 128u + lane * 4u) * 4u);\n'
+        '        const uint rrXa_ = wv * 160u + col * 10u + hl * 2u;\n'
+        '        XT[rrXa_] = rrXt_.x; XT[rrXa_ + 1u] = rrXt_.y;\n'
+        '        XT[rrXa_ + 4u] = rrXt_.z; XT[rrXa_ + 5u] = rrXt_.w;\n'
+        '    }\n'
+        '    barrier();'
+    )
+    out = source[:m.start()] + new_emb + source[m.end():]
+    out = out.replace('rr2_base / 4u + 1216u *', 'rr2_base / 4u + 608u *', 1)
+    out = out.replace('rrB2.Load3((rr2_rec + 1024u + 3u * l_) * 4u)',
+                      'rrB2.Load3((rr2_rec + 512u + 3u * l_) * 4u)', 1)
+    return out, True
+
+
+_QUNORM8_ISNAN = re.compile(
+    r'vec4 q_unorm8\(vec4 v\)\s*\{\s*v = clamp\(mix\(v, vec4\(0\.0\), isnan\(v\)\), vec4\(0\.0\), vec4\(1\.0\)\);'
+)
+
+
+def _dec01_qunorm8_exact(source, stage):
+    """Drop redundant isnan() guard in dec0_1's q_unorm8: min(max(v, 0), 1) maps NaN -> 0
+    on gfx12 hardware (v_max_f32/v_min_f32 IEEE-754-2008). Saves 53 insns (-8.5 us Q), inf dB."""
+    if stage != 'dec0_1':
+        return source
+    return _QUNORM8_ISNAN.sub('vec4 q_unorm8(vec4 v) {\n    v = min(max(v, vec4(0.0)), vec4(1.0));', source, count=1)
+
+
+def optimize(source, stage, exact_only=False, fast_approx=False):
+    """Peephole-optimize translated RR pixel HLSL (bindings unchanged).
+
+    `stage` selects the context, but every rule is safe for any translated
     stage that includes rr_wmma.hlsli; only the shapes present change.
+    When `exact_only` is True, approximate rewrites (such as `_native_tanh`)
+    are skipped so the output remains 100% bit-exact. Non-exact FP16 exp2/T48
+    rewrites stay strictly opt-in behind `fast_approx=True` (`D4R_F_FAST_APPROX=1`).
     """
     if not source or 'rr_wmma.hlsli' not in source:
         return source
     source = _native_texture_loads(source)
-    source = _native_tanh(source)
+    if not exact_only:
+        source = _native_tanh(source)
+    source = _dec01_qunorm8_exact(source, stage)
+    source = _downp_dead_handles(source, stage)
+    source = _fold_unused_counters(source, stage)
     source = _shift_guards(source)
     source = _bitcast(source)
     source = _half_roundtrips(source)
     source = _codec(source)
     source = _packed_encode(source)
+    source = _fold_zero_e4w(source)
     source = _batch_e4_uniform(source)
     source = _pair_accessors(source)
     source = _ga16_pairs(source)
@@ -1352,4 +1882,164 @@ def optimize(source, stage):
     source = _drop_high_half_masks(source, types)
     source = _drop_redundant_casts(source, types)
     source = _collapse_masks(source)
-    return _truncating_masks(source)
+    source = _truncating_masks(source)
+    source = _fold_zero_e4w(source)
+    source = _batch_e4_uniform(source)
+    source = _const_fold_f16(source, stage)
+    source = _sh_neg_pairs(source, stage)
+    source = _fast_div_and_m24(source)
+    source = _post_consts(source, stage)
+    source = _post_roll_gaussian(source, stage)
+    if not exact_only:
+        source = _enc0g_2w_pack(source, stage)
+        source = _enc0_pack_saved(source, stage)
+        if fast_approx:
+            source = _dec01_native_exp16(source, stage)
+            source = _post_exp16_and_sec_bilinear(source, stage)
+            if stage in ('enc0g', 'dec0_1'):
+                source = source.replace('#define D4R_RNE16_EXTERNAL 1', '#define D4R_NATIVE_HALF 1', 1)
+    return source
+
+
+_DEC01_ISIG_RE = re.compile(
+    r'(f\d+) = float\((rs\d+)\);\s*'
+    r'(f\d+) = \1 \* uintBitsToFloat\(0xBFB8AA3Bu\);\s*'
+    r'(f\d+) = exp2\(\3\);\s*'
+    r'(f\d+) = \4 \+ uintBitsToFloat\(0x3F800000u\);\s*'
+    r'(f\d+) = f\d+ \* rcp_a\(\5\);\s*'
+    r'(rs\d+) = \(float16_t\(\(\6\)\)\);'
+)
+
+_POST_CR_HIST_RE = re.compile(
+    r'rd\d+ = uint64_t\(PARAM64\(48u\)\);\s*'
+    r'f\d+ = uintBitsToFloat\(PARAM32\(160u\)\);\s*'
+    r'f\d+ = uintBitsToFloat\(PARAM32\(164u\)\);\s*'
+    r'f\d+ = (f\d+) \+ uintBitsToFloat\(0xBF000000u\);\s*'
+    r'f\d+ = floor\(f\d+\);\s*'
+    r'f\d+ = (f\d+) \+ uintBitsToFloat\(0xBF000000u\);\s*'
+    r'.*?'
+    r'f\d+ = rcp_a\(f\d+\);\s*'
+    r'(f\d+) = f\d+ \* f\d+;\s*'
+    r'(f\d+) = f\d+ \* f\d+;\s*'
+    r'(f\d+) = f\d+ \* f\d+;',
+    re.S,
+)
+
+
+def _dec01_native_exp16(source, stage):
+    """Use native RDNA4 f16 exp2 and f16 sigmoid on dec0_1 when exact_only is False."""
+    if stage != 'dec0_1':
+        return source
+    t = re.sub(r'\(float16_t\(\(exp2\(float\((rs\d+)\)\)\)\)\)', r'exp2(\1)', source)
+    old_sig = 'float16_t sig(float16_t v) { return rcp16(exp2(float(v) * - 1.4426950216293335) + 1.0); }'
+    new_sig = 'float16_t sig(float16_t v) { return float16_t(1.0h) / (exp2(v * float16_t(-1.442695h)) + float16_t(1.0h)); }'
+    if old_sig in t:
+        t = t.replace(old_sig, new_sig, 1)
+    t = _DEC01_ISIG_RE.sub(r'\7 = sig(\2);', t)
+    return t
+
+
+def _post_exp16_and_sec_bilinear(source, stage):
+    """Use native f16vec2 exp2 in the 4x4 Gaussian filter and 1-tap hardware bilinear T48
+    for the 6 secondary/tertiary/quaternary MV history lookups (keeping primary MV blocks 0,4
+    as 5-tap Catmull-Rom) on Preset F post.hlsl."""
+    if stage != 'post':
+        return source
+    t = source
+    old_exp = (
+        '            const float w0_ = exp2(float(e_.x));\n'
+        '            const float w1_ = exp2(float(e_.y));\n'
+        '            const f16vec2 wh_ = f16vec2(float16_t(w0_), float16_t(w1_));\n'
+    )
+    new_exp = (
+        '            const f16vec2 wh_ = exp2(e_);\n'
+        '            const float w0_ = float(wh_.x);\n'
+        '            const float w1_ = float(wh_.y);\n'
+    )
+    if old_exp in t:
+        t = t.replace(old_exp, new_exp, 1)
+    matches = _POST_CR_HIST_RE.findall(t)
+    if len(matches) == 8:
+        sec_blocks = {1, 2, 3, 5, 6, 7}
+        idx = [0]
+        def _repl(m):
+            i = idx[0]
+            idx[0] += 1
+            if i not in sec_blocks:
+                return m.group(0)
+            xvar, yvar, out_b, out_g, out_r = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+            return (
+                f'{{ const vec4 rrHb_ = textureLod(T48, vec2({xvar} * uintBitsToFloat(PARAM32(160u)), '
+                f'{yvar} * uintBitsToFloat(PARAM32(164u))), 0.0);\n'
+                f'                    {out_r} = rrHb_.x; {out_g} = rrHb_.y; {out_b} = rrHb_.z; }}'
+            )
+        t = _POST_CR_HIST_RE.sub(_repl, t)
+    return t
+
+
+_POST_1X_STAGE = re.compile(
+    r'    r11 = \(\(r54 & 0xffffffu\) \* 5462u\) >> 16u;\n'
+    r'    r58 = \(r11 & 0xffffffu\) \* 12u;\n'
+    r'    r10 = r54 - r58;\n'
+    r'(.*?)'
+    r'    p3 = \(int\(r54\) > 251\);\n'
+    r'    if \(! \(p3\)\)\n'
+    r'    \{\n'
+    r'(.*?)'
+    r'        r67 = \(r11 & 0xffffffu\) \* 96u;\n'
+    r'(.*?)'
+    r'        r72 = 2016u;\n'
+    r'(.*?)'
+    r'        r75 = 4032u;\n'
+    r'        r76 = \(r11 & 0xffffffu\) \* 48u \+ r75;\n'
+    r'(.*?)'
+    r'    \}\n',
+    re.S,
+)
+
+
+def post_1x_cache(source):
+    """Expand post.hlsl's shared-memory render cache from 12x21 (5040 B, max 0.50x)
+    to 16x28 (8960 B, 2-pass, max 0.75x) for opt-in D4R_RR2_POST_SCALE=1 (iw=ow, ih=oh).
+    Returns (rewritten_source, ok)."""
+    if 'shared uint sh[1260];' not in source:
+        return source, False
+    m = _POST_1X_STAGE.search(source)
+    if not m:
+        return source, False
+    t = source.replace('shared uint sh[1260];', 'shared uint sh[2240];', 1)
+    m = _POST_1X_STAGE.search(t)
+    g1, g2, g3, g4, g5 = m.groups()
+    new_stage = (
+        '    for (uint rrPass_ = 0u; rrPass_ < 2u; ++rrPass_)\n'
+        '    {\n'
+        '        const uint rrIdx_ = r54 + rrPass_ * 256u;\n'
+        '        if (rrIdx_ < 448u)\n'
+        '        {\n'
+        '            r11 = rrIdx_ >> 4u;\n'
+        '            r10 = rrIdx_ & 15u;\n'
+        + g1 + g2
+        + '            r67 = r11 * 128u;\n'
+        + g3
+        + '            r72 = 3584u;\n'
+        + g4
+        + '            r75 = 7168u;\n'
+        + '            r76 = r11 * 64u + r75;\n'
+        + g5
+        + '        }\n'
+        '    }\n'
+    )
+    t = t[:m.start()] + new_stage + t[m.end():]
+    reps = (
+        ('r888 = r887 * 96u;', 'r888 = r887 * 128u;'),
+        ('r895 = 2016u;', 'r895 = 3584u;'),
+        ('r898 = 4032u;', 'r898 = 7168u;'),
+        ('r899 = r887 * 48u + r898;', 'r899 = r887 * 64u + r898;'),
+        ('const uint off8_ = tx_ * 8u + ty_ * 96u;', 'const uint off8_ = tx_ * 8u + ty_ * 128u;'),
+        ('const uint off4_ = tx_ * 4u + ty_ * 48u;', 'const uint off4_ = tx_ * 4u + ty_ * 64u;'),
+    )
+    for old, new in reps:
+        if old not in t:
+            return source, False
+        t = t.replace(old, new, 1)
+    return t, True

@@ -39,9 +39,7 @@ static Params p;
 #define D4R_HLSL_INIT_CALL p = p_buf.Load<Params>(0);
 D4R_SAMPLER(colorTex, t1, s1)
 RWTexture2D<FINAL_OUTPUT_TYPE> outImg : register(u2);
-RWStructuredBuffer<uint> src_w : register(u3);
-struct Src { RWStructuredBuffer<uint> w; };
-static Src src = { src_w };
+Texture2D<uint> srcTex : register(t3);
 #else
 p;
 layout(set = 0, binding = 1) uniform sampler2D colorTex;        // render resolution; its alpha is passed through
@@ -94,10 +92,17 @@ void main()
     for (int item = lid.y * BLOCK_X + lid.x; item < TILE_H * (BLOCK_X / SEG); item += BLOCK_X * BLOCK_Y)
     {
         const int y = item / (BLOCK_X / SEG), x0 = item % (BLOCK_X / SEG) * SEG;
+#ifdef D4R_HLSL
+        const int ry = clamp(base.y + y, 0, p.srcSize.y - 1);
+        f16vec3 t[SPAN];
+        [[unroll]] for (int k = 0; k < SPAN; ++k)
+            t[k] = unpack(srcTex.Load(int3(clamp(base.x + 3 * x0 / 2 + k, 0, p.srcSize.x - 1), ry, 0)));
+#else
         const int row = clamp(base.y + y, 0, p.srcSize.y - 1) * p.srcSize.x;
         f16vec3 t[SPAN];
         [[unroll]] for (int k = 0; k < SPAN; ++k)
             t[k] = unpack(src.w[row + clamp(base.x + 3 * x0 / 2 + k, 0, p.srcSize.x - 1)]);
+#endif
         [[unroll]] for (int q = 0; q < SEG; ++q)
         {
             // column x0 + q (as even as q) is centred on texel 3 (q / 2) + 2 (q & 1) + 2 of the item's. Its parity stays a

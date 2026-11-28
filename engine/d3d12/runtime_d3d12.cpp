@@ -77,6 +77,17 @@ void uavBarrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource = null
     barrier.UAV.pResource = resource;
     list->ResourceBarrier(1, &barrier);
 }
+void uavBarriers(ID3D12GraphicsCommandList* list, std::initializer_list<ID3D12Resource*> resources) {
+    D3D12_RESOURCE_BARRIER b[8]{};
+    UINT n = 0;
+    for (ID3D12Resource* r : resources) {
+        if (!r || n >= 8) continue;
+        b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b[n].UAV.pResource = r;
+        ++n;
+    }
+    if (n) list->ResourceBarrier(n, b);
+}
 // The shader-readable format of a game texture
 DXGI_FORMAT readFormat(DXGI_FORMAT format) {
     switch (format) {
@@ -167,9 +178,14 @@ struct Pipeline {
 };
 const Binding T{Bind::Texture}, TL{Bind::Texture, 0, true}, N{};
 Binding rw(UINT stride) { return {Bind::RwStructured, stride}; }
-std::vector<Binding> layerBindings(bool cbv = false, bool srvInputs = false, bool headTokOut = false) {
+std::vector<Binding> layerBindings(bool cbv = false, bool srvInputs = false, bool headTokOut = false, bool rawTokens = false) {
     const Binding sr{Bind::Structured, 8};
-    return {cbv ? N : rw(sizeof(KLayerParams)), {Bind::Raw}, srvInputs ? sr : rw(8), srvInputs ? sr : rw(8), rw(8), headTokOut ? Binding{Bind::RwTexture} : rw(8)};
+    const Binding tok = rawTokens ? Binding{Bind::RwRaw} : rw(8);
+    return {cbv ? N : rw(sizeof(KLayerParams)), {Bind::Raw}, srvInputs ? sr : tok, srvInputs ? sr : tok, tok, headTokOut ? Binding{Bind::RwTexture} : tok};
+}
+std::vector<Binding> layerSplitBindings(bool cbv = false) {
+    const Binding tok{Bind::RwRaw};
+    return {cbv ? N : rw(sizeof(KLayerParams)), {Bind::Raw}, tok, tok, tok, tok, tok};
 }
 std::vector<Binding> inputBindings(bool srvParams = false, bool cbvParams = false) {
     return {cbvParams ? Binding{Bind::None} : (srvParams ? Binding{Bind::Raw} : rw(sizeof(InputParams))), T, TL, T, T, TL, rw(8)};
@@ -181,6 +197,7 @@ std::vector<Binding> outputBindings(bool srvParamsHead = false, bool cbvParams =
 }
 std::vector<Binding> exposure0Bindings() { return {rw(sizeof(ExposureParams)), T, rw(4)}; }
 std::vector<Binding> exposure1Bindings() { return {rw(sizeof(ExposureParams)), rw(4), rw(8), rw(4), rw(4), T}; }
+std::vector<Binding> exposure2Bindings() { return {{Bind::Raw}, T, {Bind::RwRaw}, rw(8), rw(4), rw(4), T}; }
 
 constexpr D3D12_RESOURCE_STATES ParamsReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 
@@ -208,10 +225,19 @@ struct Model::Impl {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Resource> weights, lut, upload;
     KModelData data;
+    struct SplitLayer {
+        std::array<Pipeline, 6> phase;
+        std::array<uint32_t, 6> z{};
+        bool active = false;
+    };
     std::array<Pipeline, KLayers> network;
+    std::array<SplitLayer, KLayers> split;
+    bool hasSplit = false;
     Pipeline input, output, outputRgb10, tok;
     std::array<Pipeline, 2> exposure;
-    bool uploaded = false, hasExposure = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false;
+    Pipeline exposureOne;
+    bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false;
+    unsigned linearLighting = 0;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
     std::mutex setup; // execute: one setup list at a time
 };
@@ -246,13 +272,17 @@ Model::Model(ID3D12Device* device, const std::string& directory) : impl(std::mak
         const auto marker = readFile(directory + "/d3d12_layer_cbv.bin");
         if (marker.size() != 8 || (std::memcmp(marker.data(), "D4RCBV01", 8) && std::memcmp(marker.data(), "D4RCBV02", 8) &&
                                     std::memcmp(marker.data(), "D4RCBV03", 8) && std::memcmp(marker.data(), "D4RCBV04", 8) &&
-                                    std::memcmp(marker.data(), "D4RCBV05", 8) && std::memcmp(marker.data(), "D4RCBV06", 8)))
+                                    std::memcmp(marker.data(), "D4RCBV05", 8) && std::memcmp(marker.data(), "D4RCBV06", 8) &&
+                                    std::memcmp(marker.data(), "D4RCBV07", 8) && std::memcmp(marker.data(), "D4RCBV08", 8) &&
+                                    std::memcmp(marker.data(), "D4RCBV09", 8)))
             throw std::runtime_error("incompatible D3D12 layer constant-buffer marker");
         tiledWeights = std::memcmp(marker.data(), "D4RCBV01", 8) != 0;
-        m.srvParamsHead = !std::memcmp(marker.data(), "D4RCBV03", 8) || !std::memcmp(marker.data(), "D4RCBV04", 8) || !std::memcmp(marker.data(), "D4RCBV05", 8) || !std::memcmp(marker.data(), "D4RCBV06", 8);
+        m.srvParamsHead = !std::memcmp(marker.data(), "D4RCBV03", 8) || !std::memcmp(marker.data(), "D4RCBV04", 8) || !std::memcmp(marker.data(), "D4RCBV05", 8) || !std::memcmp(marker.data(), "D4RCBV06", 8) || !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
         m.srvLayerInputs = !std::memcmp(marker.data(), "D4RCBV04", 8);
         m.cbvParams = !std::memcmp(marker.data(), "D4RCBV05", 8);
-        m.dec0TokOut = !std::memcmp(marker.data(), "D4RCBV06", 8);
+        m.dec0TokOut = !std::memcmp(marker.data(), "D4RCBV06", 8) || !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
+        m.rawLayerTokens = !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
+        m.hiresR16G16 = !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
     }
     const std::string packedPath = directory + "/weights_d3d12.bin";
     if (tiledWeights) {
@@ -267,14 +297,51 @@ Model::Model(ID3D12Device* device, const std::string& directory) : impl(std::mak
     m.lut = buffer(device, m.data.lut.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     auto shader = [&](const std::string& name) { return readFile(directory + "/" + name + ".dxil"); };
     // Pipeline creation fails on a driver without AGS's WMMA: the network then cannot run on this device.
+    const bool allowSplit = !std::getenv("D4R_K_NO_SPLIT") || std::strcmp(std::getenv("D4R_K_NO_SPLIT"), "1") != 0;
     for (unsigned i = 0; i < KLayers; ++i) {
-        try { m.network[i].create(device, shader(KLayerNames[i]), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut), true, m.layerCbv, KLayerNames[i]); }
+        try { m.network[i].create(device, shader(KLayerNames[i]), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens), true, m.layerCbv, KLayerNames[i]); }
         catch (const std::exception& e) { throw std::runtime_error(std::string(KLayerNames[i]) + " (AMD WMMA): " + e.what()); }
+        const std::string splitMeta = directory + "/" + KLayerNames[i] + "_split.bin";
+        if (allowSplit && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs && fileExists(splitMeta)) {
+            const auto sb = readFile(splitMeta);
+            if (sb.size() == 24) {
+                std::memcpy(m.split[i].z.data(), sb.data(), 24);
+                bool ok = true;
+                for (unsigned p = 0; p < 6; ++p) {
+                    if (m.split[i].z[p] == 0) continue;
+                    const std::string sname = std::string(KLayerNames[i]) + "_s" + std::to_string(p);
+                    if (!fileExists(directory + "/" + sname + ".dxil")) { ok = false; break; }
+                    m.split[i].phase[p].create(device, shader(sname), layerSplitBindings(m.layerCbv), true, m.layerCbv, sname.c_str());
+                }
+                if (ok) { m.split[i].active = true; m.hasSplit = true; }
+            }
+        }
     }
-    m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "input_k");
-    m.output.create(device, shader("output_k"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k");
-    if (fileExists(directory + "/output_k_rgb10.dxil")) m.outputRgb10.create(device, shader("output_k_rgb10"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_rgb10");
+    m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "input_k");
+    unsigned linear = 0;
+    if (const char* v = std::getenv("D4R_ENGINE_K_LINEAR_LIGHTING")) linear = unsigned(std::strtoul(v, nullptr, 10));
+    auto isLdrDir = [](const std::string& dir) {
+        size_t end = dir.size();
+        while (end > 0 && (dir[end - 1] == '/' || dir[end - 1] == '\\')) --end;
+        if (end < 4) return false;
+        std::string tail = dir.substr(end - 4, 4);
+        for (char& c : tail) if (c >= 'A' && c <= 'Z') c = char(c + 32);
+        return tail == "-ldr" || tail == "_ldr";
+    };
+    const std::string linSuffix = !isLdrDir(directory) ? (linear == 50 ? "_lin50" : linear == 100 ? "_lin100" : "") : "";
+    m.linearLighting = !linSuffix.empty() && fileExists(directory + "/output_k" + linSuffix + ".dxil") ? linear : 0u;
+    const std::string outName = m.linearLighting ? ("output_k" + linSuffix) : "output_k";
+    const std::string outRgb10Name = (m.linearLighting && fileExists(directory + "/output_k_rgb10" + linSuffix + ".dxil"))
+                                         ? ("output_k_rgb10" + linSuffix) : "output_k_rgb10";
+    m.output.create(device, shader(outName), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, outName.c_str());
+    if (fileExists(directory + "/" + outRgb10Name + ".dxil"))
+        m.outputRgb10.create(device, shader(outRgb10Name), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, outRgb10Name.c_str());
     if (fileExists(directory + "/tok_k.dxil")) m.tok.create(device, shader("tok_k"), outputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "tok_k");
+    if (fileExists(directory + "/exposure_k2.dxil")) {
+        m.exposureOne.create(device, shader("exposure_k2"), exposure2Bindings(), false, false, "exposure_k2");
+        m.hasExpOne = true;
+        m.hasExposure = true;
+    }
     if (fileExists(directory + "/exposure_k0.dxil") && fileExists(directory + "/exposure_k1.dxil")) {
         m.exposure[0].create(device, shader("exposure_k0"), exposure0Bindings(), false, false, "exposure_k0");
         m.exposure[1].create(device, shader("exposure_k1"), exposure1Bindings(), false, false, "exposure_k1");
@@ -317,6 +384,7 @@ bool Model::hasDisplayMotion() const { return impl->data.hasDisplayMotion; }
 bool Model::hasGameExposure() const { return impl->data.hasGameExposure; }
 bool Model::hasRgb10Output() const { return bool(impl->outputRgb10); }
 bool Model::hasDirectOrigins() const { return impl->data.hasDirectOrigins; }
+unsigned Model::linearLighting() const { return impl->linearLighting; }
 void Model::recordUpload(ID3D12GraphicsCommandList* list) {
     auto& m = *impl;
     if (m.uploaded) throw std::runtime_error("model upload already recorded");
@@ -343,18 +411,19 @@ struct Engine::Impl {
     Model::Impl& model;
     Shape shape;
     ID3D12Device* device;
-    ComPtr<ID3D12Resource> params, dummy, dummySrv, exposureSums, exposureState;
+    ComPtr<ID3D12Resource> params, expParams, dummy, dummySrv, exposureSums, exposureState;
     std::array<ComPtr<ID3D12Resource>, 2> main;
     std::array<ComPtr<ID3D12Resource>, 5> skip;
+    ComPtr<ID3D12Resource> splitScratch;
     struct History { ComPtr<ID3D12Resource> color, luma, feature; };
     std::array<History, 2> history;
     ComPtr<ID3D12Resource> final;           // the engine's own output, created on first use
     Heap heap;
-    // Static descriptors: the layers' tables (plus an alternate parity table for dec0 tokOut), then history clear UAVs.
-    static constexpr UINT LayerSlots = 6, Dec0AltSlot = KLayers * LayerSlots, ClearBase = (KLayers + 1) * LayerSlots, ClearCount = 7, BindingBase = ClearBase + ClearCount;
+    // Static descriptors: the layers' tables (plus an alternate parity table for dec0 tokOut), split layer tables, then history clear UAVs.
+    static constexpr UINT LayerSlots = 6, Dec0AltSlot = KLayers * LayerSlots, SplitSlots = 7, SplitBase = (KLayers + 1) * LayerSlots, ClearBase = SplitBase + KLayers * SplitSlots, ClearCount = 7, BindingBase = ClearBase + ClearCount;
     // One block per distinct set of borrowed resources (the Vulkan runtime's cached descriptor sets): exposure
     // passes 0 and 1, then input and output for each history parity.
-    static constexpr UINT BlockSlots = 64, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, OutputSlot = 40, Blocks = 32;
+    static constexpr UINT BlockSlots = 72, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, OutputSlot = 40, ExposureOneSlot = 64, Blocks = 32;
     struct Bindings {
         FrameTextures textures{};
         FrameOutput output{};
@@ -418,16 +487,21 @@ struct Engine::Impl {
         device->CreateUnorderedAccessView(resource, nullptr, &v, handle);
     }
     void writeBindings(Bindings& b);
-    void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX) {
+    void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX, UINT z = 1) {
         list->SetComputeRootSignature(p.root.Get());
         list->SetPipelineState(p.state.Get());
         list->SetComputeRootDescriptorTable(0, heap.gpuHandle(table));
         if (p.ags) list->SetComputeRootUnorderedAccessView(1, dummy->GetGPUVirtualAddress());
         if (p.layerCbv) {
-            const UINT64 off = cbvOffset != UINT64_MAX ? cbvOffset : model.layerParamOffset(table == Dec0AltSlot ? (KLayers - 1) : (table / LayerSlots));
+            UINT64 off = cbvOffset;
+            if (off == UINT64_MAX) {
+                const UINT layerIdx = (table >= SplitBase && table < ClearBase) ? ((table - SplitBase) / SplitSlots)
+                                    : (table == Dec0AltSlot ? (KLayers - 1) : (table / LayerSlots));
+                off = model.layerParamOffset(layerIdx);
+            }
             list->SetComputeRootConstantBufferView(p.ags ? 2 : 1, params->GetGPUVirtualAddress() + off);
         }
-        list->Dispatch(x, y, 1);
+        list->Dispatch(x, y, z);
     }
     // A host that cannot name a fence (submitted(nullptr)) gets its frames retired this many frames later.
     static constexpr uint64_t UnfencedFrames = 16;
@@ -471,6 +545,17 @@ void Engine::Impl::writeBindings(Bindings& b) {
         if (t.exposure.resource) textureView(base + ExposureSlot1 + 5, t.exposure.resource, textureFormat(t.exposure));
         else textureView(base + ExposureSlot1 + 5, t.color.resource, color);
     }
+    if (model.hasExpOne) {
+        const auto e2 = exposure2Bindings();
+        bufferView(base + ExposureOneSlot + 0, expParams.Get(), e2[0]);
+        textureView(base + ExposureOneSlot + 1, t.color.resource, color);
+        bufferView(base + ExposureOneSlot + 2, exposureSums.Get(), e2[2]);
+        bufferView(base + ExposureOneSlot + 3, exposureState.Get(), e2[3]);
+        bufferView(base + ExposureOneSlot + 4, params.Get(), e2[4], InputOffset, sizeof(InputParams));
+        bufferView(base + ExposureOneSlot + 5, params.Get(), e2[5], OutputOffset, sizeof(OutputParams));
+        if (t.exposure.resource) textureView(base + ExposureOneSlot + 6, t.exposure.resource, textureFormat(t.exposure));
+        else textureView(base + ExposureOneSlot + 6, t.color.resource, color);
+    }
     const auto in = inputBindings(model.srvParamsHead, model.cbvParams), ou = outputBindings(model.srvParamsHead, model.cbvParams);
     for (unsigned i = 0; i < 2; ++i) {
         const UINT si = base + InputSlot + i * 12, so = base + OutputSlot + i * 12;
@@ -485,11 +570,11 @@ void Engine::Impl::writeBindings(Bindings& b) {
         if (!model.cbvParams) bufferView(so + 0, params.Get(), ou[0], OutputOffset, sizeof(OutputParams));
         textureView(so + 1, t.color.resource, color);
         textureView(so + 2, h.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        textureView(so + 3, h.luma.Get(), DXGI_FORMAT_R16_FLOAT);
+        textureView(so + 3, h.luma.Get(), model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_FLOAT);
         textureView(so + 4, t.motion.resource, motion);
         textureView(so + 5, t.depth.resource, depth);
         imageView(heap.cpuHandle(so + 6), dest.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        imageView(heap.cpuHandle(so + 7), dest.luma.Get(), DXGI_FORMAT_R16_UINT);
+        imageView(heap.cpuHandle(so + 7), dest.luma.Get(), model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_UINT);
         imageView(heap.cpuHandle(so + 8), dest.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         imageView(heap.cpuHandle(so + 9), out, outFormat);
         bufferView(so + 10, external ? externalHead : main[1].Get(), ou[10]);
@@ -519,19 +604,35 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             e.main[i] = buffer(d, capacity[i], D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         for (unsigned i = 0; i < 5; ++i)
             e.skip[i] = buffer(d, kSkipBytes(shape, i), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (e.model.hasSplit) {
+            UINT64 need = 256;
+            for (unsigned i = 0; i < KLayers; ++i) {
+                if (!e.model.split[i].active) continue;
+                const auto& ls = shape.layers[i];
+                const UINT64 nWin = UINT64((ls.w + 14) / 8) * UINT64((ls.h + 14) / 8);
+                const UINT64 c = KChannels[i];
+                const UINT64 kindFactor = (i == 5) ? 64u : 128u;
+                const UINT64 halfs = nWin * (kindFactor * c + (c / 8u) * 64u * 32u);
+                need = std::max(need, halfs * 2u);
+            }
+            e.splitScratch = buffer(d, need, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        }
     }
     for (auto& h : e.history) {
         h.color = texture(d, shape.outputWidth, shape.outputHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        h.luma = texture(d, shape.outputWidth * 2, shape.outputHeight * 2, DXGI_FORMAT_R16_TYPELESS);
+        h.luma = texture(d, e.model.hiresR16G16 ? shape.outputWidth : shape.outputWidth * 2, shape.outputHeight * 2,
+                         e.model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_TYPELESS);
         h.feature = texture(d, base.w, base.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
     if (e.model.hasExposure) {
         const UINT64 blocks = UINT64((shape.outputWidth / 2 + 31) / 32) * ((shape.outputHeight / 2 + 31) / 32);
-        e.exposureSums = buffer(d, blocks * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        e.exposureSums = buffer(d, (blocks + 4) * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         e.exposureState = buffer(d, 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (e.model.hasExpOne)
+            e.expParams = buffer(d, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     e.heap.create(d, Impl::BindingBase + Impl::Blocks * Impl::BlockSlots);
-    const auto lb = layerBindings(e.model.layerCbv, e.model.srvLayerInputs);
+    const auto lb = layerBindings(e.model.layerCbv, e.model.srvLayerInputs, false, e.model.rawLayerTokens);
     if (!e.external)     // an external network runs the layers itself: their tables would have no buffers
     for (unsigned i = 0; i < KLayers; ++i) {
         const UINT s = i * Impl::LayerSlots;
@@ -552,12 +653,23 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
         } else {
             e.bufferView(s + 5, i < 5 ? e.skip[i].Get() : e.dummy.Get(), lb[5]);
         }
+        if (e.model.split[i].active) {
+            const auto sb = layerSplitBindings(e.model.layerCbv);
+            const UINT sp = Impl::SplitBase + i * Impl::SplitSlots;
+            if (!e.model.layerCbv) e.bufferView(sp + 0, e.params.Get(), sb[0], e.model.layerParamOffset(i), sizeof(KLayerParams));
+            e.bufferView(sp + 1, e.model.weights.Get(), sb[1]);
+            e.bufferView(sp + 2, e.main[i % 2].Get(), sb[2]);
+            e.bufferView(sp + 3, i >= 6 ? e.skip[10 - i].Get() : e.dummy.Get(), sb[3]);
+            e.bufferView(sp + 4, e.main[(i + 1) % 2].Get(), sb[4]);
+            e.bufferView(sp + 5, i < 5 ? e.skip[i].Get() : e.dummy.Get(), sb[5]);
+            e.bufferView(sp + 6, e.splitScratch.Get(), sb[6]);
+        }
     }
     for (unsigned i = 0; i < 2; ++i) {
         auto& h = e.history[i];
         const UINT c = Impl::ClearBase + i * 3;
         for (auto handle : {e.heap.cpuHandle(c), e.heap.cpuOnly(c)}) e.imageView(handle, h.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        for (auto handle : {e.heap.cpuHandle(c + 1), e.heap.cpuOnly(c + 1)}) e.imageView(handle, h.luma.Get(), DXGI_FORMAT_R16_UINT);
+        for (auto handle : {e.heap.cpuHandle(c + 1), e.heap.cpuOnly(c + 1)}) e.imageView(handle, h.luma.Get(), e.model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_UINT);
         for (auto handle : {e.heap.cpuHandle(c + 2), e.heap.cpuOnly(c + 2)}) e.imageView(handle, h.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 }
@@ -581,20 +693,21 @@ void Engine::recordInitialize(ID3D12GraphicsCommandList* list) {
     for (UINT i = 0; i < 6; ++i) {
         const UINT c = Impl::ClearBase + i;
         auto* r = (i % 3 == 0) ? e.history[i / 3].color.Get() : (i % 3 == 1) ? e.history[i / 3].luma.Get() : e.history[i / 3].feature.Get();
-        if (i % 3 == 1) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
+        if (i % 3 == 1 && !e.model.hiresR16G16) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
         else list->ClearUnorderedAccessViewFloat(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zero, 0, nullptr);
     }
     list->ResourceBarrier(UINT(toSrv.size()), toSrv.data());
     if (e.model.hasExposure) {
-        const D3D12_RESOURCE_BARRIER b = transition(e.exposureState.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->ResourceBarrier(1, &b);
+        std::vector<D3D12_RESOURCE_BARRIER> toCopy{transition(e.exposureState.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)};
+        if (e.model.hasExpOne) toCopy.push_back(transition(e.exposureSums.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST));
+        list->ResourceBarrier(UINT(toCopy.size()), toCopy.data());
         const float one = 1;
         UINT32 bits; std::memcpy(&bits, &one, 4);
         const auto at = e.exposureState->GetGPUVirtualAddress();
-        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER values[] = {{at, bits}, {at + 4, bits}};
-        list2->WriteBufferImmediate(2, values, nullptr);
-        const D3D12_RESOURCE_BARRIER back = transition(e.exposureState.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list->ResourceBarrier(1, &back);
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER values[3] = {{at, bits}, {at + 4, bits}, {e.exposureSums->GetGPUVirtualAddress(), 0u}};
+        list2->WriteBufferImmediate(e.model.hasExpOne ? 3 : 2, values, nullptr);
+        for (auto& b : toCopy) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(UINT(toCopy.size()), toCopy.data());
     }
     // Model tensor offsets are immutable. Upload them once; each frame updates
     // only the layer shapes/window shifts, in its own command list.
@@ -690,6 +803,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     // entry: the parameters become writable, this frame's history destinations and the own output storage
     std::vector<D3D12_RESOURCE_BARRIER> entry, exit;
     entry.push_back(transition(e.params.Get(), uav, D3D12_RESOURCE_STATE_COPY_DEST));
+    if (e.exposureOn && e.model.hasExpOne) entry.push_back(transition(e.expParams.Get(), srv, D3D12_RESOURCE_STATE_COPY_DEST));
     for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
     if (!e.borrowedOutput) { entry.push_back(transition(e.final.Get(), srv, uav)); exit.push_back(transition(e.final.Get(), uav, srv)); }
     if (e.reset) for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) entry.push_back(transition(r, srv, uav));
@@ -697,20 +811,25 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     // the frame's parameters live in the command list, so frames may be recorded while earlier ones are queued
     std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
     const auto at = e.params->GetGPUVirtualAddress();
-    auto put = [&](UINT64 offset, const void* data, size_t bytes) {
-        for (size_t i = 0; i < bytes; i += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + i, 4); values.push_back({at + offset + i, v}); }
+    auto putBase = [&](UINT64 gpuAddr, const void* data, size_t bytes) {
+        for (size_t i = 0; i < bytes; i += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + i, 4); values.push_back({gpuAddr + i, v}); }
     };
+    auto put = [&](UINT64 offset, const void* data, size_t bytes) { putBase(at + offset, data, bytes); };
     put(InputOffset, &e.input, sizeof(InputParams));
     put(OutputOffset, &e.output, sizeof(OutputParams));
-    if (e.exposureOn) put(ExposureOffset, &e.exposure, sizeof(ExposureParams));
+    if (e.exposureOn) {
+        if (e.model.hasExpOne) putBase(e.expParams->GetGPUVirtualAddress(), &e.exposure, sizeof(ExposureParams));
+        else put(ExposureOffset, &e.exposure, sizeof(ExposureParams));
+    }
     // The offsets that follow the shape were initialized once in recordInitialize.
     for (unsigned i = 0; i < KLayers; ++i) {
         put(e.model.layerParamOffset(i), &e.shape.layers[i], sizeof(LayerShape));
     }
     list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
     const bool readParamsAfterWrite = e.model.srvParamsHead && !e.exposureOn;
-    D3D12_RESOURCE_BARRIER written = transition(e.params.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readParamsAfterWrite ? ParamsReadState : uav);
-    list->ResourceBarrier(1, &written);
+    std::vector<D3D12_RESOURCE_BARRIER> wr{transition(e.params.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readParamsAfterWrite ? ParamsReadState : uav)};
+    if (e.exposureOn && e.model.hasExpOne) wr.push_back(transition(e.expParams.Get(), D3D12_RESOURCE_STATE_COPY_DEST, srv));
+    list->ResourceBarrier(UINT(wr.size()), wr.data());
     if (e.model.srvParamsHead) exit.push_back(transition(e.params.Get(), ParamsReadState, uav));
     if (e.reset) {
         const float zero[4] = {}; const UINT zeroes[4] = {};
@@ -718,27 +837,36 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             const UINT c = Impl::ClearBase + i;
             auto& h = e.history[i / 3];
             auto* r = (i % 3 == 0) ? h.color.Get() : (i % 3 == 1) ? h.luma.Get() : h.feature.Get();
-            if (i % 3 == 1) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
+            if (i % 3 == 1 && !e.model.hiresR16G16) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
             else list->ClearUnorderedAccessViewFloat(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zero, 0, nullptr);
         }
-        uavBarrier(list);
         std::vector<D3D12_RESOURCE_BARRIER> back;
         for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) back.push_back(transition(r, uav, srv));
+        for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) {
+            D3D12_RESOURCE_BARRIER ub{}; ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub.UAV.pResource = r; back.push_back(ub);
+        }
         list->ResourceBarrier(UINT(back.size()), back.data());
     }
-    uavBarrier(list);    // earlier writes to the borrowed output and the engine's buffers
+    uavBarriers(list, {e.main[0].Get(), e.exposureOn ? e.exposureSums.Get() : nullptr,
+                       e.exposureOn ? e.exposureState.Get() : nullptr,
+                       e.borrowedOutput ? b.output.resource : nullptr});
     mark(1);
     if (e.exposureOn) {
-        if (e.exposure.flags & 1u) {
-            e.dispatch(list, e.model.exposure[0], base + Impl::ExposureSlot0, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
-            uavBarrier(list);
+        if (e.model.hasExpOne) {
+            if (e.exposure.flags & 1u) e.dispatch(list, e.model.exposureOne, base + Impl::ExposureOneSlot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+            else e.dispatch(list, e.model.exposureOne, base + Impl::ExposureOneSlot, 1, 1);
+        } else {
+            if (e.exposure.flags & 1u) {
+                e.dispatch(list, e.model.exposure[0], base + Impl::ExposureSlot0, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+                uavBarrier(list, e.exposureSums.Get());
+            }
+            e.dispatch(list, e.model.exposure[1], base + Impl::ExposureSlot1, 1, 1);
         }
-        e.dispatch(list, e.model.exposure[1], base + Impl::ExposureSlot1, 1, 1);
         if (e.model.srvParamsHead) {
             const D3D12_RESOURCE_BARRIER b = transition(e.params.Get(), uav, ParamsReadState);
             list->ResourceBarrier(1, &b);
         } else {
-            uavBarrier(list);
+            uavBarriers(list, {e.params.Get(), e.exposureState.Get()});
         }
     }
     mark(2);
@@ -802,8 +930,21 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
                 ub[1].UAV.pResource = e.skip[10 - i].Get();
             }
             list->ResourceBarrier(i >= 6 ? 2u : 1u, ub);
-            const UINT table = (i == KLayers - 1 && e.model.dec0TokOut && e.previous) ? Impl::Dec0AltSlot : (i * Impl::LayerSlots);
-            e.dispatch(list, e.model.network[i], table, groups[i][0], groups[i][1]);
+            if (e.model.split[i].active) {
+                if (i > 0 && e.model.split[i - 1].active) uavBarrier(list, e.splitScratch.Get());
+                const UINT sp = Impl::SplitBase + i * Impl::SplitSlots;
+                bool first = true;
+                for (unsigned p = 0; p < 6; ++p) {
+                    const UINT gz = e.model.split[i].z[p];
+                    if (gz == 0) continue;
+                    if (!first) uavBarrier(list, e.splitScratch.Get());
+                    e.dispatch(list, e.model.split[i].phase[p], sp, groups[i][0], groups[i][1], UINT64_MAX, gz);
+                    first = false;
+                }
+            } else {
+                const UINT table = (i == KLayers - 1 && e.model.dec0TokOut && e.previous) ? Impl::Dec0AltSlot : (i * Impl::LayerSlots);
+                e.dispatch(list, e.model.network[i], table, groups[i][0], groups[i][1]);
+            }
             mark(4 + i);
         }
     }
@@ -820,7 +961,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             for (unsigned i = 0; i < 5; ++i) exit.push_back(transition(e.skip[i].Get(), srv, uav));
         }
     } else {
-        uavBarrier(list);
+        uavBarrier(list, e.main[1].Get());
     }
     if (e.model.tok.state) {
         const auto lb = e.shape.layers[0];
@@ -831,13 +972,11 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
                (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
                e.model.cbvParams ? OutputOffset : UINT64_MAX);
     mark(4 + KLayers);
-    if (!e.recordingCapture && e.borrowedOutput) {
-        D3D12_RESOURCE_BARRIER ob{};
-        ob.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        ob.UAV.pResource = b.output.resource;
-        list->ResourceBarrier(1, &ob);
+    if (!e.recordingCapture) {
+        if (e.borrowedOutput) uavBarrier(list, b.output.resource);
     } else {
-        uavBarrier(list);
+        uavBarriers(list, {b.output.resource ? b.output.resource : e.final.Get(),
+                           dest.color.Get(), dest.luma.Get(), dest.feature.Get()});
     }
     if (e.recordingCapture) {
         e.recordingCapture->add(e.device, list, e.main[1].Get(), e.model.srvParamsHead ? srv : uav, capturePath + "/head.bin");
@@ -875,22 +1014,28 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     std::vector<D3D12_RESOURCE_BARRIER> entry, exit;
     entry.push_back(transition(e.params.Get(), uav, D3D12_RESOURCE_STATE_COPY_DEST));
+    if (e.exposureOn && e.model.hasExpOne) entry.push_back(transition(e.expParams.Get(), srv, D3D12_RESOURCE_STATE_COPY_DEST));
     for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
     if (!e.borrowedOutput) { entry.push_back(transition(e.final.Get(), srv, uav)); exit.push_back(transition(e.final.Get(), uav, srv)); }
     if (e.reset) for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) entry.push_back(transition(r, srv, uav));
     list->ResourceBarrier(UINT(entry.size()), entry.data());
     std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
     const auto at = e.params->GetGPUVirtualAddress();
-    auto put = [&](UINT64 offset, const void* data, size_t bytes) {
-        for (size_t i = 0; i < bytes; i += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + i, 4); values.push_back({at + offset + i, v}); }
+    auto putBase = [&](UINT64 gpuAddr, const void* data, size_t bytes) {
+        for (size_t i = 0; i < bytes; i += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + i, 4); values.push_back({gpuAddr + i, v}); }
     };
+    auto put = [&](UINT64 offset, const void* data, size_t bytes) { putBase(at + offset, data, bytes); };
     put(InputOffset, &e.input, sizeof(InputParams));
     put(OutputOffset, &e.output, sizeof(OutputParams));
-    if (e.exposureOn) put(ExposureOffset, &e.exposure, sizeof(ExposureParams));
+    if (e.exposureOn) {
+        if (e.model.hasExpOne) putBase(e.expParams->GetGPUVirtualAddress(), &e.exposure, sizeof(ExposureParams));
+        else put(ExposureOffset, &e.exposure, sizeof(ExposureParams));
+    }
     list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
     const bool readParamsAfterWrite = e.model.srvParamsHead && !e.exposureOn;
-    D3D12_RESOURCE_BARRIER written = transition(e.params.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readParamsAfterWrite ? ParamsReadState : uav);
-    list->ResourceBarrier(1, &written);
+    std::vector<D3D12_RESOURCE_BARRIER> wr{transition(e.params.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readParamsAfterWrite ? ParamsReadState : uav)};
+    if (e.exposureOn && e.model.hasExpOne) wr.push_back(transition(e.expParams.Get(), D3D12_RESOURCE_STATE_COPY_DEST, srv));
+    list->ResourceBarrier(UINT(wr.size()), wr.data());
     if (e.model.srvParamsHead) exit.push_back(transition(e.params.Get(), ParamsReadState, uav));
     if (e.reset) {
         const float zero[4] = {}; const UINT zeroes[4] = {};
@@ -898,34 +1043,43 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             const UINT c = Impl::ClearBase + i;
             auto& h = e.history[i / 3];
             auto* r = (i % 3 == 0) ? h.color.Get() : (i % 3 == 1) ? h.luma.Get() : h.feature.Get();
-            if (i % 3 == 1) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
+            if (i % 3 == 1 && !e.model.hiresR16G16) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
             else list->ClearUnorderedAccessViewFloat(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zero, 0, nullptr);
         }
-        uavBarrier(list);
         std::vector<D3D12_RESOURCE_BARRIER> back;
         for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) back.push_back(transition(r, uav, srv));
+        for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) {
+            D3D12_RESOURCE_BARRIER ub{}; ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub.UAV.pResource = r; back.push_back(ub);
+        }
         list->ResourceBarrier(UINT(back.size()), back.data());
     }
-    uavBarrier(list);    // earlier writes to the borrowed output and the engine's buffers
+    uavBarriers(list, {e.externalTokens, e.exposureOn ? e.exposureSums.Get() : nullptr,
+                       e.exposureOn ? e.exposureState.Get() : nullptr,
+                       e.borrowedOutput ? b.output.resource : nullptr});
     mark(1);
     if (e.exposureOn) {
-        if (e.exposure.flags & 1u) {
-            e.dispatch(list, e.model.exposure[0], base + Impl::ExposureSlot0, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
-            uavBarrier(list);
+        if (e.model.hasExpOne) {
+            if (e.exposure.flags & 1u) e.dispatch(list, e.model.exposureOne, base + Impl::ExposureOneSlot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+            else e.dispatch(list, e.model.exposureOne, base + Impl::ExposureOneSlot, 1, 1);
+        } else {
+            if (e.exposure.flags & 1u) {
+                e.dispatch(list, e.model.exposure[0], base + Impl::ExposureSlot0, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+                uavBarrier(list, e.exposureSums.Get());
+            }
+            e.dispatch(list, e.model.exposure[1], base + Impl::ExposureSlot1, 1, 1);
         }
-        e.dispatch(list, e.model.exposure[1], base + Impl::ExposureSlot1, 1, 1);
         if (e.model.srvParamsHead) {
             const D3D12_RESOURCE_BARRIER b = transition(e.params.Get(), uav, ParamsReadState);
             list->ResourceBarrier(1, &b);
         } else {
-            uavBarrier(list);
+            uavBarriers(list, {e.params.Get(), e.exposureState.Get()});
         }
     }
     mark(2);
     const auto lb = e.shape.layers[0];
     e.dispatch(list, e.model.input, base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
                e.model.cbvParams ? InputOffset : UINT64_MAX);
-    uavBarrier(list);
+    uavBarrier(list, e.externalTokens);
     list->ResourceBarrier(UINT(exit.size()), exit.data());
     mark(3);
     e.frontDone = true;
@@ -952,7 +1106,7 @@ void Engine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& pr
     list->ResourceBarrier(UINT(entry.size()), entry.data());
     // the external network wrote the head after the front retired on the CPU: this UAV barrier invalidates the caches
     // the final store reads it through
-    uavBarrier(list);
+    uavBarrier(list, e.externalHead);
     if (e.model.tok.state) {
         const auto lb = e.shape.layers[0];
         e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * 12, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
@@ -962,7 +1116,7 @@ void Engine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& pr
                (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
                e.model.cbvParams ? OutputOffset : UINT64_MAX);
     mark(1);
-    uavBarrier(list);
+    if (e.borrowedOutput) uavBarrier(list, b.output.resource);
     list->ResourceBarrier(UINT(exit.size()), exit.data());
     mark(2);
     b.pending = true; b.lastUse = ++e.uses;

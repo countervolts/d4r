@@ -134,6 +134,17 @@ def main(argv):
     fsr_denoiser = path_value("RayReconstruction", "FsrDenoiser")
     if fsr_denoiser:
         env["D4R_FSR_RR_DLL"] = fsr_denoiser
+    rr_override_ss = (flag("RayReconstruction", "override_supersampling_ray_reconstruction") or
+                      flag("RayReconstruction", "OverrideSupersamplingRayReconstruction"))
+    if rr_override_ss:
+        rr_ss_scale = (get("RayReconstruction", "supersampling_ray_reconstruction_scale") or
+                       get("RayReconstruction", "SupersamplingRayReconstructionScale") or "1.0")
+        try:
+            if not 1.0 <= float(rr_ss_scale) <= 1.5:
+                raise ValueError
+        except ValueError:
+            fail(f"[RayReconstruction] supersampling_ray_reconstruction_scale {rr_ss_scale!r}: use a number from 1.0 to 1.5")
+        env["D4R_RR2_POST_SCALE"] = rr_ss_scale
 
     age = get("Latency", "FrameAge")
     if age is not None:

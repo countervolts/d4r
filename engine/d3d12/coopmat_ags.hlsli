@@ -103,10 +103,41 @@ void d4rLdsWrite4(uint word, float16_t4 v)
     matrixShared[word + 1u] = uint(asuint16(v.z)) | (uint(asuint16(v.w)) << 16);
 }
 
+// Direct half-unit overloads (avoids (off / 4u) * 8u => s_lshr + s_wait_alu + s_lshl per load on DXC/AMD D3D12)
+void d4r_load_h(out D4rMatA m, ByteAddressBuffer s, uint off, uint stride, uint layout)
+{ m.m = matrixLoad(MatrixA16 | D4R_COL(layout), s, off * 2u, stride * 2u); }
+void d4r_load_h(out D4rMatB m, ByteAddressBuffer s, uint off, uint stride, uint layout)
+{ m.m = matrixLoad(MatrixB16 | D4R_COL(layout), s, off * 2u, stride * 2u); }
+void d4r_load_h(out D4rAcc m, ByteAddressBuffer s, uint off, uint stride, uint layout)
+{ m.m = matrixConvert(MatrixAcc16, D4rAccumulatorType, matrixLoad(MatrixAcc16 | D4R_COL(layout), s, off * 2u, stride * 2u)); }
+void d4r_load_h(out D4rMatA m, uint s, uint off, uint stride, uint layout)
+{ m.m = matrixSharedLoad(MatrixA16 | D4R_COL(layout), s + (off >> 1u), stride >> 1u); }
+void d4r_load_h(out D4rMatB m, uint s, uint off, uint stride, uint layout)
+{ m.m = matrixSharedLoad(MatrixB16 | D4R_COL(layout), s + (off >> 1u), stride >> 1u); }
+void d4r_load_h(out D4rAcc m, uint s, uint off, uint stride, uint layout)
+{ m.m = matrixConvert(MatrixAcc16, D4rAccumulatorType, matrixSharedLoad(MatrixAcc16 | D4R_COL(layout), s + (off >> 1u), stride >> 1u)); }
+void d4r_store_h(D4rAcc m, uint s, uint off, uint stride, uint layout)
+{ matrixSharedStore(MatrixAcc16 | D4R_COL(layout), s + (off >> 1u), stride >> 1u, matrixConvert(D4rAccumulatorType, MatrixAcc16, m.m)); }
+#if D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF && !D4R_VKD3D
+D4rAcc d4rReluAcc(D4rAcc a)
+{
+    D4rAcc r;
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        const float16_t2 v = max(float16_t2(asfloat16(uint16_t(a.m.reg[i])), asfloat16(uint16_t(a.m.reg[i] >> 16))), float16_t2(0.0, 0.0));
+        r.m.reg[i] = uint(asuint16(v.x)) | (uint(asuint16(v.y)) << 16);
+    }
+    [unroll] for (uint i = 4; i < 8; ++i) r.m.reg[i] = 0u;
+    return r;
+}
+#endif
+
 // GLSL names
 // The operand is the wrapper's member b (the buffer, or the region's first word): DXC (1.8) loses the binding of
 // a resource-holding struct that is copied, into a function argument or another static, so none is copied.
 #define coopMatLoad(m, arr, off, stride, layout) d4r_load(m, (arr).b, off, stride, layout)
 #define coopMatStore(m, arr, off, stride, layout) d4r_store(m, (arr).b, off, stride, layout)
+#define coopMatLoadH(m, arr, off, stride, layout) d4r_load_h(m, (arr).b, off, stride, layout)
+#define coopMatStoreH(m, arr, off, stride, layout) d4r_store_h(m, (arr).b, off, stride, layout)
 #define coopMatMulAdd d4r_mma
 #endif

@@ -417,7 +417,15 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     // (output_k*_lin50.spv, _lin100.spv) blend and resolve that share of the luma in linear light. A model folder
     // without them (LDR, older packages) keeps its own stages.
     const unsigned linear = engine_env_uint("D4R_ENGINE_K_LINEAR_LIGHTING");
-    const std::string linSuffix = linear >= 75 ? "_lin100" : linear >= 25 ? "_lin50" : "";
+    auto isLdrDir = [](const std::string& dir) {
+        size_t end = dir.size();
+        while (end > 0 && (dir[end - 1] == '/' || dir[end - 1] == '\\')) --end;
+        if (end < 4) return false;
+        std::string tail = dir.substr(end - 4, 4);
+        for (char& c : tail) if (c >= 'A' && c <= 'Z') c = char(c + 32);
+        return tail == "-ldr" || tail == "_ldr";
+    };
+    const std::string linSuffix = !isLdrDir(directory) ? (linear >= 75 ? "_lin100" : linear >= 25 ? "_lin50" : "") : "";
     m.linearLighting = !m.accuracyStages && !linSuffix.empty() && exists(directory + "/output_k" + linSuffix + ".spv")
                            ? (linear >= 75 ? 100 : 50) : 0;
     const auto outputFile = [&](const char* name) {

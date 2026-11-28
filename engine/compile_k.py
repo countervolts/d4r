@@ -160,10 +160,11 @@ def validate(index, weight_bytes):
                 raise ValueError(f'{name}: tensor at {offset} with {size} elements is outside/alignment-invalid')
 
 
-def d3d12_weight_tiles(index, weights, llpc=False):
+def d3d12_weight_tiles(index, weights, llpc=False, wvo_scaled=False):
     """Transpose individual 16x16 B-operand tiles, preserving binary16 bits and
     all offsets/strides. Nonmatrix data and the canonical Vulkan file are untouched.
-    llpc: also the patch merge / expansion, embedding and head weights (weights_llpc.bin)."""
+    llpc: also the patch merge / expansion, embedding and head weights (weights_llpc.bin).
+    wvo_scaled: opt-in D4R_K_WVO_SCALED=1 fuses (W_V @ W_O) * 0.125 into enc0/dec0 wo tiles."""
     source = np.frombuffer(weights, dtype='<u2')
     packed = source.copy()
     matrices = {}
@@ -200,6 +201,16 @@ def d3d12_weight_tiles(index, weights, llpc=False):
                for other, size in spans):
             raise ValueError('overlapping D3D12 weight tensors cannot be tile-transposed')
         packed[offset:end] = source[offset:end].reshape(k // 16, 16, n // 16, 16).transpose(0, 3, 2, 1).ravel()
+    if wvo_scaled:
+        for lname in ('enc0', 'dec0'):
+            e = index[lname]
+            c = e['C']
+            for h in range(e['H']):
+                ov, oo = e['qkv'][3 * h + 2], e['wo'][h]
+                wv = source[ov:ov + c * 32].reshape(c, 32).view(np.float16).astype(np.float32)
+                wo = source[oo:oo + 32 * c].reshape(32, c).view(np.float16).astype(np.float32)
+                wvo = ((wv @ wo) * 0.125).astype(np.float16).view('<u2')
+                packed[oo:oo + c * c] = wvo.reshape(c // 16, 16, c // 16, 16).transpose(0, 3, 2, 1).ravel()
     return packed.tobytes()
 
 
@@ -234,8 +245,18 @@ def build_dxil(index, output, ldr, target='windows'):
     if target not in ('windows', 'vkd3d'):
         raise ValueError('D3D12 target must be windows or vkd3d')
     vkd3d = target == 'vkd3d'
-    rounding = ['-DD4R_NATIVE_HALF=1']
-    output_rounding = rounding if vkd3d else ['-DD4R_RNE16_EXTERNAL=1', '-DD4R_RNE16_AGS_SCALAR=1']
+    k_exact = os.environ.get('K_EXACT') == '1'
+    fast_approx = os.environ.get('D4R_K_FAST_APPROX') == '1'
+    explicit_wvo = os.environ.get('D4R_K_WVO_SCALED')
+    wvo_scaled = explicit_wvo == '1'
+    if (fast_approx or wvo_scaled) and k_exact:
+        raise ValueError('D4R_K_FAST_APPROX=1 / D4R_K_WVO_SCALED=1 cannot be combined with K_EXACT=1')
+    # Windows default uses D4R_NATIVE_HALF=1 on input_k/layer.comp and AGS scalar RNE16 on output_k.
+    # K_EXACT=1 switches input_k and layer.comp to hardware AGS scalar RNE16 as well (and f32 WMMA
+    # accumulation unless K_EXACT_F16_ACC=1), matching NVIDIA CUDA rounding more closely.
+    rounding = ['-DD4R_RNE16_EXTERNAL=1', '-DD4R_RNE16_AGS_SCALAR=1'] if (k_exact and not vkd3d) else ['-DD4R_NATIVE_HALF=1']
+    output_rounding = ['-DD4R_NATIVE_HALF=1'] if vkd3d else ['-DD4R_RNE16_EXTERNAL=1', '-DD4R_RNE16_AGS_SCALAR=1']
+    acc_f16 = 0 if (k_exact and os.environ.get('K_EXACT_F16_ACC') != '1') else 1
     ldr_define = (['-DLDR=1'] if ldr else []) + rounding
     out_ldr_define = (['-DLDR=1'] if ldr else []) + output_rounding
     stage_profile = 'cs_6_9' if vkd3d else 'cs_6_6'
@@ -244,7 +265,46 @@ def build_dxil(index, output, ldr, target='windows'):
     # vkd3d/RADV keeps its existing native-half implementation.
     # Ghost of Tsushima's half exponents too (black speckles in game only): the whole filter in f32 (D4R_FILTER_F32).
     reconstruction = [] if vkd3d else ['-DD4R_FILTER_ACCUM_F32=1', '-DD4R_FILTER_F32=1']
+    # Transposed W^T x X^T layer kernel for gfx1200/D3D12: keeps Q, S, P, O, M, H, GA in registers
+    # without intermediate LDS round-trips for the layers where reduced LDS increases CU occupancy.
+    use_r16g16 = not vkd3d and not fast_approx
+    use_compact_head = not vkd3d and not k_exact and not fast_approx and os.environ.get('K_COMPACT_HEAD', '1') != '0'
+    use_wmma_split = not vkd3d and not k_exact and os.environ.get('K_WMMA_SPLIT', '1') != '0'
+    transposed_schedule = {}
+    if not vkd3d and os.environ.get('K_TRANSPOSED', '1') != '0':
+        wvo_flag = ['-DK_WVO_SCALED=1'] if wvo_scaled else []
+        transposed_schedule = {
+            'enc0': (2, 2, ['-DTPW=2', '-DK_CLEAN_K1=1', '-DK_NATIVE_F32_HADD=1'] + wvo_flag),
+            'enc1': (4, 4, []),
+            'enc2': (2, 2, ['-DK_DIRECT_LOAD=1']),
+            'enc3': (2, 2, ['-DK_DIRECT_LOAD=1']),
+            'dec3': (2, 2, ['-DSLO_PAD=0', '-DS4_PAD=0']),
+            'dec2': (2, 2, []),
+            'dec1': (4, 4, []),
+        }
+        if not k_exact:
+            dec0_flags = (['-DK_CLEAN_K1=1', '-DK_NATIVE_F32_HADD=1'] +
+                          (['-DD4R_COMPACT_HEAD=1'] if use_compact_head else []) + wvo_flag)
+            transposed_schedule['dec0'] = (2, 2, dec0_flags)
+    # Multi-WG WMMA phase-split schedule for CU-starved deep layers on gfx1200 (100% inf dB bit-exact).
+    # Maps layer -> (CH_PER_WG, N_PER_WG, extra_dxc_flags). Monolithic fallback .dxil is still emitted.
+    wmma_split_schedule = {
+        'enc4': (2, 1, []),
+        'dec5': (1, 1, []),
+        'dec4': (2, 1, ['-Gis']),
+    } if use_wmma_split else {}
+    dxc = hlsl_build.dxc_path() if transposed_schedule or not vkd3d else None
     for name, e in index.items():
+        layer_ov = os.environ.get('K_DEFS_' + name.upper(), '').split()
+        if name in transposed_schedule:
+            pk, pn, kt_extra = transposed_schedule[name]
+            extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
+                     f'-DPREFETCH_K={pk}', f'-DPREFETCH_N={pn}'] + kt_extra +
+                     (['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' else []) + layer_ov)
+            subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                            '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra),
+                            str(HERE / 'd3d12' / 'layer_k_t.hlsl'), '-Fo', str(output / (name + '.dxil'))], check=True)
+            continue
         tpw = 2 if vkd3d and e['C'] == 32 and e['kind'] != 'dec0' else 1
         if e['C'] == 128:
             pad_defs = ['-DPADX=0', '-DPAD4=0']
@@ -254,16 +314,37 @@ def build_dxil(index, output, ldr, target='windows'):
             pad_defs = ['-DPADX=4', '-DPAD4=4']
         extra = ['-DCOLUMN_MAJOR_ENC0=0', f'-DTPW={tpw}'] + pad_defs + ([] if vkd3d else ['-DPADT=4'])
         extra += ['-DD4R_LAYER_CBV=1', '-DD4R_WEIGHT_TILES_COLMAJOR=1']
-        extra += rounding + ['-DD4R_ACCUMULATE_F16=1',
+        extra += rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
                              f'-DPREFETCH_K={e["C"] // 16}', f'-DPREFETCH_N={e["C"] // 16}']
         extra += ['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' and not vkd3d else []
+        extra += ['-DD4R_TOKEN_RAW_U4=1', '-DD4R_LLPC_LOADS=1'] if not vkd3d else []
         extra += ['-DD4R_AGS_ELEMENTWISE_ADD=1'] if vkd3d else []
-        extra += os.environ.get('K_DEFS_' + name.upper(), '').split()
+        extra += layer_ov
         hlsl_build.build(HERE / 'layer.comp', output / (name + '.dxil'), defines(e, extra), wave=32, unroll=True)
+        if name in wmma_split_schedule:
+            chpw, npw, sp_flags = wmma_split_schedule[name]
+            C, NH, kind = e['C'], e['H'], e['kind']
+            z = [4, NH, (C // 16) // npw, (C // 8) // chpw, (C // 16) // npw,
+                 (e.get('merge_n', 0) // 32) if kind == 'enc' else 0]
+            (output / f'{name}_split.bin').write_bytes(struct.pack('<6I', *z))
+            for p, gz in enumerate(z):
+                if gz == 0:
+                    continue
+                sp_extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
+                            f'-DK_SPLIT_PHASE={p}', f'-DCH_PER_WG={chpw}', f'-DN_PER_WG={npw}'] + layer_ov)
+                subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                *sp_flags, '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, sp_extra),
+                                str(HERE / 'd3d12' / 'layer_k_t_split.hlsl'), '-Fo', str(output / f'{name}_s{p}.dxil')], check=True)
+    out_approx = ['-DK_AMD_HIRES_BILINEAR=1'] if fast_approx else []
+    hires_def = ['-DD4R_HIRES_R16G16=1'] if use_r16g16 else []
+    win_out_opt = (['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=0',
+                    '-DK_OUT_FLAT1D=1', '-DK_OUT_ROW4_FETCH=1', '-DK_OUT_FAST_LIN=1'] +
+                   (['-DD4R_COMPACT_HEAD=1'] if use_compact_head else []) +
+                   (['-DK_OUT_2X1=1'] if (use_r16g16 and use_compact_head and os.environ.get('K_OUT_2X1', '1') != '0') else []))
     for name in ('input_k', 'output_k'):
-        output_schedule = ((reconstruction + (['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=1']
-                                              if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']))
-                           if name == 'output_k' else ['-DD4R_INPUT_SUBBLOCK=1'])
+        output_schedule = ((reconstruction + out_approx + hires_def + (win_out_opt
+                                               if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']))
+                           if name == 'output_k' else (['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else [])))
         # Four lanes share each token's input feature reduction. On RADV and
         # RDNA4 Windows D3D12, wave64 SM6.6 cuts input-stage latency cleanly.
         hlsl_build.build(HERE / (name + '.comp'), output / (name + '.dxil'),
@@ -272,16 +353,30 @@ def build_dxil(index, output, ldr, target='windows'):
                          wave=64 if vkd3d or name in ('input_k', 'output_k') else 32,
                          profile='cs_6_6' if name == 'input_k' else stage_profile)
     hlsl_build.build(HERE / 'output_k.comp', output / 'output_k_rgb10.dxil', ['-DOUTPUT_RGB10=1'] + out_ldr_define +
-                     reconstruction + (['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=1']
+                     reconstruction + out_approx + hires_def + (win_out_opt
                                        if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']),
                      wave=64, profile=stage_profile)
+    # [DLSS] LinearLighting (half = 0.5, full = 1.0): HDR only; LDR models keep reference output_k to avoid
+    # Reinhard-inverse clipping/distortion on display-referred inputs.
+    if not k_exact and not ldr:
+        out_base_defs = (out_ldr_define + reconstruction + out_approx + hires_def +
+                         (win_out_opt if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']))
+        for blend, suffix in (('0.5', '_lin50'), ('1.0', '_lin100')):
+            hlsl_build.build(HERE / 'output_k.comp', output / f'output_k{suffix}.dxil',
+                             [f'-DLIN_BLEND={blend}'] + out_base_defs, wave=64, profile=stage_profile)
+            hlsl_build.build(HERE / 'output_k.comp', output / f'output_k_rgb10{suffix}.dxil',
+                             ['-DOUTPUT_RGB10=1', f'-DLIN_BLEND={blend}'] + out_base_defs, wave=64, profile=stage_profile)
     for stage in '01':
-        hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_k{stage}.dxil', ['-DPASS=' + stage] + rounding,
+        hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_k{stage}.dxil', ['-DPASS=' + stage, '-DD4R_NATIVE_HALF=1'],
                          wave=64 if vkd3d else 32)
+    if not vkd3d:
+        subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                        '-I', str(HERE), '-I', str(HERE / 'd3d12'), '-DD4R_WAVE_SIZE=32', '-DD4R_NATIVE_HALF=1',
+                        str(HERE / 'd3d12' / 'exposure_k2.hlsl'), '-Fo', str(output / 'exposure_k2.dxil')], check=True)
     marker = output / 'd3d12_layer_cbv.bin'
     packed_weights = output / 'weights_d3d12.bin'
-    packed_weights.write_bytes(b'D4RWTB01' + d3d12_weight_tiles(index, (output / 'weights.bin').read_bytes()))
-    marker.write_bytes(b'D4RCBV02' if vkd3d else b'D4RCBV06')
+    packed_weights.write_bytes(b'D4RWTB01' + d3d12_weight_tiles(index, (output / 'weights.bin').read_bytes(), llpc=not vkd3d, wvo_scaled=wvo_scaled and not vkd3d))
+    marker.write_bytes(b'D4RCBV02' if vkd3d else (b'D4RCBV09' if use_compact_head else (b'D4RCBV08' if use_r16g16 else b'D4RCBV07')))
 # layer_dot2_split.comp: the deep layers as up to seven dispatches over many small workgroups (the runtime takes
 # <layer>_dot2_s<k>.spv and <layer>_dot2_split.bin, each phase's z group count, 0 for none; the output is the same bit
 # for bit). Narrow column blocks win (latency-bound), narrower still for the layers with the fewest windows. RDNA2
@@ -407,8 +502,8 @@ def main():
         subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', f'-D{define}=1',
                         *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
                         '-o', str(a.output / f'output_k_{store}.spv')], check=True)
-    # [DLSS] LinearLighting: the fast stages with half and all of the blend in linear light (output_k.comp LIN_BLEND)
-    if True:
+    # [DLSS] LinearLighting: the fast HDR stages with half and all of the blend in linear light (output_k.comp LIN_BLEND)
+    if not a.ldr:
         for blend, suffix in (('0.5', '_lin50'), ('1.0', '_lin100')):
             for define, store in ((None, 'output_k'), ('OUTPUT_RGB10', 'output_k_rgb10'), ('OUTPUT_RGBA8', 'output_k_store_rgba8'),
                                   ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),

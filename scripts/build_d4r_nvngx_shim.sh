@@ -99,7 +99,10 @@ if [[ -n "$ROCM_DIR" ]] && hip_sdk "$ROCM_DIR"; then
   HIP_LIBS="-L$ROCM_DIR/lib -lamdhip64 -lsetupapi"
   printf 'd3dhip: HIP network from %s\n' "$ROCM_DIR"
 else
-  printf 'd3dhip: no HIP SDK (set D4R_ROCM_DIR); the shim has no native HIP network\n'
+  # The shim itself never links amdhip64: it loads d4r_hip_net.dll dynamically via LoadLibraryW.
+  # Keeping -DD4R_ENGINE_D3DHIP enabled lets a shim built without the HIP SDK still use a prebuilt d4r_hip_net.dll.
+  HIP_DEFINES="-DD4R_ENGINE_D3DHIP"
+  printf 'd3dhip: no HIP SDK (set D4R_ROCM_DIR); skipping d4r_hip_net.dll build, keeping dynamic loader in shim\n'
 fi
 if [[ -n "$HIP_SOURCES" ]]; then
   "$MINGW_CXX" -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -DD4R_ENGINE_HIP -D__HIP_PLATFORM_AMD__ \

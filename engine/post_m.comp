@@ -82,9 +82,7 @@ D4R_SAMPLER(mvBTex, t7, s7)
 D4R_SAMPLER(mvCTex, t8, s8)
 RWTexture2D<float4> histOut : register(u9);
 RWTexture2D<float4> halfOut : register(u10);
-RWStructuredBuffer<uint> packed_w : register(u11);
-struct Packed { RWStructuredBuffer<uint> w; };
-static Packed packed = { packed_w };
+RWTexture2D<uint> packed : register(u11);
 #if DISPLAY_MV
 D4R_SAMPLER(motionTex, t12, s12)
 #endif
@@ -126,9 +124,10 @@ const int TAP_LO = -1, TAP_HI = 1;
 #if D4R_AMD_DXC
 // AMD's D3D12 compiler reads a shared f16vec4 one 16-bit element at a time (twelve LDS loads per tap): the tile as
 // packed binary16 pairs instead, tile0 and tile1 in one 16-byte entry (three loads a tap; the accumulation reads the
-// words, PACKED_ACC)
-shared uvec4 tile01[TILE_W * TILE_H];
-shared uvec2 tile2w[TILE_W * TILE_H];
+// words, PACKED_ACC). +1 stride padding eliminates 3x3 LDS bank conflicts.
+#define TILE_S (TILE_W + 1)
+shared uvec4 tile01[TILE_S * TILE_H];
+shared uvec2 tile2w[TILE_S * TILE_H];
 uvec2 packTile(f16vec4 v) { return uvec2(packFloat2x16(v.xy), packFloat2x16(v.zw)); }
 f16vec4 unpackTile(uvec2 v) { return f16vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y)); }
 #define TILE_GET(k) const uvec4 w01 = tile01[k]; \
@@ -154,7 +153,9 @@ f16vec4 packTile(f16vec4 value) { return value; }
 f16vec4 unpackTile(f16vec4 value) { return value; }
 #endif
 #endif
+#if !D4R_AMD_DXC
 shared vec3 colSum[128];          // vertical pair first, then the neighbouring column
+#endif
 const float L10 = 3.3219281;        // log2(10)
 // LDR (NGX's *_ldr_* kernels, the game did not set the HDR flag): display-referred colour, no exposure and no
 // range compression anywhere.
@@ -257,8 +258,9 @@ void main()
             precise vec3 compressed = log10 * 0.36;
             const f16vec4 v0 = f16vec4(vec4(compressed, m.x));
 #endif
-            tile01[te] = uvec4(packTile(v0), packTile(f16vec4(m.y, m.z, g.x, g.y)));
-            tile2w[te] = packTile(f16vec4(vec4(g.z, cov.x * -0.721325, cov.y * -0.721325, cov.z * -1.44265)));
+            const int tslot = (te / TILE_W) * TILE_S + (te % TILE_W);
+            tile01[tslot] = uvec4(packTile(v0), packTile(f16vec4(m.y, m.z, g.x, g.y)));
+            tile2w[tslot] = packTile(f16vec4(vec4(g.z, cov.x * -0.721325, cov.y * -0.721325, cov.z * -1.44265)));
 #else
 #if LDR
             tile0[te] = packTile(f16vec4(vec4(l, m.x)));
@@ -284,7 +286,7 @@ void main()
     f16vec4 a0[2] = {f16vec4(0.0), f16vec4(0.0)}, a1[2] = {f16vec4(0.0), f16vec4(0.0)};
     f16vec2 a2 = f16vec2(0.0);
     float W[2] = {0.0, 0.0};
-#if D4R_AMD_DXC && !M_EXACT
+#if D4R_AMD_DXC
 #define PACKED_ACC 1
     // the accumulators as words of binary16 pairs, from the tile's words: the same operations (AMD's D3D12 compiler
     // still issues them as scalar v_fma_f16 in wave64), better scheduled (RX 9070 XT, 854x480 -> 2560x1440: 333 ->
@@ -309,10 +311,11 @@ void main()
             const float16_t dx = d0.x + float16_t(i), sq = dx * dx;
             for (int j = TAP_LO; j <= TAP_HI; ++j)
             {
-                const int k = (base.y - origin.y + j) * TILE_W + (base.x - origin.x + i);
 #if D4R_AMD_DXC
+                const int k = (base.y - origin.y + j) * TILE_S + (base.x - origin.x + i);
                 TILE_GET(k)
 #else
+                const int k = (base.y - origin.y + j) * TILE_W + (base.x - origin.x + i);
                 const f16vec4 t0 = unpackTile(tile0[k]), t1 = unpackTile(tile1[k]), t2 = unpackTile(tile2[k]);
 #endif
                 const f16vec2 dy = dy0 + float16_t(j);
@@ -343,7 +346,7 @@ void main()
                     acc[c] = packFloat2x16(fma(f16vec2(wh0, wh0), unpackFloat2x16(tw[c]), unpackFloat2x16(acc[c])));
                     acc[4 + c] = packFloat2x16(fma(f16vec2(wh1, wh1), unpackFloat2x16(tw[c]), unpackFloat2x16(acc[4 + c])));
                 }
-                acc[8] = packFloat2x16(fma(wh, f16vec2(t2.x, t2.x), unpackFloat2x16(acc[8])));
+                acc[8] = packFloat2x16(fma(f16vec2(wh0, wh1), f16vec2(t2.x, t2.x), unpackFloat2x16(acc[8])));
 #else
                 a0[0] = fma(f16vec4(wh0), t0, a0[0]); a1[0] = fma(f16vec4(wh0), t1, a1[0]);
                 a0[1] = fma(f16vec4(wh1), t0, a0[1]); a1[1] = fma(f16vec4(wh1), t1, a1[1]);
@@ -450,7 +453,13 @@ void main()
                     h2 = h1;
                 else if (q2.x < 0.0 || q2.y < 0.0 || q2.x > size.x || q2.y > size.y || p.reset != 0u)
                     h2 = out1 ? h1 : compress(e2 * texelFetch(colorTex, colourTexel(near), 0).rgb);
+#ifdef M_AMD_HISTORY_HYBRID
+                // Opt-in smart approximation: keep 5-tap Catmull-Rom for primary candidate h1,
+                // use 1-tap hardware bilinear for secondary blend candidate h2.
+                else h2 = textureLod(histTex, q2 * (1.0 / size), 0.0).rgb;
+#else
                 else h2 = history(q2);
+#endif
             }
             const vec3 hist = e1 * (expand(fma(vec3(b1), h1, b2 * h2)) * (1.0 / e2));
 #endif
@@ -469,7 +478,11 @@ void main()
             precise vec3 pk = compress(outB) * PACK;
             const uint r = uint(min(max(fma(pk.r, 2047.0, 0.5), 0.0), 2047.0)), gg = uint(min(max(fma(pk.g, 2047.0, 0.5), 0.0), 2047.0)),
                        b = uint(min(max(fma(pk.b, 1023.0, 0.5), 0.0), 1023.0));
+#ifdef D4R_HLSL
+            packed[pix] = r | (gg << 11) | (b << 22);
+#else
             packed.w[pix.y * p.hiSize.x + pix.x] = r | (gg << 11) | (b << 22);
+#endif
         }
 #if D4R_VKD3D
         // selected: DXC leaves the row loop rolled around the branch (its sums and accumulators then in scratch arrays)
@@ -481,6 +494,17 @@ void main()
     // the half-resolution mean of the new history. The reference adds a column's two rows first (the thread's own
     // pair) and then the paired column (a shfl.sync.bfly of that sum); the row pair's vertical sum is materialised
     // here and the even x lane adds the neighbouring column's sum, so the addition order is the same.
+#if D4R_AMD_DXC
+    // Exchange across X within each 2x2 quad directly in registers: saves 1536 B LDS and eliminates the final barrier.
+    const vec3 myCol = outA0 + outA1;
+    const vec3 nbrCol = QuadReadAcrossX(myCol);
+    if (inside0 && (lid.x & 1) == 0)
+    {
+        const bool x1 = gid.x + 1 < p.hiSize.x, y1 = y0 + 1 < p.hiSize.y;
+        vec3 sum = myCol;
+        float n = y1 ? 2.0 : 1.0;
+        if (x1) { sum += nbrCol; n += y1 ? 2.0 : 1.0; }
+#else
     colSum[li] = outA0 + outA1;
     memoryBarrierShared(); barrier();
     if (inside0 && (lid.x & 1) == 0)
@@ -489,6 +513,7 @@ void main()
         vec3 sum = colSum[li];
         float n = y1 ? 2.0 : 1.0;
         if (x1) { sum += colSum[li + 1]; n += y1 ? 2.0 : 1.0; }
+#endif
         // precise: the reference keeps compress()'s first fma (mean * 100 + 1) fused. Passing the mean as the
         // product chain sum * (1/n) lets RADV evaluate that multiply and add with separate roundings in this
         // shader, which lands the mapped value one ulp high and flips the 10-bit code at knife-edge pixels

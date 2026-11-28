@@ -92,7 +92,9 @@ static void load_engine_dx_model(std::unique_ptr<d4r::dx::Model>& model, const c
     try
     {
         model = std::make_unique<d4r::dx::Model>(g.device, directory);
-        logf("engine backend (D3D12): model %s loaded", directory.c_str());
+        logf("engine backend (D3D12): model %s loaded%s", directory.c_str(),
+             model->linearLighting() == 100 ? ", linear lighting full" :
+             model->linearLighting() == 50  ? ", linear lighting half" : "");
     }
     catch (const std::exception& error)
     {

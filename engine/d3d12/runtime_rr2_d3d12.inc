@@ -12,7 +12,7 @@ constexpr const char *R2Names[R2Stages] = {"enc0",  "enc1",   "enc2",  "enc3",  
                                            "post",  "down",   "pooled", "downp", "enc0g"};
 constexpr int R2Level[R2Network] = {0, 1, 2, 3, 4, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0};
 constexpr uint32_t R2ArenaUnits = 3152;
-constexpr uint32_t R2TileSlots = 8;
+constexpr uint32_t R2TileSlots = 16;
 constexpr UINT R2BindingBlocks = 16;
 
 uint32_t r2Shift(unsigned stage, uint32_t frame)
@@ -158,6 +158,7 @@ struct R2Model
     // values u3, the previous exposure t4 and this frame's u5
     std::vector<Binding> exp2B{R, T, UR, UR, T, UT};
     Pipeline exposureOne;
+    Pipeline post1x, down1x;
     bool particles = false, gather = false;
     uint32_t preset = 0;
 
@@ -367,6 +368,12 @@ struct R2Model
         exposure[1].create(device, directory + "/exposure_f1.dxil", exp1B);
         if (std::filesystem::exists(directory + "/exposure_f2.dxil"))
             exposureOne.create(device, directory + "/exposure_f2.dxil", exp2B);
+        if (std::filesystem::exists(directory + "/post_1x.dxil") &&
+            std::filesystem::exists(directory + "/down_1x.dxil"))
+        {
+            post1x.create(device, directory + "/post_1x.dxil", stages[R2Post].layout);
+            down1x.create(device, directory + "/down_1x.dxil", stages[R2Down].layout);
+        }
     }
 };
 
@@ -383,6 +390,7 @@ struct R2Engine
     R2Model &model;
     ID3D12Device *device;
     uint32_t rw, rh, ow, oh, w0, h0, iw, ih, cw, ch, qw, qh;
+    bool postScale1x = false;
     uint32_t nx, ny, maxW, maxH;
     uint64_t unit, tileB, tileBytes = 0;
     std::vector<uint64_t> slotAt;
@@ -543,10 +551,11 @@ struct R2Engine
             list->ResourceBarrier(UINT(barriers.size()), barriers.data());
         barriers.clear();
     }
-    void uav()
+    void uav(ID3D12Resource *resource = nullptr)
     {
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b.UAV.pResource = resource;
         barriers.push_back(b);
     }
     void dispatch(ID3D12GraphicsCommandList *list, const Pipeline &p, UINT first, UINT x, UINT y, bool barrier = true)
@@ -565,7 +574,23 @@ struct R2Engine
         list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
         list->Dispatch(x, y, 1);
         if (barrier)
-            uav();
+        {
+            for (size_t i = 0; i < slots.size(); ++i)
+            {
+                if (!slots[i].resource || kinds[i].kind == Kind::Raw || kinds[i].kind == Kind::Tex)
+                    continue;
+                bool seen = false;
+                for (size_t j = 0; j < i; ++j)
+                    if (slots[j].resource == slots[i].resource && kinds[j].kind != Kind::Raw &&
+                        kinds[j].kind != Kind::Tex)
+                    {
+                        seen = true;
+                        break;
+                    }
+                if (!seen && slots[i].resource != dummy.Get())
+                    uav(slots[i].resource);
+            }
+        }
     }
     std::map<UINT, std::vector<Slot>> tables;
 
@@ -742,14 +767,58 @@ struct R2Engine
     {
         w0 = (rw + 31) & ~31u;
         h0 = (rh + 31) & ~31u;
-        iw = (ow * 3 + 1) / 2;
-        ih = (oh * 3 + 1) / 2;
+        const uint32_t defaultIw = (ow * 3 + 1) / 2;
+        const uint32_t defaultIh = (oh * 3 + 1) / 2;
+        iw = defaultIw;
+        ih = defaultIh;
+        postScale1x = false;
+        const char *psEnv = std::getenv("D4R_RR2_POST_SCALE");
+        // Opt-in internal supersampling override for Preset F post/history stage (1.0 <= scale < 1.5).
+        // Accepts "1"/"true"/"on" (= 1.0x native) or a float factor in [1.0, 1.5] (e.g. 1.0, 1.25).
+        // Requires post_1x.dxil (16x28 sh[] cache, valid up to 0.75x render/internal ratio) + down_1x.dxil.
+        // Automatically falls back to NVIDIA's default 1.5x if scale >= 1.499, ratio > 0.75 (e.g. DLAA at 1.0),
+        // or if the model lacks post_1x.dxil / down_1x.dxil.
+        if (psEnv && *psEnv && bool(model.post1x) && bool(model.down1x))
+        {
+            double scale = 0.0;
+            if (std::strcmp(psEnv, "1") == 0 || std::strcmp(psEnv, "true") == 0 || std::strcmp(psEnv, "on") == 0)
+                scale = 1.0;
+            else if (std::strcmp(psEnv, "0") != 0 && std::strcmp(psEnv, "false") != 0 && std::strcmp(psEnv, "off") != 0)
+            {
+                char *end = nullptr;
+                const double parsed = std::strtod(psEnv, &end);
+                if (end != psEnv && std::isfinite(parsed) && parsed >= 1.0 && parsed <= 1.5)
+                    scale = parsed;
+            }
+            if (scale >= 1.0 && scale < 1.499)
+            {
+                uint32_t candIw = uint32_t(std::lround(double(ow) * scale));
+                uint32_t candIh = uint32_t(std::lround(double(oh) * scale));
+                if (scale > 1.001)
+                {
+                    candIw = (candIw + 1u) & ~1u;
+                    candIh = (candIh + 1u) & ~1u;
+                }
+                candIw = std::clamp(candIw, ow, defaultIw);
+                candIh = std::clamp(candIh, oh, defaultIh);
+                if (uint64_t(rw) * 4u <= uint64_t(candIw) * 3u && uint64_t(rh) * 4u <= uint64_t(candIh) * 3u)
+                {
+                    iw = candIw;
+                    ih = candIh;
+                    postScale1x = true;
+                }
+            }
+        }
         cw = iw / 2;
         ch = ih / 2;
         qw = (cw + 1) / 2;
         qh = (ch + 1) / 2;
-        nx = (iw + 719) / 720;
-        ny = (ih + 1619) / 1620;
+        const char *twEnv = std::getenv("D4R_RR2_TILE_W");
+        const char *thEnv = std::getenv("D4R_RR2_TILE_H");
+        const uint32_t tileMaxW = (twEnv && *twEnv) ? std::max(64u, uint32_t(std::strtoul(twEnv, nullptr, 10))) : 3840u;
+        const uint32_t tileMaxH = (thEnv && *thEnv) ? std::max(64u, uint32_t(std::strtoul(thEnv, nullptr, 10))) : 2160u;
+        nx = (iw + tileMaxW - 1u) / tileMaxW;
+        ny = (ih + tileMaxH - 1u) / tileMaxH;
         for (uint32_t ty = 0; ty < ny; ++ty)
             for (uint32_t tx = 0; tx < nx; ++tx)
             {
@@ -768,8 +837,12 @@ struct R2Engine
         const uint64_t tilePixels = uint64_t(maxW + 8) * (maxH + 8);
         tileBytes = tilePixels * 6;
         const uint32_t tileCount = nx * ny;
-        const uint32_t slots = std::min(tileCount, R2TileSlots);
-        tileGroup = tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
+        const char *tgEnv = std::getenv("D4R_RR2_TILE_GROUP");
+        if (tgEnv && *tgEnv)
+            tileGroup = std::clamp(uint32_t(std::strtoul(tgEnv, nullptr, 10)), 1u, std::max(1u, tileCount));
+        else
+            tileGroup = tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
+        const uint32_t slots = std::min(tileCount, 2u * tileGroup);
         const uint64_t arenaBytes = unit * R2ArenaUnits;
         // arena regions: the tile slots fit in dead space before the network's output, the gather records in the gaps
         // of encoder 0 (s3 models) and after its regions; the phases' records after the network's regions
@@ -1020,6 +1093,8 @@ struct R2Engine
             put32(o, 196, maxH);
             putF(o, 200, 1.0f / fr);
             putF(o, 204, 1.0f / fh);
+            put64(o, 256, 0);
+            put64(o, 264, 0);
             put32(o, 272, 0xffffffffu);
             put32(o, 276, 0);
             put32(o, 280, uint32_t(i));
@@ -1052,6 +1127,8 @@ struct R2Engine
                 put32(w, 156, src[i].y0);
                 put32(w, 160, src[i].x1);
                 put32(w, 164, src[i].y1);
+                put64(w, 168, 0);
+                put64(w, 176, 0);
                 put32(w, 184, uint32_t(i));
                 put32(w, 188, postCount);
                 put32(w, 192, uint32_t(i) + 2);
@@ -1386,21 +1463,28 @@ struct R2Engine
         const bool particles = b.images.colorBeforeParticles.resource != nullptr;
         const size_t tiles = src.size(), groups = (tiles + tileGroup - 1) / tileGroup;
         // Adjacent output groups use alternating tile slots: a previous down pass can run beside the next post pass.
+        // On g == groups, dispatch R2Pooled first so half's UAV->SRV transition merges with the final uav(arena) barrier
+        // and overlaps R2Pooled cleanly with the final R2Down/R2DownP tiles.
         for (size_t g = 0; g <= groups; ++g)
         {
+            if (g == groups)
+                dispatch(list, model.stages[R2Pooled].pipeline, b.pooled, (qw + 15) / 16, (qh + 15) / 16, false);
             if (g > 0)
                 for (size_t i = (g - 1) * tileGroup; i < std::min(tiles, g * tileGroup); ++i)
-                    dispatch(list, model.stages[particles ? R2DownP : R2Down].pipeline,
+                    dispatch(list,
+                             particles ? model.stages[R2DownP].pipeline
+                                       : (postScale1x ? model.down1x : model.stages[R2Down].pipeline),
                              particles ? b.downP[i][cur] : b.down[i], (dst[i].x1 - dst[i].x0 + 15) / 16,
                              (dst[i].y1 - dst[i].y0 + 15) / 16, false);
             for (size_t i = g * tileGroup; i < std::min(tiles, (g + 1) * tileGroup); ++i)
-                dispatch(list, model.stages[R2Post].pipeline, b.post[i][cur], (maxW + 15) / 16, (maxH + 31) / 32,
-                         false);
+                dispatch(list, postScale1x ? model.post1x : model.stages[R2Post].pipeline, b.post[i][cur],
+                         (maxW + 15) / 16, (maxH + 31) / 32, false);
             if (g < groups)
-                uav();
+                uav(arena.Get());
         }
-        dispatch(list, model.stages[R2Pooled].pipeline, b.pooled, (qw + 15) / 16, (qh + 15) / 16, false);
-        uav();
+        uav(arena.Get());
+        if (b.output.resource)
+            uav(b.output.resource);
         stamp(13);
     }
     // every engine resource back to its resting state; the recording is then reported by submitted or discarded

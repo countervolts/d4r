@@ -50,10 +50,10 @@ const std::vector<Binding> Dec0B{R, T, TL, UT, UT, UT, UT, R, R, R};
 const std::vector<Binding> Dec0LB{R, R, R, R, R, UR, UR, R, UT, UT, UT, UT};
 // preset L's input stage in one dispatch (enc0_lx, vkd3d-proton packages): Enc0B's slots, then LayerB's
 const std::vector<Binding> Enc0LXB{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR, R, R, R, R, R, UR, UR};
-const std::vector<Binding> PostB{R, T, T, T, T, TL, T, T, TL, UT, UT, US(4), T};
+const std::vector<Binding> PostB{R, T, T, T, T, TL, T, T, TL, UT, UT, UT, T};
 const std::vector<Binding> Exp0B{US(sizeof(MExposureParams)), T, US(4)};
 const std::vector<Binding> Exp1B{US(sizeof(MExposureParams)), US(4), US(8), US(4), US(4), US(4)};
-const std::vector<Binding> DownB{R, T, UT, US(4)};
+const std::vector<Binding> DownB{R, T, UT, T};
 
 } // namespace
 
@@ -341,8 +341,22 @@ struct MEngine::Impl {
         list->SetComputeRootDescriptorTable(0, gpu(first));
         list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
         list->Dispatch(x, y, 1);
-        D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        barriers.push_back(uav);
+        for (UINT i = 0; i < slots.size(); ++i) {
+            if (!slots[i].resource) continue;
+            const Kind k = kinds[i].kind;
+            if (k == Kind::Tex || k == Kind::Raw) continue;
+            bool seen = false;
+            for (UINT j = 0; j < i; ++j)
+                if (slots[j].resource == slots[i].resource && kinds[j].kind != Kind::Tex && kinds[j].kind != Kind::Raw) {
+                    seen = true;
+                    break;
+                }
+            if (!seen) {
+                D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uav.UAV.pResource = slots[i].resource;
+                barriers.push_back(uav);
+            }
+        }
     }
     void retire() {
         for (auto& b : bindings)
@@ -415,7 +429,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.downP = e.buf(sizeof(MDownParams)); e.expP = e.buf(sizeof(MExposureParams)); e.layerP = e.buf(512 * (MLayers + 2));
     e.expSums = e.buf(UINT64((std::max(outputWidth / 2, 256u) + 31) / 32) * ((std::max(outputHeight / 2, 256u) + 31) / 32) * 4);
     e.expState = e.buf(8); e.dummyIn = e.buf(256); e.dummyOut = e.buf(256); e.ags = e.buf(256);
-    e.packed = e.buf(UINT64(e.hw) * e.hh * 4);
+    e.packed = e.tex(e.hw, e.hh, DXGI_FORMAT_R32_UINT);
     auto tok = [&](unsigned scale, unsigned channels) { return e.buf(UINT64(tw / scale) * (th / scale) * channels + 64); };
     if (!e.external) {
         e.tokens = tok(1, 64); e.skip1 = tok(1, 64); e.merged1 = tok(2, 96); e.skip2 = tok(2, 96); e.merged2 = tok(4, 128);
@@ -613,7 +627,9 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     mark(2);
     if (m.enc0LX) e.dispatch(list, m.enc0LX, base + Impl::Enc0LXSlot + 21 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
     else {
-        e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i, (e.gw + 2 + 7) / 8, (e.gh + 2 + 7) / 8);
+        e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i,
+                   m.presetL ? ((e.gw + 2 + 7) / 8) : (((e.gw + 2 + 7) / 8 + 1) / 2),
+                   m.presetL ? ((e.gh + 2 + 7) / 8) : (((e.gh + 2 + 7) / 8 + 1) / 2));
         if (m.presetL) e.dispatch(list, m.enc0L, Impl::Enc0LBase, (e.gw + 9) / 8, (e.gh + 9) / 8);
     }
     mark(3);
@@ -692,7 +708,7 @@ void MEngine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& 
         e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i, (e.gw + 2 + 7) / 8, (e.gh + 2 + 7) / 8);
         e.dispatch(list, m.enc0Planes, Impl::Enc0LBase, (e.gw + 9) / 8, (e.gh + 9) / 8);
     } else
-        e.dispatch(list, m.enc0Planes, base + Impl::Enc0Slot + 14 * i, (e.gw + 2 + 7) / 8, (e.gh + 2 + 7) / 8);
+        e.dispatch(list, m.enc0Planes, base + Impl::Enc0Slot + 14 * i, ((e.gw + 2 + 7) / 8 + 1) / 2, ((e.gh + 2 + 7) / 8 + 1) / 2);
     for (auto& [r, state] : e.now)
         if (state != e.rest.at(r)) e.barriers.push_back(transition(r, state, e.rest.at(r)));
     e.flush(list);

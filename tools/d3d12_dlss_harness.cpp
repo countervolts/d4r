@@ -25,7 +25,11 @@
 #include <vector>
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <thread>
+#include <tlhelp32.h>
 #include "d4r_vkd3d_interop.h"
+#include "d4r_rr_bench_scene.h"
 
 using NgxResult = unsigned int;
 constexpr NgxResult NGX_SUCCESS = 1;
@@ -36,20 +40,48 @@ struct NgxHandle
 
 extern "C"
 {
+    void d4r_ngx_set_ull(void* parameters, const char* name, unsigned long long value);
     void d4r_ngx_set_float(void* parameters, const char* name, float value);
     void d4r_ngx_set_uint(void* parameters, const char* name, unsigned int value);
     void d4r_ngx_set_int(void* parameters, const char* name, int value);
     void d4r_ngx_set_d3d12_resource(void* parameters, const char* name, ID3D12Resource* value);
     void d4r_ngx_set_void(void* parameters, const char* name, void* value);
     NgxResult d4r_ngx_get_int(void* parameters, const char* name, int* value);
+    NgxResult d4r_ngx_get_uint(void* parameters, const char* name, unsigned int* value);
+    NgxResult d4r_ngx_get_ull(void* parameters, const char* name, unsigned long long* value);
+    NgxResult d4r_ngx_get_float(void* parameters, const char* name, float* value);
+    NgxResult d4r_ngx_get_void(void* parameters, const char* name, void** value);
 }
 
+using PFN_Init = NgxResult (*)(unsigned long long, const wchar_t*, ID3D12Device*, const void*, unsigned int);
 using PFN_Init_Ext = NgxResult (*)(unsigned long long, const wchar_t*, ID3D12Device*, unsigned int, const void*);
+using PFN_Init_ProjectID = NgxResult (*)(const char*, int, const char*, const wchar_t*, ID3D12Device*, unsigned int, const void*);
 using PFN_Parameters = NgxResult (*)(void**);
+using PFN_DestroyParameters = NgxResult (*)(void*);
+using PFN_GetScratchBufferSize = NgxResult (*)(unsigned int, const void*, size_t*);
 using PFN_CreateFeature = NgxResult (*)(ID3D12GraphicsCommandList*, unsigned int, void*, NgxHandle**);
 using PFN_Evaluate = NgxResult (*)(ID3D12GraphicsCommandList*, const NgxHandle*, void*, void*);
 using PFN_Release = NgxResult (*)(NgxHandle*);
 using PFN_Shutdown = NgxResult (*)();
+using PFN_Shutdown1 = NgxResult (*)(ID3D12Device*);
+
+struct NgxPathListInfo
+{
+    const wchar_t* const* Path;
+    unsigned int Length;
+};
+struct NgxLoggingInfo
+{
+    void* LoggingCallback;
+    int MinimumLoggingLevel;
+    bool DisableOtherLoggingSinks;
+};
+struct NgxFeatureCommonInfo
+{
+    NgxPathListInfo PathListInfo;
+    void* InternalData;
+    NgxLoggingInfo LoggingInfo;
+};
 
 struct NgxApplicationIdentifier
 {
@@ -125,6 +157,232 @@ static bool check(HRESULT hr, const char* what)
     return SUCCEEDED(hr);
 }
 
+// --- Diagnostics -----------------------------------------------------------------------------------------------
+// Every log line the harness writes for a reference run can be placed in time, and a run that stops always says
+// where: the last stage reached, the frame, and why it ended (watchdog, Ctrl+C, crash, GPU timeout).
+static const auto g_startTime = std::chrono::steady_clock::now();
+static std::atomic<const char*> g_stage{"startup"};
+static std::atomic<int> g_stageFrame{0};
+static std::atomic<long long> g_progressMs{0};
+
+static double elapsed_s()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_startTime).count();
+}
+static void touch_progress()
+{
+    g_progressMs = static_cast<long long>(elapsed_s() * 1000.0);
+}
+// Records the current stage (a string literal) without printing; the watchdog and crash reports name it.
+static void stage_quiet(const char* name, int frame = 0)
+{
+    g_stage = name;
+    g_stageFrame = frame;
+    touch_progress();
+}
+// Records and prints a stage with the time since the process started.
+static void stage(const char* name, int frame = 0)
+{
+    stage_quiet(name, frame);
+    if (frame > 0)
+        std::printf("[%8.3fs] stage: %s (frame %d)\n", elapsed_s(), name, frame);
+    else
+        std::printf("[%8.3fs] stage: %s\n", elapsed_s(), name);
+    std::fflush(stdout);
+}
+
+static void print_gpu_state(FILE* out)
+{
+    if (g_fence != nullptr && g_device != nullptr)
+        std::fprintf(out, "  gpu: fence submitted=%llu completed=%llu device_removed_reason=0x%08lx\n",
+                     static_cast<unsigned long long>(g_fenceValue),
+                     static_cast<unsigned long long>(g_fence->GetCompletedValue()),
+                     static_cast<unsigned long>(g_device->GetDeviceRemovedReason()));
+}
+
+static BOOL WINAPI console_ctrl_handler(DWORD type)
+{
+    const char* what = type == CTRL_C_EVENT ? "Ctrl+C" : type == CTRL_BREAK_EVENT ? "Ctrl+Break"
+                     : type == CTRL_CLOSE_EVENT ? "console window closed" : "logoff/shutdown";
+    std::printf("[%8.3fs] INTERRUPTED: %s received during stage '%s' (frame %d); %.1f s since last progress\n",
+                elapsed_s(), what, g_stage.load(), g_stageFrame.load(),
+                elapsed_s() - static_cast<double>(g_progressMs.load()) / 1000.0);
+    print_gpu_state(stdout);
+    std::fflush(stdout);
+    return FALSE; // let the default handler end the process
+}
+
+static std::atomic<bool> g_safeTeardown{false};
+static std::atomic<int> g_safeExitCode{0};
+
+static LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* info)
+{
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    void* address = info->ExceptionRecord->ExceptionAddress;
+    if (g_safeTeardown.load())
+    {
+        std::printf("[%8.3fs] teardown exception 0x%08lx ignored after run succeeded\n",
+                    elapsed_s(), static_cast<unsigned long>(code));
+        std::fflush(stdout);
+        std::fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(g_safeExitCode.load()));
+    }
+    char module[MAX_PATH] = "?";
+    HMODULE owner = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(address), &owner))
+        GetModuleFileNameA(owner, module, MAX_PATH);
+    std::printf("[%8.3fs] CRASH: exception 0x%08lx at %p (%s+0x%llx) during stage '%s' (frame %d)\n",
+                elapsed_s(), static_cast<unsigned long>(code), address, module,
+                owner != nullptr ? static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner)) : 0ULL,
+                g_stage.load(), g_stageFrame.load());
+    if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2)
+        std::printf("  access violation: %s address 0x%llx\n",
+                    info->ExceptionRecord->ExceptionInformation[0] == 0 ? "read" :
+                    info->ExceptionRecord->ExceptionInformation[0] == 1 ? "write" : "execute",
+                    static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
+    print_gpu_state(stdout);
+    std::fflush(stdout);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// D4R_HARNESS_WATCHDOG_S=N: end the process with exit code 125 when no stage made progress for N seconds,
+// reporting where it stopped (a CPU hang inside NGX has no other timeout; the GPU fence wait has its own).
+static void start_watchdog()
+{
+    const char* setting = std::getenv("D4R_HARNESS_WATCHDOG_S");
+    const int limit = setting != nullptr ? std::atoi(setting) : 0;
+    if (limit <= 0)
+        return;
+    std::thread([limit]() {
+        for (;;)
+        {
+            Sleep(1000);
+            const double idle = elapsed_s() - static_cast<double>(g_progressMs.load()) / 1000.0;
+            if (idle >= limit)
+            {
+                std::printf("[%8.3fs] WATCHDOG: no progress for %.0f s (limit %d s); stuck in stage '%s' (frame %d)\n",
+                            elapsed_s(), idle, limit, g_stage.load(), g_stageFrame.load());
+                print_gpu_state(stdout);
+                std::fflush(stdout);
+                std::_Exit(125);
+            }
+        }
+    }).detach();
+}
+
+// Every D4R_HARNESS_* setting of this run, so a reference can be rerun with identical synthetic inputs.
+static void print_harness_environment()
+{
+    char* block = GetEnvironmentStringsA();
+    if (block == nullptr)
+        return;
+    for (const char* entry = block; *entry != '\0'; entry += std::strlen(entry) + 1)
+        if (std::strncmp(entry, "D4R_", 4) == 0)
+            std::printf("env: %s\n", entry);
+    FreeEnvironmentStringsA(block);
+}
+
+// File version of a module without linking version.lib.
+static std::string file_version(const wchar_t* path)
+{
+    static HMODULE version = LoadLibraryA("version.dll");
+    if (version == nullptr)
+        return "?";
+    using SizeFn = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+    using InfoFn = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using QueryFn = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    const auto sizeFn = reinterpret_cast<SizeFn>(reinterpret_cast<void*>(GetProcAddress(version, "GetFileVersionInfoSizeW")));
+    const auto infoFn = reinterpret_cast<InfoFn>(reinterpret_cast<void*>(GetProcAddress(version, "GetFileVersionInfoW")));
+    const auto queryFn = reinterpret_cast<QueryFn>(reinterpret_cast<void*>(GetProcAddress(version, "VerQueryValueW")));
+    if (sizeFn == nullptr || infoFn == nullptr || queryFn == nullptr)
+        return "?";
+    DWORD handle = 0;
+    const DWORD size = sizeFn(path, &handle);
+    if (size == 0)
+        return "none";
+    std::vector<uint8_t> data(size);
+    VS_FIXEDFILEINFO* fixed = nullptr;
+    UINT length = 0;
+    if (!infoFn(path, 0, size, data.data()) || !queryFn(data.data(), L"\\", reinterpret_cast<void**>(&fixed), &length) || fixed == nullptr)
+        return "?";
+    char text[64];
+    std::snprintf(text, sizeof(text), "%lu.%lu.%lu.%lu",
+                  static_cast<unsigned long>(HIWORD(fixed->dwFileVersionMS)), static_cast<unsigned long>(LOWORD(fixed->dwFileVersionMS)),
+                  static_cast<unsigned long>(HIWORD(fixed->dwFileVersionLS)), static_cast<unsigned long>(LOWORD(fixed->dwFileVersionLS)));
+    return text;
+}
+
+// The NGX / DLSS modules actually loaded in this process (which nvngx_dlss.dll the driver picked: the local copy,
+// an OTA model or the driver's own), with path, file version and size.
+static void report_ngx_modules(const char* when)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return;
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    int count = 0;
+    for (BOOL ok = Module32FirstW(snapshot, &entry); ok; ok = Module32NextW(snapshot, &entry))
+    {
+        std::wstring name = entry.szModule;
+        for (wchar_t& c : name) c = static_cast<wchar_t>(towlower(c));
+        if (name.find(L"ngx") == std::wstring::npos && name.find(L"dlss") == std::wstring::npos)
+            continue;
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
+        unsigned long long bytes = 0;
+        if (GetFileAttributesExW(entry.szExePath, GetFileExInfoStandard, &attributes))
+            bytes = (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+        std::printf("NGX module (%s): %ls | ver=%s | size=%llu\n", when, entry.szExePath,
+                    file_version(entry.szExePath).c_str(), bytes);
+        ++count;
+    }
+    CloseHandle(snapshot);
+    if (count == 0)
+        std::printf("NGX module (%s): none loaded\n", when);
+}
+
+// D4R_HARNESS_NGX_LOG=<file>: NGX's own log (NVSDK_NGX_LoggingInfo callback), at
+// D4R_HARNESS_NGX_LOG_LEVEL (0 off, 1 on, 2 verbose; default 2).
+static FILE* g_ngxLog = nullptr;
+static std::mutex g_ngxLogMutex;
+static void ngx_log_callback(const char* message, int level, int feature)
+{
+    std::lock_guard<std::mutex> lock(g_ngxLogMutex);
+    if (g_ngxLog == nullptr || message == nullptr)
+        return;
+    const size_t length = std::strlen(message);
+    std::fprintf(g_ngxLog, "[%8.3fs] L%d F%d %s%s", elapsed_s(), level, feature, message,
+                 length > 0 && message[length - 1] == '\n' ? "" : "\n");
+    std::fflush(g_ngxLog);
+}
+
+// Dedicated VRAM this process uses (DXGI budget query), for comparing NGX's footprint with d4r's.
+static void report_vram(const char* when)
+{
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    static const auto createFactory = reinterpret_cast<CreateFactoryFn>(
+        reinterpret_cast<void*>(GetProcAddress(LoadLibraryA("dxgi.dll"), "CreateDXGIFactory1")));
+    if (createFactory == nullptr || g_device == nullptr)
+        return;
+    IDXGIFactory4* factory = nullptr;
+    IDXGIAdapter3* adapter = nullptr;
+    if (FAILED(createFactory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))))
+        return;
+    LUID luid{};
+    g_device->GetAdapterLuid(&luid);
+    if (SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter))))
+    {
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+        if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)))
+            std::printf("VRAM (%s): process local usage %.1f MiB, budget %.1f MiB\n", when,
+                        static_cast<double>(local.CurrentUsage) / (1024.0 * 1024.0),
+                        static_cast<double>(local.Budget) / (1024.0 * 1024.0));
+        adapter->Release();
+    }
+    factory->Release();
+}
+
 static void submit_and_wait()
 {
     if (!check(g_list->Close(), "Close command list")) std::_Exit(1);
@@ -144,7 +402,8 @@ static void submit_and_wait()
         const DWORD waited = WaitForSingleObject(g_event, timeout);
         if (waited != WAIT_OBJECT_0)
         {
-            std::fprintf(stderr, "GPU fence wait failed: wait=0x%lx timeout=%lu ms fence=%llu completed=%llu device=0x%08lx\n",
+            std::fprintf(stderr, "[%8.3fs] GPU fence wait failed during stage '%s' (frame %d): wait=0x%lx timeout=%lu ms fence=%llu completed=%llu device=0x%08lx\n",
+                         elapsed_s(), g_stage.load(), g_stageFrame.load(),
                          waited, timeout, g_fenceValue, g_fence->GetCompletedValue(), g_device->GetDeviceRemovedReason());
             std::fflush(stderr);
             // The capture is an isolated diagnostic process. Do not enter teardown with outstanding GPU work.
@@ -447,13 +706,31 @@ static float pan_scene(float x, float y, int channel)
 }
 
 static float quality_scene_hdr(float x, float y, UINT outWidth, UINT outHeight);
+static float quality_scene_hdr_inverse(float x, float y, UINT outWidth, UINT outHeight);
 static bool quality_hdr();
+static bool quality_inverse()
+{
+    static const bool inv = std::getenv("D4R_HARNESS_QUALITY_INVERSE") != nullptr &&
+                            std::atoi(std::getenv("D4R_HARNESS_QUALITY_INVERSE")) != 0;
+    return inv;
+}
 static float quality_scene(float x, float y, UINT outWidth, UINT outHeight)
 {
     if (quality_hdr())
-        return quality_scene_hdr(x, y, outWidth, outHeight);
+        return quality_inverse() ? quality_scene_hdr_inverse(x, y, outWidth, outHeight)
+                                 : quality_scene_hdr(x, y, outWidth, outHeight);
     const float u = x / outWidth, v = y / outHeight;
     auto frac = [](float value) { return value - std::floor(value); };
+    if (quality_inverse())
+    {
+        if (u > 0.05f && u < 0.45f && v > 0.1f && v < 0.9f) // inverse blinds: dark slats on bright field
+            return frac(y / 5.0f) < 0.35f ? 0.06f : 0.90f;
+        if (u > 0.55f && u < 0.95f && v > 0.1f && v < 0.45f) // inverse thin poles: dark wires on bright sky
+            return frac(x / 7.0f) < 0.2f ? 0.08f : 0.88f;
+        if (u > 0.55f && u < 0.95f && v > 0.55f && v < 0.9f) // inverse diagonals
+            return frac((x + y) / 6.0f) < 0.25f ? 0.10f : 0.86f;
+        return 0.72f + 0.12f * std::sin(u * 6.0f) * std::cos(v * 5.0f);
+    }
     if (u > 0.05f && u < 0.45f && v > 0.1f && v < 0.9f) // blinds: 5 px period, 35% slat
         return frac(y / 5.0f) < 0.35f ? 0.9f : 0.08f;
     if (u > 0.55f && u < 0.95f && v > 0.1f && v < 0.45f) // thin poles: 7 px period, 1.4 px wide
@@ -494,12 +771,218 @@ static float quality_scene_hdr(float x, float y, UINT outWidth, UINT outHeight)
     default: return 0.3f;
     }
 }
+static float quality_scene_hdr_inverse(float x, float y, UINT outWidth, UINT outHeight)
+{
+    const float u = x / outWidth, v = y / outHeight;
+    auto frac = [](float value) { return value - std::floor(value); };
+    switch (quality_hdr_region(u, v))
+    {
+    case 0: { const float dx = frac(x / 9.0f) * 9.0f - 4.5f, dy = frac(y / 9.0f) * 9.0f - 4.5f;
+              return dx * dx + dy * dy < 0.45f * 0.45f ? 0.02f : 20.0f; }
+    case 1: return frac((x - y) / 11.0f) * 11.0f < 0.8f * 1.41421356f ? 0.02f : 6.0f;
+    case 2: return frac(y / 5.0f) < 0.35f ? 0.03f : 4.0f;
+    case 3: return 8.0f * std::pow(0.05f / 8.0f, (u - 0.55f) / 0.4f);
+    default: return 3.0f;
+    }
+}
 static int quality_hdr_mode()
 {
     static const int mode = std::getenv("D4R_HARNESS_QUALITY_HDR") ? std::atoi(std::getenv("D4R_HARNESS_QUALITY_HDR")) : 0;
     return mode;
 }
 static bool quality_hdr() { return quality_hdr_mode() != 0; }
+
+// Disocclusion + camera-cut scene (D4R_HARNESS_DISOCCLUSION=1): crisp moving foreground occluder sweeping across
+// a high-frequency background with sharp depth & motion discontinuities, plus a mid-run camera cut (Reset=1).
+struct DisoccBox
+{
+    float x0, y0, x1, y1, vx;
+    bool postCut;
+};
+static DisoccBox disocc_box_at(int frame, UINT outWidth, UINT outHeight, int cutFrame)
+{
+    const bool postCut = frame >= cutFrame;
+    const float bw = outWidth * 0.22f, bh = outHeight * 0.50f;
+    const float y0 = outHeight * 0.25f;
+    if (!postCut)
+    {
+        const float vx = 12.0f;
+        const float x0 = outWidth * 0.15f + static_cast<float>(frame - 1) * vx;
+        return {x0, y0, x0 + bw, y0 + bh, vx, false};
+    }
+    const float vx = -12.0f;
+    const float x0 = outWidth * 0.58f + static_cast<float>(frame - cutFrame) * vx;
+    return {x0, y0, x0 + bw, y0 + bh, vx, true};
+}
+static float disocc_scene_sample(float x, float y, UINT outWidth, UINT outHeight, const DisoccBox& box, bool* outOccluder = nullptr)
+{
+    const bool hit = x >= box.x0 && x < box.x1 && y >= box.y0 && y < box.y1;
+    if (outOccluder) *outOccluder = hit;
+    auto frac = [](float value) { return value - std::floor(value); };
+    if (hit)
+    {
+        const float lx = x - box.x0, ly = y - box.y0;
+        const bool grid = (frac(lx / 4.0f) < 0.25f) || (frac(ly / 4.0f) < 0.25f);
+        return box.postCut ? (grid ? 0.85f : 0.16f) : (grid ? 0.15f : 0.78f);
+    }
+    const float u = x / outWidth, v = y / outHeight;
+    float bg = 0.3f + 0.1f * std::sin(u * 6.0f) * std::cos(v * 5.0f);
+    if (u > 0.05f && u < 0.45f && v > 0.1f && v < 0.9f)
+        bg = frac(y / 5.0f) < 0.35f ? 0.9f : 0.08f;
+    else if (u > 0.55f && u < 0.95f && v > 0.1f && v < 0.45f)
+        bg = frac(x / 7.0f) < 0.2f ? 0.85f : 0.1f;
+    else if (u > 0.55f && u < 0.95f && v > 0.55f && v < 0.9f)
+        bg = frac((x + y) / 6.0f) < 0.25f ? 0.8f : 0.12f;
+    return box.postCut ? (1.0f - bg) : bg;
+}
+
+// Adversarial numerical edge-case stress (D4R_HARNESS_STRESS_EDGE=1): injects small isolated patches of
+// NaN, +Inf, -Inf, FP16-max (65504), negative RGB (-4.0), and FP16 subnormals (~6e-8..1.8e-6) into color.
+struct StressPatch { UINT x0, y0, w, h; uint16_t bits; bool subnormal; };
+static std::array<StressPatch, 6> stress_patches(UINT inWidth, UINT inHeight)
+{
+    return {{
+        {inWidth / 8,       inHeight / 8,     4,  4,  0x7e00u, false}, // NaN
+        {inWidth * 3 / 8,   inHeight / 8,     4,  4,  0x7c00u, false}, // +Inf
+        {inWidth * 5 / 8,   inHeight / 8,     4,  4,  0xfc00u, false}, // -Inf
+        {inWidth * 7 / 8,   inHeight / 8,     8,  8,  0x7bffu, false}, // HDR 65504 overflow
+        {inWidth / 8,       inHeight * 7 / 8, 8,  8,  0xc400u, false}, // Negative -4.0
+        {inWidth * 5 / 8,   inHeight * 7 / 8, 32, 32, 0x0001u, true},  // Subnormals 0x0001..0x001f
+    }};
+}
+static void inject_stress_edge_patches(std::vector<uint16_t>& color, UINT inWidth, UINT inHeight, UINT stride)
+{
+    for (const StressPatch& sp : stress_patches(inWidth, inHeight))
+    {
+        for (UINT dy = 0; dy < sp.h && sp.y0 + dy < inHeight; ++dy)
+            for (UINT dx = 0; dx < sp.w && sp.x0 + dx < inWidth; ++dx)
+            {
+                const size_t p = (static_cast<size_t>(sp.y0 + dy) * stride + (sp.x0 + dx)) * 4;
+                const uint16_t v = sp.subnormal ? static_cast<uint16_t>(1u + ((dx + dy) & 0x1fu)) : sp.bits;
+                color[p + 0] = color[p + 1] = color[p + 2] = v;
+                color[p + 3] = 0x3c00u;
+            }
+    }
+}
+static void evaluate_stress_edge(const uint16_t* halves, UINT outWidth, UINT outHeight, UINT inWidth, UINT inHeight,
+                                 const std::vector<float>* truth, int canvasWidth, int canvasX0, int canvasY0,
+                                 int shiftX, int shiftY, const char* reportPath, int frame)
+{
+    const auto patches = stress_patches(inWidth, inHeight);
+    const float sx = static_cast<float>(outWidth) / inWidth, sy = static_cast<float>(outHeight) / inHeight;
+    auto in_box = [&](UINT x, UINT y, const StressPatch& sp, int pad) {
+        const int ox0 = static_cast<int>(sp.x0 * sx) - pad, oy0 = static_cast<int>(sp.y0 * sy) - pad;
+        const int ox1 = static_cast<int>((sp.x0 + sp.w) * sx) + pad, oy1 = static_cast<int>((sp.y0 + sp.h) * sy) + pad;
+        return static_cast<int>(x) >= ox0 && static_cast<int>(x) < ox1 &&
+               static_cast<int>(y) >= oy0 && static_cast<int>(y) < oy1;
+    };
+    size_t nonfinite = 0, negChannels = 0, hdr65504Nf = 0, cleanCount = 0;
+    float maxOut = 0.0f, subnormalMax = 0.0f, hdr65504Max = 0.0f;
+    double cleanSq = 0.0;
+    for (UINT y = 0; y < outHeight; ++y)
+        for (UINT x = 0; x < outWidth; ++x)
+        {
+            const size_t idx = static_cast<size_t>(y) * outWidth + x;
+            const bool isHdr = in_box(x, y, patches[3], 4);
+            const bool isSub = in_box(x, y, patches[5], -4);
+            bool anyPatchNear = false;
+            for (const auto& sp : patches)
+                if (in_box(x, y, sp, 24)) { anyPatchNear = true; break; }
+            float luma = 0.0f;
+            bool finitePx = true;
+            for (int c = 0; c < 3; ++c)
+            {
+                const float v = static_cast<float>(std::bit_cast<_Float16>(halves[idx * 4 + c]));
+                if (!std::isfinite(v))
+                {
+                    ++nonfinite;
+                    if (isHdr) ++hdr65504Nf;
+                    finitePx = false;
+                }
+                else
+                {
+                    if (v < -0.01f) ++negChannels;
+                    if (v > maxOut) maxOut = v;
+                    if (isHdr && v > hdr65504Max) hdr65504Max = v;
+                    luma += v;
+                }
+            }
+            if (finitePx)
+            {
+                luma /= 3.0f;
+                if (isSub && std::fabs(luma) > subnormalMax) subnormalMax = std::fabs(luma);
+                if (!anyPatchNear && truth != nullptr && !truth->empty())
+                {
+                    const int cx = static_cast<int>(x) - shiftX, cy = static_cast<int>(y) - shiftY;
+                    const float t = (*truth)[static_cast<size_t>(cy - canvasY0) * canvasWidth + (cx - canvasX0)];
+                    const float d = std::clamp(luma, 0.0f, 1.0f) - std::clamp(t, 0.0f, 1.0f);
+                    cleanSq += static_cast<double>(d) * d;
+                    ++cleanCount;
+                }
+            }
+        }
+    const double cleanPsnr = cleanCount ? 10.0 * std::log10(1.0 / std::max(cleanSq / cleanCount, 1e-12)) : -1.0;
+    const int pass = (nonfinite == 0 && subnormalMax < 0.05f) ? 1 : 0;
+    FILE* out = (reportPath && *reportPath) ? std::fopen(reportPath, "a") : stdout;
+    if (!out) out = stdout;
+    std::fprintf(out, "STRESS summary frame=%d nonfinite=%zu neg=%zu max_out=%.4f subnormal_max=%.6f hdr65504_nf=%zu hdr65504_max=%.2f clean_psnr=%.2f pass=%d\n",
+                 frame, nonfinite, negChannels, maxOut, subnormalMax, hdr65504Nf, hdr65504Max, cleanPsnr, pass);
+    if (out != stdout) std::fclose(out);
+}
+
+// Actionable image-quality diagnostics vs Ground Truth (tone-mapped x/(1+x) for HDR, linear [0,1] for SDR):
+//   bias         = mean(out - gt): >0 too bright, <0 too dark (exposure / tone curve mismatch)
+//   sharp_ratio  = grad(out) / grad(gt): <0.90 blurrier than GT, >1.10 oversharpened/ringing/noisy
+//   p99_abs/max  = 99th-percentile & peak |err|: distinguishes localized edge/clamp bugs from global drift
+//   dark/mid/hi  = RMSE split by GT luminance (<0.10 shadows, 0.10..0.80 midtones, >0.80 highlights)
+static void emit_quality_diag(const std::vector<float>& outImg, const std::vector<float>& gtImg,
+                              UINT width, UINT height, const char* reportPath, const char* tag)
+{
+    const size_t n = static_cast<size_t>(width) * height;
+    if (outImg.size() < n || gtImg.size() < n || n == 0) return;
+    double biasSum = 0.0, darkSq = 0.0, midSq = 0.0, hiSq = 0.0;
+    size_t darkN = 0, midN = 0, hiN = 0;
+    double outGrad = 0.0, gtGrad = 0.0;
+    std::vector<float> absErr;
+    absErr.reserve(n / 4 + 1);
+    float maxAbs = 0.0f;
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x)
+        {
+            const size_t i = static_cast<size_t>(y) * width + x;
+            const float o = outImg[i], g = gtImg[i];
+            const float d = o - g, ad = std::fabs(d);
+            biasSum += d;
+            if (ad > maxAbs) maxAbs = ad;
+            if (((x | y) & 1u) == 0u) absErr.push_back(ad);
+            if (g < 0.10f) { darkSq += static_cast<double>(d) * d; ++darkN; }
+            else if (g <= 0.80f) { midSq += static_cast<double>(d) * d; ++midN; }
+            else { hiSq += static_cast<double>(d) * d; ++hiN; }
+            if (x + 1 < width && y + 1 < height)
+            {
+                const size_t ir = i + 1, id = i + width;
+                outGrad += std::fabs(outImg[ir] - o) + std::fabs(outImg[id] - o);
+                gtGrad  += std::fabs(gtImg[ir] - g)  + std::fabs(gtImg[id] - g);
+            }
+        }
+    float p99 = 0.0f;
+    if (!absErr.empty())
+    {
+        const size_t k = std::min(absErr.size() - 1, static_cast<size_t>(absErr.size() * 0.99));
+        std::nth_element(absErr.begin(), absErr.begin() + k, absErr.end());
+        p99 = absErr[k];
+    }
+    const double bias = biasSum / static_cast<double>(n);
+    const double sharp = gtGrad > 1e-6 ? (outGrad / gtGrad) : 1.0;
+    const double darkR = darkN ? std::sqrt(darkSq / darkN) : 0.0;
+    const double midR  = midN  ? std::sqrt(midSq / midN)   : 0.0;
+    const double hiR   = hiN   ? std::sqrt(hiSq / hiN)     : 0.0;
+    FILE* out = (reportPath && *reportPath) ? std::fopen(reportPath, "a") : stdout;
+    if (!out) out = stdout;
+    std::fprintf(out, "DIAG summary tag=%s bias=%+.5f sharp_ratio=%.4f p99_abs=%.4f max_abs=%.4f dark_rmse=%.4f mid_rmse=%.4f hi_rmse=%.4f\n",
+                 tag, bias, sharp, p99, maxAbs, darkR, midR, hiR);
+    if (out != stdout) std::fclose(out);
+}
 
 // Pole and cable geometry resembling the reported Townfall failure. All
 // positions are in output pixels, so both resource-width cases get identical
@@ -1113,6 +1596,20 @@ int main(int argc, char** argv)
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     trace_stage("entered main");
+    SetUnhandledExceptionFilter(unhandled_exception_filter);
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    {
+        SYSTEMTIME now{};
+        GetSystemTime(&now);
+        std::printf("harness start: %04u-%02u-%02u %02u:%02u:%02u UTC, pid %lu, args:",
+                    now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, GetCurrentProcessId());
+        for (int index = 1; index < argc; ++index)
+            std::printf(" \"%s\"", argv[index]);
+        std::printf("\n");
+    }
+    print_harness_environment();
+    stage("startup");
+    start_watchdog();
     if (argc < 3)
     {
         std::fprintf(stderr, "usage: %s SHIM_DLL OUTPUT_RAW [FRAMES]\n", argv[0]);
@@ -1185,6 +1682,12 @@ int main(int argc, char** argv)
     }
     const bool qualityScene = std::getenv("D4R_HARNESS_QUALITY_SCENE") != nullptr;
     const bool poleScene = std::getenv("D4R_HARNESS_POLE_SCENE") != nullptr;
+    const bool disoccScene = std::getenv("D4R_HARNESS_DISOCCLUSION") != nullptr &&
+                             std::atoi(std::getenv("D4R_HARNESS_DISOCCLUSION")) != 0;
+    const bool stressEdge = std::getenv("D4R_HARNESS_STRESS_EDGE") != nullptr &&
+                            std::atoi(std::getenv("D4R_HARNESS_STRESS_EDGE")) != 0;
+    const bool rrGtRequested = std::getenv("D4R_HARNESS_RR_GT") != nullptr &&
+                               std::atoi(std::getenv("D4R_HARNESS_RR_GT")) != 0;
     const bool exposureRGBA32 = std::getenv("D4R_HARNESS_EXPOSURE_RGBA32") != nullptr;
     const bool rgba8 = std::getenv("D4R_HARNESS_RGBA8") != nullptr;
     // D4R_HARNESS_OUTPUT_RGB10A2=1: an R10G10B10A2_UNORM output texture (inputs unchanged), as some games pass
@@ -1220,7 +1723,7 @@ int main(int argc, char** argv)
     // this harness's D3D12 output
     const int vulkanPan = std::getenv("D4R_HARNESS_PAN") != nullptr ? std::atoi(std::getenv("D4R_HARNESS_PAN")) : 0;
     const bool temporal = std::getenv("D4R_HARNESS_TEMPORAL") != nullptr || motionScene || jitterScene || qualityScene ||
-                          replayDir != nullptr || vulkanPan != 0;
+                          disoccScene || rrGtRequested || replayDir != nullptr || vulkanPan != 0;
     const bool forceReset = std::getenv("D4R_HARNESS_FORCE_RESET") != nullptr;
     const bool saveFrames = std::getenv("D4R_HARNESS_SAVE_FRAMES") != nullptr;
     const char* waitSetting = std::getenv("D4R_HARNESS_FRAME_WAIT_MS");
@@ -1239,12 +1742,78 @@ int main(int argc, char** argv)
     }
 
     HMODULE d3d12 = LoadLibraryA("d3d12.dll");
+    HMODULE dxgi = LoadLibraryA("dxgi.dll");
     auto createDevice = reinterpret_cast<HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**)>(
         reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12CreateDevice")));
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    const auto createFactory = reinterpret_cast<CreateFactoryFn>(
+        reinterpret_cast<void*>(dxgi != nullptr ? GetProcAddress(dxgi, "CreateDXGIFactory1") : nullptr));
+    IDXGIAdapter1* selectedAdapter = nullptr;
+    if (const char* vendorEnv = std::getenv("D4R_HARNESS_VENDOR"); vendorEnv != nullptr && *vendorEnv != '\0' && createFactory != nullptr)
+    {
+        UINT targetVendor = 0;
+        if (_stricmp(vendorEnv, "nvidia") == 0 || _stricmp(vendorEnv, "nv") == 0) targetVendor = 0x10DE;
+        else if (_stricmp(vendorEnv, "amd") == 0) targetVendor = 0x1002;
+        else if (_stricmp(vendorEnv, "intel") == 0) targetVendor = 0x8086;
+        IDXGIFactory1* enumFactory = nullptr;
+        if (targetVendor != 0 && SUCCEEDED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&enumFactory))))
+        {
+            IDXGIAdapter1* candidate = nullptr;
+            for (UINT idx = 0; enumFactory->EnumAdapters1(idx, &candidate) != DXGI_ERROR_NOT_FOUND; ++idx)
+            {
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(candidate->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+                    desc.VendorId == targetVendor)
+                {
+                    selectedAdapter = candidate;
+                    break;
+                }
+                candidate->Release();
+            }
+            enumFactory->Release();
+        }
+        if (targetVendor != 0 && selectedAdapter == nullptr)
+        {
+            std::fprintf(stderr, "No hardware DXGI adapter found for D4R_HARNESS_VENDOR=%s (0x%04x)\n", vendorEnv, targetVendor);
+            return 1;
+        }
+    }
     if (createDevice == nullptr ||
-        !check(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&g_device)),
+        !check(createDevice(selectedAdapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&g_device)),
                "D3D12CreateDevice"))
+    {
+        if (selectedAdapter != nullptr) selectedAdapter->Release();
         return 1;
+    }
+    if (selectedAdapter != nullptr)
+    {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(selectedAdapter->GetDesc1(&desc)))
+            std::printf("D3D12 adapter: %ls (vendor=0x%04x device=0x%04x vram=%llu MiB)\n",
+                        desc.Description, desc.VendorId, desc.DeviceId,
+                        static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024ULL * 1024ULL)));
+        selectedAdapter->Release();
+    }
+    else if (createFactory != nullptr)
+    {
+        IDXGIFactory4* infoFactory = nullptr;
+        IDXGIAdapter1* activeAdapter = nullptr;
+        LUID luid{};
+        g_device->GetAdapterLuid(&luid);
+        if (SUCCEEDED(createFactory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&infoFactory))))
+        {
+            if (SUCCEEDED(infoFactory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&activeAdapter))))
+            {
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(activeAdapter->GetDesc1(&desc)))
+                    std::printf("D3D12 adapter: %ls (vendor=0x%04x device=0x%04x vram=%llu MiB)\n",
+                                desc.Description, desc.VendorId, desc.DeviceId,
+                                static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024ULL * 1024ULL)));
+                activeAdapter->Release();
+            }
+            infoFactory->Release();
+        }
+    }
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     check(g_device->CreateCommandQueue(&queueDesc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&g_queue)),
@@ -1260,6 +1829,7 @@ int main(int argc, char** argv)
     g_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     std::printf("D3D12 device ready\n");
     trace_stage("D3D12 device ready");
+    stage("D3D12 device ready");
 
     // Synthetic inputs, identical to ngx_cuda_probe.cpp.
     std::vector<uint16_t> color(static_cast<size_t>(resourceWidth) * inHeight * 4);
@@ -1429,6 +1999,15 @@ int main(int argc, char** argv)
     ID3D12Resource* disocclusionMask = nullptr;
     ID3D12Resource* colorBeforeParticles = nullptr;
     ID3D12Resource* subsurfaceGuide = nullptr;
+    bool rrGtHitDistance = false;
+    if (reconstruction && rrGtRequested && replayDir == nullptr)
+    {
+        hitDistance = create_texture(resourceWidth, inHeight, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        if (!hitDistance) return 1;
+        std::vector<uint16_t> initHit(static_cast<size_t>(resourceWidth) * inHeight, d4r_rr_scene::to_half(100.0f));
+        upload(hitDistance, initHit.data(), resourceWidth * sizeof(uint16_t), srv);
+        rrGtHitDistance = true;
+    }
     if (const char* extra = reconstruction ? std::getenv("D4R_HARNESS_RR_EXTRA") : nullptr)
     {
         if (std::strstr(extra, "hit") != nullptr)
@@ -1585,55 +2164,297 @@ int main(int argc, char** argv)
         return 1;
     }
     auto init = reinterpret_cast<PFN_Init_Ext>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_Init_Ext")));
+    auto initLegacy = reinterpret_cast<PFN_Init>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_Init")));
+    auto initProjectId = reinterpret_cast<PFN_Init_ProjectID>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_Init_ProjectID")));
     auto capability = reinterpret_cast<PFN_Parameters>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_GetCapabilityParameters")));
     auto allocate = reinterpret_cast<PFN_Parameters>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_AllocateParameters")));
+    auto destroyParameters = reinterpret_cast<PFN_DestroyParameters>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_DestroyParameters")));
+    auto getScratchBufferSize = reinterpret_cast<PFN_GetScratchBufferSize>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_GetScratchBufferSize")));
     auto createFeature = reinterpret_cast<PFN_CreateFeature>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_CreateFeature")));
     auto evaluate = reinterpret_cast<PFN_Evaluate>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_EvaluateFeature")));
     auto release = reinterpret_cast<PFN_Release>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_ReleaseFeature")));
     auto shutdown = reinterpret_cast<PFN_Shutdown>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_Shutdown")));
+    auto shutdown1 = reinterpret_cast<PFN_Shutdown1>(reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_Shutdown1")));
+    if ((init == nullptr && initLegacy == nullptr && initProjectId == nullptr) || capability == nullptr || allocate == nullptr ||
+        createFeature == nullptr || evaluate == nullptr || release == nullptr)
+    {
+        std::fprintf(stderr, "Missing required NVSDK_NGX_D3D12 exports in %s\n", argv[1]);
+        return 1;
+    }
 
     wchar_t dataPath[MAX_PATH];
     GetTempPathW(MAX_PATH, dataPath);
+    // D4R_HARNESS_NGX_DATA_PATH=<dir>: NGX's application data path, where NGX writes its own nvngx*.log files.
+    if (const char* ngxData = std::getenv("D4R_HARNESS_NGX_DATA_PATH"); ngxData != nullptr && *ngxData != '\0')
+    {
+        CreateDirectoryA(ngxData, nullptr);
+        MultiByteToWideChar(CP_ACP, 0, ngxData, -1, dataPath, MAX_PATH);
+        std::printf("NGX data path: %s\n", ngxData);
+    }
+    std::vector<std::wstring> featureDirsWide;
+    std::vector<const wchar_t*> featurePaths;
+    NgxFeatureCommonInfo featureCommonInfo{};
+    const NgxFeatureCommonInfo* featureInfoPtr = nullptr;
+    if (const char* featureDirEnv = std::getenv("D4R_HARNESS_FEATURE_DIR"); featureDirEnv != nullptr && *featureDirEnv != '\0')
+    {
+        std::string remaining = featureDirEnv;
+        while (!remaining.empty())
+        {
+            const size_t sep = remaining.find(';');
+            std::string item = sep == std::string::npos ? remaining : remaining.substr(0, sep);
+            remaining = sep == std::string::npos ? std::string() : remaining.substr(sep + 1);
+            if (item.empty()) continue;
+            const int needed = MultiByteToWideChar(CP_UTF8, 0, item.c_str(), -1, nullptr, 0);
+            if (needed > 1)
+            {
+                std::wstring w(static_cast<size_t>(needed - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, item.c_str(), -1, w.data(), needed);
+                featureDirsWide.push_back(std::move(w));
+            }
+        }
+        if (!featureDirsWide.empty())
+        {
+            for (const auto& w : featureDirsWide)
+            {
+                featurePaths.push_back(w.c_str());
+                std::printf("NGX feature search path: %ls\n", w.c_str());
+            }
+            featureCommonInfo.PathListInfo.Path = featurePaths.data();
+            featureCommonInfo.PathListInfo.Length = static_cast<unsigned int>(featurePaths.size());
+            featureInfoPtr = &featureCommonInfo;
+            // Also register the first feature directory with the Windows loader so _nvngx.dll
+            // can always resolve nvngx_dlss.dll / nvngx_dlssd.dll cleanly.
+            SetDllDirectoryW(featureDirsWide[0].c_str());
+        }
+    }
+    if (const char* ngxLogPath = std::getenv("D4R_HARNESS_NGX_LOG"); ngxLogPath != nullptr && *ngxLogPath != '\0')
+    {
+        g_ngxLog = std::fopen(ngxLogPath, "a");
+        if (g_ngxLog != nullptr)
+        {
+            const char* level = std::getenv("D4R_HARNESS_NGX_LOG_LEVEL");
+            featureCommonInfo.LoggingInfo.LoggingCallback = reinterpret_cast<void*>(&ngx_log_callback);
+            featureCommonInfo.LoggingInfo.MinimumLoggingLevel = level != nullptr ? std::atoi(level) : 2;
+            featureCommonInfo.LoggingInfo.DisableOtherLoggingSinks = false;
+            featureInfoPtr = &featureCommonInfo;
+            std::printf("NGX log callback: level %d -> %s\n", featureCommonInfo.LoggingInfo.MinimumLoggingLevel, ngxLogPath);
+        }
+        else
+            std::printf("NGX log callback: cannot open %s\n", ngxLogPath);
+    }
     const char* appIdSetting = std::getenv("D4R_HARNESS_APP_ID");
     const unsigned long long appId = appIdSetting != nullptr ? std::strtoull(appIdSetting, nullptr, 10) : 241534723ULL;
+    const unsigned int sdkVersion = std::getenv("D4R_HARNESS_SDK_VERSION") != nullptr
+        ? static_cast<unsigned int>(std::strtoul(std::getenv("D4R_HARNESS_SDK_VERSION"), nullptr, 0)) : 0x15u;
+    const bool probeOnly = std::getenv("D4R_HARNESS_PROBE_ONLY") != nullptr;
+    const char* dllBase = std::strrchr(argv[1], '\\');
+    const char* dllBaseSlash = std::strrchr(argv[1], '/');
+    if (dllBaseSlash != nullptr && (dllBase == nullptr || dllBaseSlash > dllBase))
+        dllBase = dllBaseSlash;
+    const char* dllName = dllBase != nullptr ? dllBase + 1 : argv[1];
+    const bool isD4rShim = _strnicmp(dllName, "d4r", 3) == 0 ||
+        GetProcAddress(shim, "d4r_WindowsBackendVersion") != nullptr;
+    const char* vendorEnv = std::getenv("D4R_HARNESS_VENDOR");
+    const bool skipDriverTeardown = !isD4rShim && std::getenv("D4R_HARNESS_FULL_TEARDOWN") == nullptr &&
+        (_stricmp(dllName, "_nvngx.dll") == 0 ||
+         (vendorEnv != nullptr && (_stricmp(vendorEnv, "nvidia") == 0 || _stricmp(vendorEnv, "nv") == 0)));
     // Games discover RR before Init; an initialized-only capability answer hides the mode.
     auto requirements = reinterpret_cast<PFN_Requirements>(
         reinterpret_cast<void*>(GetProcAddress(shim, "NVSDK_NGX_D3D12_GetFeatureRequirements")));
-    NgxFeatureDiscovery discovery{};
-    discovery.sdkVersion = 0x15;
-    discovery.feature = reconstruction ? 13 : 1;
-    discovery.identifier.value.applicationId = appId;
-    discovery.dataPath = dataPath;
-    NgxFeatureRequirement requirement{};
-    using CreateFactoryFn = HRESULT (*)(REFIID, void**);
-    const auto createFactory = reinterpret_cast<CreateFactoryFn>(
-        reinterpret_cast<void*>(GetProcAddress(LoadLibraryA("dxgi.dll"), "CreateDXGIFactory1")));
-    IDXGIFactory4* factory = nullptr;
-    IDXGIAdapter* adapter = nullptr;
-    LUID adapterLuid{};
-    g_device->GetAdapterLuid(&adapterLuid);
-    if (FAILED(createFactory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) ||
-        FAILED(factory->EnumAdapterByLuid(adapterLuid, __uuidof(IDXGIAdapter), reinterpret_cast<void**>(&adapter))))
-        return 1;
-    const NgxResult discoveryResult = requirements(adapter, &discovery, &requirement);
-    adapter->Release();
-    factory->Release();
-    std::printf("GetFeatureRequirements before Init -> 0x%08x, feature=%u supported=%u\n",
-                discoveryResult, discovery.feature, requirement.supported);
-    if (discoveryResult != NGX_SUCCESS || requirement.supported != 0)
-        return 1;
-    NgxResult result = init(appId, dataPath, g_device, 0x15, nullptr);
-    trace_stage(result == NGX_SUCCESS ? "NGX init succeeded" : "NGX init failed");
-    std::printf("NVSDK_NGX_D3D12_Init_Ext -> 0x%08x\n", result);
+    if (requirements != nullptr && createFactory != nullptr)
+    {
+        IDXGIFactory4* factory = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        LUID adapterLuid{};
+        g_device->GetAdapterLuid(&adapterLuid);
+        if (FAILED(createFactory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) ||
+            FAILED(factory->EnumAdapterByLuid(adapterLuid, __uuidof(IDXGIAdapter), reinterpret_cast<void**>(&adapter))))
+            return 1;
+        auto check_req = [&](unsigned int feat) {
+            NgxFeatureDiscovery discovery{};
+            discovery.sdkVersion = sdkVersion;
+            discovery.feature = feat;
+            discovery.identifier.value.applicationId = appId;
+            discovery.dataPath = dataPath;
+            discovery.featureInfo = featureInfoPtr;
+            NgxFeatureRequirement requirement{};
+            const NgxResult r = requirements(adapter, &discovery, &requirement);
+            std::printf("GetFeatureRequirements before Init -> 0x%08x, feature=%u supported=%u\n",
+                        r, discovery.feature, requirement.supported);
+            return r == NGX_SUCCESS && requirement.supported == 0;
+        };
+        if (probeOnly)
+        {
+            check_req(1);
+            check_req(13);
+        }
+        else
+        {
+            check_req(reconstruction ? 13u : 1u);
+        }
+        adapter->Release();
+        factory->Release();
+    }
+    auto call_init_project = [&](unsigned int ver) -> NgxResult {
+        if (initProjectId == nullptr) return 0xBAD00001u;
+        return initProjectId("24480451-f00d-face-1304-0308dabad187", 0, "1.0", dataPath, g_device, ver, featureInfoPtr);
+    };
+    auto call_init_appid = [&](unsigned int ver) -> NgxResult {
+        if (init != nullptr)
+            return init(appId, dataPath, g_device, ver, featureInfoPtr);
+        if (initLegacy != nullptr)
+            return initLegacy(appId, dataPath, g_device, featureInfoPtr, ver);
+        return 0xBAD00001u;
+    };
+    auto check_available = [&](int& srAvail, int& srInit, int& rrAvail, int& rrInit) -> bool {
+        void* caps = nullptr;
+        if (capability(&caps) != NGX_SUCCESS || caps == nullptr) return false;
+        d4r_ngx_get_int(caps, "SuperSampling.Available", &srAvail);
+        d4r_ngx_get_int(caps, "SuperSampling.FeatureInitResult", &srInit);
+        d4r_ngx_get_int(caps, "SuperSamplingDenoising.Available", &rrAvail);
+        d4r_ngx_get_int(caps, "SuperSamplingDenoising.FeatureInitResult", &rrInit);
+        // NOTE: Do NOT call DestroyParameters on GetCapabilityParameters() — official NVIDIA _nvngx.dll
+        // owns this singleton and destroying it causes an access violation on subsequent calls/shutdown.
+        return true;
+    };
+    // Modern NVIDIA NGX drivers (including Blackwell / RTX 50-series) require ProjectID init when
+    // AppID init reports SuperSampling.Available=0. Try ProjectID first when available.
+    stage("NGX init");
+    NgxResult result = 0xBAD00001u;
+    bool usedProjectId = false;
+    if (initProjectId != nullptr)
+    {
+        result = call_init_project(sdkVersion);
+        if (result != NGX_SUCCESS && sdkVersion != 0x13u)
+            result = call_init_project(0x13u);
+        usedProjectId = (result == NGX_SUCCESS);
+        std::printf("NVSDK_NGX_D3D12_Init_ProjectID -> 0x%08x\n", result);
+    }
+    if (result != NGX_SUCCESS)
+    {
+        result = call_init_appid(sdkVersion);
+        if (result != NGX_SUCCESS && sdkVersion != 0x13u)
+        {
+            std::printf("NGX Init(0x%x) -> 0x%08x, retrying with 0x13\n", sdkVersion, result);
+            result = call_init_appid(0x13u);
+        }
+        std::printf("NVSDK_NGX_D3D12_Init_Ext -> 0x%08x\n", result);
+    }
     if (result != NGX_SUCCESS)
         return 1;
-    void* capabilities = nullptr;
-    result = capability(&capabilities);
-    int available = -1;
-    const char* availabilityKey = reconstruction ? "SuperSamplingDenoising.Available" : "SuperSampling.Available";
-    if (result == NGX_SUCCESS)
-        d4r_ngx_get_int(capabilities, availabilityKey, &available);
-    std::printf("GetCapabilityParameters -> 0x%08x, %s=%d\n", result, availabilityKey, available);
+    int srAvail = -1, srInit = 0, rrAvail = -1, rrInit = 0;
+    check_available(srAvail, srInit, rrAvail, rrInit);
+    std::printf("Capabilities: SuperSampling.Available=%d (init=0x%08x), SuperSamplingDenoising.Available=%d (init=0x%08x)\n",
+                srAvail, static_cast<unsigned int>(srInit), rrAvail, static_cast<unsigned int>(rrInit));
+    // If ProjectID succeeded but SR is unavailable, also try AppID fallback just in case
+    if (usedProjectId && srAvail <= 0 && (init != nullptr || initLegacy != nullptr))
+    {
+        if (shutdown1 != nullptr) shutdown1(g_device);
+        else if (shutdown != nullptr) shutdown();
+        NgxResult r2 = call_init_appid(sdkVersion);
+        std::printf("Fallback NVSDK_NGX_D3D12_Init_Ext -> 0x%08x\n", r2);
+        if (r2 == NGX_SUCCESS)
+        {
+            srAvail = -1; srInit = 0; rrAvail = -1; rrInit = 0;
+            check_available(srAvail, srInit, rrAvail, rrInit);
+            std::printf("Fallback Capabilities: SuperSampling.Available=%d (init=0x%08x), SuperSamplingDenoising.Available=%d (init=0x%08x)\n",
+                        srAvail, static_cast<unsigned int>(srInit), rrAvail, static_cast<unsigned int>(rrInit));
+        }
+        else
+        {
+            std::fflush(stdout);
+            std::fflush(stderr);
+            g_safeExitCode = 1;
+            g_safeTeardown = true;
+            return 1;
+        }
+    }
+    trace_stage("NGX init succeeded");
+    stage("NGX init done");
+    report_ngx_modules("after init");
+    if (void* caps = nullptr; capability(&caps) == NGX_SUCCESS && caps != nullptr)
+    {
+        for (const char* prefix : {"SuperSampling", "SuperSamplingDenoising", "FrameGeneration", "FrameInterpolation"})
+            for (const char* key : {"Available", "NeedsUpdatedDriver", "MinDriverVersionMajor", "MinDriverVersionMinor", "FeatureInitResult"})
+            {
+                char name[96];
+                std::snprintf(name, sizeof(name), "%s.%s", prefix, key);
+                int value = 0;
+                if (d4r_ngx_get_int(caps, name, &value) == NGX_SUCCESS)
+                    std::printf("caps: %s=%d (0x%08x)\n", name, value, static_cast<unsigned int>(value));
+            }
+    }
+    if (probeOnly)
+    {
+        // NGX's optimal render sizes and sharpness per quality mode (NGX_DLSS_GET_OPTIMAL_SETTINGS), the numbers a
+        // game takes its render resolution from; d4r must answer the same.
+        using PFN_ParamCallback = NgxResult (*)(void*);
+        void* optimalParams = nullptr;
+        if (allocate(&optimalParams) == NGX_SUCCESS && optimalParams != nullptr)
+        {
+            const char* sizes = std::getenv("D4R_HARNESS_OPTIMAL_SIZES");
+            std::string sizeList = sizes != nullptr ? sizes : "1920x1080,2560x1440,3840x2160";
+            static const char* modeNames[] = {"Performance", "Balanced", "Quality", "UltraPerformance", "UltraQuality", "DLAA"};
+            for (const auto& [featureName, callbackName] : {std::pair<const char*, const char*>{"SR", "DLSSOptimalSettingsCallback"},
+                                                            std::pair<const char*, const char*>{"RR", "DLSSDOptimalSettingsCallback"}})
+            {
+                void* callback = nullptr;
+                if (d4r_ngx_get_void(optimalParams, callbackName, &callback) != NGX_SUCCESS || callback == nullptr)
+                {
+                    void* caps = nullptr;
+                    if (capability(&caps) == NGX_SUCCESS && caps != nullptr)
+                        d4r_ngx_get_void(caps, callbackName, &callback);
+                }
+                if (callback == nullptr)
+                {
+                    std::printf("OPTIMAL %s: %s not provided\n", featureName, callbackName);
+                    continue;
+                }
+                for (size_t start = 0; start < sizeList.size();)
+                {
+                    const size_t end = std::min(sizeList.find(',', start), sizeList.size());
+                    unsigned int width = 0, height = 0;
+                    if (std::sscanf(sizeList.substr(start, end - start).c_str(), "%ux%u", &width, &height) == 2)
+                        for (int mode = 0; mode < 6; ++mode)
+                        {
+                            d4r_ngx_set_uint(optimalParams, "Width", width);
+                            d4r_ngx_set_uint(optimalParams, "Height", height);
+                            d4r_ngx_set_int(optimalParams, "PerfQualityValue", mode);
+                            d4r_ngx_set_int(optimalParams, "RTXValue", 0);
+                            d4r_ngx_set_uint(optimalParams, "OutWidth", 0);
+                            d4r_ngx_set_uint(optimalParams, "OutHeight", 0);
+                            const NgxResult r = reinterpret_cast<PFN_ParamCallback>(callback)(optimalParams);
+                            unsigned int renderW = 0, renderH = 0, minW = 0, minH = 0, maxW = 0, maxH = 0;
+                            float sharpness = 0.0f;
+                            d4r_ngx_get_uint(optimalParams, "OutWidth", &renderW);
+                            d4r_ngx_get_uint(optimalParams, "OutHeight", &renderH);
+                            d4r_ngx_get_float(optimalParams, "Sharpness", &sharpness);
+                            d4r_ngx_get_uint(optimalParams, "DLSS.Get.Dynamic.Min.Render.Width", &minW);
+                            d4r_ngx_get_uint(optimalParams, "DLSS.Get.Dynamic.Min.Render.Height", &minH);
+                            d4r_ngx_get_uint(optimalParams, "DLSS.Get.Dynamic.Max.Render.Width", &maxW);
+                            d4r_ngx_get_uint(optimalParams, "DLSS.Get.Dynamic.Max.Render.Height", &maxH);
+                            std::printf("OPTIMAL %s out=%ux%u mode=%s(%d) -> 0x%08x render=%ux%u dyn_min=%ux%u dyn_max=%ux%u sharpness=%.3f\n",
+                                        featureName, width, height, modeNames[mode], mode, r, renderW, renderH, minW, minH, maxW, maxH, sharpness);
+                        }
+                    start = end + 1;
+                }
+            }
+            if (!skipDriverTeardown && destroyParameters != nullptr)
+                destroyParameters(optimalParams);
+        }
+        const int probeExit = srAvail > 0 ? 0 : 1;
+        std::fflush(stdout);
+        std::fflush(stderr);
+        g_safeExitCode = probeExit;
+        g_safeTeardown = true;
+        if (!skipDriverTeardown)
+        {
+            stage("probe NGX shutdown");
+            if (shutdown1 != nullptr) shutdown1(g_device);
+            else if (shutdown != nullptr) shutdown();
+        }
+        return probeExit;
+    }
 
     void* parameters = nullptr;
     result = allocate(&parameters);
@@ -1647,6 +2468,8 @@ int main(int argc, char** argv)
     d4r_ngx_set_uint(parameters, "Height", createHeight);
     d4r_ngx_set_uint(parameters, "OutWidth", outWidth);
     d4r_ngx_set_uint(parameters, "OutHeight", outHeight);
+    d4r_ngx_set_uint(parameters, "CreationNodeMask", 1u);
+    d4r_ngx_set_uint(parameters, "VisibilityNodeMask", 1u);
     // D4R_HARNESS_QUALITY selects NVSDK_NGX_PerfQuality_Value (default 2,
     // MaxQuality; 0 MaxPerf, 1 Balanced, 3 UltraPerformance, 5 DLAA).
     const char* quality = std::getenv("D4R_HARNESS_QUALITY");
@@ -1681,15 +2504,18 @@ int main(int argc, char** argv)
                 cursor = *end != '\0' ? end + 1 : end;
             }
     }
+    const bool rrGtScene = reconstruction && rrGtRequested;
+    const int rrRoughMode = std::getenv("D4R_HARNESS_RR_ROUGHNESS_MODE") != nullptr
+        ? std::atoi(std::getenv("D4R_HARNESS_RR_ROUGHNESS_MODE")) : (rrGtScene ? 1 : 0);
+    const int rrHwDepth = std::getenv("D4R_HARNESS_RR_HW_DEPTH") != nullptr
+        ? std::atoi(std::getenv("D4R_HARNESS_RR_HW_DEPTH")) : (rrGtScene ? 1 : 0);
     if (reconstruction)
     {
         d4r_ngx_set_int(parameters, "DLSS.Denoise.Mode", 1);
-        // D4R_HARNESS_RR_ROUGHNESS_MODE=1: the roughness is packed in the normals' w (RE Requiem)
-        d4r_ngx_set_int(parameters, "DLSS.Roughness.Mode",
-                        std::getenv("D4R_HARNESS_RR_ROUGHNESS_MODE") != nullptr ? std::atoi(std::getenv("D4R_HARNESS_RR_ROUGHNESS_MODE")) : 0);
+        // D4R_HARNESS_RR_ROUGHNESS_MODE=1: the roughness is packed in the normals' w (RE Requiem / fsr_rr_scene)
+        d4r_ngx_set_int(parameters, "DLSS.Roughness.Mode", rrRoughMode);
         // D4R_HARNESS_RR_HW_DEPTH=1: the depth is the hardware (nonlinear) depth buffer, as Cyberpunk 2077 declares it
-        d4r_ngx_set_int(parameters, "DLSS.Use.HW.Depth",
-                        std::getenv("D4R_HARNESS_RR_HW_DEPTH") != nullptr ? std::atoi(std::getenv("D4R_HARNESS_RR_HW_DEPTH")) : 0);
+        d4r_ngx_set_int(parameters, "DLSS.Use.HW.Depth", rrHwDepth);
         d4r_ngx_set_void(parameters, "WorldToViewMatrix", worldToView.data());
         d4r_ngx_set_void(parameters, "ViewToClipMatrix", viewToClip.data());
     }
@@ -1721,13 +2547,65 @@ int main(int argc, char** argv)
         for (int index = 0; index < 6; ++index)
             d4r_ngx_set_uint(parameters, presetNames[index], replayCreation.preset);
     }
+    ID3D12Resource* scratchBuffer = nullptr;
+    if (getScratchBufferSize != nullptr)
+    {
+        size_t scratchSize = 0;
+        if (getScratchBufferSize(featureId, parameters, &scratchSize) == NGX_SUCCESS && scratchSize > 0)
+        {
+            scratchBuffer = create_buffer(D3D12_HEAP_TYPE_DEFAULT, static_cast<UINT64>(scratchSize), D3D12_RESOURCE_STATE_COMMON);
+            if (scratchBuffer != nullptr)
+            {
+                d4r_ngx_set_d3d12_resource(parameters, "Scratch", scratchBuffer);
+                d4r_ngx_set_ull(parameters, "Scratch.SizeInBytes", static_cast<unsigned long long>(scratchSize));
+            }
+        }
+    }
     NgxHandle* feature = nullptr;
     if (std::getenv("D4R_HARNESS_LIFETIME_TEST") != nullptr && !test_external_lifetime())
         return 1;
+    stage("CreateFeature");
+    report_vram("before CreateFeature");
     result = createFeature(g_list, featureId, parameters, &feature);
     std::printf("CreateFeature -> 0x%08x handle=%p\n", result, static_cast<void*>(feature));
     if (result != NGX_SUCCESS)
         return 1;
+    stage("CreateFeature done");
+    report_ngx_modules("after CreateFeature");
+    report_vram("after CreateFeature");
+    {
+        // NGX_DLSS_GET_STATS: the feature's own VRAM footprint as NGX reports it.
+        using PFN_ParamCallback = NgxResult (*)(void*);
+        const char* statsName = reconstruction ? "DLSSDGetStatsCallback" : "DLSSGetStatsCallback";
+        void* callback = nullptr;
+        if (d4r_ngx_get_void(parameters, statsName, &callback) != NGX_SUCCESS || callback == nullptr)
+        {
+            void* caps = nullptr;
+            if (capability(&caps) == NGX_SUCCESS && caps != nullptr)
+                d4r_ngx_get_void(caps, statsName, &callback);
+        }
+        if (callback != nullptr)
+        {
+            unsigned long long bytes = 0;
+            const NgxResult r = reinterpret_cast<PFN_ParamCallback>(callback)(parameters);
+            d4r_ngx_get_ull(parameters, "SizeInBytes", &bytes);
+            std::printf("NGX stats: %s -> 0x%08x SizeInBytes=%llu (%.1f MiB)\n", statsName, r, bytes,
+                        static_cast<double>(bytes) / (1024.0 * 1024.0));
+        }
+        else
+            std::printf("NGX stats: %s not provided\n", statsName);
+    }
+    // Feature parameters as NGX left them after creation (the preset/quality it may have resolved).
+    for (const char* key : {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
+                            "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance",
+                            "DLSS.Hint.Render.Preset.UltraQuality", "RayReconstruction.Hint.Render.Preset.Quality",
+                            "RayReconstruction.Hint.Render.Preset.Performance", "PerfQualityValue", "DLSS.Feature.Create.Flags",
+                            "Width", "Height", "OutWidth", "OutHeight"})
+    {
+        int value = 0;
+        if (d4r_ngx_get_int(parameters, key, &value) == NGX_SUCCESS)
+            std::printf("param after create: %s=%d\n", key, value);
+    }
 
     d4r_ngx_set_d3d12_resource(parameters, "Color", colorTexture);
     d4r_ngx_set_d3d12_resource(parameters, "Depth", depthTexture);
@@ -1744,7 +2622,8 @@ int main(int argc, char** argv)
         const char* names[] = {"GBuffer.Normals", "GBuffer.Roughness",
                                "GBuffer.DiffuseAlbedo", "GBuffer.SpecularAlbedo"};
         for (size_t input = 0; input < guides.size(); ++input)
-            d4r_ngx_set_d3d12_resource(parameters, names[input], guides[input]);
+            d4r_ngx_set_d3d12_resource(parameters, names[input],
+                                       (rrGtScene && rrRoughMode == 1 && input == 1) ? nullptr : guides[input]);
     }
     if (hitDistance != nullptr && replayDir == nullptr)
         d4r_ngx_set_d3d12_resource(parameters, "DLSSD.SpecularHitDistance", hitDistance);
@@ -1798,13 +2677,22 @@ int main(int argc, char** argv)
     std::vector<float> previousError;
     double flickerSum = 0.0;
     int flickerFrames = 0;
-    if (qualityScene && !poleScene)
+    if (qualityScene && !poleScene && !disoccScene && !rrGtScene)
     {
         truth.resize(static_cast<size_t>(canvasWidth) * canvasHeight);
         const int truthSamples = poleScene ? 2 : quality_hdr() ? 12 : 8;
-        for (int y = 0; y < canvasHeight; ++y)
-            for (int x = 0; x < canvasWidth; ++x)
+        stage("ground truth (CPU supersampling)");
+        std::printf("ground truth: %dx%d canvas, %dx%d samples per pixel\n", canvasWidth, canvasHeight, truthSamples, truthSamples);
+        const double truthStart = elapsed_s();
+        const unsigned threadCount = std::clamp(std::thread::hardware_concurrency(), 1u, 32u);
+        std::atomic<int> nextRow{0};
+        auto worker = [&]() {
+            for (int y = nextRow++; y < canvasHeight; y = nextRow++)
             {
+                if ((y & 63) == 0)
+                    touch_progress();
+                for (int x = 0; x < canvasWidth; ++x)
+                {
                 float sum = 0.0f;
                 for (int sy = 0; sy < truthSamples; ++sy)
                     for (int sx = 0; sx < truthSamples; ++sx)
@@ -1814,7 +2702,17 @@ int main(int argc, char** argv)
                             : quality_scene(x + canvasX0 + (sx + 0.5f) / truthSamples,
                                             y + canvasY0 + (sy + 0.5f) / truthSamples, outWidth, outHeight);
                 truth[static_cast<size_t>(y) * canvasWidth + x] = sum / (truthSamples * truthSamples);
+                }
             }
+        };
+        std::vector<std::thread> workers;
+        for (unsigned index = 1; index < threadCount; ++index)
+            workers.emplace_back(worker);
+        worker();
+        for (std::thread& thread : workers)
+            thread.join();
+        std::printf("ground truth: done in %.2f s on %u threads\n", elapsed_s() - truthStart, threadCount);
+        stage("ground truth done");
     }
     const float scaleX = static_cast<float>(outWidth) / inWidth, scaleY = static_cast<float>(outHeight) / inHeight;
     const uint32_t phases = static_cast<uint32_t>(std::lround(8.0f * scaleX * scaleY));
@@ -1845,8 +2743,36 @@ int main(int argc, char** argv)
     bool replayExposureUploaded = false;
     std::array<std::array<float, 16>, kReplayMatrices> replayMatrices{};
 
+    const int disoccCutFrame = std::max(6, frames / 2 + 1);
+    double disoccGtSqSum = 0.0, disoccStripSqSum = 0.0, disoccCutPsnr = -1.0, disoccFlickerSum = 0.0;
+    size_t disoccGtCount = 0, disoccStripCount = 0, disoccNonFinite = 0;
+    int disoccFlickerFrames = 0;
+    std::vector<float> disoccPrevBgErr;
+
+    const int rrMoveStart = std::max(2, frames / 3 + 1);
+    const int rrCutFrame = std::max(rrMoveStart + 2, frames * 2 / 3 + 1);
+    const d4r_rr_scene::M4 rrInProj = d4r_rr_scene::projection_matrix(1.0f, static_cast<float>(inWidth) / inHeight, 0.1f, 1000.0f);
+    const d4r_rr_scene::M4 rrOutProj = d4r_rr_scene::projection_matrix(1.0f, static_cast<float>(outWidth) / outHeight, 0.1f, 1000.0f);
+    auto rr_camera_at = [&](int frame1) -> d4r_rr_scene::Camera {
+        if (frame1 >= rrCutFrame)
+            return {{3.2f, 1.35f, 1.4f}, {-0.3f, -0.35f, 8.2f}};
+        const float t = frame1 >= rrMoveStart ? static_cast<float>(frame1 - rrMoveStart) : 0.0f;
+        return {{-0.6f + 0.05f * t, 0.55f, -0.8f}, {0.1f + 0.025f * t, 0.05f, 7.2f}};
+    };
+    d4r_rr_scene::Frame rrScene, rrTruth;
+    d4r_rr_scene::Camera rrPrevCam = rr_camera_at(1);
+    std::vector<float> rrPrevTm;
+    double rrPreCutPsnr = -1.0, rrAtCutPsnr = -1.0, rrFinalPsnr = -1.0;
+    double rrReflPsnr = -1.0, rrDetailPsnr = -1.0, rrDarkPsnr = -1.0, rrHdrPsnr = -1.0, rrMovingPsnr = -1.0;
+    double rrNoisyPsnr = -1.0, rrFinalRmse = -1.0, rrNoisyRmse = -1.0, rrFlickerSum = 0.0;
+    int rrFlickerFrames = 0;
+    size_t rrNonFiniteTotal = 0;
+
+    stage("frame loop", 0);
+    std::vector<double> gpuFrameUs;
     for (int frame = 1; frame <= frames; ++frame)
     {
+        stage_quiet("frame inputs", frame);
         // D4R_HARNESS_RENDER_SHRINK_AT=N: from frame N the render size is 3/4 of the feature's (dynamic resolution)
         if (const char* shrinkAt = std::getenv("D4R_HARNESS_RENDER_SHRINK_AT"); shrinkAt != nullptr && frame == static_cast<UINT>(std::atoi(shrinkAt)))
         {
@@ -1876,7 +2802,7 @@ int main(int argc, char** argv)
             fill_guide_planes(guides, guideSpecs, guideData, resourceWidth, inHeight,
                               static_cast<unsigned>(frame), true, srv);
         }
-        if (qualityScene)
+        if (qualityScene && !disoccScene && !rrGtScene)
         {
             // Halton(2,3) jitter in render pixels, [-0.5, 0.5); a render pixel
             // samples the scene at its centre plus the jitter.
@@ -1903,6 +2829,8 @@ int main(int argc, char** argv)
                     color[pixel * 4 + 0] = color[pixel * 4 + 1] = color[pixel * 4 + 2] = half;
                     color[pixel * 4 + 3] = 0x3c00u;
                 }
+            if (stressEdge)
+                inject_stress_edge_patches(color, inWidth, inHeight, resourceWidth);
             update_color();
             if (frame == 1 && (panX != 0 || panY != 0))
             {
@@ -1937,6 +2865,103 @@ int main(int argc, char** argv)
                 d4r_ngx_set_float(parameters, "MV.Scale.X", gameScaleX);
                 d4r_ngx_set_float(parameters, "MV.Scale.Y", gameScaleY);
             }
+        }
+        if (disoccScene)
+        {
+            const uint32_t index = static_cast<uint32_t>(frame - 1) % phases + 1;
+            const float jx = halton(index, 2) - 0.5f, jy = halton(index, 3) - 0.5f;
+            const DisoccBox box = disocc_box_at(frame, outWidth, outHeight, disoccCutFrame);
+            const bool resetNow = frame == 1 || frame == disoccCutFrame;
+            const float mvOccX = resetNow ? 0.0f : (motionHighRes ? -box.vx : -box.vx / scaleX);
+            const uint16_t mvOccBits = std::bit_cast<uint16_t>(static_cast<_Float16>(mvOccX));
+            for (UINT y = 0; y < inHeight; ++y)
+                for (UINT x = 0; x < inWidth; ++x)
+                {
+                    const float sampleX = (x + 0.5f + jx) * scaleX;
+                    const float sampleY = (y + 0.5f + jy) * scaleY;
+                    bool occ = false;
+                    const float value = disocc_scene_sample(sampleX, sampleY, outWidth, outHeight, box, &occ);
+                    const size_t pixel = static_cast<size_t>(y) * resourceWidth + x;
+                    const uint16_t half = std::bit_cast<uint16_t>(static_cast<_Float16>(value));
+                    color[pixel * 4 + 0] = color[pixel * 4 + 1] = color[pixel * 4 + 2] = half;
+                    color[pixel * 4 + 3] = 0x3c00u;
+                    depth[pixel] = occ ? 0.20f : 0.85f;
+                    if (!motionHighRes)
+                    {
+                        motion[pixel * 2 + 0] = occ ? mvOccBits : 0u;
+                        motion[pixel * 2 + 1] = 0u;
+                    }
+                }
+            if (motionHighRes)
+            {
+                for (UINT y = 0; y < outHeight; ++y)
+                    for (UINT x = 0; x < outWidth; ++x)
+                    {
+                        const bool occ = (x + 0.5f) >= box.x0 && (x + 0.5f) < box.x1 &&
+                                         (y + 0.5f) >= box.y0 && (y + 0.5f) < box.y1;
+                        const size_t p = static_cast<size_t>(y) * outWidth + x;
+                        motion[p * 2 + 0] = occ ? mvOccBits : 0u;
+                        motion[p * 2 + 1] = 0u;
+                    }
+            }
+            if (stressEdge)
+                inject_stress_edge_patches(color, inWidth, inHeight, resourceWidth);
+            update_color();
+            update_texture(depthTexture, depth.data(), resourceWidth * 4, srv);
+            update_texture(motionTexture, motion_rows(motion.data()), motionRowBytes, srv);
+            d4r_ngx_set_float(parameters, "Jitter.Offset.X", -jx);
+            d4r_ngx_set_float(parameters, "Jitter.Offset.Y", -jy);
+            d4r_ngx_set_int(parameters, "Reset", resetNow ? 1 : 0);
+        }
+        if (rrGtScene)
+        {
+            const d4r_rr_scene::Camera cam = rr_camera_at(frame);
+            const bool resetNow = frame == 1 || frame == rrCutFrame;
+            const uint32_t phase = static_cast<uint32_t>(frame - 1) % 16 + 1;
+            const float jx = halton(phase, 2) - 0.5f, jy = halton(phase, 3) - 0.5f;
+            d4r_rr_scene::render(rrScene, inWidth, inHeight, cam, resetNow ? cam : rrPrevCam, rrInProj,
+                                 static_cast<uint32_t>(frame - 1), jx, jy, false, resetNow);
+            for (UINT y = 0; y < inHeight; ++y)
+            {
+                std::memcpy(&color[static_cast<size_t>(y) * resourceWidth * 4],
+                            &rrScene.color[static_cast<size_t>(y) * inWidth * 4], inWidth * 8);
+                if (rrHwDepth)
+                    std::memcpy(&depth[static_cast<size_t>(y) * resourceWidth],
+                                &rrScene.hardwareDepth[static_cast<size_t>(y) * inWidth], inWidth * 4);
+                else
+                    std::memcpy(&depth[static_cast<size_t>(y) * resourceWidth],
+                                &rrScene.linearDepth[static_cast<size_t>(y) * inWidth], inWidth * 4);
+                if (!motionHighRes)
+                    std::memcpy(&motion[static_cast<size_t>(y) * resourceWidth * 2],
+                                &rrScene.motionPixels[static_cast<size_t>(y) * inWidth * 2], inWidth * 4);
+            }
+            if (stressEdge)
+                inject_stress_edge_patches(color, inWidth, inHeight, resourceWidth);
+            update_color();
+            update_texture(depthTexture, depth.data(), resourceWidth * 4, srv);
+            update_texture(motionTexture, motion_rows(motion.data()), motionRowBytes, srv);
+            auto upload_guide_strided = [&](ID3D12Resource* res, const void* src, UINT elemBytes) {
+                std::vector<uint8_t> buf(static_cast<size_t>(resourceWidth) * inHeight * elemBytes, 0);
+                for (UINT y = 0; y < inHeight; ++y)
+                    std::memcpy(buf.data() + static_cast<size_t>(y) * resourceWidth * elemBytes,
+                                static_cast<const uint8_t*>(src) + static_cast<size_t>(y) * inWidth * elemBytes,
+                                inWidth * elemBytes);
+                update_texture(res, buf.data(), resourceWidth * elemBytes, srv);
+            };
+            upload_guide_strided(guides[0], rrScene.normalsRoughness.data(), 8);
+            upload_guide_strided(guides[2], rrScene.diffuseAlbedo.data(), 4);
+            upload_guide_strided(guides[3], rrScene.specularAlbedo.data(), 4);
+            if (rrGtHitDistance && hitDistance != nullptr)
+                upload_guide_strided(hitDistance, rrScene.specularHitDist.data(), 2);
+            const d4r_rr_scene::M4 vm = d4r_rr_scene::view_matrix(cam.eye, cam.target);
+            std::memcpy(worldToView.data(), &vm, 64);
+            std::memcpy(viewToClip.data(), &rrInProj, 64);
+            d4r_ngx_set_void(parameters, "WorldToViewMatrix", worldToView.data());
+            d4r_ngx_set_void(parameters, "ViewToClipMatrix", viewToClip.data());
+            d4r_ngx_set_float(parameters, "Jitter.Offset.X", -jx);
+            d4r_ngx_set_float(parameters, "Jitter.Offset.Y", -jy);
+            d4r_ngx_set_int(parameters, "Reset", resetNow ? 1 : 0);
+            rrPrevCam = cam;
         }
         if (vulkanPan != 0)
         {
@@ -2219,7 +3244,7 @@ int main(int argc, char** argv)
                 }
             }
         }
-        else if (temporal)
+        else if (temporal && !disoccScene && !rrGtScene)
             d4r_ngx_set_int(parameters, "Reset", forceReset || frame == 1 ? 1 : 0);
         // D4R_HARNESS_PRE_EXPOSURE / D4R_HARNESS_EXPOSURE_SCALE: non-neutral values, as games with their own
         // exposure pipeline pass them. A comma list gives one value per frame (the last repeats).
@@ -2321,6 +3346,7 @@ int main(int argc, char** argv)
         }
         if (timingHeap != nullptr)
             g_list->EndQuery(timingHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        stage_quiet("EvaluateFeature call (CPU, inside NGX)", frame);
         result = evaluate(g_list, feature, parameters, nullptr);
         if (timingHeap != nullptr)
         {
@@ -2330,14 +3356,34 @@ int main(int argc, char** argv)
         QueryPerformanceCounter(&counterRecorded);
         if (const char* delay = std::getenv("D4R_HARNESS_DELAY_SUBMIT_MS"))
             Sleep(static_cast<DWORD>(std::clamp(std::atoi(delay), 0, 4000)));
+        stage_quiet("GPU execution (fence wait)", frame);
         submit_and_wait();
         QueryPerformanceCounter(&counterEnd);
+        stage_quiet("frame readback/metrics", frame);
+        double gpuUs = -1.0;
+        if (timingHeap != nullptr)
+        {
+            UINT64 frequency = 0;
+            g_queue->GetTimestampFrequency(&frequency);
+            UINT64* stamps = nullptr;
+            const D3D12_RANGE range = {0, 16};
+            if (SUCCEEDED(timingReadback->Map(0, &range, reinterpret_cast<void**>(&stamps))))
+            {
+                if (frequency != 0 && stamps[1] >= stamps[0])
+                    gpuUs = 1e6 * static_cast<double>(stamps[1] - stamps[0]) / static_cast<double>(frequency);
+                const D3D12_RANGE none = {0, 0};
+                timingReadback->Unmap(0, &none);
+            }
+            if (gpuUs >= 0.0)
+                gpuFrameUs.push_back(gpuUs);
+        }
         // The list holds only the evaluation, so the second figure is its whole cost when it is recorded into
         // the list (the engine backend): recording, submission, GPU execution and the fence.
-        std::printf("frame %d: EvaluateFeature -> 0x%08x (%lu ms incl. submit; call %.0f us, call + submit + wait %.0f us)\n",
-                    frame, result, GetTickCount() - start,
+        (void)start;
+        std::printf("[%8.3fs] frame %d: EvaluateFeature -> 0x%08x (call %.0f us, call + submit + wait %.0f us, gpu %.1f us)\n",
+                    elapsed_s(), frame, result,
                     1e6 * static_cast<double>(counterRecorded.QuadPart - counterStart.QuadPart) / counterFrequency.QuadPart,
-                    1e6 * static_cast<double>(counterEnd.QuadPart - counterStart.QuadPart) / counterFrequency.QuadPart);
+                    1e6 * static_cast<double>(counterEnd.QuadPart - counterStart.QuadPart) / counterFrequency.QuadPart, gpuUs);
         // D4R_HARNESS_TIMING=<file>: one "frame call_us total_us start_us" line per frame.
         if (const char* timingPath = std::getenv("D4R_HARNESS_TIMING"))
             if (FILE* timingFile = std::fopen(timingPath, "a"))
@@ -2349,25 +3395,11 @@ int main(int argc, char** argv)
                 std::fclose(timingFile);
             }
         if (timingHeap != nullptr)
-        {
-            UINT64 frequency = 0;
-            g_queue->GetTimestampFrequency(&frequency);
-            UINT64* stamps = nullptr;
-            const D3D12_RANGE range = {0, 16};
-            if (SUCCEEDED(timingReadback->Map(0, &range, reinterpret_cast<void**>(&stamps))))
+            if (FILE* timingFile = std::fopen(gpuTimingPath, "a"))
             {
-                if (FILE* timingFile = std::fopen(gpuTimingPath, "a"))
-                {
-                    std::fprintf(timingFile, "%d %.2f\n", frame,
-                                 frequency != 0 && stamps[1] >= stamps[0]
-                                     ? 1e6 * static_cast<double>(stamps[1] - stamps[0]) / static_cast<double>(frequency)
-                                     : -1.0);
-                    std::fclose(timingFile);
-                }
-                const D3D12_RANGE none = {0, 0};
-                timingReadback->Unmap(0, &none);
+                std::fprintf(timingFile, "%d %.2f\n", frame, gpuUs);
+                std::fclose(timingFile);
             }
-        }
         // NGX rejecting an evaluation outright is reported here; only a failure raised later,
         // on the shim's worker, is invisible in this return value and shows up in the image.
         if (result != NGX_SUCCESS)
@@ -2376,7 +3408,7 @@ int main(int argc, char** argv)
             return 1;
         }
         Sleep(frameWaitMs); // let the CUDA worker finish before the next presentation
-        if (qualityScene && !poleScene && frame > frames - 17)
+        if (qualityScene && !poleScene && !disoccScene && !rrGtScene && frame > frames - 17)
         {
             // Luma of the presented result vs the ground truth at this frame's
             // scroll position, and the frame-to-frame change of that error
@@ -2498,14 +3530,228 @@ int main(int argc, char** argv)
                         10.0 * std::log10(1.0 / (squared / pixels)),
                         10.0 * std::log10(1.0 / (blindsSquared / blindsPixels)), change);
             if (frame == frames)
+            {
                 std::fprintf(report, "QUALITY summary psnr=%.2f blinds_psnr=%.2f mean_flicker=%.5f\n",
                              10.0 * std::log10(1.0 / (squared / pixels)),
                              10.0 * std::log10(1.0 / (blindsSquared / blindsPixels)),
                              flickerFrames != 0 ? flickerSum / flickerFrames : 0.0);
+                std::vector<float> diagOut(pixels), diagGt(pixels);
+                for (size_t pixel = 0; pixel < pixels; ++pixel)
+                {
+                    float value = 0.0f;
+                    for (int channel = 0; channel < 3; ++channel)
+                        value += static_cast<float>(std::bit_cast<_Float16>(halves[pixel * 4 + channel]));
+                    float luma = std::max(value / 3.0f, 0.0f);
+                    if (quality_hdr_mode() == 2) { const float c = std::min(luma, 0.999f); luma = c / (1.0f - c); }
+                    const int cx = static_cast<int>(pixel % outWidth) - shownFrame * panX;
+                    const int cy = static_cast<int>(pixel / outWidth) - shownFrame * panY;
+                    const float target = truth[static_cast<size_t>(cy - canvasY0) * canvasWidth + (cx - canvasX0)];
+                    diagOut[pixel] = quality_hdr() ? (luma / (1.0f + luma)) : std::clamp(luma, 0.0f, 1.0f);
+                    diagGt[pixel]  = quality_hdr() ? (target / (1.0f + target)) : std::clamp(target, 0.0f, 1.0f);
+                }
+                if (report != stdout) { std::fclose(report); report = stdout; }
+                emit_quality_diag(diagOut, diagGt, outWidth, outHeight, std::getenv("D4R_HARNESS_QUALITY_SCENE"),
+                                  quality_hdr() ? "sr_hdr_tm" : "sr_luma");
+            }
+            if (frame == frames && stressEdge)
+                evaluate_stress_edge(halves, outWidth, outHeight, inWidth, inHeight, &truth,
+                                     canvasWidth, canvasX0, canvasY0, shownFrame * panX, shownFrame * panY,
+                                     std::getenv("D4R_HARNESS_QUALITY_SCENE"), frame);
             if (report != stdout)
                 std::fclose(report);
         }
-        if (saveFrames)
+        if (disoccScene && (frame >= 4 || frame == disoccCutFrame))
+        {
+            const std::vector<uint8_t> raw = read_back(outputTexture, outputState, outWidth * 8);
+            const uint16_t* halves = reinterpret_cast<const uint16_t*>(raw.data());
+            const DisoccBox box = disocc_box_at(frame, outWidth, outHeight, disoccCutFrame);
+            const bool isCut = frame == disoccCutFrame;
+            // Trailing disocclusion strip just vacated by the moving occluder
+            const float stripX0 = box.vx > 0.0f ? (box.x0 - box.vx) : box.x1;
+            const float stripX1 = box.vx > 0.0f ? box.x0 : (box.x1 - box.vx);
+            double frameSq = 0.0, stripSq = 0.0, flk = 0.0;
+            size_t frameN = 0, stripN = 0, flkN = 0, nf = 0;
+            std::vector<float> curBgErr(static_cast<size_t>(outWidth) * outHeight, 0.0f);
+            for (UINT y = 0; y < outHeight; ++y)
+                for (UINT x = 0; x < outWidth; ++x)
+                {
+                    const size_t idx = static_cast<size_t>(y) * outWidth + x;
+                    float sum = 0.0f;
+                    bool finitePx = true;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const float v = static_cast<float>(std::bit_cast<_Float16>(halves[idx * 4 + c]));
+                        if (!std::isfinite(v)) { ++nf; finitePx = false; }
+                        else sum += v;
+                    }
+                    if (!finitePx) continue;
+                    const float luma = std::clamp(sum / 3.0f, 0.0f, 1.0f);
+                    float gt = 0.0f;
+                    for (int sy = 0; sy < 4; ++sy)
+                        for (int sx = 0; sx < 4; ++sx)
+                            gt += disocc_scene_sample(x + (sx + 0.5f) * 0.25f, y + (sy + 0.5f) * 0.25f, outWidth, outHeight, box);
+                    gt *= (1.0f / 16.0f);
+                    const float err = luma - gt;
+                    frameSq += static_cast<double>(err) * err;
+                    ++frameN;
+                    const bool inOcc = (x + 0.5f) >= box.x0 && (x + 0.5f) < box.x1 && (y + 0.5f) >= box.y0 && (y + 0.5f) < box.y1;
+                    if (!isCut && !inOcc && (x + 0.5f) >= stripX0 && (x + 0.5f) < stripX1 && (y + 0.5f) >= box.y0 && (y + 0.5f) < box.y1)
+                    {
+                        stripSq += static_cast<double>(err) * err;
+                        ++stripN;
+                    }
+                    curBgErr[idx] = inOcc ? 0.0f : err;
+                    if (!isCut && !inOcc && !disoccPrevBgErr.empty())
+                    {
+                        flk += std::fabs(err - disoccPrevBgErr[idx]);
+                        ++flkN;
+                    }
+                }
+            disoccNonFinite += nf;
+            const double framePsnr = frameN ? 10.0 * std::log10(1.0 / std::max(frameSq / frameN, 1e-12)) : -1.0;
+            if (isCut)
+            {
+                disoccCutPsnr = framePsnr;
+                disoccPrevBgErr.clear();
+            }
+            else
+            {
+                disoccGtSqSum += frameSq; disoccGtCount += frameN;
+                disoccStripSqSum += stripSq; disoccStripCount += stripN;
+                if (flkN) { disoccFlickerSum += flk / static_cast<double>(flkN); ++disoccFlickerFrames; }
+                disoccPrevBgErr = std::move(curBgErr);
+            }
+            if (frame == frames)
+            {
+                const double avgGt = disoccGtCount ? 10.0 * std::log10(1.0 / std::max(disoccGtSqSum / disoccGtCount, 1e-12)) : -1.0;
+                const double avgStrip = disoccStripCount ? 10.0 * std::log10(1.0 / std::max(disoccStripSqSum / disoccStripCount, 1e-12)) : -1.0;
+                const double avgFlk = disoccFlickerFrames ? disoccFlickerSum / disoccFlickerFrames : 0.0;
+                const char* rpath = std::getenv("D4R_HARNESS_QUALITY_SCENE");
+                FILE* out = (rpath && *rpath) ? std::fopen(rpath, "a") : stdout;
+                if (!out) out = stdout;
+                std::fprintf(out, "DISOCC summary gt_psnr=%.2f disocc_psnr=%.2f cut_psnr=%.2f flicker=%.5f nonfinite=%zu\n",
+                             avgGt, avgStrip, disoccCutPsnr, avgFlk, disoccNonFinite);
+                if (out != stdout) std::fclose(out);
+                if (stressEdge)
+                    evaluate_stress_edge(halves, outWidth, outHeight, inWidth, inHeight, nullptr, 0, 0, 0, 0, 0, rpath, frame);
+            }
+        }
+        if (rrGtScene && (frame == rrCutFrame - 1 || frame == rrCutFrame || frame == rrCutFrame + 1 ||
+                          frame == frames - 1 || frame == frames))
+        {
+            const std::vector<uint8_t> raw = read_back(outputTexture, outputState, outWidth * 8);
+            const uint16_t* halves = reinterpret_cast<const uint16_t*>(raw.data());
+            const d4r_rr_scene::Camera cam = rr_camera_at(frame);
+            const bool resetNow = frame == 1 || frame == rrCutFrame;
+            d4r_rr_scene::render(rrTruth, outWidth, outHeight, cam, cam, rrOutProj,
+                                 static_cast<uint32_t>(frame - 1), 0.0f, 0.0f, true, resetNow);
+            const size_t pixels = static_cast<size_t>(outWidth) * outHeight;
+            std::vector<float> curTm(pixels * 3, 0.0f);
+            double errSq = 0.0, reflSq = 0.0, detailSq = 0.0, darkSq = 0.0, hdrSq = 0.0, movingSq = 0.0, noisySq = 0.0, flk = 0.0;
+            size_t n = 0, reflN = 0, detailN = 0, darkN = 0, hdrN = 0, movingN = 0, nf = 0;
+            for (UINT y = 0; y < outHeight; ++y)
+                for (UINT x = 0; x < outWidth; ++x)
+                {
+                    const size_t i = static_cast<size_t>(y) * outWidth + x;
+                    const size_t s = static_cast<size_t>(y * inHeight / outHeight) * inWidth + (x * inWidth / outWidth);
+                    const d4r_rr_scene::V3 t = rrTruth.colorClean[i];
+                    const float tv[3] = {t.x, t.y, t.z};
+                    const uint8_t reg = rrTruth.regionMask[i];
+                    const bool isRefl = (reg & d4r_rr_scene::kRegRefl) != 0;
+                    const bool isDetail = (reg & d4r_rr_scene::kRegDetail) != 0;
+                    const bool isDark = (reg & d4r_rr_scene::kRegDark) != 0;
+                    const bool isHdr = (reg & d4r_rr_scene::kRegHdr) != 0;
+                    const bool isMoving = (reg & d4r_rr_scene::kRegMoving) != 0;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const float v = static_cast<float>(std::bit_cast<_Float16>(halves[i * 4 + c]));
+                        const float ttm = tv[c] / (1.0f + std::max(0.0f, tv[c]));
+                        const float nv = std::max(0.0f, d4r_rr_scene::from_half(rrScene.color[s * 4 + c]));
+                        const double nd = nv / (1.0f + nv) - ttm;
+                        noisySq += nd * nd;
+                        if (!std::isfinite(v)) { ++nf; continue; }
+                        const float otm = std::max(0.0f, v) / (1.0f + std::max(0.0f, v));
+                        curTm[i * 3 + c] = otm - ttm;
+                        const double d = static_cast<double>(otm - ttm);
+                        errSq += d * d;
+                        ++n;
+                        if (isRefl)   { reflSq += d * d; ++reflN; }
+                        if (isDetail) { detailSq += d * d; ++detailN; }
+                        if (isDark)   { darkSq += d * d; ++darkN; }
+                        if (isHdr)    { hdrSq += d * d; ++hdrN; }
+                        if (isMoving) { movingSq += d * d; ++movingN; }
+                        if (!rrPrevTm.empty() && frame != rrCutFrame)
+                            flk += std::fabs(curTm[i * 3 + c] - rrPrevTm[i * 3 + c]);
+                    }
+                }
+            rrNonFiniteTotal += nf;
+            auto to_psnr = [](double sq, size_t cnt) {
+                return cnt ? 10.0 * std::log10(1.0 / std::max(sq / cnt, 1e-12)) : -1.0;
+            };
+            const double rmse = n ? std::sqrt(errSq / n) : 1.0;
+            const double nrmse = std::sqrt(noisySq / (3.0 * pixels));
+            const double psnr = to_psnr(errSq, n);
+            const double npsnr = to_psnr(noisySq, 3 * pixels);
+            if (!rrPrevTm.empty() && frame != rrCutFrame)
+            {
+                rrFlickerSum += flk / (3.0 * pixels);
+                ++rrFlickerFrames;
+            }
+            rrPrevTm = std::move(curTm);
+            if (frame == rrCutFrame - 1) rrPreCutPsnr = psnr;
+            if (frame == rrCutFrame)     rrAtCutPsnr = psnr;
+            if (frame == frames)
+            {
+                rrFinalPsnr = psnr; rrNoisyPsnr = npsnr;
+                rrReflPsnr = to_psnr(reflSq, reflN);
+                rrDetailPsnr = to_psnr(detailSq, detailN);
+                rrDarkPsnr = to_psnr(darkSq, darkN);
+                rrHdrPsnr = to_psnr(hdrSq, hdrN);
+                rrMovingPsnr = to_psnr(movingSq, movingN);
+                rrFinalRmse = rmse; rrNoisyRmse = nrmse;
+                const char* rpath = std::getenv("D4R_HARNESS_QUALITY_SCENE");
+                FILE* out = (rpath && *rpath) ? std::fopen(rpath, "a") : stdout;
+                if (!out) out = stdout;
+                std::fprintf(out, "RRGT summary pre_cut_psnr=%.2f at_cut_psnr=%.2f final_psnr=%.2f noisy_psnr=%.2f gain_db=%.2f "
+                                  "refl_psnr=%.2f detail_psnr=%.2f dark_psnr=%.2f hdr_psnr=%.2f moving_psnr=%.2f "
+                                  "tm_rmse=%.5f noisy_rmse=%.5f flicker=%.5f nonfinite=%zu\n",
+                             rrPreCutPsnr, rrAtCutPsnr, rrFinalPsnr, rrNoisyPsnr, rrFinalPsnr - rrNoisyPsnr,
+                             rrReflPsnr, rrDetailPsnr, rrDarkPsnr, rrHdrPsnr, rrMovingPsnr,
+                             rrFinalRmse, rrNoisyRmse,
+                             rrFlickerFrames ? rrFlickerSum / rrFlickerFrames : 0.0, rrNonFiniteTotal);
+                if (out != stdout) std::fclose(out);
+                std::vector<float> diagOut(pixels, 0.0f), diagGt(pixels, 0.0f);
+                for (size_t i = 0; i < pixels; ++i)
+                {
+                    const d4r_rr_scene::V3 t = rrTruth.colorClean[i];
+                    const float gtL = std::max(0.0f, (t.x + t.y + t.z) / 3.0f);
+                    float oL = 0.0f;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const float v = static_cast<float>(std::bit_cast<_Float16>(halves[i * 4 + c]));
+                        if (std::isfinite(v)) oL += std::max(0.0f, v);
+                    }
+                    oL /= 3.0f;
+                    diagOut[i] = oL / (1.0f + oL);
+                    diagGt[i]  = gtL / (1.0f + gtL);
+                }
+                emit_quality_diag(diagOut, diagGt, outWidth, outHeight, rpath, "rr_tm");
+                if (stressEdge)
+                    evaluate_stress_edge(halves, outWidth, outHeight, inWidth, inHeight, nullptr, 0, 0, 0, 0, 0, rpath, frame);
+            }
+        }
+        if (stressEdge && !qualityScene && !disoccScene && !rrGtScene && frame == frames)
+        {
+            const std::vector<uint8_t> raw = read_back(outputTexture, outputState, outWidth * 8);
+            const uint16_t* halves = reinterpret_cast<const uint16_t*>(raw.data());
+            evaluate_stress_edge(halves, outWidth, outHeight, inWidth, inHeight, nullptr, 0, 0, 0, 0, 0,
+                                 std::getenv("D4R_HARNESS_QUALITY_SCENE"), frame);
+        }
+        // D4R_HARNESS_SAVE_FRAME_EVERY=N: save frame 1 and every Nth frame (a reference that keeps the temporal
+        // trajectory without every frame's bytes). The last frame is the output file itself, so it is not repeated.
+        static const int saveEvery = std::getenv("D4R_HARNESS_SAVE_FRAME_EVERY") != nullptr
+            ? std::max(1, std::atoi(std::getenv("D4R_HARNESS_SAVE_FRAME_EVERY"))) : 0;
+        if (saveFrames || (saveEvery > 0 && frame != frames && (frame == 1 || frame % saveEvery == 0)))
         {
             const std::vector<uint8_t> frameOutput =
                 read_back(outputTexture, outputState, outWidth * (rgba8 ? 4 : packed ? packedTexel : 8));
@@ -2530,6 +3776,19 @@ int main(int argc, char** argv)
         }
     }
 
+    stage("frame loop done");
+    if (!gpuFrameUs.empty())
+    {
+        // Steady state: the first frames (feature warm-up, clocks ramping) are left out when there are enough.
+        std::vector<double> steady(gpuFrameUs.begin() + (gpuFrameUs.size() > 10 ? std::min<size_t>(10, gpuFrameUs.size() / 3) : 0),
+                                   gpuFrameUs.end());
+        std::sort(steady.begin(), steady.end());
+        double sum = 0.0;
+        for (double value : steady) sum += value;
+        std::printf("GPU timing: first %.1f us, steady median %.1f us, mean %.1f us, min %.1f us, max %.1f us over %zu frames\n",
+                    gpuFrameUs.front(), steady[steady.size() / 2], sum / steady.size(), steady.front(), steady.back(), steady.size());
+    }
+    report_vram("after frames");
     const std::vector<uint8_t> output = read_back(outputTexture, outputState,
                                                   outWidth * (rgba8 ? 4 : packed ? packedTexel : 8));
     FILE* file = std::fopen(argv[2], "wb");
@@ -2828,11 +4087,27 @@ int main(int argc, char** argv)
     if (verifyRecreation && recreateCycles >= 4)
         lifecycle_report("RECREATE coherence: repeated render sizes match byte-for-byte");
 
-    release(feature);
-    shutdown();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    g_safeExitCode = 0;
+    g_safeTeardown = true;
+    stage("release and shutdown");
+    if (feature != nullptr)
+        release(feature);
+    if (!skipDriverTeardown)
+    {
+        if (destroyParameters != nullptr && parameters != nullptr)
+            destroyParameters(parameters);
+        if (shutdown1 != nullptr)
+            shutdown1(g_device);
+        else if (shutdown != nullptr)
+            shutdown();
+    }
     for (ID3D12Resource* guide : guides)
         if (guide) guide->Release();
     if (alphaInput) alphaInput->Release();
     if (alphaOutput) alphaOutput->Release();
+    std::printf("[%8.3fs] harness finished OK\n", elapsed_s());
+    std::fflush(stdout);
     return 0;
 }

@@ -65,6 +65,16 @@ RWStructuredBuffer<Pb> p_buf : register(u0);
 #define p p_buf[0]
 #endif
 ByteAddressBuffer wb_w : register(t1);
+#if D4R_TOKEN_RAW_U4
+RWByteAddressBuffer inb_b : register(u2);
+RWByteAddressBuffer skb_b : register(u3);
+RWByteAddressBuffer out0_b : register(u4);
+#if D4R_DEC0_TOKOUT && HEAD
+RWTexture2D<float4> tokOut : register(u5);
+#else
+RWByteAddressBuffer out1_b : register(u5);
+#endif
+#else
 RWStructuredBuffer<uint2> inb_a : register(u2);
 RWStructuredBuffer<uint2> skb_a : register(u3);
 RWStructuredBuffer<uint2> out0_a : register(u4);
@@ -72,6 +82,7 @@ RWStructuredBuffer<uint2> out0_a : register(u4);
 RWTexture2D<float4> tokOut : register(u5);
 #else
 RWStructuredBuffer<uint2> out1_a : register(u5);
+#endif
 #endif
 #define RM 0u
 #define CMJ 1u
@@ -92,6 +103,18 @@ layout(set = 0, binding = 5, std430) buffer O1 { f16vec4 a[]; } out1;
 #ifndef WEIGHT_OFFSET
 #define WEIGHT_OFFSET(i) p.o[i]
 #endif
+#ifdef D4R_HLSL
+#define LD(m, arr, off, stride) coopMatLoadH(m, arr, off, stride, RM)
+// The D3D12 fast package transposes each 16x16 weight tile in a separate
+// weight file. Column-major loads reconstruct the same logical B operand. AMD's
+// Windows Vulkan driver (LLPC) loads a row-major B operand one 16-bit element at
+// a time; the model's *_llpc.spv layers read the same transposed tiles.
+#if D4R_WEIGHT_TILES_COLMAJOR
+#define LDW(m, off, stride) coopMatLoadH(m, wb.w, off, stride, CMJ)
+#else
+#define LDW(m, off, stride) LD(m, wb.w, off, stride)
+#endif
+#else
 #define LD(m, arr, off, stride) coopMatLoad(m, arr, (off) / 4u, (stride) / 4u, RM)
 // The D3D12 fast package transposes each 16x16 weight tile in a separate
 // weight file. Column-major loads reconstruct the same logical B operand. AMD's
@@ -101,6 +124,7 @@ layout(set = 0, binding = 5, std430) buffer O1 { f16vec4 a[]; } out1;
 #define LDW(m, off, stride) coopMatLoad(m, wb.w, (off) / 4u, (stride) / 4u, CMJ)
 #else
 #define LDW(m, off, stride) LD(m, wb.w, off, stride)
+#endif
 #endif
 // D4R_LLPC_LOADS (the *_llpc.spv layers, compile_k.py): the patch merge / expansion, embedding and head weights are
 // transposed per 16x16 tile as well (weights_llpc.bin) and read with LDW, and a bias tile (16 equal rows) is read
@@ -112,7 +136,11 @@ layout(set = 0, binding = 5, std430) buffer O1 { f16vec4 a[]; } out1;
 #define LDX(m, off, stride) LD(m, wb.w, off, stride)
 #define BIAS_STRIDE(s) (s)
 #endif
+#ifdef D4R_HLSL
+#define ST(m, arr, off, stride) coopMatStoreH(HACC(m), arr, off, stride, RM)
+#else
 #define ST(m, arr, off, stride) coopMatStore(HACC(m), arr, (off) / 4u, (stride) / 4u, RM)
+#endif
 #define SYNC memoryBarrierShared(); barrier();
 const uint UC = uint(C), NT = uint(C) / 16u, HC = uint(C) / 2u;
 const uint SX = UC + uint(PADX);            // row stride of the token layout (64 rows of C)
@@ -177,15 +205,33 @@ void writeTRaw(uint off,f16vec4 v) {TT[off]=v.x;TT[off+1u]=v.y;TT[off+2u]=v.z;TT
 static const D4rLds4 BF = { 0u }, TT = { uint(BF_WORDS) };
 struct Wb { D4rBuf4 w; };
 static const Wb wb = { { wb_w } };     // from the resource itself: see coopmat_ags.hlsli
-f16vec4 d4rReadSk4(uint i) { const uint2 p_ = skb_a[i]; return f16vec4(unpackFloat2x16(p_.x), unpackFloat2x16(p_.y)); }
 void d4rLdsWriteU2(uint word, uint2 p_) { matrixShared[word] = p_.x; matrixShared[word + 1u] = p_.y; }
+void d4rLdsWriteU4(uint word, uint4 p_) { matrixShared[word] = p_.x; matrixShared[word + 1u] = p_.y; matrixShared[word + 2u] = p_.z; matrixShared[word + 3u] = p_.w; }
 uint2 d4rLdsReadU2(uint word) { return uint2(matrixShared[word], matrixShared[word + 1u]); }
+uint4 d4rLdsReadU4(uint word) { return uint4(matrixShared[word], matrixShared[word + 1u], matrixShared[word + 2u], matrixShared[word + 3u]); }
+#if D4R_TOKEN_RAW_U4
+f16vec4 d4rReadSk4(uint i) { const uint2 p_ = skb_b.Load2(i * 8u); return f16vec4(unpackFloat2x16(p_.x), unpackFloat2x16(p_.y)); }
+#define COPY_IN_TO_TRAW(off, idx) d4rLdsWriteU2(TT.b + (off) / 2u, inb_b.Load2((idx) * 8u))
+#define COPY_IN_TO_TRAW8(off, idx) d4rLdsWriteU4(TT.b + (off) / 2u, inb_b.Load4((idx) * 8u))
+#define COPY_IN_TO_BTOKEN(r, c, idx) d4rLdsWriteU2(BF.b + ((r) * SX + (c)) / 2u, inb_b.Load2((idx) * 8u))
+#define COPY_IN_TO_BTOKEN8(r, c, idx) d4rLdsWriteU4(BF.b + ((r) * SX + (c)) / 2u, inb_b.Load4((idx) * 8u))
+#define COPY_TTOKEN_TO_OUT0(idx, r, c, stride) out0_b.Store2((idx) * 8u, d4rLdsReadU2(TT.b + ((r) * (stride) + (c)) / 2u))
+#define COPY_TTOKEN_TO_OUT0_8(idx, r, c, stride) out0_b.Store4((idx) * 8u, d4rLdsReadU4(TT.b + ((r) * (stride) + (c)) / 2u))
+#define COPY_BTOKEN_TO_OUT1(idx, r, c) out1_b.Store2((idx) * 8u, d4rLdsReadU2(BF.b + ((r) * SX + (c)) / 2u))
+#define COPY_BTOKEN_TO_OUT1_8(idx, r, c) out1_b.Store4((idx) * 8u, d4rLdsReadU4(BF.b + ((r) * SX + (c)) / 2u))
+#define COPY_BTOKEN_TO_OUT0(idx, r, c) out0_b.Store2((idx) * 8u, d4rLdsReadU2(BF.b + ((r) * SX + (c)) / 2u))
+#define COPY_BTOKEN_TO_OUT0_8(idx, r, c) out0_b.Store4((idx) * 8u, d4rLdsReadU4(BF.b + ((r) * SX + (c)) / 2u))
+#define COPY_BPATCH_TO_OUT0(idx, r, c, stride) out0_b.Store2((idx) * 8u, d4rLdsReadU2(BF.b + ((r) * (stride) + (c)) / 2u))
+#define COPY_BPATCH_TO_OUT0_8(idx, r, c, stride) out0_b.Store4((idx) * 8u, d4rLdsReadU4(BF.b + ((r) * (stride) + (c)) / 2u))
+#else
+f16vec4 d4rReadSk4(uint i) { const uint2 p_ = skb_a[i]; return f16vec4(unpackFloat2x16(p_.x), unpackFloat2x16(p_.y)); }
 #define COPY_IN_TO_TRAW(off, idx) d4rLdsWriteU2(TT.b + (off) / 2u, inb_a[idx])
 #define COPY_IN_TO_BTOKEN(r, c, idx) d4rLdsWriteU2(BF.b + ((r) * SX + (c)) / 2u, inb_a[idx])
 #define COPY_TTOKEN_TO_OUT0(idx, r, c, stride) (out0_a[idx] = d4rLdsReadU2(TT.b + ((r) * (stride) + (c)) / 2u))
 #define COPY_BTOKEN_TO_OUT1(idx, r, c) (out1_a[idx] = d4rLdsReadU2(BF.b + ((r) * SX + (c)) / 2u))
 #define COPY_BTOKEN_TO_OUT0(idx, r, c) (out0_a[idx] = d4rLdsReadU2(BF.b + ((r) * SX + (c)) / 2u))
 #define COPY_BPATCH_TO_OUT0(idx, r, c, stride) (out0_a[idx] = d4rLdsReadU2(BF.b + ((r) * (stride) + (c)) / 2u))
+#endif
 #define COPY_BTOKEN_TO_TRAW(off, sr, sc) d4rLdsWriteU2(TT.b + (off) / 2u, d4rLdsReadU2(BF.b + ((sr) * SX + (sc)) / 2u))
 #define READ_SKB(i) d4rReadSk4(i)
 typedef D4rAcc ACC;
@@ -286,7 +332,12 @@ void main()
         FORW {
             WINV
             const uint c0 = (mt * 2u + hf) * part;
+#if D4R_TOKEN_RAW_U4
+            for (uint j = 0u; j < (part & ~7u); j += 8u) d4rLdsWriteU4(TT.b + (row * SLO + c0 + j) / 2u, inb_b.Load4((src + c0 + j) * 2u));
+            if ((part & 4u) != 0u) d4rLdsWriteU2(TT.b + (row * SLO + c0 + (part & ~7u)) / 2u, inb_b.Load2((src + c0 + (part & ~7u)) * 2u));
+#else
             for (uint c = c0; c < c0 + part; c += 4u) COPY_IN_TO_TRAW(row * SLO + c, (src + c) / 4u);   // rolled
+#endif
         }
         SYNC
         // expand: tile mt computes quarter mt of the 4C columns
@@ -308,7 +359,17 @@ void main()
             WINV
             const uint ly = (tok >> 3) >> 1, lx = (tok & 7u) >> 1, q = ((tok >> 3) & 1u) * 2u + (tok & 1u);
             const uint sk = uint(mirror(ty, p.Hh) * p.W + mirror(tx, p.W)) * UC + ch0;
+#if D4R_TOKEN_RAW_U4
+            for (uint c = 0u; c < HC; c += 8u) {
+                const uint4 sv = skb_b.Load4((sk + c) * 2u);
+                const f16vec4 s0 = f16vec4(unpackFloat2x16(sv.x), unpackFloat2x16(sv.y));
+                const f16vec4 s1 = f16vec4(unpackFloat2x16(sv.z), unpackFloat2x16(sv.w));
+                writeTToken(tok, ch0 + c, SX, readBPatch(ly * 4u + lx, q * UC + ch0 + c, S4) + s0);
+                writeTToken(tok, ch0 + c + 4u, SX, readBPatch(ly * 4u + lx, q * UC + ch0 + c + 4u, S4) + s1);
+            }
+#else
             for (uint c = 0u; c < HC; c += 4u) writeTToken(tok,ch0+c,SX,readBPatch(ly*4u+lx,q*UC+ch0+c,S4)+READ_SKB((sk+c)/4u));
+#endif
         }
         SYNC      // BF (the expanded tokens) is free
     }
@@ -320,15 +381,25 @@ void main()
         FORW {
             WINV
             const uint src = uint(mirror(ty, p.Hh) * p.W + mirror(tx, p.W)) * 16u + hf * 8u;
+#if D4R_TOKEN_RAW_U4
+            d4rLdsWriteU4(TT.b + (tok * SEM + hf * 8u) / 2u, inb_b.Load4(src * 2u));
+#else
             for (uint c = 0u; c < 8u; c += 4u) COPY_IN_TO_TRAW(tok * SEM + hf * 8u + c, (src + c) / 4u);
+#endif
             LOAD_T_RAW(EA_ TILE,mt*16u*SEM,SEM);
         }
         for (uint nt = 0u; nt < NT; ++nt)
         {
             MB b; LDX(b, WEIGHT_OFFSET(106) + nt * 16u, UC);
+#if defined(D4R_HLSL) && D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF && !D4R_VKD3D
+            FORW { WINV STORE_B_TOKEN(d4rReluAcc(coopMatMulAdd(EA_ TILE,b,bias_tile(WEIGHT_OFFSET(107)+nt*16u,UC))),mt*16u,nt*16u); }
+#else
             FORW { WINV STORE_B_TOKEN(coopMatMulAdd(EA_ TILE,b,bias_tile(WEIGHT_OFFSET(107)+nt*16u,UC)),mt*16u,nt*16u); }
+#endif
         }
+#if !(defined(D4R_HLSL) && D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF && !D4R_VKD3D)
         FORW { WINV for (uint c = 0u; c < HC; c += 4u) writeBToken(tok,ch0+c,max(readBToken(tok,ch0+c),f16vec4(0.0))); }
+#endif
         SYNC      // TT is laid out differently from here on
     }
 #define LOAD_X0(m,c) LOAD_B_TOKEN(m,mt*16u,c)
@@ -337,7 +408,11 @@ void main()
     FORW {
         WINV
         const uint src = uint(mirror(ty, p.Hh) * p.W + mirror(tx, p.W)) * UC + ch0;
+#if D4R_TOKEN_RAW_U4
+        for (uint c = 0u; c < HC; c += 8u) d4rLdsWriteU4(BF.b + (tok * SX + ch0 + c) / 2u, inb_b.Load4((src + c) * 2u));
+#else
         for (uint c = 0u; c < HC; c += 4u) COPY_IN_TO_BTOKEN(tok, ch0 + c, (src + c) / 4u);
+#endif
     }
 #define LOAD_X0(m,c) LOAD_B_TOKEN(m,mt*16u,c)
 #define READ_X0(r,c) readBToken(r,c)
@@ -417,7 +492,11 @@ void main()
             for (uint kt = 0u; kt < 2u; ++kt)
             {
                 MB b[4];
+#ifdef D4R_HLSL
+                for (uint nt = 0u; nt < 4u; ++nt) coopMatLoadH(b[nt], TT, nt * 16u * SQ + kt * 16u, SQ, CMJ);     // K transposed
+#else
                 for (uint nt = 0u; nt < 4u; ++nt) coopMatLoad(b[nt], TT, (nt * 16u * SQ + kt * 16u) / 4u, SQ / 4u, CMJ);     // K transposed
+#endif
                 for (uint nt = 0u; nt < 4u; ++nt) s[nt] = coopMatMulAdd(qa[kt], b[nt], s[nt]);
             }
             for (uint nt = 0u; nt < 4u; ++nt) STORE_B_TOKEN(s[nt],mt*16u,nt*16u);        // over Q, which is in registers
@@ -535,7 +614,14 @@ void main()
             WINV OUTV
             for (uint nt = 0u; nt < 3u; ++nt) STORE_T_TOKEN(HO_ TILE[nt],mt*16u,nt*16u,SHD);
             if (inside) {
+#if D4R_TOKEN_RAW_U4
+                const uint cb = hf * 20u;
+                out0_b.Store4((dst * 40u + cb) * 2u, d4rLdsReadU4(TT.b + (tok * SHD + cb) / 2u));
+                out0_b.Store4((dst * 40u + cb + 8u) * 2u, d4rLdsReadU4(TT.b + (tok * SHD + cb + 8u) / 2u));
+                out0_b.Store2((dst * 40u + cb + 16u) * 2u, d4rLdsReadU2(TT.b + (tok * SHD + cb + 16u) / 2u));
+#else
                 for (uint c = hf * 20u; c < hf * 20u + 20u; c += 4u) COPY_TTOKEN_TO_OUT0((dst * 40u + c) / 4u, tok, c, SHD);   // rolled
+#endif
 #if D4R_DEC0_TOKOUT && HEAD
                 if (hf == 0u) {
                     const f16vec4 r0 = readTToken(tok, 0u, SHD), r1 = readTToken(tok, 4u, SHD);
@@ -561,13 +647,21 @@ void main()
     FORW {
         WINV OUTV
         if (inside)
+#if D4R_TOKEN_RAW_U4
+            for (uint c = 0u; c < HC; c += 8u) out1_b.Store4((dst * UC + ch0 + c) * 2u, d4rLdsReadU4(BF.b + (tok * SX + ch0 + c) / 2u));
+#else
             for (uint c = 0u; c < HC; c += 4u) COPY_BTOKEN_TO_OUT1((dst * UC + ch0 + c) / 4u, tok, ch0 + c);
+#endif
     }
 #else
     FORW {
         WINV OUTV
         if (inside)
+#if D4R_TOKEN_RAW_U4
+            for (uint c = 0u; c < HC; c += 8u) out0_b.Store4((dst * UC + ch0 + c) * 2u, d4rLdsReadU4(BF.b + (tok * SX + ch0 + c) / 2u));
+#else
             for (uint c = 0u; c < HC; c += 4u) COPY_BTOKEN_TO_OUT0((dst * UC + ch0 + c) / 4u, tok, ch0 + c);
+#endif
     }
 #endif
 #if KIND == 1
@@ -577,8 +671,13 @@ void main()
         FORW {
             WINV
             const uint sourceToken = 8u * (2u * (row >> 2) + (mt >> 1)) + 2u * (row & 3u) + (mt & 1u);
+#if defined(D4R_HLSL) && D4R_TOKEN_RAW_U4
+            for (uint c = 0u; c < HC; c += 8u)
+                d4rLdsWriteU4(TT.b + (row * S4 + mt * UC + ch0 + c) / 2u, d4rLdsReadU4(BF.b + (sourceToken * SX + ch0 + c) / 2u));
+#else
             for (uint c = 0u; c < HC; c += 4u)
                 COPY_BTOKEN_TO_TRAW(row * S4 + mt * UC + ch0 + c, sourceToken, ch0 + c);
+#endif
         }
         SYNC
         const uint MN = uint(MERGE_N), NI = (MN / 16u + 3u) / 4u;
@@ -613,7 +712,15 @@ void main()
             WINV
             const uint c0 = (mt * 2u + hf) * part;
             if (ym >= 0 && ym < p.Hh / 2 && xm >= 0 && xm < p.W / 2)
+#if D4R_TOKEN_RAW_U4
+                {
+                    const uint ob = uint(ym * (p.W / 2) + xm) * uint(XC);
+                    for (uint j = 0u; j < (part & ~7u); j += 8u) out0_b.Store4((ob + c0 + j) * 2u, d4rLdsReadU4(BF.b + (row * SMG + c0 + j) / 2u));
+                    if ((part & 4u) != 0u) out0_b.Store2((ob + c0 + (part & ~7u)) * 2u, d4rLdsReadU2(BF.b + (row * SMG + c0 + (part & ~7u)) / 2u));
+                }
+#else
                 for (uint c = c0; c < c0 + part; c += 4u) COPY_BPATCH_TO_OUT0((uint(ym * (p.W / 2) + xm) * uint(XC) + c) / 4u, row, c, SMG);   // rolled
+#endif
         }
     }
 #endif

@@ -228,20 +228,14 @@ half2 sh16(half2 h) { return h2(sh16(u2(h))); }
 // four FP8 codes (a word) as binary16: the code's bits moved to binary16's, then scaled by 2^8 (exact). vkd3d-proton:
 // the AGS conversion of the word (patch 0010: RADV's hardware FP8 conversion, as the Vulkan build's), the same values
 // for every code but NaN, which the network's saturating conversions never produce
-#if D4R_VKD3D
+// four FP8 codes (a word) as binary16 via hardware AGS FP8->f16 conversion (exact for all non-NaN codes,
+// which the network's saturating conversions never produce; same hardware path as rr_wmma.hlsli and vkd3d;
+// verified bit-identical to software bit-shift decode in M_EXACT=1)
 void fp8x4(uint v, out half2 lo, out half2 hi)
 {
     const Matrix16 r = convert(MatrixB8, MatrixAcc16, 0, m16(uint2(v, 0u)));
     lo = h2(r.reg[0]); hi = h2(r.reg[1]);
 }
-#else
-void fp8x4(uint v, out half2 lo, out half2 hi)
-{
-    const uint a = ((v & 0x7fu) << 7) | ((v & 0x80u) << 8) | ((v & 0x7f00u) << 15) | ((v & 0x8000u) << 16);
-    const uint b = (((v >> 16) & 0x7fu) << 7) | (((v >> 16) & 0x80u) << 8) | ((v >> 1) & 0x3f800000u) | (v & 0x80000000u);
-    lo = h2(a) * half(256.0); hi = h2(b) * half(256.0);
-}
-#endif
 // a lane's eight channels of a tile: four binary16 pairs
 struct X8 { half2 p[4]; };
 X8 x8(uint2 v) { X8 x; fp8x4(v.x, x.p[0], x.p[1]); fp8x4(v.y, x.p[2], x.p[3]); return x; }
@@ -267,31 +261,39 @@ uint softmax2(uint s)
 float16_t rsqTree(X8 x[NT])
 {
 #if M_EXACT
-    // in f32 with explicit binary16 roundings (r16): the driver drops the rounding of binary16 arithmetic here,
-    // precise or not, which shows on the full-precision residual (norm2) though not on FP8 inputs (norm1)
-    float2 P0[NT], P1[NT];
+    // Native hardware precise half2 sum-of-squares tree (exact unfused binary16 mul & add via KEEP_ZERO,
+    // avoiding f16->f32->halfOf->f32 roundtrips and software d4rRne16Bits).
+    half2 P0[NT], P1[NT];
     [unroll] for (uint t = 0; t < NT; ++t)
     {
-        const float2 a0 = float2(x[t].p[0]), a1 = float2(x[t].p[1]), a2 = float2(x[t].p[2]), a3 = float2(x[t].p[3]);
-        P0[t] = r16(r16(a0 * a0) + r16(a1 * a1));
-        P1[t] = r16(r16(a2 * a2) + r16(a3 * a3));
+        precise const half2 s0 = x[t].p[0] * x[t].p[0];
+        precise const half2 s1 = x[t].p[1] * x[t].p[1];
+        precise const half2 s2 = x[t].p[2] * x[t].p[2];
+        precise const half2 s3 = x[t].p[3] * x[t].p[3];
+        precise const half2 a0 = h2(u2(s0) | KEEP_ZERO) + h2(u2(s1) | KEEP_ZERO);
+        precise const half2 a1 = h2(u2(s2) | KEEP_ZERO) + h2(u2(s3) | KEEP_ZERO);
+        P0[t] = h2(u2(a0) | KEEP_ZERO);
+        P1[t] = h2(u2(a1) | KEEP_ZERO);
     }
+#define HADD2(a, b) h2(u2((a) + (b)) | KEEP_ZERO)
 #if NT == 2
-#define WS(P, w) P[w]
+#define WSH(P, w) P[w]
 #elif NT == 4
-#define WS(P, w) r16(P[w] + P[2 + w])
+#define WSH(P, w) HADD2(P[w], P[2 + w])
 #elif NT == 6
-#define WS(P, w) r16(r16(P[w] + P[2 + w]) + P[4 + w])
+#define WSH(P, w) HADD2(HADD2(P[w], P[2 + w]), P[4 + w])
 #else
-#define WS(P, w) r16(r16(P[w] + P[2 + w]) + r16(P[4 + w] + P[6 + w]))
+#define WSH(P, w) HADD2(HADD2(P[w], P[2 + w]), HADD2(P[4 + w], P[6 + w]))
 #endif
-    const float2 U0 = r16(WS(P0, 0) + WS(P0, 1)), U1 = r16(WS(P1, 0) + WS(P1, 1));
-    const float2 A = r16(U0 + U1);
-    const uint Ap = pk16(A);
-    const float2 S = r16(A + float2(h2(sh16(Ap))));
-    const float s = rne16(S.x + S.y);
-    const float biased = rne16(s + 0.0001220703125);
-    return rne16(rsqrt(biased));     // rsqrt.approx as ZLUDA lowers it (v_rsq_f32)
+    precise const half2 U0 = HADD2(WSH(P0, 0), WSH(P0, 1));
+    precise const half2 U1 = HADD2(WSH(P1, 0), WSH(P1, 1));
+    precise const half2 A = HADD2(U0, U1);
+    precise const half2 S = HADD2(A, sh16(A));
+    precise const half s = S.x + S.y;
+    precise const half biased = s + half(0.0001220703125);
+    return rne16(rsqrt(float(biased)));     // rsqrt.approx as ZLUDA lowers it (v_rsq_f32)
+#undef HADD2
+#undef WSH
 #else
     // M_RELAXED: binary16 arithmetic as the driver compiles it (layer_m.comp RSQ_TREE)
     half2 P0[NT], P1[NT];
@@ -314,9 +316,14 @@ uint2 h1n(X8 x, float r, uint gw)
 {
     const uint4 g = w16.Load4(gw);
 #if M_EXACT
-    const half rh = half(r);
+    const half2 r2 = half2(half(r), half(r));
     uint4 hv;
-    [unroll] for (uint i = 0; i < 4; ++i) { const float2 sc = float2(h2(pk16(float(rh) * float2(h2(g[i]))))); hv[i] = pk16(float2(x.p[i]) * sc); }
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        precise const half2 sc = r2 * h2(g[i]);
+        precise const half2 p_ = x.p[i] * h2(u2(sc) | KEEP_ZERO);
+        hv[i] = u2(p_) | KEEP_ZERO;
+    }
     return fp8Of(hv);
 #endif
     float v[8];
@@ -336,7 +343,7 @@ uint4 addBias(X8 x, uint gw)
     const uint4 d = w16.Load4(gw);
     uint4 r;
 #if M_EXACT
-    [unroll] for (uint i = 0; i < 4; ++i) r[i] = pk16(float2(x.p[i]) + float2(h2(d[i])));
+    [unroll] for (uint i = 0; i < 4; ++i) { precise const half2 s_ = x.p[i] + h2(d[i]); r[i] = u2(s_) | KEEP_ZERO; }
 #else
     [unroll] for (uint i = 0; i < 4; ++i) r[i] = u2(x.p[i] + h2(d[i]));
 #endif
@@ -434,7 +441,7 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     FORW {
         const uint mt = mt0 + w;
         ACC_PATCH ef[NT];
-        [unroll] for (uint n = 0; n < NT; ++n) ef[n] = accInit(ACC_ZERO(ACC_PATCH), bias16(po(69) + 16u * (mt * NT + n), 4u * C));
+        [unroll] for (uint n = 0; n < NT; ++n) ef[n] = accInit(ACC_ZERO(ACC_PATCH), bias16(po(69) + 16u * (mt * NT + n), 0u));
         [unroll] for (uint kt = 0; kt < XC / 16u; kt += 2u)
         {
             const uint2 b0 = ldsB8(NLI_W * 4u + kt * 16u, SLO), b1 = ldsB8(NLI_W * 4u + (kt + 1u) * 16u, SLO);
@@ -457,7 +464,7 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
             const uint lw = NEX_W + (lb0 + 16u * t) / 4u;
             const X8 e = x8(uint2(matrixShared[lw], matrixShared[lw + 1u])), s = x8(skb.Load2(sb0 + 16u * t));
 #if M_EXACT
-            [unroll] for (uint i = 0; i < 4; ++i) x[t].p[i] = h2(pk16(float2(e.p[i]) + float2(s.p[i])));
+            [unroll] for (uint i = 0; i < 4; ++i) { precise const half2 sm_ = e.p[i] + s.p[i]; x[t].p[i] = sm_; }
 #else
             [unroll] for (uint i = 0; i < 4; ++i) x[t].p[i] = e.p[i] + s.p[i];
 #endif
@@ -476,12 +483,12 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         uint4 z[2];
         [unroll] for (uint m = 0; m < 2u; ++m)
         {
-            z[m] = k32h(bias16(po(61) + 16u * m, 32u), lda8(po(60), 0u, 32u, 16u * m), f0, lda8(po(60), 1u, 32u, 16u * m), f1);
+            z[m] = k32h(bias16(po(61) + 16u * m, 0u), lda8(po(60), 0u, 32u, 16u * m), f0, lda8(po(60), 1u, 32u, 16u * m), f1);
             [unroll] for (uint i = 0; i < 4; ++i) z[m][i] = u2(max(h2(z[m][i]), half2(0.0, 0.0)));
         }
         const uint2 g0 = fp8Of(z[0]), g1 = fp8Of(z[1]);
         [unroll] for (uint t = 0; t < NT; ++t)
-            x[t] = x8(k32h(bias16(po(63) + 16u * t, C), lda8(po(62), 0u, C, 16u * t), g0, lda8(po(62), 1u, C, 16u * t), g1));
+            x[t] = x8(k32h(bias16(po(63) + 16u * t, 0u), lda8(po(62), 0u, C, 16u * t), g0, lda8(po(62), 1u, C, 16u * t), g1));
 #else
         const uint ib0 = (iy * uint(PW) + ix) * C + ch8;
         [unroll] for (uint t = 0; t < NT; ++t) x[t] = x8(inb.Load2(ib0 + 16u * t));
@@ -509,7 +516,7 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 #ifndef NHRUN
 #define NHRUN NH
 #endif
-#if M_EXACT
+#if M_EXACT || (C > 64)
     // Keep attention heads as a real loop on AMD D3D12 (runtime KEEP_ZERO prevents static unroll past 32 KB L0 I$)
     [loop] for (uint hd = NH0; hd < NHRUN + KEEP_ZERO; ++hd)
 #else
@@ -646,7 +653,7 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         {
             const uint ow1 = po(20u + 3u * c), ob1 = po(21u + 3u * c), ow2 = po(22u + 3u * c);
             ACC_MLP hm[WPW][2];
-            { const ACC_MLP b0 = accInit(ACC_ZERO(ACC_MLP), bias16(ob1, 32u)), b1 = accInit(ACC_ZERO(ACC_MLP), bias16(ob1 + 16u, 32u)); FORW { hm[w][0] = b0; hm[w][1] = b1; } }
+            { const ACC_MLP b0 = accInit(ACC_ZERO(ACC_MLP), bias16(ob1, 0u)), b1 = accInit(ACC_ZERO(ACC_MLP), bias16(ob1 + 16u, 0u)); FORW { hm[w][0] = b0; hm[w][1] = b1; } }
             [unroll] for (uint k0 = 0; k0 < NT; k0 += 2u * PF)
             {
                 uint2 a[PF][2][2];
@@ -787,7 +794,7 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
             const uint u = mt + 4u * i;
             if (u < MT)
             {
-                ACC_PATCH y = accInit(ACC_ZERO(ACC_PATCH), bias16(po(69) + 16u * u, XC));
+                ACC_PATCH y = accInit(ACC_ZERO(ACC_PATCH), bias16(po(69) + 16u * u, 0u));
                 [unroll] for (uint kt = 0; kt < 4u * C / 16u; kt += 2u)
                 {
                     const uint2 b0 = ldsB8(NB_W * 4u + 16u * S4 + kt * 16u, S4), b1 = ldsB8(NB_W * 4u + 16u * S4 + (kt + 1u) * 16u, S4);

@@ -205,6 +205,7 @@ void gatherFeatures(uint pi, ivec2 block, float e1, float e2, bool fusedFourth, 
     v[0] = col.r; v[1] = col.g; v[2] = feat.x; v[3] = feat.y; v[4] = col.b; v[5] = h[0].r; v[6] = feat.z; v[7] = feat.w;
     v[8] = h[0].g; v[9] = h[0].b; v[12] = h[1].r; v[13] = h[1].g;
     v[16] = h[1].b; v[17] = h[2].r; v[20] = h[2].g; v[21] = h[2].b; v[24] = h[3].r; v[25] = h[3].g; v[28] = h[3].b; v[29] = mf;
-    for (uint k = 0u; k < 32u; ++k) fe[k] = dither(v[k], n);
+    // Slots (10,11), (14,15), ..., (30,31) are always zero: dither(0.0, n) always yields 0.0 (exact).
+    for (uint k = 0u; k < 32u; ++k) fe[k] = (k >= 10u && (k & 2u) != 0u) ? F8T(0.0) : dither(v[k], n);
 #endif
 }

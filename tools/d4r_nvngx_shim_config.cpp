@@ -381,6 +381,29 @@ void load_portable_config()
     portable_set(L"D4R_FSR_RR_DLL", fsrDenoiser.empty() || ascii_lower(fsrDenoiser) == "auto"
                                         ? dir + L"\\amd_fidelityfx_denoiser_dx12.dll"
                                         : portable_path(fsrDenoiser));
+    // override_supersampling_ray_reconstruction + supersampling_ray_reconstruction_scale:
+    // Overrides Preset F's internal 1.5x post/history resolution multiplier (valid range 1.0 - 1.5).
+    {
+        const bool rrOverrideSs =
+            ini_flag(ini, "rayreconstruction", "override_supersampling_ray_reconstruction", 0) != 0 ||
+            ini_flag(ini, "rayreconstruction", "OverrideSupersamplingRayReconstruction", 0) != 0;
+        if (rrOverrideSs)
+        {
+            std::string scaleStr = ini_value(ini, "rayreconstruction", "supersampling_ray_reconstruction_scale");
+            if (scaleStr.empty())
+                scaleStr = ini_value(ini, "rayreconstruction", "SupersamplingRayReconstructionScale");
+            if (scaleStr.empty())
+                scaleStr = "1.0";
+            char* end = nullptr;
+            const double parsed = strtod(scaleStr.c_str(), &end);
+            if (end != scaleStr.c_str() && *end == '\0' && parsed >= 1.0 && parsed <= 1.5)
+                portable_set("D4R_RR2_POST_SCALE", scaleStr);
+            else
+                g_portable.notes.push_back(
+                    "d4r.ini: [RayReconstruction] supersampling_ray_reconstruction_scale must be between 1.0 and 1.5, not '" +
+                    scaleStr + "'; keeping default 1.5");
+        }
+    }
 
     const std::string age = ini_value(ini, "latency", "FrameAge");
     if (age.empty() || age == "0")

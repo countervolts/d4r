@@ -87,10 +87,15 @@ RWTexture2D<float4> covOut : register(u6);
 ByteAddressBuffer tok_b : register(t7);     // [tokH][tokW][64] FP8
 ByteAddressBuffer w8 : register(t8);        // [80][2][4][8], the [64][80] matrix column-major (replay_m_d3d12.cpp)
 ByteAddressBuffer w16 : register(t9);       // bias, 16 equal rows of 80
-// TK: the block's 16 tokens, rows of 72 bytes; EO: the products, rows of 88 binary16 values (ags_wmma.hlsli's array)
+// TK: the block's 16 tokens, rows of 72 bytes; EO: the products, rows of 84 binary16 values (42 uints: cuts 4-way LDS bank conflicts in half, -128 B LDS)
 #define TK_W 0u
 #define EO_W (16u * 72u / 4u)
-#define D4R_WMMA_SHARED_WORDS (16 * 72 / 4 + 16 * 88 / 2)
+#if D4R_M_EXPAND_F16
+#define D4R_EO_H 88u
+#else
+#define D4R_EO_H 84u
+#endif
+#define D4R_WMMA_SHARED_WORDS (16 * 72 / 4 + 16 * D4R_EO_H / 2)
 #include "ags_wmma.hlsli"
 #include "m_wmma.hlsli"
 struct D4rEO { f16vec4 operator[](uint i) { return f16vec4(unpackFloat2x16(matrixShared[EO_W + 2u * i]), unpackFloat2x16(matrixShared[EO_W + 2u * i + 1u])); } };
@@ -99,12 +104,11 @@ static D4rEO EO;
 // identity here. The software rounding per value (fp8_soft.glsl, 34 a lane) took longer: RX 9070 XT, 854x480 ->
 // 2560x1440, the expansion 46 -> 38 us, the same output
 f16vec4 q8(f16vec4 v) { return v; }
-// four FP8 codes (a word) as two binary16 pairs: the code's bits moved to binary16's, scaled by 2^8 (exact; layer_m.hlsl)
+// four FP8 codes (a word) as two binary16 pairs via hardware AGS FP8->f16 conversion (exact for non-NaN codes)
 uint2 fp8Halves(uint v)
 {
-    const uint a = ((v & 0x7fu) << 7) | ((v & 0x80u) << 8) | ((v & 0x7f00u) << 15) | ((v & 0x8000u) << 16);
-    const uint b = (((v >> 16) & 0x7fu) << 7) | (((v >> 16) & 0x80u) << 8) | ((v >> 1) & 0x3f800000u) | (v & 0x80000000u);
-    return uint2(packFloat2x16(unpackFloat2x16(a) * float16_t(256.0)), packFloat2x16(unpackFloat2x16(b) * float16_t(256.0)));
+    const Matrix16 r = convert(MatrixB8, MatrixAcc16, 0, m16(uint2(v, 0u)));
+    return uint2(r.reg[0], r.reg[1]);
 }
 #else
 p;
@@ -343,7 +347,12 @@ void main()
 #else
         const uint src = uint((t0.y + int(row >> 2)) * p.tokW + t0.x + int(row & 3u)) * 64u + hf * 32u;
 #endif
-        [unroll] for (uint d = 0u; d < 8u; ++d) matrixShared[TK_W + (row * 72u + hf * 32u) / 4u + d] = tok_b.Load(src + 4u * d);
+        {
+            const uint tb_ = TK_W + (row * 72u + hf * 32u) / 4u;
+            const uint4 v0_ = tok_b.Load4(src), v1_ = tok_b.Load4(src + 16u);
+            matrixShared[tb_ + 0u] = v0_.x; matrixShared[tb_ + 1u] = v0_.y; matrixShared[tb_ + 2u] = v0_.z; matrixShared[tb_ + 3u] = v0_.w;
+            matrixShared[tb_ + 4u] = v1_.x; matrixShared[tb_ + 5u] = v1_.y; matrixShared[tb_ + 6u] = v1_.z; matrixShared[tb_ + 7u] = v1_.w;
+        }
     }
     barrier();
     // as the GLSL: the tokens (A, from shared memory) times the matrix (B, row-major), the bias as the initial
@@ -352,7 +361,7 @@ void main()
     [unroll] for (uint kt = 0u; kt < 4u; ++kt) { const Matrix16 m = matrixSharedLoad(MatrixA8, TK_W + kt * 4u, 18u); a[kt] = uint2(m.reg[0], m.reg[1]); }
     [unroll] for (uint n = 0u; n < 5u; ++n)
     {
-        const Matrix16 b = matrixLoad(MatrixAcc16, w16, 32u * n, 160u);
+        const Matrix16 b = matrixLoad(MatrixAcc16, w16, 32u * n, 0u);
         uint4 acc = uint4(b.reg[0], b.reg[1], b.reg[2], b.reg[3]);
         // the B operands (column 16 n + row, k = 16 kt + 8 hf + i): two loads
         const uint at = (16u * n + row) * 64u + 32u * hf;
@@ -362,7 +371,7 @@ void main()
         // q8 of the whole tile: the saturating FP8 conversion (m_wmma.hlsli fp8Of: four elements a register), back to
         // binary16 pairs (two a register)
         const uint2 c8 = fp8Of(acc);
-        matrixSharedStore(MatrixAcc16, EO_W + 8u * n, 44u, m16(uint4(fp8Halves(c8.x), fp8Halves(c8.y))));
+        matrixSharedStore(MatrixAcc16, EO_W + 8u * n, D4R_EO_H / 2u, m16(uint4(fp8Halves(c8.x), fp8Halves(c8.y))));
     }
 #else
     const uint lane = gl_LocalInvocationID.x, row = lane & 15u, hf = lane >> 4;
@@ -456,6 +465,8 @@ void main()
         if (at.x >= p.size.x || at.y >= p.size.y) continue;
 #if DOT2
         const uint e = ((first + (py >> 1) * 4u + (px >> 1)) * 88u + ((py & 1u) * 2u + (px & 1u)) * 20u) / 4u;
+#elif defined(D4R_HLSL)
+        const uint e = (((py >> 1) * 4u + (px >> 1)) * D4R_EO_H + ((py & 1u) * 2u + (px & 1u)) * 20u) / 4u;
 #else
         const uint e = (((py >> 1) * 4u + (px >> 1)) * 88u + ((py & 1u) * 2u + (px & 1u)) * 20u) / 4u;
 #endif

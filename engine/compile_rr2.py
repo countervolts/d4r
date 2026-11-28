@@ -62,7 +62,7 @@ def gfx11_defs(stage):
     return GFX11_DEFS + (['-DRR_G11_WIDE'] if GFX11 and stage in GFX11_WIDE else [])
 RELAXED = 0 if GFX11 else int(os.environ.get('D4R_RR_RELAXED', '3') or 0)
 # the stages that have a one-wave shader for level 3 (engine/rr/rr2_w.comp: byte-identical to rr2_m.comp there, faster)
-ONE_WAVE = {'dec0_0', 'enc0'}
+ONE_WAVE = {'dec0_0'} if (sys.platform == 'win32' and os.environ.get('D4R_RR2_ONE_WAVE_ENC0') != '1') else {'dec0_0', 'enc0'}
 RELAX_DEFS = ([f'-DRR_RELAXED={min(RELAXED, 2)}'] if RELAXED else []) + (['-DRR_NATIVE'] if RELAXED >= 3 else [])
 # ... and the normals' filtered fetch of encoder 0 (argument 528) rounded to 16-bit steps, as an NVIDIA card returns it
 SNORM16 = {'enc0': [528]} if FUSE_DEFS else {}
@@ -111,10 +111,12 @@ UNGUARDED = os.environ.get('D4R_RR2_UNGUARDED', '1' if RELAXED >= 3 else '0') ==
 if UNGUARDED and RELAXED < 3:
     raise SystemExit('D4R_RR2_UNGUARDED=1 is for D4R_RR_RELAXED=3')
 # decoder 0's second kernel on one wave (rr2_w.comp KIND 5, the translated tail on the same wave), which the
-# D4R_RR2_UNGUARDED=1 build uses: dec0_1 393 -> 374 us at 1280x720 -> 1440p, the same images. In the guarded build its
-# tail's channel kc[2] comes out as a NaN of the other sign on the stress inputs (a product of two NaNs, whose sign
-# follows the compiler's operand order), so that build keeps the four-wave block. D4R_RR2_ONE_WAVE_DEC0_1=1 / 0 forces it.
-if os.environ.get('D4R_RR2_ONE_WAVE_DEC0_1', '1' if UNGUARDED else '0') != '0' and RELAXED >= 3:
+# D4R_RR2_UNGUARDED=1 build uses on Linux RADV: dec0_1 393 -> 374 us at 1280x720 -> 1440p, the same images. On
+# Windows D3D12 (gfx1200), 1-wave dec0_1 compiles to V=192 / 40.6 KB (> 32 KB L0 I$, 76.5% I$ hit), while 4-wave
+# rr2_m.comp (--tail-waves 2) compiles to V=76 (16w/SIMD) / 18.3 KB and is -95 us faster at 1440q (bit-exact inf dB).
+# D4R_RR2_ONE_WAVE_DEC0_1=1 / 0 forces either.
+_dec0_1_1w_default = '0' if sys.platform == 'win32' else ('1' if UNGUARDED else '0')
+if os.environ.get('D4R_RR2_ONE_WAVE_DEC0_1', _dec0_1_1w_default) != '0' and RELAXED >= 3:
     ONE_WAVE.add('dec0_1')
 # encoder 0's gather as a pass of its own, which pays with the four-wave block (one shader would run the gather on one
 # wave of the four). With the one-wave block (level 3) the gather runs in the block's own shader and hands its

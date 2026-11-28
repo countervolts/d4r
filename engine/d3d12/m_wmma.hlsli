@@ -48,8 +48,23 @@ Matrix16 convert(uint from, uint to, uint saturate, Matrix16 m)
 Matrix16 f32of(uint4 h) { return convert(MatrixAcc16, MatrixAcc32, 0, m16(h)); }
 #if M_EXACT
 uint4 halfOf(Matrix16 m) { const Matrix16 r = convert(MatrixAcc32, MatrixAcc16, 0, m); return uint4(r.reg[0], r.reg[1], r.reg[2], r.reg[3]) | KEEP_ZERO; }
-uint2 fp8Of(Matrix16 m) { const Matrix16 r = convert(MatrixAcc32, MatrixB8, 1, m); return uint2(r.reg[0], r.reg[1]); }
-uint2 fp8Of(uint4 h) { const Matrix16 r = convert(MatrixAcc16, MatrixB8, 1, m16(h)); return uint2(r.reg[0], r.reg[1]); }
+// On AMD D3D12 (gfx1200), saturate=1 lowers to two v_cmp_class_f32 + two v_cndmask_b32 per element;
+// explicit +-448 clamp + plain convert is bit-identical on all finite/infinite values (0 nonfinite)
+// and cuts ~800 instructions/layer and all s_setreg mode switches.
+uint2 fp8Of(Matrix16 m)
+{
+    [unroll] for (uint i = 0; i < 8; ++i) m.reg[i] = asuint(clamp(asfloat(m.reg[i]), -448.0, 448.0));
+    const Matrix16 r = convert(MatrixAcc32, MatrixB8, 0, m); return uint2(r.reg[0], r.reg[1]);
+}
+uint2 fp8Of(uint4 h)
+{
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        const half2 v = clamp(asfloat16(uint16_t2(uint16_t(h[i] & 0xffffu), uint16_t(h[i] >> 16))), half(-448.0), half(448.0));
+        const uint16_t2 b = asuint16(v); h[i] = uint(b.x) | (uint(b.y) << 16);
+    }
+    const Matrix16 r = convert(MatrixAcc16, MatrixB8, 0, m16(h)); return uint2(r.reg[0], r.reg[1]);
+}
 #elif D4R_VKD3D
 // M_RELAXED on vkd3d-proton (compile_m.py --d3d12-target vkd3d): the saturating conversion, as the Vulkan build's
 // saturatedConvertEXT (RADV: the hardware conversion with its clamp; NaN stays NaN)
