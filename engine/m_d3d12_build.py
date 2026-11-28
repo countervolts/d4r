@@ -104,6 +104,7 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
         wide = ['-DWIDE_STORE=1'] if exact else []
         stage('down_m', 'down_m', ['-DSEG=2', *wide, *light], wave=64)
         stage('down_m', 'down_m_rgb10', ['-DSEG=2', '-DOUTPUT_RGB10=1', *wide, *light], wave=64)
+        stage('down_m', 'down_m_e5', ['-DSEG=2', '-DOUTPUT_E5B9G9R9=1', *wide, *light], wave=64)
         if exact: stage('down_m', 'down_m_rgba8', ['-DSEG=2', '-DOUTPUT_RGBA8=1', *wide, *light], wave=64)
         for i in range(2):
             hlsl_build.build(HERE / 'exposure_k.comp', out / f'exposure_m{i}.dxil', ['-DMODE=1', f'-DPASS={i}'] + native_half, wave=64, dxc=dxc)

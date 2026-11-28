@@ -68,7 +68,7 @@ struct MModel::Impl {
     std::array<Pipeline, MLayers> network;
     Pipeline tubeW2;
     uint32_t tubeW2Groups = MTubeW2Groups;
-    Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, exp0, exp1;
+    Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, downE5, exp0, exp1;
     // the input and expansion stages with the token buffers in NGX's plane layout, for an external (HIP) network; L's are
     // its input stage's block and its expansion (layer_m.hlsl PLANES, KIND 3 and 4), after the same feature slots
     Pipeline enc0Planes, dec0Planes;
@@ -183,6 +183,7 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     m.postC.create(device, path(po + "_c"), PostB);
     m.down.create(device, path("down_m"), DownB);
     if (std::filesystem::exists(path("down_m_rgb10"))) m.downRgb10.create(device, path("down_m_rgb10"), DownB);
+    if (std::filesystem::exists(path("down_m_e5"))) m.downE5.create(device, path("down_m_e5"), DownB);
     m.exp0.create(device, path("exposure_m0"), Exp0B); m.exp1.create(device, path("exposure_m1"), Exp1B);
 }
 MModel::~MModel() = default;
@@ -230,6 +231,9 @@ struct MEngine::Impl {
     ComPtr<ID3D12Resource> skipL, featsL, dummyOut2;   // preset L: the input stage's pixel output and feature slots
     std::array<ComPtr<ID3D12Resource>, 2> mvA, feat, hist, half;
     ComPtr<ID3D12Resource> mvB, mvC, gates, mix, cov;
+    // R9G9B9E5 outputs: the final stage encodes into this R32_UINT image, copied raw into the output (same bit layout).
+    // AMD's driver reports typed UAV stores for R9G9B9E5 but loses green in them (KLBF Lab's Xbox title, RX 9070 XT).
+    ComPtr<ID3D12Resource> e5Out;
     // resting states: textures NON_PIXEL_SHADER_RESOURCE, buffers UNORDERED_ACCESS
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> rest, now;
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
@@ -256,7 +260,7 @@ struct MEngine::Impl {
     MEnc0Params enc0{}; MDec0Params dec0{}; MPostParams post{}; MDownParams down{}; MExposureParams exposure{};
     float prevJitter[2] = {0, 0}, savedJitter[2] = {0, 0};
     unsigned parity = 0, frame = 0;
-    bool frameSet = false, quality = false, compact = false, rgb10 = false;
+    bool frameSet = false, quality = false, compact = false, rgb10 = false, e5 = false;
     bool external = false, frontDone = false;
     ID3D12Resource* externalTokens = nullptr;   // the caller's (an external network's), in COMMON, never transitioned
     ID3D12Resource* externalHead = nullptr;
@@ -365,6 +369,24 @@ struct MEngine::Impl {
             }
     }
     void writeBindings(Bindings& b);
+    bool e5Output(const FrameOutput& o) const {
+        return model.downE5 && viewFormat(FrameTexture{o.resource, o.format}) == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    }
+    // the final stage; an R9G9B9E5 output (in UNORDERED_ACCESS, left so) gets the encoded image's bits by a raw copy
+    void storeDown(ID3D12GraphicsCommandList* list, UINT base, ID3D12Resource* output) {
+        auto& m = model;
+        dispatch(list, e5 ? m.downE5 : rgb10 ? m.downRgb10 : m.down, base + DownSlot, (ow + 7) / 8, (oh + 63) / 64);
+        if (!e5) return;
+        use(e5Out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barriers.push_back(transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST));
+        flush(list);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = output; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = e5Out.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const D3D12_BOX box{0, 0, 0, ow, oh, 1};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        barriers.push_back(transition(output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
 };
 
 void MEngine::Impl::writeBindings(Bindings& b) {
@@ -373,7 +395,8 @@ void MEngine::Impl::writeBindings(Bindings& b) {
     const auto& t = b.textures;
     const Slot color{t.color.resource, 0, viewFormat(t.color), true}, motion{t.motion.resource, 0, viewFormat(t.motion), true};
     const Slot depth{t.depth.resource, 0, viewFormat(t.depth), true};
-    const Slot out{b.output.resource, 0, viewFormat(FrameTexture{b.output.resource, b.output.format}), true};
+    const Slot out = e5Output(b.output) ? Slot{e5Out.Get(), 0, DXGI_FORMAT_R32_UINT}
+                                        : Slot{b.output.resource, 0, viewFormat(FrameTexture{b.output.resource, b.output.format}), true};
     auto s = [](const ComPtr<ID3D12Resource>& r, UINT64 offset = 0) { return Slot{r.Get(), offset}; };
     // the tables of a block that a later frame reuses replace the old entries (tableAt keeps the first index)
     auto put = [&](UINT first, const std::vector<Binding>& kinds, std::vector<Slot> slots) {
@@ -548,6 +571,8 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
     e.prevJitter[0] = s.jitter[0]; e.prevJitter[1] = s.jitter[1];
     const DXGI_FORMAT outFormat = viewFormat(FrameTexture{output.resource, output.format});
     e.rgb10 = outFormat == DXGI_FORMAT_R10G10B10A2_UNORM && m.downRgb10;
+    e.e5 = e.e5Output(output);
+    if (e.e5 && !e.e5Out) e.e5Out = e.tex(e.ow, e.oh, DXGI_FORMAT_R32_UINT);
 
     auto same = [](const FrameTexture& a, const FrameTexture& b) { return a.resource == b.resource && a.format == b.format; };
     auto found = std::find_if(e.bindings.begin(), e.bindings.end(), [&](const Impl::Bindings& b) {
@@ -647,7 +672,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     const bool compact = e.compact && e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f && e.post.rndOffs[1] >= -0.5f && e.post.rndOffs[1] <= 0.5f;
     e.dispatch(list, compact ? m.postC : e.quality ? m.postQ : m.post, base + Impl::PostSlot + 13 * i, (e.hw + 15) / 16, (e.hh + 15) / 16);
     mark(6);
-    e.dispatch(list, e.rgb10 ? m.downRgb10 : m.down, base + Impl::DownSlot, (e.ow + 7) / 8, (e.oh + 63) / 64);
+    e.storeDown(list, base, b.output.resource);
     // every engine resource back to its resting state
     for (auto& [r, state] : e.now)
         if (state != e.rest.at(r)) e.barriers.push_back(transition(r, state, e.rest.at(r)));
@@ -741,7 +766,7 @@ void MEngine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     const bool compact = e.compact && e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f && e.post.rndOffs[1] >= -0.5f && e.post.rndOffs[1] <= 0.5f;
     e.dispatch(list, compact ? m.postC : e.quality ? m.postQ : m.post, base + Impl::PostSlot + 13 * i, (e.hw + 15) / 16, (e.hh + 15) / 16);
     mark(2);
-    e.dispatch(list, e.rgb10 ? m.downRgb10 : m.down, base + Impl::DownSlot, (e.ow + 7) / 8, (e.oh + 63) / 64);
+    e.storeDown(list, base, b.output.resource);
     for (auto& [r, state] : e.now)
         if (state != e.rest.at(r)) e.barriers.push_back(transition(r, state, e.rest.at(r)));
     e.flush(list);

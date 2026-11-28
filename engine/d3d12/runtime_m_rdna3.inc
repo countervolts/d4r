@@ -75,7 +75,7 @@ struct MModel::Impl {
     std::array<Pipeline, MLayers> network;
     std::array<Pipeline, 2> merge, exposure, patch;
     Pipeline lPatch;
-    Pipeline input, inputLBlock, expand, headL, post, postQuality, postCompact, down, downRgb10, downRgba8, mergeL;
+    Pipeline input, inputLBlock, expand, headL, post, postQuality, postCompact, down, downRgb10, downRgba8, downE5, mergeL;
     Pipeline planes;   // d3dhip: tokens / dec1 to and from the HIP network's plane layout (optional, m_planes.dxil)
 };
 std::string MModel::missingShaders(const std::string& directory, bool l) {
@@ -178,6 +178,8 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     m.downRgb10.create(device, shader("down_m_rgb10"), mDownBindings(), m.exact);
     // the exact package's RGBA8 / BGRA8 output (the view's format orders BGRA8's channels)
     if (m.exact) m.downRgba8.create(device, shader("down_m_rgba8"), mDownBindings(), true);
+    // R9G9B9E5 outputs: encoded into an R32_UINT image and copied raw (AMD's typed R9G9B9E5 store loses green)
+    if (fileExists(directory + "/rdna3/down_m_e5.dxil")) m.downE5.create(device, shader("down_m_e5"), mDownBindings(), m.exact);
     if (m.l) m.mergeL.create(device, shader("merge_l"), mLayerBindings(true, m.cbv), true, m.cbv);
     if (fileExists(directory + "/rdna3/m_planes.dxil"))
         m.planes.create(device, shader("m_planes"), {rw(16), MR, {Bind::RwRaw}}, false, false, "m_planes");
@@ -200,6 +202,7 @@ struct GameUpscalerM::Impl {
     MResource expanded, encLP, decLP, pixelFeatures, pixelHead, tokens, skip1, merged1, skip2, merged2, tubeA, tubeB, dec2, dec1, skipL;
     std::array<MResource, 2> mvA, feature, history, half;
     MResource mvB, mvC, gates, mix, covariance;
+    MResource e5Out;   // an R9G9B9E5 output's encoded image (R32_UINT, output size), copied raw into it
     std::vector<MResource*> owned;
     // d3dhip (an external network): its shared token / head buffers, the conversions' parameters and sets, and the
     // front's frame for the back
@@ -398,7 +401,10 @@ GameUpscalerM::Impl::Cached& GameUpscalerM::Impl::bindings(const MGameFrame& fra
     }
     auto owner = std::make_unique<Cached>(); auto& b = *owner; b.formats = formats;
     for (unsigned i = 0; i < 4; ++i) b.images[i].resource = source[i].resource;
-    MView color{&b.images[0], 0, 0, formats[0]}, depth{&b.images[1], 0, 0, formats[1]}, motion{&b.images[2], 0, 0, formats[2]}, output{&b.images[3], 0, 0, formats[3]};
+    const bool e5 = formats[3] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && model.downE5;
+    if (e5 && !e5Out.resource) image(e5Out, ow, oh, DXGI_FORMAT_R32_UINT);
+    MView color{&b.images[0], 0, 0, formats[0]}, depth{&b.images[1], 0, 0, formats[1]}, motion{&b.images[2], 0, 0, formats[2]};
+    MView output = e5 ? MView{&e5Out, 0, 0, DXGI_FORMAT_R32_UINT} : MView{&b.images[3], 0, 0, formats[3]};
     auto& m = model;
     for (unsigned i = 0; i < 2; ++i) {
         const unsigned prev = 1 - i;
@@ -466,7 +472,10 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
                 eight = SUCCEEDED(e.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
                         (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) && (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
             }
-            if (!eight && format != DXGI_FORMAT_R16G16B16A16_FLOAT && format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+            // R9G9B9E5 (KLBF Lab's Xbox title): down_m_e5 encodes it into R32_UINT and the frame copies it raw. AMD's driver
+            // reports typed UAV stores for the format, but its typed store loses green (RX 9070 XT), so none is used.
+            const bool e5 = format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && m.downE5;
+            if (!eight && !e5 && format != DXGI_FORMAT_R16G16B16A16_FLOAT && format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
                 format != DXGI_FORMAT_R11G11B10_FLOAT)
                 throw std::runtime_error("M/L output format is unsupported");
         }
@@ -490,7 +499,8 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
     MPostParams post{{0, 0}, {int32_t(e.hw), int32_t(e.hh)}, {int32_t(rw), int32_t(rh)}, {1.f / fx, 1.f / fy}, {s.jitter[0], s.jitter[1]},
         {1.f / e.maxRw, 1.f / e.maxRh}, m.l ? m.constants[4] : 2.7530112f, reset ? 1u : 0u, 1.f, 0.f,
         {s.displayMotion ? int32_t(e.ow) : 0, s.displayMotion ? int32_t(e.oh) : 0}, {input.mvScale[0], input.mvScale[1]}, {s.motionOffset[0], s.motionOffset[1]}};
-    MDownParams down{{int32_t(e.hw), int32_t(e.hh)}, {int32_t(game.output.x), int32_t(game.output.y)}, {0, 0}, {int32_t(rw), int32_t(rh)},
+    const bool e5 = b.formats[3] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && m.downE5;   // stored at the origin of e5Out, copied to the output's
+    MDownParams down{{int32_t(e.hw), int32_t(e.hh)}, {e5 ? 0 : int32_t(game.output.x), e5 ? 0 : int32_t(game.output.y)}, {0, 0}, {int32_t(rw), int32_t(rh)},
         {float(rw) / e.ow, float(rh) / e.oh}, {s.jitter[0], s.jitter[1]}, 1.f};
     const UINT sw = exposureGrid(rw, e.ow), sh = exposureGrid(rh, e.oh), bx = (sw + 31) / 32, by = (sh + 31) / 32;
     ExposureParams exposure{{0, 0}, {int32_t(rw), int32_t(rh)}, 1.f / (float(sw) * sh), 1.f, 0.23547087609767914f,
@@ -567,8 +577,17 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
     e.dispatch(list, b.post[e.current], (e.hw + 15) / 16, (e.hh + 15) / 16, compact ? &m.postCompact : quality ? &m.postQuality : &m.post);
     stamp(6);
     capture(e.packed, "packed.bin");
-    e.dispatch(list, b.down, (e.ow + 7) / 8, (e.oh + 63) / 64, b.formats[3] == DXGI_FORMAT_R10G10B10A2_UNORM ? &m.downRgb10 :
+    e.dispatch(list, b.down, (e.ow + 7) / 8, (e.oh + 63) / 64, e5 ? &m.downE5 : b.formats[3] == DXGI_FORMAT_R10G10B10A2_UNORM ? &m.downRgb10 :
                b.formats[3] == DXGI_FORMAT_R8G8B8A8_UNORM || b.formats[3] == DXGI_FORMAT_B8G8R8A8_UNORM ? &m.downRgba8 : &m.down);
+    if (e5) {   // R32_UINT and R9G9B9E5 share the bit layout: a raw copy
+        e.e5Out.to(list, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        b.images[3].to(list, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = b.images[3].resource.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = e.e5Out.resource.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const D3D12_BOX box{0, 0, 0, e.ow, e.oh, 1};
+        list->CopyTextureRegion(&dst, game.output.x, game.output.y, 0, &src, &box);
+    }
     capture(b.images[3], "output.bin");
     for (auto* r : e.owned) if (r != &e.agsDummy) r->to(list, MRead);
     for (unsigned i = 0; i < 4; ++i) b.images[i].to(list, source[i].state);
