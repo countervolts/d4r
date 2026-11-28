@@ -4,7 +4,7 @@ Windows: install.ps1 through d4r\\tools\\fg_install.py). Makes sure the nvxrt ke
 (PTX -> SPIR-V) of every kernel in each of NVIDIA's DLSS-G DLLs, plus the T1 (hand-written) replacements that match
 them: the same steps, files and stamps as tools/dlssg-setup. gfx12: RDNA4; gfx11: RDNA3 (the translator and the T1
 kernels build WMMA operands in gfx11's layout). The cache's "arch" file names the layout, and a cache built for
-another GPU generation is refused. Needs glslangValidator and spirv-val on PATH. Fast no-op for a DLL set up before.
+another GPU generation is refused. Needs glslangValidator on PATH (spirv-val is optional). Fast no-op for a DLL set up before.
 Everything it writes is derived from the user's own DLLs and stays in the local cache; never publish that folder."""
 import argparse
 import hashlib
@@ -93,7 +93,7 @@ def main():
     env = dict(os.environ)
     if a.arch == 'gfx11':
         env['PTXC_LAYOUT'] = 'gfx11'
-    for tool in ('glslangValidator', 'spirv-val'):
+    for tool in ('glslangValidator',):   # spirv-val is optional (translations are validated with it when present)
         if not any((Path(p) / (tool + ('.exe' if os.name == 'nt' else ''))).is_file() for p in env.get('PATH', '').split(os.pathsep) if p):
             raise SystemExit(f'dlssg_setup: {tool} not found on PATH')
     if not a.scan.is_file():

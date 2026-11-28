@@ -37,11 +37,12 @@ public final class Overlay {
 		String l1 = FrameGen.isActive() && FrameGen.shownFps() >= 0
 			? String.format("%.0f FPS shown  (%.0f real, %dx)", FrameGen.shownFps(), FrameGen.realFps(), FrameGen.factor())
 			: String.format("%.0f FPS  %.1f ms", fps, frameMs);
+		boolean debug = c.overlayDebug();
 		double cpu = FrameGen.cpuMs();
-		String lc = cpu < 0 ? null : String.format("CPU render %.1f ms", cpu);
+		String lc = !debug || cpu < 0 ? null : String.format("CPU render %.1f ms", cpu);
 		String l2 = "D4R " + FrameGen.status();
-		String lg = GpuTimer.line();
-		String lp = FrameGen.isActive() && FrameGen.paceAvgMs > 0 ? String.format("pace %.1f ms  sigma %.1f  max %.0f  late %d", FrameGen.paceAvgMs, FrameGen.paceSigmaMs, FrameGen.paceMaxMs, FrameGen.paceLate) : null;
+		String lg = debug ? GpuTimer.line() : null;
+		String lp = debug && FrameGen.isActive() && FrameGen.paceAvgMs > 0 ? String.format("pace %.1f ms  sigma %.1f  max %.0f  late %d | game %.1f ms  sigma %.1f  max %.0f", FrameGen.paceAvgMs, FrameGen.paceSigmaMs, FrameGen.paceMaxMs, FrameGen.paceLate, FrameGen.realDtAvgMs, FrameGen.realDtSigmaMs, FrameGen.realDtMaxMs) : null;
 		String l3 = null;
 		int w = Math.max(Math.max(Math.max(mc.font.width(l1), mc.font.width(lg == null ? "" : lg)), mc.font.width(lc == null ? "" : lc)), mc.font.width(l2)) + 8;
 		int h = (2 + (lg == null ? 0 : 1) + (lc == null ? 0 : 1) + (lp == null ? 0 : 1)) * 10 + 6;

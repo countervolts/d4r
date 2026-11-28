@@ -9,10 +9,11 @@ Design/Docs: [docs/architecture.md](docs/architecture.md),
 [docs/vulkan-requirements.md](docs/vulkan-requirements.md), [docs/testing.md](docs/testing.md), [docs/mfg-feasibility.md](docs/mfg-feasibility.md).
 
 ## What you need
-- RX 7000 series (RDNA3), Mesa RADV 26.2.5+, Minecraft 26.3 with Fabric (Java 25), run with `--graphicsBackend vulkan`.
-- d4r's DLSS-G kernel cache for your DLSS-G DLL (`~/.cache/nvxrt-gfx11`, created by `d4r-features.py --fg dlssg` / `install.sh`) and the
-  `nvngx_dlssg.dll` 310.9.16 (Lite) it was built from. NVIDIA files are not in this repository; the scripts below read them from your machine.
-- A recorded launch script for your window size and factor (below). One-time, needs d4r's Proton harness.
+- An AMD RX 7000 (RDNA3, incl. 780M/890M) or RX 9000 (RDNA4) GPU, Minecraft 26.3 with Fabric (Java 25), run on the Vulkan renderer
+  (`--graphicsBackend vulkan`). Linux: Mesa RADV 26.2.5+. Windows: AMD's driver (the Windows build is not yet verified on hardware).
+- Just the jar. On first launch it unpacks its runtime, asks once before downloading NVIDIA's DLSS-G 310.9.16 (one file, checked by SHA-256),
+  fetches Python and glslang from their official releases when missing, and translates the kernels for your GPU (about 30 s, once).
+  16:9 window/fullscreen sizes from 1280x720 to 3840x2160 are supported. Force the GPU generation with `D4R_MC_ARCH=gfx11|gfx12` if detection fails.
 
 ## Build
 ```sh

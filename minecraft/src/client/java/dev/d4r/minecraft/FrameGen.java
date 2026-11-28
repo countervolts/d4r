@@ -99,7 +99,7 @@ public final class FrameGen {
 		return switch (state) {
 			case ACTIVE -> "active " + width + "x" + height + " " + factor + "x";
 			case FAILED -> "disabled: " + failure;
-			default -> "idle";
+			default -> D4rSetup.state() == D4rSetup.State.READY || D4rSetup.state() == D4rSetup.State.IDLE ? "idle" : "setup: " + D4rSetup.message();
 		};
 	}
 
@@ -156,6 +156,17 @@ public final class FrameGen {
 			}
 			return;
 		}
+		switch (D4rSetup.state()) {
+			case NEEDS_LICENSE, WORKING -> {
+				return;   // first-run setup still running (the settings panel shows its progress)
+			}
+			case FAILED -> {
+				fail("setup: " + D4rSetup.message());
+				return;
+			}
+			default -> {
+			}
+		}
 		VulkanDevice vk = VulkanAccess.device();
 		if (vk == null) {
 			fail("Minecraft is not running on its Vulkan backend (graphics API: " + VulkanAccess.backendName() + ")");
@@ -189,11 +200,11 @@ public final class FrameGen {
 			return fail(error);
 		}
 		if (!((VulkanDeviceAccessor) vk).d4r$enabledFeatures().contains(D4rFeatureSet.FEATURE_SET)) {
-			return fail("the nvxrt layer is not active on Minecraft's device (needs an RDNA3 GPU on Mesa RADV, the 'layer' folder next to libd4r_mc.so, and a launch with the mod's pre-launch hook)");
+			return fail("the nvxrt layer is not active on Minecraft's device (Minecraft must run on the RDNA3/RDNA4 AMD GPU: with an iGPU or several GPUs pick the AMD one, e.g. DRI_PRIME=1 on Linux or the graphics preference in Windows settings)");
 		}
 		Path script = Path.of(config.scriptDir(), w + "x" + h, "mfc" + (config.factor() - 1));
 		if (!Files.isRegularFile(script.resolve("script.txt"))) {
-			return fail("no frame-generation script for " + w + "x" + h + " at " + config.factor() + "x in " + script + " (build it with minecraft/scripts/build-fg-scripts.sh " + w + " " + h + ")");
+			return fail("no frame-generation script for " + w + "x" + h + " at " + config.factor() + "x in " + script + ": the mod supports 16:9 window sizes 1280x720, 1600x900, 1920x1080, 2560x1440, 3200x1800 and 3840x2160 (set the window or fullscreen resolution to one of them)");
 		}
 		try {
 			vk.graphicsQueue().waitIdle();
@@ -435,7 +446,7 @@ public final class FrameGen {
 	}
 
 	// ---- presenter thread: shows the remaining generated frames and the real frame at even spacing while the render thread works on the next frame
-	private record Job(long frame, int variant, int slot, int mcImage, long mcSemaphore, long arrivalNs) {
+	private record Job(long frame, int variant, int slot, int mcImage, long mcSemaphore, long arrivalNs, long gateNs) {
 	}
 
 	private static final java.util.concurrent.LinkedBlockingQueue<Job> jobs = new java.util.concurrent.LinkedBlockingQueue<>();
@@ -486,10 +497,29 @@ public final class FrameGen {
 			presenter.setDaemon(true);
 			presenter.start();
 		}
-		jobs.add(new Job(seq - 1, lastVariant, (int) ((seq - 1) % RING), image, semaphore, System.nanoTime()));
+		jobs.add(new Job(seq - 1, lastVariant, (int) ((seq - 1) % RING), image, semaphore, System.nanoTime(), frameGateNs));
 		frameIndex++;
 		return true;
 	}
+
+	/**
+	 * Low-latency gate (the useful part of what Reflex does): a frame is only started once the presenter has taken the previous one, so input is
+	 * read right before the frame is rendered instead of before it sat in a queue. Without it the game runs several frames ahead of the display.
+	 */
+	public static void frameGate() {
+		if (state != State.ACTIVE || presenter == null || !D4rConfig.get().lowLatency()) {
+			frameGateNs = 0;
+			return;
+		}
+		long t0 = System.nanoTime(), deadline = t0 + 50_000_000L;
+		while (!jobs.isEmpty() && System.nanoTime() < deadline && !presenterStop) {
+			LockSupport.parkNanos(100_000);
+		}
+		frameGateNs = System.nanoTime() - t0;
+	}
+
+	/** Time the gate held the current frame back; the pacer subtracts it so that its period estimate is the game's own frame time, not its echo. */
+	private static long frameGateNs;
 
 	private static long lastCapNs;
 
@@ -524,6 +554,7 @@ public final class FrameGen {
 	// pacer statistics (presenter thread writes, overlay reads)
 	public static volatile double paceAvgMs = -1, paceSigmaMs, paceMaxMs, paceScale = 1, paceLeadItems;
 	public static volatile long paceLate;
+	public static volatile double realDtAvgMs = -1, realDtSigmaMs, realDtMaxMs;   // spacing of the game's own frames (what the generated frames interpolate between)
 
 	private static void sleepUntil(long due) {
 		long wait = due - System.nanoTime();
@@ -542,10 +573,11 @@ public final class FrameGen {
 	 */
 	private static void presenterLoop() {
 		double periodMs = 16.0;
+		int backlogRun = 0;
 		long lastArrival = 0, clock = 0, lastShown = 0;
 		double scale = 1.0;
-		double sum = 0, sumSq = 0, max = 0;
-		int count = 0;
+		double sum = 0, sumSq = 0, max = 0, rSum = 0, rSumSq = 0, rMax = 0;
+		int count = 0, rCount = 0;
 		long late = 0, statStart = System.nanoTime();
 		try {
 			while (!presenterStop) {
@@ -554,8 +586,22 @@ public final class FrameGen {
 					continue;
 				}
 				if (lastArrival != 0) {
-					double p = (job.arrivalNs() - lastArrival) / 1e6;
-					periodMs = periodMs * 0.95 + Math.max(1.0, Math.min(p, 100.0)) * 0.05;
+					double p = (job.arrivalNs() - lastArrival - job.gateNs()) / 1e6;   // the game's own frame time (gate wait removed)
+					// Minecraft's frame rate is gated by this presenter (back-pressure), so while frames keep queueing up the arrival gaps only echo
+					// our own period and the estimate would shrink by about 0.5 % per frame (after a tab-out: 15 s at a fraction of the speed).
+					// Three queued frames in a row mean the game is faster than the schedule: speed up geometrically until the queue drains.
+					if (p < 200) {
+						rSum += p;
+						rSumSq += p * p;
+						rMax = Math.max(rMax, p);
+						rCount++;
+					}
+					backlogRun = jobs.size() >= 1 ? backlogRun + 1 : 0;
+					if (backlogRun >= 3) {
+						periodMs = Math.max(1000.0 * factor / 400.0, periodMs * 0.9);
+					} else {
+						periodMs = periodMs * 0.95 + Math.max(1.0, Math.min(p, 100.0)) * 0.05;
+					}
 				}
 				lastArrival = job.arrivalNs();
 				int n = factor;
@@ -568,6 +614,9 @@ public final class FrameGen {
 				// No feedback onto the frame rate: the interval follows the measured arrival period; only a backlog is drained a little faster
 				// target: the schedule is 0.6 cycle ahead when a frame arrives; starved -> slow down a little, ahead -> speed up (max 4%)
 				scale = jobs.size() >= 1 ? 0.9 : Math.max(0.96, Math.min(1.04, 1.0 + 0.04 * (0.6 * n - lead) / (0.6 * n)));
+				if (D4rConfig.get().lowLatency()) {
+					scale = Math.min(scale, 1.0);   // the gate ties the game to this clock: stretching it would only slow the game
+				}
 				paceScale = scale;
 				paceLeadItems = lead;
 				dNs = (long) (periodMs / n * scale * 1e6);
@@ -584,6 +633,9 @@ public final class FrameGen {
 					long due = clock;
 					clock += dNs;
 					sleepUntil(due);
+					if (realItem && D4rConfig.get().generatedOnly()) {
+						continue;   // inspection mode: the real frame's slot passes without being shown
+					}
 					long t = System.nanoTime();
 					if (t - due > dNs / 2) {
 						late++;
@@ -630,10 +682,18 @@ public final class FrameGen {
 					paceSigmaMs = Math.sqrt(Math.max(0, sumSq / count - avg * avg));
 					paceMaxMs = max;
 					paceLate = late;
-					if (D4rConfig.get().log()) {
-						D4rClient.LOGGER.info("[D4R] pacing: present interval avg {} ms sigma {} max {}; {} late of {}; lead {} items, scale {}", String.format("%.2f", avg),
-							String.format("%.2f", paceSigmaMs), String.format("%.1f", max), late, count, String.format("%.1f", lead), String.format("%.3f", scale));
+					if (rCount > 0) {
+						realDtAvgMs = rSum / rCount;
+						realDtSigmaMs = Math.sqrt(Math.max(0, rSumSq / rCount - realDtAvgMs * realDtAvgMs));
+						realDtMaxMs = rMax;
 					}
+					if (D4rConfig.get().log()) {
+						D4rClient.LOGGER.info("[D4R] pacing: present interval avg {} ms sigma {} max {}; {} late of {}; lead {} items, scale {}; game frames every {} ms sigma {} max {}", String.format("%.2f", avg),
+							String.format("%.2f", paceSigmaMs), String.format("%.1f", max), late, count, String.format("%.1f", lead), String.format("%.3f", scale),
+							String.format("%.2f", realDtAvgMs), String.format("%.2f", realDtSigmaMs), String.format("%.1f", realDtMaxMs));
+					}
+					rSum = rSumSq = rMax = 0;
+					rCount = 0;
 					sum = sumSq = max = 0;
 					count = 0;
 					late = 0;

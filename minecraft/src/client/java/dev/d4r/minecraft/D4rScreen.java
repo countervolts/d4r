@@ -10,7 +10,7 @@ import net.minecraft.network.chat.Component;
 public final class D4rScreen extends Screen {
 	private static final int PANEL_W = 250, ROW = 22, BTN_W = 96;
 	private final Screen parent;
-	private Button enabled, factor, overlay, exact, cap;
+	private Button enabled, factor, overlay, exact, cap, genOnly, lowLat;
 	private int left, top, bottom;
 
 	public D4rScreen(Screen parent) {
@@ -42,11 +42,23 @@ public final class D4rScreen extends Screen {
 			D4rConfig.update("cap", Boolean.toString(!D4rConfig.get().cap()));
 			refresh();
 		});
-		overlay = row(bx, y + 4 * ROW + 12, b -> {
-			D4rConfig.update("overlay", Boolean.toString(!D4rConfig.get().overlay()));
+		lowLat = row(bx, y + 4 * ROW, b -> {
+			D4rConfig.update("lowLatency", Boolean.toString(!D4rConfig.get().lowLatency()));
 			refresh();
 		});
-		bottom = y + 5 * ROW + 20;
+		overlay = row(bx, y + 5 * ROW + 12, b -> {
+			D4rConfig.update("overlay", switch (D4rConfig.get().overlayName()) {
+				case "off" -> "on";
+				case "on" -> "debug";
+				default -> "off";
+			});
+			refresh();
+		});
+		genOnly = row(bx, y + 6 * ROW + 12, b -> {
+			D4rConfig.update("generatedOnly", Boolean.toString(!D4rConfig.get().generatedOnly()));
+			refresh();
+		});
+		bottom = y + 7 * ROW + 20;
 		addRenderableWidget(Button.builder(Component.literal("Done"), b -> onClose()).bounds(left + PANEL_W / 2 - 50, bottom + 18, 100, 20).build());
 		refresh();
 	}
@@ -61,7 +73,10 @@ public final class D4rScreen extends Screen {
 		factor.setMessage(Component.literal(c.factor() + "x"));
 		exact.setMessage(Component.literal(c.exact() ? "Exact (restart)" : "Fast (restart)"));
 		cap.setMessage(Component.literal(c.cap() ? "Refresh rate" : "Uncapped"));
-		overlay.setMessage(Component.literal(c.overlay() ? "On" : "Off"));
+		lowLat.setMessage(Component.literal(c.lowLatency() ? "On" : "Off"));
+		genOnly.visible = c.overlay();
+		genOnly.setMessage(Component.literal(c.generatedOnly() ? "On" : "Off"));
+		overlay.setMessage(Component.literal(c.overlayDebug() ? "On + debug" : c.overlay() ? "On" : "Off"));
 	}
 
 	@Override
@@ -81,8 +96,12 @@ public final class D4rScreen extends Screen {
 		label(g, "Frames shown per real", y + ROW);
 		label(g, "Kernels", y + 2 * ROW);
 		label(g, "Frame rate limit", y + 3 * ROW);
-		g.fill(left + 6, y + 4 * ROW + 4, left + PANEL_W - 6, y + 4 * ROW + 5, 0xFF3A3A3A);
-		label(g, "FPS overlay", y + 4 * ROW + 12);
+		label(g, "Low latency", y + 4 * ROW);
+		g.fill(left + 6, y + 5 * ROW + 4, left + PANEL_W - 6, y + 5 * ROW + 5, 0xFF3A3A3A);
+		label(g, "FPS overlay", y + 5 * ROW + 12);
+		if (D4rConfig.get().overlay()) {
+			label(g, "Only generated frames", y + 6 * ROW + 12);
+		}
 		g.text(this.font, FrameGen.status(), left + 8, bottom + 2, 0xFF888888, true);
 		super.extractRenderState(g, mouseX, mouseY, a);
 	}

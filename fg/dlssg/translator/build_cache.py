@@ -46,7 +46,7 @@ def main():
                 continue
             open(base + '.meta', 'w').write(ptxc.with_handle_meta(meta, comp))   # + huse lines
             ok += 1
-            print('ok   %-44s %s %.2fs' % (name, h[:12], time.time() - t0))
+            print('ok   %-44s %s %.2fs' % (name, h[:12], time.time() - t0), flush=True)
     print('translated %d, failed %d, cached %d' % (ok, bad, skipped))
 
 # the structurizer recurses along the control-flow tree: large kernels (DLSS-G 3.x networks) need a deep stack

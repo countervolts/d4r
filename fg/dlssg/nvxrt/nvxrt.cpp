@@ -35,12 +35,31 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+#define mkdir(path, mode) _mkdir(path)
+// The layer DLL has its own C runtime: read the environment the host process set with SetEnvironmentVariable
+static const char *nvxrt_getenv(const char *name)
+{
+    static thread_local char buf[8][4096];
+    static thread_local int slot;
+    char *b = buf[slot++ & 7];
+    DWORD n = GetEnvironmentVariableA(name, b, 4096);
+    return n > 0 && n < 4096 ? b : nullptr;
+}
+#define getenv nvxrt_getenv
+#endif
 #include <unordered_map>
 #include <vector>
 
 #include "util.h"
 
+#ifdef _WIN32
+#define EXPORT extern "C" __declspec(dllexport)
+#else
 #define EXPORT extern "C" __attribute__((visibility("default")))
+#endif
 
 namespace nvxrt {
 
@@ -105,7 +124,11 @@ static void init_globals()
         if (c && *c)
             g_cache_dir = c;
         else {
+#ifdef _WIN32
+            const char *home = getenv("USERPROFILE");
+#else
             const char *home = getenv("HOME");
+#endif
             g_cache_dir = std::string(home ? home : "/tmp") + "/.cache/nvxrt";
         }
     });
@@ -2911,6 +2934,24 @@ static const char *gpu_generation(const char *name)
         return "gfx12";
     if (strstr(name, "RADV NAVI3") || strstr(name, "RADV GFX110") || strstr(name, "RADV GFX115"))
         return "gfx11";
+    // AMD's own drivers (Windows) name the marketing product: "AMD Radeon RX 7700 XT", "AMD Radeon RX 9070 XT", "AMD Radeon 780M Graphics"
+    if (const char *rx = strstr(name, "RX ")) {
+        char family = rx[3];
+        if (family == '9' && rx[4] >= '0' && rx[4] <= '9')
+            return "gfx12";   // RX 9000 (RDNA4)
+        if (family == '7' && rx[4] >= '0' && rx[4] <= '9')
+            return "gfx11";   // RX 7000 (RDNA3)
+        return nullptr;
+    }
+    if (const char *w = strstr(name, "Radeon PRO W")) {
+        if (w[12] == '7')
+            return "gfx11";
+        if (w[12] == '9')
+            return "gfx12";
+    }
+    for (const char *igpu : {"780M", "760M", "740M", "880M", "890M", "8050S", "8060S"})
+        if (strstr(name, igpu))
+            return "gfx11";   // RDNA3 / RDNA3.5 integrated
     return nullptr;
 }
 

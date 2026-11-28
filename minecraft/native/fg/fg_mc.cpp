@@ -2,7 +2,16 @@
 #include "fg_engine.h"
 #include "prep_spv.h"
 #include <jni.h>
+#ifdef _WIN32
+#include <windows.h>
+// set both the process environment (read by the Vulkan loader and the layer DLL) and this DLL's C runtime copy
+static void setenv_both(const char *k, const char *v) { SetEnvironmentVariableA(k, v); _putenv_s(k, v); }
+#define setenv(k, v, o) setenv_both(k, v)
+static const char kPathSep = ';';
+#else
 #include <dlfcn.h>
+static const char kPathSep = ':';
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -49,16 +58,20 @@ void copyColor(Ctx *c, VkCommandBuffer cb, VkImage src, VkImage dst)
 }
 
 extern "C" {
-// Sets the environment the nvxrt layer needs; must run before Minecraft creates its VkInstance (Fabric preLaunch).
-JNIEXPORT jstring JNICALL Java_dev_d4r_minecraft_NativeBridge_setupEnvironment(JNIEnv *env, jclass, jstring layerDir, jstring cacheDir, jboolean exact, jstring logFile)
+JNIEXPORT void JNICALL Java_dev_d4r_minecraft_NativeBridge_setEnv(JNIEnv *env, jclass, jstring key, jstring value)
 {
-    std::string ld = str(env, layerDir), cd = str(env, cacheDir), lf = str(env, logFile);
-    const char *old = getenv("VK_ADD_LAYER_PATH"); std::string lp = ld; if (old && *old && std::string(old).find(ld) == std::string::npos) lp += std::string(":") + old;
+    setenv(str(env, key).c_str(), str(env, value).c_str(), 1);
+}
+// Sets the environment the nvxrt layer needs; must run before Minecraft creates its VkInstance (Fabric preLaunch).
+JNIEXPORT jstring JNICALL Java_dev_d4r_minecraft_NativeBridge_setupEnvironment(JNIEnv *env, jclass, jstring layerDir, jstring cacheDir, jboolean exact, jstring logFile, jstring archName)
+{
+    std::string ld = str(env, layerDir), cd = str(env, cacheDir), lf = str(env, logFile), arch = str(env, archName);
+    const char *old = getenv("VK_ADD_LAYER_PATH"); std::string lp = ld; if (old && *old && std::string(old).find(ld) == std::string::npos) lp += std::string(1, kPathSep) + old;
     setenv("VK_ADD_LAYER_PATH", lp.c_str(), 1);
     const char *ol = getenv("VK_INSTANCE_LAYERS"); std::string il = "VK_LAYER_NVXRT_nvx";
-    if (ol && *ol && std::string(ol).find("VK_LAYER_NVXRT_nvx") == std::string::npos) il += std::string(":") + ol; else if (ol && *ol) il = ol;
+    if (ol && *ol && std::string(ol).find("VK_LAYER_NVXRT_nvx") == std::string::npos) il += std::string(1, kPathSep) + ol; else if (ol && *ol) il = ol;
     setenv("VK_INSTANCE_LAYERS", il.c_str(), 1);
-    setenv("NVXRT_ARCH", "gfx11", 1); setenv("NVXRT_CACHE", cd.c_str(), 1);
+    setenv("NVXRT_ARCH", arch.empty() ? "gfx11" : arch.c_str(), 1); setenv("NVXRT_CACHE", cd.c_str(), 1);
     if (!exact) { setenv("NVXRT_TEX", "hw", 1); setenv("NVXRT_ACC", "fast", 1); setenv("NVXRT_SHADOW", "b,c,r", 1); }
     if (!lf.empty()) setenv("NVXRT_LOG", lf.c_str(), 1);
     return env->NewStringUTF("ok");
@@ -68,8 +81,13 @@ JNIEXPORT jlong JNICALL Java_dev_d4r_minecraft_NativeBridge_create(JNIEnv *env, 
                                                                     jstring scriptDir, jstring cache, jint w, jint h)
 {
     auto c = new Ctx; c->w = w; c->h = h;
+#ifdef _WIN32
+    HMODULE lib = GetModuleHandleA("vulkan-1.dll"); if (!lib) lib = LoadLibraryA("vulkan-1.dll");
+    auto gipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(lib, "vkGetInstanceProcAddr");
+#else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD); if (!lib) lib = dlopen("libvulkan.so.1", RTLD_NOW);
     auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+#endif
     c->vk = {(VkInstance)instance, (VkPhysicalDevice)phys, (VkDevice)device, (uint32_t)qfam, (VkQueue)queue, gipa, (uint32_t)computeFam};
     std::string err; c->e = fg_create(c->vk, str(env, scriptDir), str(env, cache), err);
     if (!c->e) { delete c; fail(env, err); return 0; }
