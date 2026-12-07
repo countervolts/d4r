@@ -38,6 +38,9 @@ constexpr TokConst g_el_embc[2] = {{ECB1, TC_PI, E_EMB + 32 * EC}, {ECB2, TC_X, 
 
 __attribute__((device)) d4r_swin::wslot g_el_w16[EW_TOTAL];
 __attribute__((device)) d4r_swin::h8 g_el_c16[EC_TOTAL];
+#if SWIN_TOK_T16F_ON
+__attribute__((device)) d4r_swin::f8v g_el_c32[EC_TOTAL]; // g_el_c16 widened, for the accumulator tiles' starts
+#endif
 #ifdef D4R_TEX_PARALLEL_WINDOWS
 DEV __attribute__((used)) uint32_t d4r_block_z = 4;
 #endif
@@ -77,6 +80,11 @@ KERNEL __attribute__((amdgpu_flat_work_group_size(128, 128))) void D4R_CAT(D4R_K
         expand_tok_consts(w + E_BLOCK, g_el_c16, g_el_tok.c, EL::NCONST, idx);
     else if (idx < EC_TOTAL)
         expand_tok_consts(w, g_el_c16, g_el_embc, 2, idx);
+#if SWIN_TOK_T16F_ON
+    if (idx < EC_TOTAL)
+        for (int i = 0; i < 8; ++i)
+            g_el_c32[idx][i] = (float)g_el_c16[idx][i];
+#endif
 }
 
 // e4m3 codes of four halves that are already within +-448 (no saturation clamp)
@@ -107,6 +115,11 @@ DEV void d4r_enc0l_tail(uint32_t smem, uint64_t wp, uint64_t outp, uint64_t merg
     // this lane's bases into the two images, as in swin_tok_block
 #ifdef D4R_TEX_GFX11_SCALED
     const h8* const ch = g_el_c16 + hf;
+#if SWIN_TOK_T16F_ON
+    const f8v* const cf = g_el_c32 + hf;
+#else
+    const f8v* const cf = nullptr;
+#endif
     const tok_weight* const wl = (const tok_weight*)g_el_w16 + l16;
 #ifdef SWIN_L_BUFFER_WEIGHTS
     auto wt = [&](int dst, int nt_count, int kc, int st, int nt) { return tok_weight_image(wl, dst + ((kc * 2 + st) * nt_count + nt) * 16, l16); };
@@ -118,6 +131,7 @@ DEV void d4r_enc0l_tail(uint32_t smem, uint64_t wp, uint64_t outp, uint64_t merg
     asm("" : "+v"(chv));
     asm("" : "+v"(wlv));
     const h8* const ch = (const h8*)chv;
+    const f8v* const cf = nullptr; // the gfx12 path keeps the f16 constants
     const gop* const wl = (const gop*)wlv;
     auto wt = [&](int dst, int nt_count, int kc, int st, int nt) { return wl[2 * (dst + ((kc * 2 + st) * nt_count + nt) * 16)]; };
 #endif
@@ -153,7 +167,7 @@ DEV void d4r_enc0l_tail(uint32_t smem, uint64_t wp, uint64_t outp, uint64_t merg
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
         {
-            T16 z = tok_t16(ch[ECB1 + 2 * nt]);
+            T16 z = tok_bias(ch, cf, ECB1 + 2 * nt);
             tok_weight_k32(z, wt(EW1, 2, 0, 0, nt), fa[0], wt(EW1, 2, 0, 1, nt), fa[1]);
             hv2 r[4];
 #pragma unroll
@@ -165,7 +179,7 @@ DEV void d4r_enc0l_tail(uint32_t smem, uint64_t wp, uint64_t outp, uint64_t merg
 #pragma unroll
         for (int t = 0; t < NT; ++t)
         {
-            T16 x0 = tok_t16(ch[ECB2 + 2 * t]);
+            T16 x0 = tok_bias(ch, cf, ECB2 + 2 * t);
             tok_weight_k32(x0, wt(EW2, NT, 0, 0, t), gz[0], wt(EW2, NT, 0, 1, t), gz[1]);
 #pragma unroll
             for (int k = 0; k < 4; ++k)
@@ -173,7 +187,7 @@ DEV void d4r_enc0l_tail(uint32_t smem, uint64_t wp, uint64_t outp, uint64_t merg
         }
 
         uint32_t co[NT][2];
-        swin_tok_core<EC, ENH, ENPM, 0>(ch, nullptr, wl, l16, v, co); // no f32 constants: SWIN_CODES_F32 is off
+        swin_tok_core<EC, ENH, ENPM, 0>(ch, cf, wl, l16, v, co); // f32 constants only with SWIN_TOK_T16F
 
         const int X = 8 * bx - sx + px, Y = 8 * by - sy + py;
         if (X >= 0 && X < tw && Y >= 0 && Y < th)
@@ -227,7 +241,7 @@ DEV void d4r_enc0l_tail(uint32_t smem, uint64_t wp, uint64_t outp, uint64_t merg
              0; u < NTP; ++u)
 #endif
         {
-            T16 y = tok_t16(ch[K::CPMB + 2 * u]);
+            T16 y = tok_bias(ch, cf, K::CPMB + 2 * u);
 #pragma unroll
             for (int kc = 0; kc < C / 8; ++kc)
                 tok_weight_k32(y, wt(K::PM, NTP, kc, 0, u), as[kc][0], wt(K::PM, NTP, kc, 1, u), as[kc][1]);

@@ -1,0 +1,497 @@
+#version 460
+// d4r engine, presets M and L on Vulkan (RDNA2 dot2 and RDNA3 wide stage sets): the reconstruction (post_m.comp) and
+// the downsample (down_m.comp) as one dispatch. The two stages exchanged a packed 11-11-10 image at 1.5x the output
+// resolution (33 MB written and read again at 2560x1440): here each workgroup reconstructs a block of OWN x OWN pixels,
+// keeps their packed codes in shared memory and filters them straight into OWN*2/3 x OWN*2/3 output pixels.
+//
+// EXCHANGE (preset L's default): the downsample's five taps reach past the block, so a workgroup's output block is shifted two
+// pixels up and left (three reconstruction pixels): its taps then reach only its own pixels and the HALO = 5 columns and
+// rows before them, which the workgroups to the left, above and above-left reconstructed. Those run earlier (workgroups
+// start in dispatch order: the network's dataflow layers rely on the same): each writes its last five columns and rows
+// to binding 11 (the two-stage path's packed image, unused here) and sets its flag; a workgroup reads its three
+// neighbours' strips once their flags carry this frame's epoch. EXCHANGE=0 (M's default): a workgroup also
+// reconstructs the two pixels around its block (owned and stored by its neighbours), about 17% more reconstruction
+// work at OWN = 48. Measured on an RX 7700 XT (RADV): L's reconstruction (4x4 taps) is bound by its arithmetic here
+// and EXCHANGE takes 30 - 70 us off at 1080p and 1440p; M's (3x3 taps) is bound by its three barrier-separated passes
+// either way, and the exchange's extra synchronisation costs it 5 - 20 us. OWN = 42 (two full passes) was slower in
+// both modes; so was OWN = 54 - 72 without the exchange.
+//
+// Every value is computed by the same operations as in the two stages (copied from them, the RADV route of each:
+// no D4R_HLSL / AMD DXC paths), so the history, the half-resolution mean and the output are the same bytes.
+//
+// Bindings: 0 - 12 as post_m.comp (11, the packed image: EXCHANGE's strips, epoch and flags, below), 13 the
+// downsample's parameter block, 14 the output image (FINAL_OUTPUT_FORMAT, output_store.glsl).
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef WIDE_STORE
+#define OUTPUT_STORE_F32
+#endif
+#include "output_store.glsl"
+#include "normalized_store.glsl"
+#ifndef OWN
+#define OWN 48                      // reconstruction pixels a workgroup owns per axis: a multiple of 6
+#endif
+#ifndef PRESET_L
+#define PRESET_L 0
+#endif
+#ifndef EXCHANGE
+#define EXCHANGE PRESET_L
+#endif
+#define OUTB (OWN / 3 * 2)          // output pixels per axis
+#if EXCHANGE
+#define HALO 5                      // the neighbours' columns and rows the shifted output block's taps reach
+#define REG (OWN + HALO)            // the region in shared memory: pixels OWN * wg - HALO up to OWN * (wg + 1)
+#define RECON OWN                   // the pixels a workgroup reconstructs per axis
+#define OUTX (OUTB + 4)             // horizontal results per row: the last column's two more outputs, whole SEGs
+#define ROWS (REG + 2)              // horizontal result rows: the last row's taps reach two rows past the region
+#else
+#define REG (OWN + 4)               // the reconstructed region: two pixels on either side
+#define RECON REG
+#define OUTX OUTB
+#define ROWS REG
+#endif
+#ifndef THREADS
+#define THREADS 512
+#endif
+layout(local_size_x = THREADS) in;
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 colOrigin;
+    ivec2 hiSize, rndSize;
+    vec2 hi2rnd, rndOffs;
+    vec2 invRnd;
+    float gain;
+    uint reset;
+    float expo, expoPrev;
+    ivec2 mvSize;
+    vec2 mvScale, mvOffs;
+} p;
+layout(set = 0, binding = 13, std430) readonly buffer DownParams
+{
+    ivec2 srcSize;
+    ivec2 outOrigin;
+    ivec2 colOrigin, colSize;
+    vec2 out2rnd, rndOffs;
+    float expo;
+} dp;
+#ifndef HALF_RGB10
+#define HALF_RGB10 0
+#endif
+#ifndef DISPLAY_MV
+#define DISPLAY_MV (!PRESET_L)
+#endif
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 2) uniform sampler2D mixTex;
+layout(set = 0, binding = 3) uniform sampler2D gateTex;
+layout(set = 0, binding = 4) uniform sampler2D covTex;
+layout(set = 0, binding = 5) uniform sampler2D histTex;
+layout(set = 0, binding = 6) uniform sampler2D mvATex;
+layout(set = 0, binding = 7) uniform sampler2D mvBTex;
+layout(set = 0, binding = 8) uniform sampler2D mvCTex;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D histOut;
+#if HALF_RGB10
+layout(set = 0, binding = 10, rgb10_a2) uniform writeonly image2D halfOut;
+#else
+layout(set = 0, binding = 10, rgba32f) uniform writeonly image2D halfOut;
+#endif
+#if DISPLAY_MV
+layout(set = 0, binding = 12) uniform sampler2D motionTex;
+#endif
+layout(set = 0, binding = 14, FINAL_OUTPUT_FORMAT) uniform writeonly FINAL_OUTPUT_IMAGE outImg;
+#if EXCHANGE
+// binding 11: words [0, 2 * STRIP * workgroups) the strips (per workgroup its last HALO columns, OWN x HALO, then its
+// last HALO rows, HALO x OWN); word srcSize.x * srcSize.y (past the two-stage path's packed image) this frame's epoch
+// (runtime_m.inc writes it before the stage), then one flag per workgroup (zeroed when the buffer is created)
+layout(set = 0, binding = 11, std430) coherent buffer Exchange { uint word[]; } ex;
+#define STRIP (OWN * HALO)
+#if THREADS < 2 * STRIP + HALO * HALO
+#error "the strips are written and read in one pass"
+#endif
+#endif
+#if PRESET_L
+const int TAP_LO = -1, TAP_HI = 2;
+#define TAP_HI_ 2
+#else
+const int TAP_LO = -1, TAP_HI = 1;
+#define TAP_HI_ 1
+#endif
+// the render-texel tile around the region, for render / reconstruction ratios hi2rnd <= HMAX_N / HMAX_D (the base
+// tier: 1/3; the quality build: 9/20, runtime_m.inc's compact-tier condition; larger ratios run the two stages): a
+// region pixel's taps reach floor((REG - 0.5) * hi2rnd) + 3 + TAP_HI texels past the tile origin, for render offsets
+// within [-0.5, 0.5] (as post_m.comp's TILE_W covers a 16-pixel block)
+#ifndef HMAX_N
+#define HMAX_N 1
+#define HMAX_D 3
+#endif
+#define TILE ((2 * RECON - 1) * HMAX_N / (2 * HMAX_D) + 4 + TAP_HI_)
+// shared memory: the three tile planes (packed binary16 quads), reused for the downsample's horizontal pass once the
+// reconstruction is done; the packed codes of the region
+#define TILE_N (TILE * TILE)
+#define ROWS_N (ROWS * OUTX)
+#define BIG_N (3 * TILE_N > ROWS_N ? 3 * TILE_N : ROWS_N)
+shared uvec2 big[BIG_N];
+shared uint codes[REG * REG];
+uvec2 packTile(f16vec4 value) {
+    const u16vec4 bits = float16BitsToUint16(value);
+    return uvec2(uint(bits.x) | (uint(bits.y) << 16), uint(bits.z) | (uint(bits.w) << 16));
+}
+f16vec4 unpackTile(uvec2 value) {
+    return uint16BitsToFloat16(u16vec4(uint16_t(value.x), uint16_t(value.x >> 16), uint16_t(value.y), uint16_t(value.y >> 16)));
+}
+const float L10 = 3.3219281;
+#ifndef LDR
+#define LDR 0
+#endif
+#if LDR
+vec3 compress(vec3 v) { return v; }
+vec3 expand(vec3 v) { return v; }
+const float PACK = 1.0;
+#else
+vec3 compress(vec3 v)
+{
+    precise vec3 mapped = fma(v, vec3(100.0), vec3(1.0));
+    precise vec3 log10 = log2(max(mapped, vec3(1e-4))) * 0.30103;
+    precise vec3 compressed = log10 * 0.36;
+    return compressed;
+}
+vec3 expand(vec3 v)
+{
+    precise vec3 scaled = clamp(v, 1e-4, 3.0) * (1.0 / 0.36);
+    precise vec3 exponent = scaled * L10;
+    return (exp2(exponent) - 1.0) * (1.0 / 100.0);
+}
+const float PACK = 0.4081632490158081;
+#endif
+ivec2 colourTexel(ivec2 t)
+{
+    return ivec2(t.x > 0 ? min(p.colOrigin.x + t.x, p.colOrigin.x + p.rndSize.x - 1) : p.colOrigin.x,
+                 t.y > 0 ? min(p.colOrigin.y + t.y, p.colOrigin.y + p.rndSize.y - 1) : p.colOrigin.y);
+}
+vec3 history(vec2 q)
+{
+    const vec2 inv = 1.0 / vec2(p.hiSize);
+    const vec2 base = floor(q - 0.5) + 0.5, t = clamp(q - base, 0.0, 1.0), t2 = t * t, t3 = t * t2;
+    const vec2 w0 = t2 - (t + t3) * 0.5, w1 = (t3 * 1.5 - t2 * 2.5) + 1.0, w3 = (t3 - t2) * 0.5, w2 = ((1.0 - w0) - w1) - w3;
+    const vec2 w12 = w1 + w2, mid = inv * (base + w2 / w12), lo = inv * (base - 1.0), hi = inv * (base + 2.0);
+    const float a = w0.x * w12.y, b = w0.y * w12.x, c = w12.x * w12.y, d = w3.y * w12.x, e = w3.x * w12.y;
+    const vec3 s = fma(textureLod(histTex, vec2(hi.x, mid.y), 0.0).rgb, vec3(e), fma(textureLod(histTex, vec2(mid.x, hi.y), 0.0).rgb, vec3(d),
+                   fma(textureLod(histTex, mid, 0.0).rgb, vec3(c), fma(textureLod(histTex, vec2(mid.x, lo.y), 0.0).rgb, vec3(b),
+                   textureLod(histTex, vec2(lo.x, mid.y), 0.0).rgb * a))));
+    return s * (1.0 / (e + (d + (c + (b + a)))));
+}
+#if PRESET_L
+vec3 historyLinear(vec2 q, float e2)
+{
+    const vec3 h = history(q);
+#if LDR
+    return h;
+#else
+    return e2 > 0.0 ? expand(h) * (1.0 / e2) : h;
+#endif
+}
+#endif
+// One column pair of reconstruction pixels (x, y0) and (x, y0 + 1), y0 even, exactly as one invocation of
+// post_m.comp computes it: its packed codes into `codes` (region index ri0, ri0 + REG), its history stores when
+// `own`, and the two results the half-resolution mean adds (zero outside the image).
+void pairOf(const int x, const int y0, const ivec2 origin, const int ri0, const bool own, out vec3 outA0, out vec3 outA1)
+{
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, e2 = p.expoPrev == 0.0 ? 1.0 : p.expoPrev;
+    const bool inside0 = x < p.hiSize.x && y0 < p.hiSize.y;
+    const vec2 pos0 = fma(vec2(x, y0) + 0.5, p.hi2rnd, p.rndOffs), pos1 = fma(vec2(x, y0 + 1) + 0.5, p.hi2rnd, p.rndOffs);
+    f16vec4 a0[2] = {f16vec4(0.0), f16vec4(0.0)}, a1[2] = {f16vec4(0.0), f16vec4(0.0)};
+    f16vec2 a2 = f16vec2(0.0);
+    float W[2] = {0.0, 0.0};
+    if (inside0)
+    {
+        const ivec2 base = ivec2(floor(pos0 - 0.5));
+        const f16vec2 d0 = f16vec2((vec2(base) + 0.5) - pos0);
+        const int ownBaseY = int(floor(pos1.y - 0.5));
+        const float16_t d1y = ownBaseY != base.y ? float16_t((float(ownBaseY) + 0.5) - pos1.y) - float16_t(1.0)
+                                                 : float16_t((float(base.y) + 0.5) - pos1.y);
+        const f16vec2 dy0 = f16vec2(d0.y, d1y);
+        for (int i = TAP_LO; i <= TAP_HI; ++i)
+        {
+            const float16_t dx = d0.x + float16_t(i), sq = dx * dx;
+            for (int j = TAP_LO; j <= TAP_HI; ++j)
+            {
+                const int k = (base.y - origin.y + j) * TILE + (base.x - origin.x + i);
+                const f16vec4 t0 = unpackTile(big[k]), t1 = unpackTile(big[TILE_N + k]), t2 = unpackTile(big[2 * TILE_N + k]);
+                const f16vec2 dy = dy0 + float16_t(j);
+                precise f16vec2 e = (f16vec2(sq * t2.y) + (dy * dy) * t2.z) + (dx * dy) * t2.w;
+                const float w0 = exp2(float(e.x)), w1 = exp2(float(e.y));
+                const float16_t wh0 = float16_t(w0), wh1 = float16_t(w1);
+                W[0] += w0; W[1] += w1;
+                a0[0] = fma(f16vec4(wh0), t0, a0[0]); a1[0] = fma(f16vec4(wh0), t1, a1[0]);
+                a0[1] = fma(f16vec4(wh1), t0, a0[1]); a1[1] = fma(f16vec4(wh1), t1, a1[1]);
+                a2 = fma(f16vec2(wh0, wh1), f16vec2(t2.x), a2);
+            }
+        }
+    }
+    outA0 = vec3(0.0); outA1 = vec3(0.0);
+    for (int r = 0; r < 2; ++r)
+    {
+        const ivec2 pix = ivec2(x, y0 + r);
+        vec3 outA = vec3(0.0);
+        const bool inside = pix.x < p.hiSize.x && pix.y < p.hiSize.y;
+        if (inside)
+        {
+            const vec2 centre = vec2(pix) + 0.5;
+            const vec2 pos = r == 0 ? pos0 : pos1;
+            const ivec2 near = ivec2(floor(pos));
+            const float inv = 1.0 / W[r];
+            const vec3 cur = inv * vec3(a0[r].rgb), m = inv * vec3(a0[r].w, a1[r].x, a1[r].y), g = inv * vec3(a1[r].z, a1[r].w, a2[r]);
+            vec2 mvA, mvB, mvC;
+#if DISPLAY_MV
+            const bool displayMv = p.mvSize.x > 0;
+            if (displayMv)
+            {
+                const ivec2 t = ivec2((centre * (1.0 / vec2(p.hiSize))) * vec2(p.mvSize));
+                mvA = texelFetch(motionTex, ivec2(t.x > 0 ? min(t.x, p.mvSize.x - 1) : 0, t.y > 0 ? min(t.y, p.mvSize.y - 1) : 0), 0).xy;
+                mvB = mvA; mvC = mvA;
+            }
+            else
+#else
+            const bool displayMv = false;
+#endif
+            {
+                const vec2 mvPos = any(notEqual(textureSize(mvCTex, 0), p.rndSize))
+                    ? clamp(pos, vec2(0.5), vec2(p.rndSize) - 0.5) : pos;
+                mvA = texelFetch(mvATex, near, 0).xy; mvB = texelFetch(mvBTex, near, 0).xy;
+                mvC = textureLod(mvCTex, mvPos * p.invRnd, 0.0).xy;
+            }
+            vec3 big3 = vec3(mvA, m.x), small = vec3(mvC, m.y);
+            if (big3.z < small.z) { const vec3 t = big3; big3 = small; small = t; }
+            vec3 second = !(small.z < m.z) ? small : vec3(mvB, m.z);
+            if (big3.z < second.z) { const vec3 t = big3; big3 = second; second = t; }
+            const float k1 = clamp(fma(big3.z, 1.1, -0.05), 0.0, 1.0), k2 = clamp(fma(second.z, 1.1, -0.05), 0.0, 1.0);
+            const float kn = 1.0 / max(k1 + k2, 1e-10);
+            float b2 = k2 * kn, b1 = k1 * kn;
+            if (b2 < (1.0 / 255.0)) { b2 = 0.0; b1 = 1.0; }
+            const vec2 size = vec2(p.hiSize);
+            precise vec2 qd = fma(p.mvScale, big3.xy + p.mvOffs, centre);
+            const vec2 q1 = displayMv ? qd : centre + big3.xy;
+            const bool out1 = q1.x < 0.0 || q1.y < 0.0 || q1.x > size.x || q1.y > size.y || p.reset != 0u;
+            const bool same = all(equal(second.xy, big3.xy));
+#if PRESET_L
+            const vec3 h1 = out1 ? texelFetch(colorTex, colourTexel(near), 0).rgb : historyLinear(q1, p.expoPrev == 0.0 ? 1.0 : p.expoPrev);
+            vec3 h2 = vec3(0.0);
+            if (b2 > 0.0)
+            {
+                const vec2 q2 = centre + second.xy;
+                if (same || displayMv)
+                    h2 = h1;
+                else if (q2.x < 0.0 || q2.y < 0.0 || q2.x > size.x || q2.y > size.y || p.reset != 0u)
+                    h2 = out1 ? h1 : texelFetch(colorTex, colourTexel(near), 0).rgb;
+                else h2 = historyLinear(q2, p.expoPrev == 0.0 ? 1.0 : p.expoPrev);
+            }
+            const vec3 hist = e1 * fma(vec3(b1), h1, b2 * h2);
+#else
+            const vec3 h1 = out1 ? compress(e2 * texelFetch(colorTex, colourTexel(near), 0).rgb) : history(q1);
+            vec3 h2 = vec3(0.0);
+            if (b2 > 0.0)
+            {
+                const vec2 q2 = centre + second.xy;
+                if (same || displayMv)
+                    h2 = h1;
+                else if (q2.x < 0.0 || q2.y < 0.0 || q2.x > size.x || q2.y > size.y || p.reset != 0u)
+                    h2 = out1 ? h1 : compress(e2 * texelFetch(colorTex, colourTexel(near), 0).rgb);
+                else h2 = history(q2);
+            }
+            const vec3 hist = e1 * (expand(fma(vec3(b1), h1, b2 * h2)) * (1.0 / e2));
+#endif
+            const vec3 lin = expand(cur);
+            const float g0 = clamp(p.gain * W[r] * g.x, 0.0, 1.0);
+            const float ga = fma(g0, 1.0 - g.y, g.y), gb = fma(g0, 1.0 - g.z, g.z);
+            outA = fma(lin - hist, vec3(ga), hist);
+            if (isinf(outA.x + outA.y + outA.z) || isnan(outA.x + outA.y + outA.z)) outA = lin;
+            vec3 outB = fma(lin - hist, vec3(gb), hist);
+            if (isinf(outB.x + outB.y + outB.z) || isnan(outB.x + outB.y + outB.z)) outB = lin;
+            if (own) imageStore(histOut, pix, vec4(compress(outA), 0.0));
+            precise vec3 pk = compress(outB) * PACK;
+            const uint rr = uint(min(max(fma(pk.r, 2047.0, 0.5), 0.0), 2047.0)), gg = uint(min(max(fma(pk.g, 2047.0, 0.5), 0.0), 2047.0)),
+                       bb = uint(min(max(fma(pk.b, 1023.0, 0.5), 0.0), 1023.0));
+            codes[ri0 + r * REG] = rr | (gg << 11) | (bb << 22);
+        }
+        if (r == 0) outA0 = outA; else outA1 = outA;
+    }
+}
+// ---------------------------------------------------------------- the downsample (down_m.comp)
+f16vec3 unpack(uint w)
+{
+#if LDR
+    return f16vec3(vec3(float(w & 2047u) * (1.0 / 2047.0), float((w >> 11) & 2047u) * (1.0 / 2047.0), float(w >> 22) * (1.0 / 1023.0)));
+#else
+    return f16vec3(vec3(float(w & 2047u) * 0.0011968734906986356, float((w >> 11) & 2047u) * 0.0011968734906986356, float(w >> 22) * 0.002394916955381632));
+#endif
+}
+#define W0 uint16BitsToFloat16(uint16_t(0xA94Bu))
+#define W1 uint16BitsToFloat16(uint16_t(0x2D96u))
+#define W2 uint16BitsToFloat16(uint16_t(0x38F6u))
+#define W3 uint16BitsToFloat16(uint16_t(0x35F4u))
+#define W4 uint16BitsToFloat16(uint16_t(0xA8E7u))
+f16vec3 filter5(f16vec3 a, f16vec3 b, f16vec3 c, f16vec3 d, f16vec3 e, bool odd)
+{
+    const f16vec3 w0 = f16vec3(odd ? W4 : W0), w1 = f16vec3(odd ? W3 : W1), w3 = f16vec3(odd ? W1 : W3), w4 = f16vec3(odd ? W0 : W4);
+    f16vec3 s = w0 * a;
+    s = fma(w1, b, s); s = fma(f16vec3(W2), c, s); s = fma(w3, d, s); s = fma(w4, e, s);
+    return min(max(s, min(min(min(a, b), min(c, d)), e)), max(max(max(a, b), max(c, d)), e));
+}
+#ifndef SEG
+#define SEG 4
+#endif
+#define SPAN (3 * SEG / 2 + 4)
+void main()
+{
+    const int li = int(gl_LocalInvocationIndex);
+    const ivec2 wg = ivec2(gl_WorkGroupID.xy);
+#if EXCHANGE
+    const ivec2 lo = OWN * wg - HALO;                       // the region's first pixel
+    const ivec2 rs = OWN * wg, loc = rs;                    // the first pixel reconstructed here
+    const ivec2 ob = OUTB * wg - 2;                         // the first output pixel (the block shifted by two)
+#else
+    const ivec2 lo = OWN * wg - 2;                          // the region's first pixel (the downsample's `base`)
+    const ivec2 rs = lo, loc = max(lo, ivec2(0));
+    const ivec2 ob = OUTB * wg;
+#endif
+    // the render tile covering every tap of the reconstructed pixels (post_m.comp's origin for a block starting at loc)
+    const ivec2 origin = ivec2(p.hi2rnd * vec2(loc)) - 2;
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo;
+    for (int te = li; te < TILE_N; te += THREADS)
+    {
+        const ivec2 rel = origin + ivec2(te % TILE, te / TILE);
+        const ivec2 t = ivec2(rel.x > 0 ? min(rel.x, p.rndSize.x - 1) : 0, rel.y > 0 ? min(rel.y, p.rndSize.y - 1) : 0);
+        const vec3 c = e1 * texelFetch(colorTex, colourTexel(rel), 0).rgb;
+        vec3 l;
+#if LDR
+        for (int k = 0; k < 3; ++k) l[k] = isinf(c[k]) || isnan(c[k]) ? 0.0 : min(c[k], 32752.0);
+#else
+        for (int k = 0; k < 3; ++k) l[k] = max(isinf(c[k]) || isnan(c[k]) ? 1.0 : fma(min(c[k], 32752.0), 100.0, 1.0), 1e-4);
+#endif
+        const vec4 m = texelFetch(mixTex, t, 0), g = texelFetch(gateTex, t, 0), cov = texelFetch(covTex, t, 0);
+#if LDR
+        big[te] = packTile(f16vec4(vec4(l, m.x)));
+#else
+        precise vec3 log10 = log2(l) * 0.30103;
+        precise vec3 compressed = log10 * 0.36;
+        big[te] = packTile(f16vec4(vec4(compressed, m.x)));
+#endif
+        big[TILE_N + te] = packTile(f16vec4(m.y, m.z, g.x, g.y));
+        big[2 * TILE_N + te] = packTile(f16vec4(vec4(g.z, cov.x * -0.721325, cov.y * -0.721325, cov.z * -1.44265)));
+    }
+    memoryBarrierShared(); barrier();
+    // the reconstructed column pairs (pixels (x, y0) and (x, y0 + 1), y0 even), one per invocation and pass: RECON is
+    // even, so invocations 2k and 2k + 1 of a wave hold the two columns of one 2x2 quad (rs is even), whose
+    // half-resolution mean the even one stores after adding the odd one's column sum (post_m.comp's order). Uniform
+    // passes: the shuffle needs every invocation of the wave.
+    const int NP = RECON * (RECON / 2), first = (rs.y - lo.y) * REG + rs.x - lo.x;
+    for (int pass = 0; pass < NP; pass += THREADS)
+    {
+        const int item = pass + li, col = item % RECON, rp = item / RECON;
+        const ivec2 px = rs + ivec2(col, 2 * rp);
+        // a pair outside the image has no pixel anyone reads (the downsample clamps to the image)
+        const bool valid = item < NP && px.x >= 0 && px.y >= 0 && px.x < p.hiSize.x && px.y < p.hiSize.y;
+#if EXCHANGE
+        const bool own = true;
+#else
+        const bool own = col >= 2 && col <= REG - 3 && rp >= 1 && rp <= REG / 2 - 2;
+#endif
+        vec3 a0 = vec3(0.0), a1 = vec3(0.0);
+        if (valid) pairOf(px.x, px.y, origin, first + 2 * rp * REG + col, own, a0, a1);
+        const vec3 colSum = a0 + a1;
+        const vec3 nbr = subgroupShuffleXor(colSum, 1u);
+        if (valid && own && (col & 1) == 0)
+        {
+            const bool x1 = px.x + 1 < p.hiSize.x, y1 = px.y + 1 < p.hiSize.y;
+            vec3 sum = colSum;
+            float n = y1 ? 2.0 : 1.0;
+            if (x1) { sum += nbr; n += y1 ? 2.0 : 1.0; }
+            precise vec3 halfMean = sum * (1.0 / n);
+            imageStore(halfOut, px >> 1, vec4(unorm10Value(compress(halfMean) * PACK), 0.0));
+        }
+    }
+    memoryBarrierShared(); barrier();
+#if EXCHANGE
+    {
+        // publish the last HALO columns and rows (a pixel outside the image holds no code: no neighbour reads it)
+        const int nx = int(gl_NumWorkGroups.x), self = wg.y * nx + wg.x, base = dp.srcSize.x * dp.srcSize.y;
+        if (li < 2 * STRIP)
+        {
+            const bool lastRows = li >= STRIP;
+            const int k = lastRows ? li - STRIP : li;
+            const ivec2 q = lastRows ? ivec2(k % OWN, OWN - HALO + k / OWN) : ivec2(OWN - HALO + k % HALO, k / HALO);
+            ex.word[2 * STRIP * self + li] = codes[(HALO + q.y) * REG + HALO + q.x];
+        }
+        memoryBarrierBuffer(); barrier();
+        const uint epoch = ex.word[base];
+        if (li == 0) atomicExchange(ex.word[base + 1 + self], epoch);
+        // wait for the left, upper and upper-left neighbours (they started earlier; bounded: a lost flag costs pixels,
+        // not the GPU)
+        if (li < 3)
+        {
+            const ivec2 n = wg - ivec2(li == 1 ? 0 : 1, li == 0 ? 0 : 1);
+            if (n.x >= 0 && n.y >= 0)
+                for (int spin = 0; spin < (1 << 18) && atomicOr(ex.word[base + 1 + n.y * nx + n.x], 0u) != epoch; ++spin) {}
+        }
+        memoryBarrierBuffer(); barrier();
+        // their strips into the region: the left one's columns (rows HALO on), the upper one's rows (columns HALO on)
+        // and the upper-left one's last HALO x HALO, from its rows
+        if (li < 2 * STRIP + HALO * HALO)
+        {
+            const int which = li < STRIP ? 0 : li < 2 * STRIP ? 1 : 2, k = li - which * STRIP;
+            const ivec2 n = wg - ivec2(which == 1 ? 0 : 1, which == 0 ? 0 : 1);
+            if (n.x >= 0 && n.y >= 0)
+            {
+                const int at = 2 * STRIP * (n.y * nx + n.x);
+                if (which == 0) codes[(HALO + k / HALO) * REG + k % HALO] = ex.word[at + k];
+                else if (which == 1) codes[(k / OWN) * REG + HALO + k % OWN] = ex.word[at + STRIP + k];
+                else codes[(k / HALO) * REG + k % HALO] = ex.word[at + STRIP + (k / HALO) * OWN + OWN - HALO + k % HALO];
+            }
+        }
+        memoryBarrierShared(); barrier();
+    }
+    // the last column (row) of workgroups also writes the two outputs past its shifted block
+    const bool lastX = wg.x + 1 == int(gl_NumWorkGroups.x), lastY = wg.y + 1 == int(gl_NumWorkGroups.y);
+    const int segs = (lastX ? OUTX : OUTB) / SEG, rows = lastY ? ROWS : REG - 1;
+    const ivec2 outs = ivec2(lastX ? OUTX : OUTB, lastY ? OUTX : OUTB);
+#else
+    const int segs = OUTB / SEG, rows = REG;
+    const ivec2 outs = ivec2(OUTB);
+#endif
+    // the downsample's horizontal pass from the codes (big now holds its rows)
+    const int zero = int(gl_NumWorkGroups.z) - 1;
+    for (int item = li; item < rows * segs; item += THREADS)
+    {
+        const int y = item / segs, x0 = item % segs * SEG;
+        const int row = (clamp(lo.y + y, 0, dp.srcSize.y - 1) - lo.y) * REG;
+        f16vec3 t[SPAN];
+        [[unroll]] for (int k = 0; k < SPAN; ++k)
+            t[k] = unpack(codes[row + clamp(lo.x + 3 * x0 / 2 + k, 0, dp.srcSize.x - 1) - lo.x]);
+        [[unroll]] for (int qq = 0; qq < SEG; ++qq)
+        {
+            const int o = 3 * (qq >> 1) + 2 * (qq & 1) + 2;
+            const f16vec3 v = filter5(t[o - 2], t[o - 1], t[o], t[o + 1], t[o + 2], ((qq + zero) & 1) != 0);
+            big[y * OUTX + x0 + qq] = packTile(f16vec4(v, float16_t(0.0)));
+        }
+    }
+    memoryBarrierShared(); barrier();
+    for (int item = li; item < outs.x * outs.y; item += THREADS)
+    {
+        const ivec2 l2 = ivec2(item % outs.x, item / outs.x);
+        const ivec2 pix = ob + l2;
+        if (pix.x < 0 || pix.y < 0 || 3 * pix.x >= 2 * dp.srcSize.x || 3 * pix.y >= 2 * dp.srcSize.y) continue;
+        const ivec2 c = ivec2(floor((vec2(pix) + 0.5) * 1.5)) - lo;
+        const int o = c.y * OUTX + l2.x;
+        const f16vec3 f = filter5(unpackTile(big[o - 2 * OUTX]).rgb, unpackTile(big[o - OUTX]).rgb, unpackTile(big[o]).rgb,
+                                  unpackTile(big[o + OUTX]).rgb, unpackTile(big[o + 2 * OUTX]).rgb, (pix.y & 1) != 0);
+#if LDR
+        const vec3 lin = vec3(f);
+#else
+        const vec3 v = clamp(vec3(f), 1e-4, 3.0);
+        const vec3 lin = (exp2(v * (1.0 / 0.36) * log2(10.0)) - 1.0) * (1.0 / 100.0) * (1.0 / (dp.expo == 0.0 ? 1.0 : dp.expo));
+#endif
+        const ivec2 r = clamp(ivec2(floor((vec2(pix) + 0.5) * dp.out2rnd + dp.rndOffs)), ivec2(0), dp.colSize - 1) + dp.colOrigin;
+        imageStore(outImg, dp.outOrigin + pix, finalOutputValue(vec4(lin, texelFetch(colorTex, r, 0).a)));
+    }
+}

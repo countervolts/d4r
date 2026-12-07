@@ -19,7 +19,7 @@ with d4r; the shaders are d4r's own.
 # D4RM0004 / D4RL0002 add active-rectangle sampling for dynamic input sizes.
 # D4RM0003 coupled the blocked FP8 operands, RGBA32F half-history backing and 8x64 downsample dispatch;
 # the previous package's shader workgroup dimensions are not interchangeable with this runtime.
-import argparse, glob, hashlib, json, os, shutil, struct, subprocess, sys, tempfile
+import argparse, glob, hashlib, itertools, json, os, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
 import numpy as np
 HERE = Path(__file__).resolve().parent
@@ -286,6 +286,11 @@ def main():
     for define, store in (('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'rgba8'), ('OUTPUT_R11G11B10', 'r11g11b10'),
                           ('OUTPUT_RGBA32F', 'rgba32f'), ('OUTPUT_BGRA8', 'bgra8'), ('OUTPUT_E5B9G9R9', 'e5b9g9r9')):
         glsl('down_m.comp', f'down_m_wide_{store}.spv', ['-DWIDE_STORE=1', f'-D{define}=1'] + (['-DLDR=1'] if a.ldr else []))
+    # the reconstruction and downsample as one stage (postdown_m.comp), with each final store: the base tier's build
+    # and the quality build, for render / reconstruction ratios up to 9/20 (runtime_m.inc: the compact tier's)
+    for (define, store), (tier, hmax) in itertools.product((('', ''),) + STORES, (('', []), ('_q', ['-DHMAX_N=9', '-DHMAX_D=20']))):
+        glsl('postdown_m.comp', f'postdown_m{tier}_wide{store}.spv', ['-DHALF_RGB10=1'] + hmax + (['-DWIDE_STORE=1', f'-D{define}=1'] if define else [])
+             + (['-DLDR=1'] if a.ldr else []))
     # the network, input and expansion stages for GPUs without cooperative matrices or FP8 (RDNA2): v_dot2 on the
     # matrices widened to binary16 at load (layer_m_dot2.comp, runtime_m.inc widenM), the relaxed build's arithmetic
     for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name))
@@ -319,6 +324,9 @@ def main():
     print(f'Compiled native preset M model in {a.output} ({blob8.size} FP8 bytes, {blob16.size} bytes of f16 data)')
 
 
+# the wide final stores (postdown_m.comp's suffixes: runtime_m.inc MModel::Impl::fusedFor)
+STORES = (('OUTPUT_RGB10', '_rgb10'), ('OUTPUT_RGBA8', '_rgba8'), ('OUTPUT_R11G11B10', '_r11g11b10'),
+          ('OUTPUT_RGBA32F', '_rgba32f'), ('OUTPUT_BGRA8', '_bgra8'), ('OUTPUT_E5B9G9R9', '_e5b9g9r9'))
 def compile_l(a, one, R):
     """preset L: the network's layers plus the input (KIND 3) and expansion (KIND 4) stages, each packed as a layer"""
     w8, w16 = [], []
@@ -422,6 +430,9 @@ def compile_l(a, one, R):
     for define, store in (('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'rgba8'), ('OUTPUT_R11G11B10', 'r11g11b10'),
                           ('OUTPUT_RGBA32F', 'rgba32f'), ('OUTPUT_BGRA8', 'bgra8'), ('OUTPUT_E5B9G9R9', 'e5b9g9r9')):
         glsl('down_m.comp', f'down_m_wide_{store}.spv', ['-DWIDE_STORE=1', f'-D{define}=1'] + ldr)
+    for (define, store), (tier, hmax) in itertools.product((('', ''),) + STORES, (('', []), ('_q', ['-DHMAX_N=9', '-DHMAX_D=20']))):
+        glsl('postdown_m.comp', f'postdown_l{tier}_wide{store}.spv', ['-DPRESET_L=1', '-DHALF_RGB10=1'] + hmax
+             + (['-DWIDE_STORE=1', f'-D{define}=1'] if define else []) + ldr)
     if a.hip:
         package_hip(a, Ps)
         # the stages' weights as NGX uploads them, and their native kernels (kernels/tex/enc0l_net.hip, dec0l_net.hip),

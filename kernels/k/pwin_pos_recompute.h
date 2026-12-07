@@ -452,6 +452,8 @@ __device__ void pos_recompute_encoder(const PwinParams& p0, const u8v* __restric
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(32 * 4 / MT) PWIN_VGPR NAME(PwinParams p)                                 \
     {                                                                                                              \
+        PWIN_FLOW_WAIT(p);                                                                                         \
         pos_recompute_encoder<NAME##_L, MT>(p, g_img, g_bias);                                                               \
+        PWIN_FLOW_SIGNAL(p);                                                                                       \
     }
 

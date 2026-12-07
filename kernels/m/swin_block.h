@@ -112,6 +112,50 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
     const int l16 = lane & 15, hi = lane >> 4;
     const uint8_t* W = p.w;
 
+#ifdef SWIN_DATAFLOW
+    // vkhip's barrier-free chain (every layer; swin_tok.h's): wait for the producer blocks of the previous layer that
+    // hold this block's input. r69, r70: the producer grid; r71, r72 (x, y): bits 0-7 the producer's shift, bits 8-15
+    // the mapping (0 the same token grid, 1 a patch merge: producer tokens 2 t, 2 t + 1, 2 a patch expand: t / 2).
+    // Up to 3x3 producers (a merged block spans 16 producer tokens). Only the start of the block moves: its
+    // arithmetic is the barrier build's. The tokens are the ones the block reads after mirroring at the image edges
+    // (the input and the low-resolution input are read through mirror()), so a block never waits for a producer
+    // block outside the trimmed grid the host launches (vkhip_net.cpp trimmedGroupsM), whose flag nobody sets.
+    if (tp->in_flags != nullptr)
+    {
+        if (lane < 9 && wv == 0)
+        {
+            auto range = [](int c0, int code, int size, int& n0, int& n1) {
+                const int ps = code & 0xff, mode = code >> 8;
+                // the block's tokens in the grid it reads them from (a patch expand: the half-size producer grid)
+                int a = c0, b = c0 + 7;
+                if (mode == 2) { a = c0 >> 1; b = (c0 + 7) >> 1; size >>= 1; }
+                // their mirror() images: mirror(v, n) = min(|v|, 2 n - 2 - |v|)
+                int lo = a < 0 ? 0 : a, hi = b > size - 1 ? size - 1 : b;
+                if (a < 0) hi = max(hi, min(-a, size - 1));
+                if (b > size - 1) lo = min(lo, max(2 * size - 2 - b, 0));
+                const int t0 = mode == 1 ? 2 * lo : lo, t1 = mode == 1 ? 2 * hi + 1 : hi;
+                n0 = (t0 + ps) >> 3; n1 = (t1 + ps) >> 3;
+            };
+            int x0, x1, y0, y1;
+            range(8 * bx - p.sx, tp->r71, p.tw, x0, x1);
+            range(8 * by - p.sy, tp->r72, p.th, y0, y1);
+            const int nx = x0 + lane % 3, ny = y0 + lane / 3;
+            if (nx <= x1 && ny <= y1 && nx >= 0 && nx < tp->r69 && ny >= 0 && ny < tp->r70)
+            {
+                const uint8_t* f = tp->in_flags + (size_t)(ny * tp->r69 + nx) * 32;
+                // bounded spin: a missing producer must never hang the GPU
+                for (int it = 0; it < (1 << 22); ++it)
+                {
+                    if (__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0)
+                        break;
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+        }
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+#else
     if constexpr (TUBE)
     {
         if (tp->in_flags != nullptr)
@@ -135,6 +179,7 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         }
     }
+#endif
 
     // block input words (encoders: fp8 input, decoders: fp8 skip), issued first so their latency
     // overlaps the patch expand; word k of thread tid is idx = tid + 32 NW k
@@ -874,9 +919,20 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
         const int ch = ginv(16 * (ng * NTW + j) + l16);
 #pragma unroll
         for (int mm = 0; mm < MT; ++mm)
+#ifdef SWIN_XO_LINEAR
+        {
+            // the same addresses: rows 16 G + r of a tile have r < 16, so xo_row(16 G + r) = xo_row(16 G) + (C + 4) r,
+            // and r = mrow(i) = wm_acc_row_h(i, 0) + mrow(0); one base per lane and tile, constant offsets per value
+            half_t* const xg = XO + xo_row<C>(16 * (mg * MT + mm)) + (C + 4) * mrow(0) + ch;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                xg[(C + 4) * wm_acc_row_h(i, 0)] = x[mm][j].get(i);
+        }
+#else
 #pragma unroll
             for (int i = 0; i < 8; ++i)
                 XO[xo_row<C>(16 * (mg * MT + mm) + mrow(i)) + ch] = x[mm][j].get(i);
+#endif
     }
     __syncthreads();
 #pragma unroll 1
@@ -1005,16 +1061,36 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
 #ifdef SWIN_A8
             const uint32_t code[2] = {codes4(merge_clamp(y[j].pair(0)), merge_clamp(y[j].pair(1))),
                                       codes4(merge_clamp(y[j].pair(2)), merge_clamp(y[j].pair(3)))};
+#elif defined(SWIN_MERGE_PK)
+            // enc8 of each value, two per packed op: direct_codes8x2 equals enc8 for every f16 input (checked for all
+            // 65536), and pack_codes puts element i in byte i & 3 of word i >> 2
+            const uint32_t code[2] = {pack_codes(direct_codes8x2(merge_clamp(y[j].pair(0))), direct_codes8x2(merge_clamp(y[j].pair(1)))),
+                                      pack_codes(direct_codes8x2(merge_clamp(y[j].pair(2))), direct_codes8x2(merge_clamp(y[j].pair(3))))};
+#endif
+#ifdef SWIN_MERGE_ADDR
+            // the same stores: r = mrow(i) is mrow(0) + wm_acc_row_h(i, 0) with no common bits (the lane's half sets a
+            // bit the element's rows never do), so r & 3 and r >> 2 split into a lane part and a constant part
+            const int r0 = mrow(0);
+            const int MXl = (8 * bx - p.sx) / 2 + (r0 & 3), MYl = (8 * by - p.sy) / 2 + (r0 >> 2);
+            uint8_t* const pl = p.p48 + ((size_t)((ch >> 5) * H2 + MYl) * W2 + MXl) * 32 + (ch & 31);
 #endif
 #pragma unroll
             for (int i = 0; i < 8; ++i)
             {
+#ifdef SWIN_MERGE_ADDR
+                const int ri = wm_acc_row_h(i, 0);
+                const int MX = MXl + (ri & 3), MY = MYl + (ri >> 2);
+                if (MX < 0 || MX >= W2 || MY < 0 || MY >= H2)
+                    continue;
+                pl[((ptrdiff_t)(ri >> 2) * W2 + (ri & 3)) * 32] =
+#else
                 const int r = mrow(i);
                 const int MX = (8 * bx - p.sx) / 2 + (r & 3), MY = (8 * by - p.sy) / 2 + (r >> 2);
                 if (MX < 0 || MX >= W2 || MY < 0 || MY >= H2)
                     continue;
                 p.p48[((size_t)((ch >> 5) * H2 + MY) * W2 + MX) * 32 + (ch & 31)] =
-#ifdef SWIN_A8
+#endif
+#if defined(SWIN_A8) || defined(SWIN_MERGE_PK)
                     (uint8_t)(code[i >> 2] >> (8 * (i & 3)));
 #else
                     (uint8_t)enc8(merge_clamp(y[j].get(i)));
@@ -1024,7 +1100,11 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
     }
     }
 
+#ifdef SWIN_DATAFLOW
+    if constexpr (true)
+#else
     if constexpr (TUBE)
+#endif
     {
         if (tp->out_flags != nullptr)
         {
@@ -1092,6 +1172,14 @@ template <int S> __device__ __forceinline__ int prep_slot_claim(uint64_t* keys, 
     return S;
 }
 
+// SWIN_DATAFLOW (vkhip only): every layer takes TubeParams, whose flags chain the layers without barriers
+#ifdef SWIN_DATAFLOW
+#define SWIN_BLOCK_PARAMS(PARAMS) TubeParams
+#define SWIN_BLOCK_DATAFLOW 1
+#else
+#define SWIN_BLOCK_PARAMS(PARAMS) PARAMS
+#define SWIN_BLOCK_DATAFLOW 0
+#endif
 // Module boilerplate: f16 weight image(s), prep kernel and its grid for the ZLUDA override hook.
 #define SWIN_MODULE(NAME, C, NW, NPM, TUBE, PARAMS, CIN) SWIN_MODULE_W(NAME, C, NW, NW, NPM, TUBE, PARAMS, CIN)
 // NH heads on NWAVES waves; d4r_block_z tells the ZLUDA hook the block z size to launch with
@@ -1118,7 +1206,8 @@ template <int S> __device__ __forceinline__ int prep_slot_claim(uint64_t* keys, 
                            SWIN_RAW_PTR(slot * NAME##_L::TOTAL));                                                    \
     }                                                                                                                   \
     extern "C" __device__ __attribute__((used)) uint32_t d4r_grid_x = SWIN_PERSIST;                                     \
-    extern "C" __global__ void __launch_bounds__(32 * NWAVES) SWIN_VGPR_ATTR NAME(PARAMS p)                             \
+    extern "C" __device__ __attribute__((used)) uint32_t d4r_dataflow = SWIN_BLOCK_DATAFLOW;                            \
+    extern "C" __global__ void __launch_bounds__(32 * NWAVES) SWIN_VGPR_ATTR NAME(SWIN_BLOCK_PARAMS(PARAMS) p)          \
     {                                                                                                                   \
         const CommonParams& cp = *(const CommonParams*)&p;                                                              \
         const int slot = NAME##_S ? prep_slot_find<NAME##_S>(g_prep_keys, (uint64_t)cp.w) : 0;                         \

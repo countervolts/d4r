@@ -3,6 +3,8 @@
 #pragma GCC diagnostic ignored "-Wsubobject-linkage"
 namespace {
 using namespace m_detail;
+// the reconstruction pixels per axis a workgroup of the fused reconstruction + downsample owns (postdown_m.comp OWN)
+constexpr uint32_t MFusedOwn = 48;
 struct Tex {
     const Device* device = nullptr;
     VkImage handle = VK_NULL_HANDLE;
@@ -109,6 +111,17 @@ struct MModel::Impl {
         if (format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) return {&downE5, VK_FORMAT_R32_UINT};
         const Pipeline* const p = downFor(format);
         return {p, p ? format : VK_FORMAT_UNDEFINED};
+    }
+    // wide: the reconstruction and the downsample as one stage (postdown_m.comp), one per final store (the same store
+    // as `store`) and tier: [0] the base tier, [1] the quality tiers up to the compact one's ratio (render / reconstruction
+    // <= 9/20); null when the model has none (the two stages then run) or D4R_ENGINE_M_FUSED=0
+    enum FusedStore { FusedHalf, FusedRgb10, FusedRgba8, FusedR11, FusedRgba32, FusedBgra8, FusedE5, FusedStores };
+    std::array<std::array<Pipeline, FusedStores>, 2> fused;
+    const Pipeline* fusedFor(const Pipeline* store, unsigned tier) const {
+        const int k = store == &down ? FusedHalf : store == &downRgb10 ? FusedRgb10 : store == &downRgba8 ? FusedRgba8 :
+            store == &downR11 ? FusedR11 : store == &downRgba32 ? FusedRgba32 : store == &downBgra8 ? FusedBgra8 :
+            store == &downE5 ? FusedE5 : -1;
+        return k >= 0 && fused[tier][k].handle ? &fused[tier][k] : nullptr;
     }
     std::array<Pipeline, 2> mergeDot2;          // dot2: the encoders' patch merges (merge_m_dot2.comp), after enc1, enc2
     Pipeline mergeL;                            // dot2, preset L: the input stage's patch merge, after the stage
@@ -383,6 +396,20 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
             traceStage(directory + "/down_m_wide_" + name + ".spv");
             pipeline->create(device, directory + "/down_m_wide_" + name + ".spv", {b,t,s,b}, downWave, cache);
         }
+        // the base tier's reconstruction and downsample in one dispatch: the post stage's bindings (12, the game's motion
+        // texture, always bound), 13 the downsample's parameters, 14 the output
+        const char* fusedEnv = std::getenv("D4R_ENGINE_M_FUSED");
+        const std::vector<VkDescriptorType> fusedTypes{b,t,t,t,t,t,t,t,t,s,s,b,t,b,s};
+        static const char* const fusedNames[MModel::Impl::FusedStores] = {"", "_rgb10", "_rgba8", "_r11g11b10", "_rgba32f", "_bgra8", "_e5b9g9r9"};
+        for (unsigned tier = 0; tier < 2 && !(fusedEnv && !std::strcmp(fusedEnv, "0")); ++tier) {
+            const std::string stem = directory + "/postdown_" + (m.presetL ? "l" : "m") + (tier ? "_q" : "") + "_wide";
+            if (!exists(stem + ".spv")) continue;
+            for (unsigned k = 0; k < MModel::Impl::FusedStores; ++k) {
+                if (!exists(stem + fusedNames[k] + ".spv")) continue;
+                traceStage(stem + fusedNames[k] + ".spv");
+                m.fused[tier][k].create(device, stem + fusedNames[k] + ".spv", fusedTypes, postWave, cache);
+            }
+        }
     } else {
         if (exists(directory + "/down_m_rgb10" + down + ".spv")) {
             traceStage(directory + "/down_m_rgb10" + down + ".spv");
@@ -450,11 +477,15 @@ struct MEngine::Impl {
     bool outputCopyRaw = false;
     const Pipeline* downStore = nullptr; // setFrame: the final-store pipeline for the frame's output
     bool outputNew = false;
+    // postdown_m.comp EXCHANGE: past `packed`'s hw x hh words, the frame's epoch and one flag per workgroup (zeroed
+    // once, when `packed` is created: exchangeNew)
+    bool exchangeNew = false;
+    VkDeviceSize exchangeAt = 0, exchangeFlags = 0;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, MLayers> layerSets{};
     std::array<VkDescriptorSet, 2> mergeSets{};     // dot2: the encoders' patch merges
     VkDescriptorSet mergeLSet = VK_NULL_HANDLE;     // dot2, preset L: the input stage's patch merge
-    std::array<VkDescriptorSet, 2> enc0Sets{}, dec0Sets{}, postSets{}, expSets{};
+    std::array<VkDescriptorSet, 2> enc0Sets{}, dec0Sets{}, postSets{}, expSets{}, fusedSets{};
     VkDescriptorSet downSet = VK_NULL_HANDLE;
     VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
     MEnc0Params enc0{}; MDec0Params dec0{}; MPostParams post{}; MDownParams down{}; ExposureParams exposure{};
@@ -462,7 +493,7 @@ struct MEngine::Impl {
         FrameImages images{};
         FrameOutput finalOutput{};
         VkDescriptorPool pool = VK_NULL_HANDLE;
-        std::array<VkDescriptorSet, 2> input{}, post{};
+        std::array<VkDescriptorSet, 2> input{}, post{}, fused{};
         VkDescriptorSet exposure = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
     };
     std::vector<Bindings> bindings;
@@ -513,7 +544,11 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.downP.create(d, sizeof(MDownParams), sbt); e.expP.create(d, sizeof(ExposureParams), sbt);
     e.expSums.create(d, VkDeviceSize((std::max(outputWidth / 2, 256u) + 31) / 32) * ((std::max(outputHeight / 2, 256u) + 31) / 32) * 4, sb);
     e.expState.create(d, 8, sbt); e.dummy.create(d, 256, sb);
-    e.packed.create(d, VkDeviceSize(e.hw) * e.hh * 4, sb);
+    // the fused stage's workgroups own MFusedOwn x MFusedOwn reconstruction pixels (postdown_m.comp OWN)
+    e.exchangeAt = VkDeviceSize(e.hw) * e.hh * 4;
+    e.exchangeFlags = VkDeviceSize((e.hw + MFusedOwn - 1) / MFusedOwn) * ((e.hh + MFusedOwn - 1) / MFusedOwn) * 4;
+    e.packed.create(d, e.exchangeAt + 4 + e.exchangeFlags, sbt);
+    e.exchangeNew = true;
     auto tok = [&](Buffer& b, unsigned scale, unsigned channels) { b.create(d, VkDeviceSize(tw / scale) * (th / scale) * channels + 64, sb); };
     if (external) {
         // the caller's buffers (shared with its network): not owned, the layers' buffers are not needed
@@ -531,9 +566,9 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     for (auto& t : e.hist) t.create(d, e.hw, e.hh, VK_FORMAT_R16G16B16A16_SFLOAT);
     // The native formatted RGB10 history has RGBA32F backing. UNORM filtering differs by up to three ulps.
     for (auto& t : e.half) t.create(d, e.hw / 2, e.hh / 2, model.impl->halfRgb10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R32G32B32A32_SFLOAT);
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 160}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32}};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 176}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 72}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = 24; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
+    pi.maxSets = 28; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
     VKCHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &e.pool));
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -700,10 +735,10 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
         if (e.bindings.empty()) {
             b.input = e.enc0Sets; b.post = e.postSets; b.exposure = e.expSets[0]; b.down = e.downSet;
         } else {
-            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16}};
+            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 56}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 24}};
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            info.maxSets = 6; info.poolSizeCount = 3; info.pPoolSizes = sizes;
+            info.maxSets = 8; info.poolSizeCount = 3; info.pPoolSizes = sizes;
             VKCHECK(vkCreateDescriptorPool(dev, &info, nullptr, &b.pool));
         }
         try {
@@ -751,6 +786,19 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
                 bindImage(dev, post, 8, e.mvC.view, e.linear); bindImage(dev, post, 9, e.hist[i].view);
                 bindImage(dev, post, 10, e.half[i].view); bindBuffer(dev, post, 11, e.packed);
                 if (m.displayMotion) bindImage(dev, post, 12, images.motion, e.nearest, images.motionLayout);
+                if (m.fused[0][MModel::Impl::FusedHalf].handle || m.fused[1][MModel::Impl::FusedHalf].handle) {
+                    // the post stage's bindings, the downsample's parameters and the output (postdown_m.comp)
+                    const Pipeline& layout = m.fused[0][MModel::Impl::FusedHalf].handle ? m.fused[0][MModel::Impl::FusedHalf] : m.fused[1][MModel::Impl::FusedHalf];
+                    const VkDescriptorSet f = b.fused[i] = descriptorSet(dev, b.pool ? b.pool : e.pool, layout.descriptors);
+                    bindBuffer(dev, f, 0, e.postP); bindImage(dev, f, 1, images.color, e.nearest, images.colorLayout);
+                    bindImage(dev, f, 2, e.mix.view, e.nearest); bindImage(dev, f, 3, e.gates.view, e.nearest);
+                    bindImage(dev, f, 4, e.cov.view, e.nearest); bindImage(dev, f, 5, e.hist[1 - i].view, e.linear);
+                    bindImage(dev, f, 6, e.mvA[i].view, e.nearest); bindImage(dev, f, 7, e.mvB.view, e.nearest);
+                    bindImage(dev, f, 8, e.mvC.view, e.linear); bindImage(dev, f, 9, e.hist[i].view);
+                    bindImage(dev, f, 10, e.half[i].view); bindBuffer(dev, f, 11, e.packed);
+                    bindImage(dev, f, 12, images.motion, e.nearest, images.motionLayout);
+                    bindBuffer(dev, f, 13, e.downP); bindImage(dev, f, 14, finalOutput.view ? finalOutput.view : e.outputCopy->view);
+                }
             }
             e.bindings.push_back(b);
         } catch (...) {
@@ -759,7 +807,7 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
         }
         found = e.bindings.end() - 1;
     }
-    e.enc0Sets = found->input; e.postSets = found->post;
+    e.enc0Sets = found->input; e.postSets = found->post; e.fusedSets = found->fused;
     e.expSets[0] = found->exposure; e.downSet = found->down;
     e.downStore = finalOutput.view ? e.model.downFor(finalOutput.format) : ownStore.store ? ownStore.store : &e.model.down;
     e.frameSet = true;
@@ -783,6 +831,13 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     vkCmdUpdateBuffer(cb, e.enc0P.handle, 0, sizeof(e.enc0), &e.enc0); vkCmdUpdateBuffer(cb, e.dec0P.handle, 0, sizeof(e.dec0), &e.dec0);
     vkCmdUpdateBuffer(cb, e.postP.handle, 0, sizeof(e.post), &e.post); vkCmdUpdateBuffer(cb, e.downP.handle, 0, sizeof(e.down), &e.down);
     vkCmdUpdateBuffer(cb, e.expP.handle, 0, sizeof(e.exposure), &e.exposure);
+    if (m.fused[0][MModel::Impl::FusedHalf].handle || m.fused[1][MModel::Impl::FusedHalf].handle) {
+        // the fused stage's epoch: its workgroups' flags carry it once their strips are written (never 0, the flags'
+        // initial value)
+        if (e.exchangeNew) { vkCmdFillBuffer(cb, e.packed.handle, e.exchangeAt + 4, e.exchangeFlags, 0); e.exchangeNew = false; }
+        const uint32_t epoch = e.frame % 0xFFFFFFFFu + 1u;
+        vkCmdUpdateBuffer(cb, e.packed.handle, e.exchangeAt, 4, &epoch);
+    }
     if (!e.external) for (unsigned l = 0; l < MLayers; ++l) {
         const int32_t grid[4] = {int32_t(e.gw / 2 / MScale[l]), int32_t(e.gh / 2 / MScale[l]),
                                 MShift[l] ^ int32_t((e.frame & 1u) * 2u), MShift[l]};
@@ -845,13 +900,25 @@ void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
         dispatch(cb, e.external ? m.expandPlanes : m.expand, e.dec0Sets[i], e.gw / 8, e.gh / 8);
     nextStage(cb);
     stamp();
-    const bool compact = e.compact && e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f &&
+    // the tight tiles (the compact tier's, the fused quality build's) cover render offsets within [-0.5, 0.5]
+    const bool offsets = e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f &&
         e.post.rndOffs[1] >= -0.5f && e.post.rndOffs[1] <= 0.5f;
+    const bool compact = e.compact && offsets;
+    // the fused stage: the base tier's build, or the quality build within the compact tier's ratio
+    const Pipeline* fused = !e.fusedSets[i] ? nullptr : !e.quality ? m.fusedFor(e.downStore, 0) :
+        offsets && 20ull * e.rw <= 9ull * e.hw && 20ull * e.rh <= 9ull * e.hh ? m.fusedFor(e.downStore, 1) : nullptr;
+    if (fused) {
+        // postdown_m.comp: a workgroup reconstructs MFusedOwn x MFusedOwn pixels and writes the output pixels they
+        // downsample to (shifted by two: their taps reach the strips the earlier workgroups left of and above it wrote)
+        dispatch(cb, *fused, e.fusedSets[i], (e.hw + MFusedOwn - 1) / MFusedOwn, (e.hh + MFusedOwn - 1) / MFusedOwn);
+        stamp();
+    } else {
     dispatch(cb, compact ? m.postCompact : (e.quality ? m.postQuality : m.post),
              e.postSets[i], (e.hw + 15) / 16, (e.hh + 15) / 16); nextStage(cb);
     stamp();
     // D4RM0004's downsample workgroup covers 8x64 output pixels.
     dispatch(cb, *e.downStore, e.downSet, (e.ow + 7) / 8, (e.oh + 63) / 64);
+    }
     stamp();
     closeStages(cb);
     e.current = 1 - e.current; ++e.frame; e.frameSet = false; e.frontDone = false;

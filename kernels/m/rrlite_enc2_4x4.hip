@@ -2,7 +2,9 @@
 // RX 7700 XT: packed FP8 input decode, packed norm1 sums, half-wave exchange via ds_bpermute, MLP loop unrolled 4x;
 // byte-identical to the default build, gfx1101 only (not measured on other targets)
 // Uniform-offset weight loads retain the same operand bytes and accumulation order.
-// d4r-build-flags-gfx1101: -DSWIN_PACKED_INPUT -DSWIN_PACKED_NORM1 -DSWIN_HALF_BPERMUTE -DSWIN_UNROLL_MLP=4 -DSWIN_BUFFER_BLOAD_FAST
+// SWIN_XO_LINEAR (output staging at one base per tile): byte-identical, -106 VALU, about even in time. SWIN_MERGE_PK
+// and SWIN_MERGE_ADDR (patch merge codes packed, its stores at one base per lane): byte-identical, 0.354 -> 0.341 ms.
+// d4r-build-flags-gfx1101: -DSWIN_PACKED_INPUT -DSWIN_PACKED_NORM1 -DSWIN_HALF_BPERMUTE -DSWIN_UNROLL_MLP=4 -DSWIN_BUFFER_BLOAD_FAST -DSWIN_XO_LINEAR -DSWIN_MERGE_PK -DSWIN_MERGE_ADDR
 #define SWIN_NO_Q8
 #define SWIN_F32ACC
 #ifndef SWIN_MAX_VGPR

@@ -459,7 +459,9 @@ __device__ void wide_decoder(const PwinParams& p, const u8v* __restrict__ img, c
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(128 * (NG)) PWIN_VGPR NAME(PwinParams p)                          \
     {                                                                                                              \
+        PWIN_FLOW_WAIT(p);                                                                                         \
         BODY<NAME##_L, NG>(p, g_img, g_bias);                                                                      \
+        PWIN_FLOW_SIGNAL(p);                                                                                       \
     }
 
 #define WIDE_ENCODER(NAME, H, C, COUT, NG) WIDE_KERNEL(NAME, pwin_prep, wide_encoder, NG, PwinLayout<H, C, COUT>)

@@ -102,9 +102,25 @@ Build the layers for the engine model with `D4R_VKHIP_LAYERS=1 kernels/build.sh 
 block sets a completion flag, and a block of the next layer waits only for the 2x2 (3x3 after a patch merge)
 producer blocks that hold its input. Dispatches on one queue launch in order, so a waiting block never
 starves its producers. It also encodes e4m3 straight from the f32 accumulators, starts the MLP from an f32
-copy of its bias and widens/narrows f16 pairs with `v_fma_mix`. Its parameter blocks carry flag pointers,
+copy of its bias and, on RDNA4, widens/narrows f16 pairs with `v_fma_mix` (on RDNA3 that makes enc1 and dec2
+spill: 120 - 150 us more per frame at 1440p on an RX 7700 XT). Its parameter blocks carry flag pointers,
 so it must never be used as ZLUDA's native kernel set. `D4R_VKHIP_M_CHAIN=0` restores a barrier after
-every layer.
+every layer. A block waits for the producer blocks of the tokens it reads after mirroring at the image edges, so the
+trimmed grids (`D4R_ENGINE_M_TRIM`) chain too.
+
+Preset K's layers chain the same way: `D4R_VKHIP_LAYERS=1 kernels/build.sh k DIR` (and, with
+`D4R_PREFER_ACCURACY=1`, the accuracy twin ACCDIR), packaged with `compile_k.py --hip DIR --hip-accuracy ACCDIR`.
+vkhip chains a boundary when both layers export `d4r_dataflow`; enc0 and dec5 never do (enc0's flags, set once its
+stores land, cost more than its overlap with enc1 saves). `D4R_VKHIP_K_CHAIN=0` restores the barriers. Releases build
+these sets as `kernels/<target>-swin-hip`, `kernels/<target>-pwin-hip` and `kernels/accuracy/<target>-pwin-hip`, and
+`build-engine-models.sh` packages them when present. Every chained set gives the same bytes as the barrier build.
+
+The wide stage set's reconstruction and downsample run as one stage (`engine/postdown_m.comp`): a workgroup
+reconstructs 48x48 pixels, keeps their packed codes in shared memory and filters them into its 32x32 output pixels,
+so the 1.5x-resolution packed image is never written and read back. Preset L's build takes the downsample's border
+pixels from the neighbouring workgroups (strips and flags in the packed image's buffer); M's recomputes them. The
+quality tiers use it up to the compact tier's render ratio (9/20). Same bytes as the two stages;
+`D4R_ENGINE_M_FUSED=0` runs the two stages.
 
 Runner: `d4r-m MODEL ... vkhip` (`engine/replay_m.cpp`), for either preset's model. Shim: the native Vulkan frontend
 takes M's or L's network on vkhip under the same switch as K, `[Engine] ExperimentalVkHip` / `D4R_ENGINE_VKHIP` (on by
