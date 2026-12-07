@@ -597,6 +597,25 @@ __device__ __forceinline__ T16 tok_t16(h8 c)
     return t;
 }
 
+#if defined(SWIN_TOK_T16F) && defined(SWIN_F32ACC)
+#define SWIN_TOK_T16F_ON 1
+#else
+#define SWIN_TOK_T16F_ON 0
+#endif
+// SWIN_TOK_T16F: an accumulator tile started from the constant image's f32 twin (the prep kernel widens every value
+// once; f16 -> f32 is exact, so these are the floats tok_t16 converts at every use)
+__device__ __forceinline__ T16 tok_bias(const h8* ch, const f8v* cf, int i)
+{
+#if SWIN_TOK_T16F_ON
+    T16 t;
+    t.f = cf[i];
+    return t;
+#else
+    (void)cf;
+    return tok_t16(ch[i]);
+#endif
+}
+
 // the two operands (WMMA s = 0, 1) of a k32 step from the code words [tile][g] of the chunk's two tiles
 #ifdef SWIN_TOK_WIDE_WEIGHTS
 using tok_quad = h4;
@@ -779,7 +798,7 @@ __device__ __forceinline__ void swin_tok_core(const h8* const ch, const f8v* con
         const gop q0 = tok_codes(qt[0]), q1 = tok_codes(qt[1]);
 #endif
         // S transposed: lane = query token, rows = key tokens
-        T16 S = tok_t16(ch[K::CATT + 32 * hd + 2 * l16]);
+        T16 S = tok_bias(ch, cf, K::CATT + 32 * hd + 2 * l16);
         k32(S, tok_arow(q0), q0, tok_arow(q1), q1);
 #ifdef SWIN_AMD_SOFTMAX
         float prob[8], total = 0.0f;
@@ -1009,7 +1028,7 @@ __device__ __forceinline__ void swin_tok_core(const h8* const ch, const f8v* con
 #if defined(SWIN_CODES_F32) && !defined(SWIN_TOK_WIDE_WEIGHTS)
             z[nt].f = cf[K::CB1 + 4 * c + 2 * nt]; // the bias, widened once by the prep kernel, starts the sum
 #else
-            z[nt] = tok_t16(zb[nt]);
+            z[nt] = tok_bias(ch, cf, K::CB1 + 4 * c + 2 * nt); // zb[nt] = ch[that]
 #endif
 #pragma unroll
         for (int kc = 0; kc < NKC; ++kc)
@@ -1053,8 +1072,16 @@ __device__ __forceinline__ void swin_tok_core(const h8* const ch, const f8v* con
                 const hv2 zv = z[nt].pair(k);
                 // minimum / maximum instead of swin_block.h's minnum / maxnum: they differ only for a NaN z, and
                 // then the product with z below is NaN either way (no canonicalising instruction per pair)
+#ifdef SWIN_GELU_NUM
+                // minnum / maxnum: z is never NaN here (a finite bias plus f32 sums of finite e4m3 products, far
+                // from overflow; its f16 rounding is finite or +-inf), and for every other z the two clamps agree.
+                // gfx11 has no packed NaN-propagating min / max: those cost two compares and two selects per half.
+                const hv2 cz = __builtin_elementwise_max(__builtin_elementwise_min(zv, (hv2){2.0f16, 2.0f16}),
+                                                         (hv2){-2.0f16, -2.0f16});
+#else
                 const hv2 cz = __builtin_elementwise_maximum(__builtin_elementwise_minimum(zv, (hv2){2.0f16, 2.0f16}),
                                                              (hv2){-2.0f16, -2.0f16});
+#endif
                 const hv2 az = __builtin_bit_cast(hv2, (u16x2)(__builtin_bit_cast(u16x2, cz) & (unsigned short)0x7fff));
                 const hv2 inner = (hv2){f16(0.41216981f), f16(0.41216981f)} -
                                   (hv2)((hv2){f16(0.08108133f), f16(0.08108133f)} * az);
@@ -1242,7 +1269,7 @@ __device__ __forceinline__ void swin_tok_block(const CommonParams& p, const Tube
 #pragma unroll
         for (int ct = 0; ct < NT; ++ct)
         {
-            T16 e = tok_t16(ch[K::CPEB + 2 * (NT * wv + ct)]);
+            T16 e = tok_bias(ch, c32 + hf, K::CPEB + 2 * (NT * wv + ct));
 #pragma unroll
             for (int kc = 0; kc < CIN / 32; ++kc)
                 TOK_WK32(e, pew, NT, kc, ct, pa[kc][0], pa[kc][1]);
@@ -1380,7 +1407,7 @@ __device__ __forceinline__ void swin_tok_block(const CommonParams& p, const Tube
                 const int u = wv + 4 * j;
                 if (u < NTP)
                 {
-                    T16 y = tok_t16(ch[K::CPMB + 2 * u]);
+                    T16 y = tok_bias(ch, c32 + hf, K::CPMB + 2 * u);
 #pragma unroll
                     for (int kc = 0; kc < C / 8; ++kc)
 #ifdef SWIN_TOK_WIDE_WEIGHTS
@@ -1421,7 +1448,7 @@ __device__ __forceinline__ void swin_tok_block(const CommonParams& p, const Tube
 }
 
 // the fast f32 sets keep an f32 copy of the constants (g_c32, written by the prep kernel) for the MLP's bias
-#if defined(SWIN_CODES_F32) && !defined(SWIN_TOK_WIDE_WEIGHTS)
+#if (defined(SWIN_CODES_F32) && !defined(SWIN_TOK_WIDE_WEIGHTS)) || SWIN_TOK_T16F_ON
 #define SWIN_TOK_C32 1
 #else
 #define SWIN_TOK_C32 0

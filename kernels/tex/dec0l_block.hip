@@ -29,6 +29,9 @@ constexpr TokTables<DC, DNH, 0, DCIN> g_dl_tok = make_tok_tables<DC, DNH, 0, DCI
 
 __attribute__((device)) d4r_swin::wslot g_dl_w16[DL::TOTAL];
 __attribute__((device)) d4r_swin::h8 g_dl_c16[DL::CTOTAL];
+#if SWIN_TOK_T16F_ON
+__attribute__((device)) d4r_swin::f8v g_dl_c32[DL::CTOTAL]; // g_dl_c16 widened, for the accumulator tiles' starts
+#endif
 #ifdef D4R_TEX_PARALLEL_WINDOWS
 DEV __attribute__((used)) uint32_t d4r_block_z = 4;
 #endif
@@ -58,7 +61,13 @@ KERNEL __attribute__((amdgpu_flat_work_group_size(128, 128))) void rrlite_dec0_4
     if (idx < DL::TOTAL)
         expand_tok_weights(w, g_dl_w16, g_dl_tok.d, DL::NDESC, idx);
     if (idx < DL::CTOTAL)
+    {
         expand_tok_consts(w, g_dl_c16, g_dl_tok.c, DL::NCONST, idx);
+#if SWIN_TOK_T16F_ON
+        for (int i = 0; i < 8; ++i)
+            g_dl_c32[idx][i] = (float)g_dl_c16[idx][i];
+#endif
+    }
 }
 
 // in: e4m3 planes of 32 channels (two) over tw / 2 x th / 2 tokens; skip: one such plane over tw x th tokens
@@ -75,6 +84,11 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
     (void)wp; // the images were prepared from it
 #ifdef D4R_TEX_GFX11_SCALED
     const h8* const ch = g_dl_c16 + hf;
+#if SWIN_TOK_T16F_ON
+    const f8v* const cf = g_dl_c32 + hf;
+#else
+    const f8v* const cf = nullptr;
+#endif
     const tok_weight* const wl = (const tok_weight*)g_dl_w16 + l16;
 #ifdef SWIN_L_BUFFER_WEIGHTS
     auto wt = [&](int dst, int nt_count, int kc, int st, int nt) { return tok_weight_image(wl, dst + ((kc * 2 + st) * nt_count + nt) * 16, l16); };
@@ -86,6 +100,7 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
     asm("" : "+v"(chv));
     asm("" : "+v"(wlv));
     const h8* const ch = (const h8*)chv;
+    const f8v* const cf = nullptr; // the gfx12 path keeps the f16 constants
     const gop* const wl = (const gop*)wlv;
     auto wt = [&](int dst, int nt_count, int kc, int st, int nt) { return wl[2 * (dst + ((kc * 2 + st) * nt_count + nt) * 16)]; };
 #endif
@@ -121,7 +136,7 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
 #pragma unroll
             for (int ct = 0; ct < NT; ++ct)
             {
-                T16 e = tok_t16(ch[K::CPEB + 2 * (NT * q + ct)]);
+                T16 e = tok_bias(ch, cf, K::CPEB + 2 * (NT * q + ct));
 #pragma unroll
                 for (int kc = 0; kc < CIN / 32; ++kc)
                     tok_weight_k32(e, wt(pew, NT, kc, 0, ct), pa[kc][0], wt(pew, NT, kc, 1, ct), pa[kc][1]);
@@ -163,7 +178,7 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
 
         uint32_t co[NT][2];
         hv2 x2[NT][4];
-        swin_tok_core<DC, DNH, 0, DCIN>(ch, nullptr, wl, l16, v, co, x2); // no f32 constants: SWIN_CODES_F32 is off
+        swin_tok_core<DC, DNH, 0, DCIN>(ch, cf, wl, l16, v, co, x2); // f32 constants only with SWIN_TOK_T16F
         (void)co;
 
         // pair k of tile t holds natural channels 16 t + 8 half + 2 k, + 1: pair-order columns 8 j + 2 u, + 1 with

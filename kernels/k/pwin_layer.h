@@ -17,9 +17,77 @@ struct PwinParams
     uint64_t pad40, pad48; // 40
     int sx, sy;            // 56
     const uint8_t* w;      // 64
+#ifdef PWIN_DATAFLOW
+    // vkhip's barrier-free chain (engine/vkhip/vkhip_net.cpp KNetwork::create): the producer grid (r69, r70), the
+    // producer's shift and token mapping (r71, r72: bits 0-7 the shift, 8-15 0 the same grid, 1 a patch merge, 2 a
+    // patch expand), the producer's completion flags and this layer's
+    int r69, r70, r71, r72;     // 72
+    const uint8_t* in_flags;    // 88
+    uint8_t* out_flags;         // 96
+    uint8_t rest[176 - 104];
+#else
     uint8_t rest[176 - 72];
+#endif
 };
 static_assert(sizeof(PwinParams) == 176, "param block");
+
+#ifdef PWIN_DATAFLOW
+extern "C" __device__ __attribute__((used)) uint32_t d4r_dataflow = 1;
+// Wait for the producer blocks of the previous layer that hold the tokens this window reads (8 x 8 tokens from
+// 8 b - s, read through mirror(); after a patch merge the producer's tokens 2 t, 2 t + 1, before a patch expand the
+// half-size tokens t / 2): at most 3 x 3 blocks. Only when the window starts changes; its arithmetic is the same.
+// The mirrored range never names a block outside the trimmed grid the host launches (trimmedGroups).
+__device__ __forceinline__ void pwin_flow_wait(const PwinParams& p)
+{
+    if (p.in_flags == nullptr) return;
+    const int lane = threadIdx.x, wv = threadIdx.z;
+    if (lane < 9 && wv == 0)
+    {
+        auto range = [](int c0, int code, int size, int& n0, int& n1) {
+            const int ps = code & 0xff, mode = code >> 8;
+            int a = c0, b = c0 + 7;
+            if (mode == 2) { a = c0 >> 1; b = (c0 + 7) >> 1; size >>= 1; }
+            int lo = a < 0 ? 0 : a, hi = b > size - 1 ? size - 1 : b;
+            if (a < 0) hi = max(hi, min(-a, size - 1));
+            if (b > size - 1) lo = min(lo, max(2 * size - 2 - b, 0));
+            const int t0 = mode == 1 ? 2 * lo : lo, t1 = mode == 1 ? 2 * hi + 1 : hi;
+            n0 = (t0 + ps) >> 3; n1 = (t1 + ps) >> 3;
+        };
+        int x0, x1, y0, y1;
+        range(8 * (int)blockIdx.x - p.sx, p.r71, p.W, x0, x1);
+        range(8 * (int)blockIdx.y - p.sy, p.r72, p.H, y0, y1);
+        const int nx = x0 + lane % 3, ny = y0 + lane / 3;
+        if (nx <= x1 && ny <= y1 && nx >= 0 && nx < p.r69 && ny >= 0 && ny < p.r70)
+        {
+            const uint8_t* f = p.in_flags + (size_t)(ny * p.r69 + nx) * 32;
+            // bounded spin: a missing producer must never hang the GPU
+            for (int it = 0; it < (1 << 22); ++it)
+            {
+                if (__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0)
+                    break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+// this window's outputs are written: set its flag (stride: the layer's full window grid)
+__device__ __forceinline__ void pwin_flow_signal(const PwinParams& p)
+{
+    if (p.out_flags == nullptr) return;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.z == 0)
+        __hip_atomic_store(p.out_flags + (size_t)(blockIdx.y * ((p.W + p.sx + 7) / 8) + blockIdx.x) * 32, (uint8_t)1,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+#define PWIN_FLOW_WAIT(p) pwin_flow_wait(p)
+#define PWIN_FLOW_SIGNAL(p) pwin_flow_signal(p)
+#else
+#define PWIN_FLOW_WAIT(p) ((void)0)
+#define PWIN_FLOW_SIGNAL(p) ((void)0)
+#endif
 
 #if defined(D4R_ACCURACY) && defined(__GFX11__) && D4R_WMMA_LAYOUT == 11
 // The translated reference's deep-layer epilogues materialize the NVIDIA accumulator fragment inside
@@ -1144,7 +1212,9 @@ __device__ void pwin_encoder(const PwinParams& p0, const u8v* __restrict__ img, 
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(128) PWIN_VGPR NAME(PwinParams p)                                 \
     {                                                                                                              \
+        PWIN_FLOW_WAIT(p);                                                                                         \
         pwin_encoder<NAME##_L>(p, g_img, g_bias);                                                                  \
+        PWIN_FLOW_SIGNAL(p);                                                                                       \
     }
 #define PWIN_ENCODER(NAME, H, C, COUT) PWIN_ENCODER_EMB(NAME, H, C, COUT, false, 0)
 #define PWIN_ENCODER_POS(NAME, H, C, COUT, POS) PWIN_ENCODER_EMB(NAME, H, C, COUT, POS, 0)
@@ -1191,7 +1261,9 @@ __device__ void pwin_plain(const PwinParams& p, const u8v* __restrict__ img, con
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(128) NAME(PwinParams p)                                           \
     {                                                                                                              \
+        PWIN_FLOW_WAIT(p);                                                                                         \
         BODY<NAME##_L>(p, g_img, g_bias);                                                                          \
+        PWIN_FLOW_SIGNAL(p);                                                                                       \
     }
 
 // ---------------------------------------------------------------- decoders (patch expand + skip)
@@ -1357,7 +1429,9 @@ __device__ void pwin_decoder(const PwinParams& p, const u8v* __restrict__ img, c
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(128) PWIN_VGPR NAME(PwinParams p)                                 \
     {                                                                                                              \
+        PWIN_FLOW_WAIT(p);                                                                                         \
         pwin_decoder<NAME##_L>(p, g_img, g_bias);                                                                  \
+        PWIN_FLOW_SIGNAL(p);                                                                                       \
     }
 
 #define PWIN_DECODER(NAME, H, C, CL) PWIN_DECODER_EX(NAME, H, C, CL, false, 0, 0)

@@ -20,10 +20,12 @@
 #   D4R_ENC3_CONTENT_CACHE  1: validate every enc3 weight tile by its complete source bytes,
 #                   skipping expansion/stores for unchanged content (still launches prep).
 #   D4R_SWIN_CFLAGS  extra experimental Swin compiler flags, appended after per-target flags.
-#   D4R_VKHIP_LAYERS  1: M/L Swin layers for an engine model's vkhip network only (compile_m.py --hip): every layer
-#                   takes TubeParams and chains to the next through completion flags (SWIN_DATAFLOW), plus f32
-#                   e4m3 encoding (SWIN_DIRECT_E4M3) and op_sel f16 widening (SWIN_HI_OPSEL). Never for ZLUDA's
-#                   native kernel set: NVIDIA's 56-byte parameter blocks have no flag pointers.
+#   D4R_PWIN_CFLAGS  extra experimental preset K layer compiler flags, appended after per-target flags.
+#   D4R_VKHIP_LAYERS  1: the network layers for an engine model's vkhip network only (compile_m.py / compile_k.py
+#                   --hip): M/L Swin layers take TubeParams and chain to the next through completion flags
+#                   (SWIN_DATAFLOW), plus f32 e4m3 encoding (SWIN_DIRECT_E4M3) and, on gfx12, op_sel f16 widening
+#                   (SWIN_HI_OPSEL); preset K's layers chain likewise (PWIN_DATAFLOW; enc0 and dec5 stay unchained).
+#                   Never for ZLUDA's native kernel set: NVIDIA's parameter blocks have no flag pointers.
 #   D4R_WMMA_SOFT   1: RDNA2's software matrix products (kernels/common/wmma_layout.h) on an RDNA3 target, to
 #                   validate and time the RDNA2 kernels on RDNA3 hardware (gfx103x targets always use them)
 #   D4R_PREFER_ACCURACY  1: preserve FP8 quantization, per-MMA f16 rounding and denormal handling;
@@ -155,7 +157,10 @@ drain() {
 
 if [[ "$WHAT" == all || "$WHAT" == k ]]; then
     echo "== DLSS 4 (preset K) transformer layers"
-    for src in "$HERE"/k/dltss_pwin_*.hip; do job build_hip "$src"; done
+    pwin_flags=""
+    [[ "${D4R_VKHIP_LAYERS:-0}" == 1 ]] && pwin_flags+=" -DPWIN_DATAFLOW"
+    pwin_flags+=" ${D4R_PWIN_CFLAGS:-}"
+    for src in "$HERE"/k/dltss_pwin_*.hip; do job build_hip "$src" "$pwin_flags"; done
     drain
 fi
 if [[ "$RDNA2" == 0 && ( "$WHAT" == all || "$WHAT" == m || "$WHAT" == l ) ]]; then
@@ -165,7 +170,10 @@ if [[ "$RDNA2" == 0 && ( "$WHAT" == all || "$WHAT" == m || "$WHAT" == l ) ]]; th
     [[ "$TOKEN11" == 1 ]] && swin_flags+=" -DSWIN_GFX11_TOKEN -DWM_HALF_BPERMUTE -DSWIN_HALF_BPERMUTE"
     [[ "${D4R_ENC3_CONTENT_CACHE:-0}" == 1 ]] && swin_flags+=" -DD4R_ENC3_CONTENT_CACHE"
     # Experimental scheduling/register tuning; appended after per-target flags.
-    [[ "${D4R_VKHIP_LAYERS:-0}" == 1 ]] && swin_flags+=" -DSWIN_DATAFLOW -DSWIN_DIRECT_E4M3 -DSWIN_HI_OPSEL"
+    [[ "${D4R_VKHIP_LAYERS:-0}" == 1 ]] && swin_flags+=" -DSWIN_DATAFLOW -DSWIN_DIRECT_E4M3"
+    # op_sel widening on RDNA4 only: on RDNA3 it makes enc1 and dec2 spill (RX 7700 XT, vkhip: 120 - 150 us more per
+    # M / L frame at 1440p, same bytes)
+    [[ "${D4R_VKHIP_LAYERS:-0}" == 1 && "$ARCH" == gfx12* ]] && swin_flags+=" -DSWIN_HI_OPSEL"
     swin_flags+=" ${D4R_SWIN_CFLAGS:-}"
     for src in "$HERE"/m/rrlite_*.hip; do job build_hip "$src" "$swin_flags"; done
     drain
@@ -177,10 +185,16 @@ if [[ "$WHAT" == all || "$WHAT" == tex || "$WHAT" == l ]]; then
     [[ "$RDNA2" == 1 ]] || : "${D4R_ZLUDA_EMIT:?set D4R_ZLUDA_EMIT to d4r_emit from a ZLUDA build with patches/zluda}"
     if [[ "$ARCH" == gfx11[05][0-3] && "$ACCURACY" == 0 ]]; then
         # preset L's native stages as kernels of their own, for vkhip on every RDNA3 and RDNA 3.5 target, whichever enc0 and dec0 the
-        # CUDA backend gets (engine/vkhip; compile_m.py packages them)
+        # CUDA backend gets (engine/vkhip; compile_m.py packages them). WM_ZLUDA_SWIZZLE: the matrix operands' half-wave
+        # gather through ds_swizzle instead of an exchange and two selects per dword (RX 7700 XT, L 1080p Quality: enc0l
+        # 1.052 -> 0.976 ms, dec0l 0.949 -> 0.886 ms, same bytes). Then, all with the same output bytes: SWIN_TOK_T16F (the
+        # accumulator tiles start from an f32 copy of the constants, widened once by the prep kernel), SWIN_GELU_NUM (the
+        # GELU clamp with min / max: its input is never NaN), SWIN_CODES_PK and SWIN_DECODE_ADDSHIFT (the FP8 encoder and
+        # decoder in fewer packed ops, checked for every input): enc0l 0.976 -> 0.893 ms, dec0l 0.886 -> 0.808 ms
         build_l_net() {
             ("$CLANG" -x hip -std=c++20 -nogpuinc -nogpulib -O3 -mno-wavefrontsize64 --offload-device-only \
                 --offload-arch="$ARCH" --no-gpu-bundle-output -DD4R_TEX_GFX11 -DD4R_TEX_GFX11_SCALED -DWM_HALF_BPERMUTE -DSWIN_HALF_BPERMUTE \
+                -DWM_ZLUDA_SWIZZLE -DSWIN_TOK_T16F -DSWIN_GELU_NUM -DSWIN_CODES_PK -DSWIN_DECODE_ADDSHIFT \
                 -DSWIN_L_BUFFER_WEIGHTS -DD4R_TEX_PARALLEL_WINDOWS -DD4R_L_WIDENED -I"$HERE/tex" -o "$OUT/$1.hsaco" "$HERE/tex/$2.hip")
         }
         job build_l_net rrlite_enc0l_net enc0l_net

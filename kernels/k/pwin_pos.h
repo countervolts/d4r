@@ -586,7 +586,9 @@ __device__ void pos_decoder(const PwinParams& p, const u8v* __restrict__ img, co
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(32 * 4 / MT) PWIN_VGPR NAME(PwinParams p)                                 \
     {                                                                                                              \
+        PWIN_FLOW_WAIT(p);                                                                                         \
         pos_encoder<NAME##_L, MT>(p, g_img, g_bias);                                                               \
+        PWIN_FLOW_SIGNAL(p);                                                                                       \
     }
 
 #define POS_DECODER(NAME, H, C, CL, NOUT, NOUTA, MT)                                                               \
@@ -603,5 +605,7 @@ __device__ void pos_decoder(const PwinParams& p, const u8v* __restrict__ img, co
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(32 * 4 / MT) PWIN_VGPR NAME(PwinParams p)                                 \
     {                                                                                                              \
+        PWIN_FLOW_WAIT(p);                                                                                         \
         pos_decoder<NAME##_L, MT>(p, g_img, g_bias);                                                               \
+        PWIN_FLOW_SIGNAL(p);                                                                                       \
     }

@@ -264,9 +264,16 @@ if (( DO_SR )); then
   hip_args=()
   arch=$(gpu_arch)
   if [[ "$arch" == gfx11[05][0-3] && -f "$RUNTIME/kernels/$arch/dltss_pwin_enc0_layer.hsaco" ]]; then
-    hip_args=(--hip "$RUNTIME/kernels/$arch" --capture "$WORK/k")
-    if [[ -f "$RUNTIME/kernels/accuracy/$arch/dltss_pwin_enc0_layer.hsaco" ]]; then
-      hip_args+=(--hip-accuracy "$RUNTIME/kernels/accuracy/$arch")
+    # the release's dataflow sets when it has both (kernels/<target>-pwin-hip: the same layers, which vkhip chains
+    # without barriers; compile_k.py takes some layers of hip/ from the accuracy set, so the two go together)
+    k_set="$RUNTIME/kernels/$arch" k_accuracy="$RUNTIME/kernels/accuracy/$arch"
+    if [[ -f "$RUNTIME/kernels/$arch-pwin-hip/dltss_pwin_enc0_layer.hsaco" &&
+          -f "$RUNTIME/kernels/accuracy/$arch-pwin-hip/dltss_pwin_enc0_layer.hsaco" ]]; then
+      k_set+="-pwin-hip" k_accuracy+="-pwin-hip"
+    fi
+    hip_args=(--hip "$k_set" --capture "$WORK/k")
+    if [[ -f "$k_accuracy/dltss_pwin_enc0_layer.hsaco" ]]; then
+      hip_args+=(--hip-accuracy "$k_accuracy")
     fi
   fi
   for v in k k-ldr; do
@@ -280,9 +287,13 @@ if (( DO_SR )); then
     finish "$m"
     for v in "$m" "$m-ldr"; do
       # RDNA3: M's and L's native layers for vkhip, from the same uploads (docs/experimental-vkhip.md)
+      # (the release's dataflow set when it has one: kernels/<target>-swin-hip, the same layers, which vkhip chains
+      # without barriers)
+      m_set="$RUNTIME/kernels/$arch"
+      [[ -f "$RUNTIME/kernels/$arch-swin-hip/rrlite_enc1_4x4.hsaco" ]] && m_set="$RUNTIME/kernels/$arch-swin-hip"
       m_hip=()
-      [[ "$arch" == gfx11[05][0-3] && -f "$RUNTIME/kernels/$arch/rrlite_enc1_4x4.hsaco" &&
-         ( $m == m || -f "$RUNTIME/kernels/$arch/rrlite_enc0l_net.hsaco" ) ]] && m_hip=(--hip "$RUNTIME/kernels/$arch")
+      [[ "$arch" == gfx11[05][0-3] && -f "$m_set/rrlite_enc1_4x4.hsaco" &&
+         ( $m == m || -f "$m_set/rrlite_enc0l_net.hsaco" ) ]] && m_hip=(--hip "$m_set")
       run "$v.log" python3 "$KIT/engine/compile_m.py" "$WORK/$m" "$WORK/$v-out" "${m_hip[@]}" $([[ $v == *-ldr ]] && echo --ldr)
       place "$v" "$WORK/$v-out" $(ls "$WORK/$v-out")
     done

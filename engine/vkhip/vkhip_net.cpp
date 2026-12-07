@@ -14,8 +14,12 @@
 namespace vkhip {
 namespace {
 
-struct LayerParamsK { int32_t W, H; uint64_t in, skip, out24, out32, pad40, pad48; int32_t sx, sy; uint64_t w; uint8_t rest[104]; };
-static_assert(sizeof(LayerParamsK) == 176, "K params");
+// r69 - outFlags: the barrier-free chain's fields (kernels/k/pwin_layer.h PWIN_DATAFLOW), unused otherwise
+struct LayerParamsK {
+    int32_t W, H; uint64_t in, skip, out24, out32, pad40, pad48; int32_t sx, sy; uint64_t w;
+    int32_t r69, r70, r71, r72; uint64_t inFlags, outFlags; uint8_t rest[72];
+};
+static_assert(sizeof(LayerParamsK) == 176 && offsetof(LayerParamsK, r69) == 72 && offsetof(LayerParamsK, inFlags) == 88, "K params");
 // kernels/m/swin_common.h: CommonParams, TubeParams (hip_net.cpp's LayerParamsM)
 struct LayerParamsM {
     uint64_t w; int32_t sx, sy, tw, th; uint64_t in, skip, out, merged;
@@ -587,6 +591,32 @@ bool KNetwork::create(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPhy
         if (i < 5) full[i] = carve(uint64_t(w) * h * p.c * 2 + kTail);
     }
     for (uint32_t i = 0; i < 11; ++i) gAt[i] = carve(modules[i].dataHi - modules[i].dataLo + kTail);
+    // Barrier-free chains (layers built with PWIN_DATAFLOW: d4r_dataflow), enc0 -> enc4 and dec4 -> dec0: a window
+    // sets its 32-byte flag once its outputs are written and a window of the next layer waits for the producer
+    // windows holding the tokens it reads (MNetwork::create's scheme). dec5's phase kernels keep their barriers,
+    // so the chains end at enc4 and start at dec4. Only when the windows start changes: the outputs are the same.
+    // A boundary chains when both of its layers are built for it: a package may leave a layer on its barrier build
+    // (a block's flag waits for its stores, which costs the many-round enc0 more than its boundary saves).
+    // D4R_VKHIP_K_CHAIN=0 keeps a barrier after every layer.
+    const char* chainEnv = std::getenv("D4R_VKHIP_K_CHAIN");
+    const bool chainOn = !chainEnv || std::atoi(chainEnv) != 0;
+    bool flow[11];
+    for (uint32_t i = 0; i < 11; ++i) flow[i] = chainOn && i != 5 && global32(modules[i], "d4r_dataflow", 0) == 1;
+    // producers: enc0 - enc3 and dec4 - dec1, where the next layer waits
+    auto producer = [&](uint32_t i) { return (i <= 3 || (i >= 6 && i <= 9)) && flow[i] && flow[i + 1]; };
+    bool chain = false;
+    for (uint32_t i = 0; i < 11; ++i) chain = chain || producer(i);
+    std::vector<uint64_t> flagsAt(11, 0);
+    if (chain) {
+        auto grid = [&](uint32_t i) {
+            return uint64_t((tw / KPlan[i].divisor + 8 + 7) / 8 + 1) * ((th / KPlan[i].divisor + 8 + 7) / 8 + 1) * 32;
+        };
+        uint64_t bytes = 0;
+        for (uint32_t i = 0; i < 11; ++i) if (producer(i)) bytes += grid(i);
+        n.flagsAt = carve(bytes);
+        n.flagsBytes = bytes;
+        for (uint32_t i = 0, at = 0; i < 11; ++i) if (producer(i)) { flagsAt[i] = n.flagsAt + at; at += uint32_t(grid(i)); }
+    }
     n.argsAt = carve(256 * (11 + 8 * 32));
     if (!n.allocateArena(used, tokensAt, tokensSize, headAt, headSize, error)) return false;
 
@@ -630,6 +660,16 @@ bool KNetwork::create(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPhy
             LayerParamsK params = baseParams[i];
             kShift(KPlan[i].role, phase, params.sx, params.sy);
             const uint32_t blockZ = global32(m, "d4r_block_z", 4);
+            const bool consumer = i > 0 && chain && producer(i - 1);
+            if (chain && producer(i)) params.outFlags = n.base + flagsAt[i];
+            if (consumer) {
+                // the producer's full window grid (its flags' stride) and the token mapping: 1 a patch merge (the
+                // encoders' merged output), 2 a patch expand (the decoders' half-size input)
+                params.inFlags = n.base + flagsAt[i - 1];
+                params.r69 = (size[0][i - 1] + shift[0][i - 1] + 7) / 8; params.r70 = (size[1][i - 1] + shift[1][i - 1] + 7) / 8;
+                const int32_t mode = KPlan[i - 1].divisor < KPlan[i].divisor ? 1 : KPlan[i - 1].divisor > KPlan[i].divisor ? 2 : 0;
+                params.r71 = shift[0][i - 1] | mode << 8; params.r72 = shift[1][i - 1] | mode << 8;
+            }
             std::vector<std::string> posts;
             for (int j = 1; j <= 8; ++j) {
                 const std::string t = names[i] + "_post" + std::to_string(j);
@@ -657,7 +697,7 @@ bool KNetwork::create(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPhy
                 if (!p) return false;
                 const uint32_t gx = trim ? groups[0][i] : uint32_t(params.W + params.sx + 7) / 8;
                 const uint32_t gy = trim ? groups[1][i] : uint32_t(params.H + params.sy + 7) / 8;
-                n.nodes[phase].push_back({p, gx, gy, a, KPlan[i].name});
+                n.nodes[phase].push_back({p, gx, gy, a, KPlan[i].name, chain && producer(i)});
             }
         }
     }
@@ -749,6 +789,24 @@ bool KNetwork::createM(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPh
     const uint64_t dec2 = carve(uint64_t(tw / 2) * (th / 2) * 96 + kTail);
     std::vector<uint64_t> gAt(modules.size());
     for (size_t k = 0; k < modules.size(); ++k) gAt[k] = carve(modules[k].dataHi - modules[k].dataLo + kTail);
+    // Barrier-free chain of the ten layers (MNetwork::create's, for layers built with SWIN_DATAFLOW: d4r_dataflow):
+    // block (x, y) of a layer sets its 32-byte flag once its outputs are written and a block of the next layer waits
+    // for the producer blocks holding the tokens it reads. Dispatches on the queue launch in order, so a waiting
+    // block never starves its producers. Only when the blocks start changes, so the outputs are the same.
+    // D4R_VKHIP_M_CHAIN=0 keeps a barrier after every layer.
+    const char* chainEnv = std::getenv("D4R_VKHIP_M_CHAIN");
+    bool chain = !chainEnv || std::atoi(chainEnv) != 0;
+    for (uint32_t i = 0; i < Layers; ++i) chain = chain && global32(modules[layerKernel[i]], "d4r_dataflow", 0) == 1;
+    uint64_t flagsAt[Layers] = {};
+    if (chain) {
+        // a layer's flag grid at its widest window phase (the kernel's stride is its own grid width, gx)
+        auto grid = [&](uint32_t i) { return uint64_t((tw / divisor[i] + 8 + 7) / 8 + 1) * ((th / divisor[i] + 8 + 7) / 8 + 1) * 32; };
+        uint64_t bytes = 0;
+        for (uint32_t i = 0; i + 1 < Layers; ++i) bytes += grid(i);
+        n.flagsAt = carve(bytes);
+        n.flagsBytes = bytes;
+        for (uint32_t i = 0, at = 0; i + 1 < Layers; at += uint32_t(grid(i)), ++i) flagsAt[i] = n.flagsAt + at;
+    }
     n.argsAt = carve(256 * (Layers * 3 + 8));
     if (!n.allocateArena(used, tokensAt, tokenBytes, headAt, headBytes, error)) return false;
     // tokens -> enc1 -> enc2 -> six tube blocks (ping-pong) -> dec2 -> dec1
@@ -828,7 +886,20 @@ bool KNetwork::createM(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPh
             VkPipeline p = pipe(k, kernelNames[k], {32, 1, global32(modules[k], "d4r_block_z", 4)});
             if (!p) return false;
             const uint32_t gx = trim ? groups[0][i] : uint32_t(params.tw + params.sx + 7) / 8, gy = trim ? groups[1][i] : uint32_t(params.th + params.sy + 7) / 8;
-            n.nodes[phase].push_back({p, gx, gy, argBlock(params), label[i]});
+            if (chain) {
+                if (i + 1 < Layers) params.outFlags = n.base + flagsAt[i];
+                if (i > 0) {
+                    // the producer's full grid (its flags' stride; a trimmed producer launches a part of it, and the
+                    // mirror-aware wait only names launched blocks) and the token mapping: 1 a patch merge (the
+                    // producer at twice the resolution), 2 a patch expand (half)
+                    const int32_t psx = shiftX[i - 1] ^ int32_t(phase * 2), psy = shiftY[i - 1];
+                    params.inFlags = n.base + flagsAt[i - 1];
+                    params.r69 = (size[0][i - 1] + psx + 7) / 8; params.r70 = (size[1][i - 1] + psy + 7) / 8;
+                    const int32_t mode = divisor[i - 1] < divisor[i] ? 1 : divisor[i - 1] > divisor[i] ? 2 : 0;
+                    params.r71 = psx | mode << 8; params.r72 = psy | mode << 8;
+                }
+            }
+            n.nodes[phase].push_back({p, gx, gy, argBlock(params), label[i], chain && i + 1 < Layers});
         }
         if (stages && !stageNode(1, phase)) return false;
     }

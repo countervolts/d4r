@@ -162,11 +162,20 @@ typedef short i16x2 __attribute__((ext_vector_type(2)));
 typedef _Float16 h4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ h4 decode4(uint32_t bytes)
 {
+#ifdef SWIN_DECODE_ADDSHIFT
+    // each byte b in the low byte of a 16-bit half; adding its sign bit (bit 7) to itself carries it to bit 8 and
+    // clears bit 7, so (p + (p & 0x80)) << 7 = (b & 0x7f) << 7 | sign << 15: the halves below, in one AND and one
+    // v_add_lshl_u32 per pair instead of two ANDs per word and two permutes and a shift-or per pair
+    const uint32_t pl = __builtin_amdgcn_perm(0u, bytes, 0x0c010c00u), ph = __builtin_amdgcn_perm(0u, bytes, 0x0c030c02u);
+    uint32_t lo = (pl + (pl & 0x00800080u)) << 7;
+    uint32_t hi = (ph + (ph & 0x00800080u)) << 7;
+#else
     uint32_t m = bytes & 0x7f7f7f7fu, sign = bytes & 0x80808080u;
     uint32_t lo = (__builtin_amdgcn_perm(0u, m, 0x0c010c00u) << 7) |
                   __builtin_amdgcn_perm(0u, sign, 0x010c000cu);
     uint32_t hi = (__builtin_amdgcn_perm(0u, m, 0x0c030c02u) << 7) |
                   __builtin_amdgcn_perm(0u, sign, 0x030c020cu);
+#endif
     const hv2 scale = {(half_t)256.0f, (half_t)256.0f};
     hv2 a = __builtin_bit_cast(hv2, lo) * scale, b = __builtin_bit_cast(hv2, hi) * scale;
     return (h4){a[0], a[1], b[0], b[1]};
@@ -212,8 +221,35 @@ __device__ __forceinline__ uint32_t enc8x2(hv2 h, hv2& q)
 
 // Direct encoder for stores that do not also consume the rounded f16 values.
 // The codes remain in the low byte of each 16-bit half, as codes8x2 expects.
+#ifdef SWIN_CODES_PK
+// a 16-bit arithmetic shift of both halves; asm, so that the masks below stay packed (LLVM otherwise turns each
+// sign-splat select into a compare and a 16-bit select per half)
+__device__ __forceinline__ uint32_t pk_sign_mask(uint32_t v)
+{
+    uint32_t r;
+    // op_sel_hi:[0,1]: the high half's count is the constant's low half too (by default it reads the high half, 0)
+    asm("v_pk_ashrrev_i16 %0, 15, %1 op_sel_hi:[0,1]" : "=v"(r) : "v"(v));
+    return r;
+}
+#endif
 __device__ __forceinline__ uint32_t direct_codes8x2(hv2 h)
 {
+#ifdef SWIN_CODES_PK
+    // The codes below in packed 32-bit ops (every f16 input checked against them): codes are computed as code + 64
+    // (normals: RNE(m / 128); subnormals: f16(|h| + 2) - 0x3fc0), which keeps both selections unsigned; a NaN reaches
+    // the clamp as 0xbe and becomes 0xbf; m + bit + 0x3f stays below 0x10000, so add3 never carries between the halves.
+    const uint32_t bits = __builtin_bit_cast(uint32_t, h), m = bits & 0x7fff7fffu;
+    const uint32_t bit = __builtin_bit_cast(uint32_t, (u16x2)(__builtin_bit_cast(u16x2, m) >> (unsigned short)7)) & 0x00010001u;
+    const u16x2 normal = __builtin_bit_cast(u16x2, m + bit + 0x003f003fu) >> (unsigned short)7;
+    const hv2 biased = __builtin_bit_cast(hv2, m) + (hv2){(half_t)2.0f, (half_t)2.0f};
+    const u16x2 sub = __builtin_bit_cast(u16x2, biased) - (unsigned short)0x3fc0;
+    const uint32_t tiny = pk_sign_mask(__builtin_bit_cast(uint32_t, (u16x2)(__builtin_bit_cast(u16x2, m) - (unsigned short)0x2400)));
+    const uint32_t sel = (__builtin_bit_cast(uint32_t, sub) & tiny) | (__builtin_bit_cast(uint32_t, normal) & ~tiny);
+    u16x2 code = __builtin_elementwise_min(__builtin_bit_cast(u16x2, sel), (u16x2)0xbe);
+    const uint32_t nan = pk_sign_mask(__builtin_bit_cast(uint32_t, (u16x2)((unsigned short)0x7c00 - __builtin_bit_cast(u16x2, m))));
+    code = __builtin_bit_cast(u16x2, (nan & 0x00010001u) | __builtin_bit_cast(uint32_t, code)) - (unsigned short)0x40;
+    return ((bits >> 8) & 0x00800080u) | __builtin_bit_cast(uint32_t, code);
+#else
     const u16x2 bits = __builtin_bit_cast(u16x2, h), m = bits & (unsigned short)0x7fff;
     const u16x2 normal = (m + ((m >> 7) & (unsigned short)1) + (unsigned short)0xe03f) >> 7;
 #ifdef SWIN_CODES_SHIFT
@@ -236,6 +272,7 @@ __device__ __forceinline__ uint32_t direct_codes8x2(hv2 h)
     code |= nan & (unsigned short)0x7f;
     code |= (bits >> 8) & (unsigned short)0x80;
     return __builtin_bit_cast(uint32_t, code);
+#endif
 }
 
 // the e4m3 codes of two halves that already hold e4m3 values (q8_exact results), in the low bytes of the
@@ -274,7 +311,7 @@ __device__ __forceinline__ float hi_f32(hv2 p)
 // conversions and a pack; as hi_f32, -0 becomes +0
 __device__ __forceinline__ hv2 pk16_f32(float a, float b)
 {
-#ifdef SWIN_HI_OPSEL
+#if defined(SWIN_HI_OPSEL)
     hv2 r;
     asm("v_fma_mixlo_f16 %0, %1, 1.0, 0\n\tv_fma_mixhi_f16 %0, %2, 1.0, 0" : "=&v"(r) : "v"(a), "v"(b));
     return r;

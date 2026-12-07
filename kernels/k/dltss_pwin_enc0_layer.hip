@@ -15,6 +15,10 @@
 // RDNA4: no WM_CVT_ASM (its inline asm needs the compiler's real-true16 mode on gfx12; the plain conversion
 // costs one pack per pair and gfx12 operands need no lane exchange anyway)
 // d4r-build-flags-gfx12: -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC
+// PWIN_DATAFLOW (D4R_VKHIP_LAYERS, vkhip's chain): not this layer. A chained block sets its flag only once its stores
+// have landed, which costs enc0 more than the overlap with enc1 saves (RX 7700 XT, 1706x960 -> 2560x1440: 215 ->
+// 239 us); vkhip_net.cpp chains a boundary only where both layers export d4r_dataflow.
+#undef PWIN_DATAFLOW
 #define PWIN_F32ACC
 // the reference folds the residual into the output projection in this layer (accuracy builds follow it)
 #ifdef D4R_ACCURACY

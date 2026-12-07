@@ -2,7 +2,9 @@
 // RX 7700 XT: memory-clause scheduling at the 192 VGPR cap; byte-identical to the default build, gfx1101 only.
 // SWIN_PACKED_RESIDUAL (residual kept as already-rounded halves until the output projection): byte-identical,
 // -1.6% on the captured dec2 launch (0.768 -> 0.756 ms, 3 alternating reps of 100); enc1/enc2/dec1/tube: no gain
-// d4r-build-flags-gfx1101: -mllvm -misched=gcn-max-memory-clause -DSWIN_PACKED_RESIDUAL
+// SWIN_XO_LINEAR (output staging at one base per tile): byte-identical, M 1080p Quality 0.352 -> 0.348 ms;
+// uniform-offset weight loads (SWIN_BUFFER_BLOAD_FAST, same bytes): 0.344 ms.
+// d4r-build-flags-gfx1101: -mllvm -misched=gcn-max-memory-clause -DSWIN_PACKED_RESIDUAL -DSWIN_XO_LINEAR -DSWIN_BUFFER_BLOAD_FAST
 #define SWIN_NO_Q8
 #define SWIN_F32ACC
 #ifndef SWIN_MAX_VGPR

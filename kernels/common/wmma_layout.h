@@ -399,6 +399,25 @@ WM_FN wm_f8v wm_mma(const wm_op& a, const wm_op& b, wm_f8v c)
 // in half h, dword j the pair (j & 1) * 4 + 2h + (j >> 1) (see zluda_ptx_impl.cpp)
 WM_FN wm_u8v wm_shim_operand_zluda(const wm_u4v& v)
 {
+#if defined(WM_ZLUDA_SWIZZLE) || defined(WM_ZLUDA_BPERMUTE)
+    // The select below takes v[jp] of this lane when hp equals the lane's half and of the other half's lane otherwise:
+    // for every lane that is v[jp] of lane (lane & 15) when hp = 0 and of lane (lane | 16) when hp = 1. Gathered so
+    // by the LDS crossbar: two transfers per dword and no VALU instead of one exchange and two selects. Same values.
+    wm_u8v r;
+#pragma unroll
+    for (int p = 0; p < 8; ++p)
+    {
+        const int hp = (p & 3) >> 1, jp = 2 * (p & 1) + (p >> 2);
+#ifdef WM_ZLUDA_SWIZZLE
+        // bit mode: source lane ((lane & and) | or) ^ xor, and = offset[4:0], or = offset[9:5], xor = offset[14:10]
+        r[p] = hp ? (uint32_t)__builtin_amdgcn_ds_swizzle((int)v[jp], 0x021f) : (uint32_t)__builtin_amdgcn_ds_swizzle((int)v[jp], 0x000f);
+#else
+        const uint32_t lane = wm_lane();
+        r[p] = (uint32_t)__builtin_amdgcn_ds_bpermute((int)((hp ? lane | 16u : lane & 15u) << 2), (int)v[jp]);
+#endif
+    }
+    return r;
+#else
     const bool hf = wm_half() != 0;
     wm_u4v o;
 #pragma unroll
@@ -412,6 +431,7 @@ WM_FN wm_u8v wm_shim_operand_zluda(const wm_u4v& v)
         r[p] = (hp != 0) == hf ? v[jp] : o[jp];
     }
     return r;
+#endif
 }
 WM_FN wm_f8v wm_mma_zluda(const wm_op& a, const wm_op& b, wm_f8v c)
 {

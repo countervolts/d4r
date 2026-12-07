@@ -211,6 +211,20 @@ if [[ -n "${D4R_BUNDLE_ENGINE:-}" ]]; then
   printf 'The native engine needs weights.bin, offsets.bin and lut.bin here (see D4R_README.txt).\r\n' > "$STAGE/d4r/engine/k/README.txt"
 fi
 D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCHS="$ARCHS" "$ROOT/scripts/stage_native_kernels.sh" "$STAGE/d4r" "$VARIANT"
+# RDNA 3 vkhip: the network layers as the engine models' dataflow sets, which chain the layers without barriers (flag
+# pointers in their parameter blocks, so never ZLUDA's native set): M and L in kernels/<target>-swin-hip (with preset
+# L's enc0l / dec0l kernels, one build for every set), K in kernels/<target>-pwin-hip and its accuracy twin.
+# build-engine-models.sh packages them (compile_m.py / compile_k.py --hip) on a GPU of that target: the same pixels as
+# the native set's layers.
+for arch in $ARCHS; do
+  [[ "$arch" == gfx110[0-3] && -f "$STAGE/d4r/kernels/$arch/dltss_pwin_enc0_layer.hsaco" ]] || continue
+  swin="$STAGE/d4r/kernels/$arch-swin-hip"
+  D4R_PREFER_ACCURACY=0 D4R_VKHIP_LAYERS=1 D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCH="$arch" "$ROOT/kernels/build.sh" m "$swin" >/dev/null
+  for f in "$STAGE/d4r/kernels/$arch"/rrlite_*l_net.hsaco; do [[ -f "$f" ]] && cp "$f" "$swin/"; done
+  D4R_PREFER_ACCURACY=0 D4R_VKHIP_LAYERS=1 D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCH="$arch" "$ROOT/kernels/build.sh" k "$STAGE/d4r/kernels/$arch-pwin-hip" >/dev/null
+  D4R_PREFER_ACCURACY=1 D4R_VKHIP_LAYERS=1 D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCH="$arch" "$ROOT/kernels/build.sh" k "$STAGE/d4r/kernels/accuracy/$arch-pwin-hip" >/dev/null
+  rm -f "$swin"/*.resolution.txt "$STAGE/d4r/kernels/$arch-pwin-hip"/*.resolution.txt "$STAGE/d4r/kernels/accuracy/$arch-pwin-hip"/*.resolution.txt
+done
 
 # licenses and sources
 ZLUDA_SRC="${D4R_ZLUDA_SRC:-$(dirname "$ZLUDA")/d4r-zluda-upstream}"
