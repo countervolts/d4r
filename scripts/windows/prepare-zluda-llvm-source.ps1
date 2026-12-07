@@ -21,14 +21,27 @@ foreach ($patch in $patches) {
     }
     Write-Host "LLVM source patch present: $($patch.Name)"
 }
-# The pinned backport is the entire intended LLVM delta.
-if ($patches.Count -ne 1) { throw 'Review combined LLVM source provenance before adding more patches.' }
-$audit=Join-Path $repo ('build/llvm-source-audit-'+[Guid]::NewGuid().ToString('N')+'.patch')
-New-Item -ItemType Directory -Force (Split-Path $audit) | Out-Null
+# The audited patches are the entire intended LLVM delta: the source must equal the base with exactly these applied
+# (0001 the gfx1154 backport; 0002 patches/zluda 0009's strict floating-point division operand selection and sinking
+# fixes, which the Linux build applies to the same submodule, issue #68). Checked against a temporary index that holds
+# the base plus the patches, so the audit does not depend on how the diffs are formatted.
+$index=Join-Path $repo ('build/llvm-source-audit-'+[Guid]::NewGuid().ToString('N')+'.index')
+New-Item -ItemType Directory -Force (Split-Path $index) | Out-Null
+$oldIndex=$env:GIT_INDEX_FILE
 try {
-    & git -C $LlvmSourceRoot diff --binary --output=$audit
-    if ($LASTEXITCODE) { throw 'Cannot audit LLVM source diff.' }
-    $actualDiff=[IO.File]::ReadAllText($audit).Replace("`r`n","`n").TrimEnd()
-    $expectedDiff=[IO.File]::ReadAllText($patches[0].FullName).Replace("`r`n","`n").TrimEnd()
-    if ($actualDiff -cne $expectedDiff) { throw 'LLVM source contains changes outside the exported audited patch.' }
-} finally { if (Test-Path -LiteralPath $audit) { Remove-Item -LiteralPath $audit } }
+    $env:GIT_INDEX_FILE=$index
+    & git -C $LlvmSourceRoot read-tree HEAD
+    if ($LASTEXITCODE) { throw 'Cannot audit the LLVM source (read-tree).' }
+    foreach ($patch in $patches) {
+        & git -C $LlvmSourceRoot apply --cached $patch.FullName
+        if ($LASTEXITCODE) { throw "Cannot audit the LLVM source: $($patch.Name) does not apply to the base." }
+    }
+    # the temporary index has no stat data: refresh it so that only content differences count
+    & git -C $LlvmSourceRoot update-index -q --refresh | Out-Null
+    & git -C $LlvmSourceRoot diff --quiet
+    if ($LASTEXITCODE -eq 1) { throw 'LLVM source contains changes outside the audited patches (patches/zluda-llvm).' }
+    if ($LASTEXITCODE) { throw 'Cannot audit the LLVM source diff.' }
+} finally {
+    $env:GIT_INDEX_FILE=$oldIndex
+    if (Test-Path -LiteralPath $index) { Remove-Item -LiteralPath $index }
+}

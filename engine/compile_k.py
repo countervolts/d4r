@@ -9,7 +9,8 @@ ratio. A single 32768-byte table (older captures) is accepted and then serves ev
 --hip KERNEL_DIR --capture CAPTURE_DIR also packages the network for the native
 HIP layer kernels (engine/hip_net.h): hipnet.bin ("D4RKHIP1", the eleven layers in
 network order with the weight allocations exactly as NGX uploads them, which the
-native kernels read) and hip/dltss_pwin_*_layer.hsaco copied from KERNEL_DIR.
+native kernels read) and hip/dltss_pwin_*_layer.hsaco copied from KERNEL_DIR. With --hip-accuracy, hip/ takes the
+accuracy build for the five deep layers listed in HIP_ROUNDED_LAYERS (same speed, closer to NVIDIA; RDNA3 only).
 CAPTURE_DIR/replay must hold one captured launch of each dltss_pwin_*_layer with
 its weight allocation (D4R_CUDA_REPLAY_DUMP_DIR, filter dltss_pwin). HDR and LDR
 share the weights, so one hipnet.bin serves both variants.
@@ -75,6 +76,33 @@ def hip_weight_place(launch, offset=64):
     raise ValueError(f'{launch}: the weights allocation is missing')
 
 
+# The fast build of a layer keeps extra precision (f32) where NVIDIA's kernels round to f16 after every k16 step; the
+# accuracy build rounds as NVIDIA does. For these five deep layers the accuracy build runs at the same speed (RDNA3,
+# gfx1101, 960x540 -> 1080p: network 0.6846 ms with them vs 0.6873 ms all-fast, inside the 0.005 ms frame-to-frame
+# noise) and brings K's output much closer to NVIDIA's (identical pixels against pure NVIDIA code, 40-frame pan:
+# 94.5% -> 99.2% on frame 1, 33% -> 61% on frame 40). The six shallow layers cost +0.007 .. +0.032 ms each in
+# accuracy form (+0.12 ms in all), so they keep the fast build. hip/ takes the accuracy build for these layers when the
+# accuracy set is packaged too; hip-accuracy/ is unchanged. Only measured on RDNA3 (gfx110x): other architectures keep
+# the fast build until their timings are checked. D4R_K_ROUNDED_LAYERS="enc3,enc4" overrides the list; set it empty
+# to package the fast build everywhere.
+HIP_ROUNDED_LAYERS = ('enc3', 'enc4', 'dec5', 'dec4', 'dec3')
+HIP_ROUNDED_ARCH = 'gfx110'
+
+
+def hip_rounded_layers(kernels, accuracy):
+    """The layers hip/ takes from the accuracy set: none without an accuracy set."""
+    if accuracy is None:
+        return ()
+    override = os.environ.get('D4R_K_ROUNDED_LAYERS')
+    if override is not None:
+        names = tuple(n.strip() for n in override.split(',') if n.strip())
+        unknown = [n for n in names if n not in HIP_ORDER]
+        if unknown:
+            raise ValueError(f'D4R_K_ROUNDED_LAYERS: unknown layer(s) {unknown}; the layers are {HIP_ORDER}')
+        return names
+    return HIP_ROUNDED_LAYERS if Path(kernels).name.startswith(HIP_ROUNDED_ARCH) else ()
+
+
 def package_hip(output, kernels, capture, accuracy=None):
     """Writes hipnet.bin + hip/*.hsaco. The kernels' PwinParams.w is the launch's argument at byte 64.
     NGX packs the eleven layers back to back in one allocation, so a layer's blob is its region up to the
@@ -107,15 +135,19 @@ def package_hip(output, kernels, capture, accuracy=None):
     (output / 'hipnet.bin').write_bytes(head + b''.join(blobs))
     # hip/: the layers vkhip runs by default; hip-accuracy/ (optional): the accuracy set, taken with
     # [Kernels] PreferAccuracy. Both read the same hipnet.bin.
+    rounded = hip_rounded_layers(kernels, accuracy)
     for folder, source in (('hip', kernels), ('hip-accuracy', accuracy)):
         if source is None:
             continue
         (output / folder).mkdir(exist_ok=True)
         for name in HIP_ORDER:
-            src = source / f'{HIP_KERNEL.format(name)}.hsaco'
+            # hip/ takes the accuracy build for the layers in `rounded` (see HIP_ROUNDED_LAYERS)
+            src = (accuracy if folder == 'hip' and name in rounded else source) / f'{HIP_KERNEL.format(name)}.hsaco'
             if not src.exists():
                 raise ValueError(f'{src} is missing')
             (output / folder / src.name).write_bytes(src.read_bytes())
+    if rounded:
+        print(f'hip/: accuracy build for {", ".join(rounded)} (same speed, closer to NVIDIA); fast build for the other layers')
 
 
 def tensor_spans(e):
@@ -214,7 +246,15 @@ def d3d12_weight_tiles(index, weights, llpc=False, wvo_scaled=False):
     return packed.tobytes()
 
 
-def build_dxil(index, output, ldr, target='windows'):
+def gfx12_layout(arch):
+    """Whether the transposed (layer_k_t.hlsl) and phase-split (layer_k_t_split.hlsl) layer kernels are built: both read
+    the WMMA registers in RDNA 4's (gfx12) lane layout, which RDNA 3 (gfx11) does not share (issue #75: on an RX 7900
+    XTX they filled the frame with coloured speckles). ARCH is the GPU target the package is built on ('' unknown: built;
+    runtime_d3d12.cpp then keeps such a package's DXIL network off any GPU other than RDNA 4)."""
+    return not arch or arch.startswith('gfx12')
+
+
+def build_dxil(index, output, ldr, target='windows', arch=''):
     """Package K's native D3D12 kernels alongside Vulkan's SPIR-V. Windows
     D3D12 keeps native half on the network and input stages (with 4-half shared
     padding where LDS fits and wave64 input), uses f32 Gaussian reconstruction
@@ -265,13 +305,18 @@ def build_dxil(index, output, ldr, target='windows'):
     # vkd3d/RADV keeps its existing native-half implementation.
     # Ghost of Tsushima's half exponents too (black speckles in game only): the whole filter in f32 (D4R_FILTER_F32).
     reconstruction = [] if vkd3d else ['-DD4R_FILTER_ACCUM_F32=1', '-DD4R_FILTER_F32=1']
+    # d3d12_k_layout.bin records which layout the layers were built for (gfx12: RDNA 4 only; portable: any WMMA GPU),
+    # as the transposed dec0's compact head (D4RCBV09) ties output_k to it as well: runtime_d3d12.cpp keeps a gfx12
+    # package's DXIL network off other GPUs.
+    gfx12 = not vkd3d and gfx12_layout(arch)
+    transposed = gfx12 and os.environ.get('K_TRANSPOSED', '1') != '0'
     # Transposed W^T x X^T layer kernel for gfx1200/D3D12: keeps Q, S, P, O, M, H, GA in registers
     # without intermediate LDS round-trips for the layers where reduced LDS increases CU occupancy.
     use_r16g16 = not vkd3d and not fast_approx
-    use_compact_head = not vkd3d and not k_exact and not fast_approx and os.environ.get('K_COMPACT_HEAD', '1') != '0'
-    use_wmma_split = not vkd3d and not k_exact and os.environ.get('K_WMMA_SPLIT', '1') != '0'
+    use_compact_head = transposed and not k_exact and not fast_approx and os.environ.get('K_COMPACT_HEAD', '1') != '0'
+    use_wmma_split = not vkd3d and gfx12 and not k_exact and os.environ.get('K_WMMA_SPLIT', '1') != '0'
     transposed_schedule = {}
-    if not vkd3d and os.environ.get('K_TRANSPOSED', '1') != '0':
+    if transposed:
         wvo_flag = ['-DK_WVO_SCALED=1'] if wvo_scaled else []
         transposed_schedule = {
             'enc0': (2, 2, ['-DTPW=2', '-DK_CLEAN_K1=1', '-DK_NATIVE_F32_HADD=1'] + wvo_flag),
@@ -373,9 +418,11 @@ def build_dxil(index, output, ldr, target='windows'):
         subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
                         '-I', str(HERE), '-I', str(HERE / 'd3d12'), '-DD4R_WAVE_SIZE=32', '-DD4R_NATIVE_HALF=1',
                         str(HERE / 'd3d12' / 'exposure_k2.hlsl'), '-Fo', str(output / 'exposure_k2.dxil')], check=True)
+    if not vkd3d:
+        (output / 'd3d12_k_layout.bin').write_bytes(b'D4RKLY01' + (b'gfx12\0\0\0' if gfx12 else b'portable'))
     marker = output / 'd3d12_layer_cbv.bin'
     packed_weights = output / 'weights_d3d12.bin'
-    packed_weights.write_bytes(b'D4RWTB01' + d3d12_weight_tiles(index, (output / 'weights.bin').read_bytes(), llpc=not vkd3d, wvo_scaled=wvo_scaled and not vkd3d))
+    packed_weights.write_bytes(b'D4RWTB01' + d3d12_weight_tiles(index, (output / 'weights.bin').read_bytes(), llpc=not vkd3d, wvo_scaled=wvo_scaled and transposed))
     marker.write_bytes(b'D4RCBV02' if vkd3d else (b'D4RCBV09' if use_compact_head else (b'D4RCBV08' if use_r16g16 else b'D4RCBV07')))
 # layer_dot2_split.comp: the deep layers as up to seven dispatches over many small workgroups (the runtime takes
 # <layer>_dot2_s<k>.spv and <layer>_dot2_split.bin, each phase's z group count, 0 for none; the output is the same bit
@@ -428,6 +475,9 @@ def main():
     p.add_argument('--d3d12-target', choices=('windows', 'vkd3d'), default='windows', help='the D3D12 implementation '
                    'the DXIL is built for: AMD\'s Windows driver, or vkd3d-proton with patches/vkd3d-proton '
                    '(exact per-subpixel reconstruction, SM6.6 input / SM6.9 reconstruction; see build_dxil)')
+    p.add_argument('--gpu-arch', default=os.environ.get('D4R_GPU_ARCH', ''), metavar='GFX',
+                   help='the GPU target the package is for (gfx1100, gfx1201; default D4R_GPU_ARCH): a target other than '
+                   'gfx12* builds the layers that run on any WMMA GPU instead of the RDNA 4 ones (transposed, phase-split)')
     p.add_argument('--hip-accuracy', type=Path, metavar='KERNEL_DIR', help='with --hip: also package the accuracy '
                    'layers as hip-accuracy/ and the accuracy reconstruction shaders '
                    '(selected with [Kernels] PreferAccuracy)')
@@ -528,7 +578,7 @@ def main():
     # texture (exposure flag 4).
     (a.output / 'direct_origins.bin').write_bytes(b'D4RO0003')
     if dxil:
-        build_dxil(index, a.output, a.ldr, a.d3d12_target)
+        build_dxil(index, a.output, a.ldr, a.d3d12_target, a.gpu_arch)
         # AMD's Windows Vulkan driver (LLPC) loads a row-major cooperative-matrix B operand one 16-bit element at a
         # time: the network layers again with column-major loads of every weight matrix's transposed 16x16 tiles
         # (weights_llpc.bin, the same logical operands) and stride-0 bias tiles (layer.comp D4R_LLPC_LOADS).

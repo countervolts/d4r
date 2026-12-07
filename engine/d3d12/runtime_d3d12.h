@@ -55,8 +55,11 @@ struct FrameProfiler {
 class Model {
 public:
     // directory: a K package with its DXIL (compile_k.py on Windows); throws std::runtime_error when the files or the
-    // device's capabilities (Shader Model 6.6, 16-bit types, wave32, AMD WMMA) are missing.
-    Model(ID3D12Device* device, const std::string& directory);
+    // device's capabilities (Shader Model 6.6, 16-bit types, wave32, AMD WMMA) are missing. gfx12Wmma: the GPU has
+    // RDNA 4's WMMA register layout, which a gfx12 package's layer kernels (layer_k_t*.hlsl) assume; on any other
+    // GPU (RDNA 3) only a portable package's DXIL network runs (issue #75: RDNA 4 kernels on an RX 7900 XTX filled the
+    // frame with coloured speckles).
+    Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma = true);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -73,6 +76,9 @@ public:
     bool hasRgb10Output() const;
     bool hasDirectOrigins() const;      // nonzero texture rectangle origins (shader revision 1 and later)
     unsigned linearLighting() const;    // 0, 50 or 100: share of the K reconstruction blended in linear light
+    // False: the package's DXIL network was built for RDNA 4 only (d3d12_k_layout.bin "gfx12", or a package from before
+    // that marker) and this GPU is not RDNA 4. Only an external network (d3dhip) may then run with this model.
+    bool dxilNetwork() const;
     // The package's DXIL files that are missing ("" when complete).
     static std::string missingShaders(const std::string& directory);
 private:

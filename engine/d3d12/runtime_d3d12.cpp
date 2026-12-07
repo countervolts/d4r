@@ -237,6 +237,7 @@ struct Model::Impl {
     std::array<Pipeline, 2> exposure;
     Pipeline exposureOne;
     bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false;
+    bool dxilNetwork = true;
     unsigned linearLighting = 0;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
     std::mutex setup; // execute: one setup list at a time
@@ -250,7 +251,7 @@ std::string Model::missingShaders(const std::string& directory) {
     return missing;
 }
 
-Model::Model(ID3D12Device* device, const std::string& directory) : impl(std::make_unique<Impl>()) {
+Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma) : impl(std::make_unique<Impl>()) {
     auto& m = *impl;
     m.device = device;
     D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_6};
@@ -297,9 +298,23 @@ Model::Model(ID3D12Device* device, const std::string& directory) : impl(std::mak
     m.lut = buffer(device, m.data.lut.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     auto shader = [&](const std::string& name) { return readFile(directory + "/" + name + ".dxil"); };
     // Pipeline creation fails on a driver without AGS's WMMA: the network then cannot run on this device.
-    const bool allowSplit = !std::getenv("D4R_K_NO_SPLIT") || std::strcmp(std::getenv("D4R_K_NO_SPLIT"), "1") != 0;
-    for (unsigned i = 0; i < KLayers; ++i) {
-        try { m.network[i].create(device, shader(KLayerNames[i]), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens), true, m.layerCbv, KLayerNames[i]); }
+    // A Windows package's layers are built for one WMMA register layout (compile_k.py, d3d12_k_layout.bin): "gfx12"
+    // (the transposed and phase-split kernels, layer_k_t*.hlsl, and the compact head output_k reads with them) runs on
+    // RDNA 4 only, "portable" (layer.comp) on any WMMA GPU. A package without the marker is a gfx12 one, which the
+    // Windows build always was. On another GPU a gfx12 package's DXIL network is unusable (dxilNetwork).
+    if (!gfx12Wmma && m.layerCbv) {
+        const auto layout = fileExists(directory + "/d3d12_k_layout.bin") ? readFile(directory + "/d3d12_k_layout.bin")
+                                                                           : std::vector<char>{};
+        const auto marker = readFile(directory + "/d3d12_layer_cbv.bin");
+        const bool vkd3d = marker.size() == 8 && (!std::memcmp(marker.data(), "D4RCBV01", 8) || !std::memcmp(marker.data(), "D4RCBV02", 8));
+        const bool portable = layout.size() == 16 && !std::memcmp(layout.data(), "D4RKLY01portable", 16);
+        m.dxilNetwork = vkd3d || portable;
+    }
+    const bool allowSplit = gfx12Wmma && (!std::getenv("D4R_K_NO_SPLIT") || std::strcmp(std::getenv("D4R_K_NO_SPLIT"), "1") != 0);
+    // an unusable network's pipelines are not even created (only an external network runs with this model)
+    for (unsigned i = 0; m.dxilNetwork && i < KLayers; ++i) {
+        const std::string layer = KLayerNames[i];
+        try { m.network[i].create(device, shader(layer), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens), true, m.layerCbv, KLayerNames[i]); }
         catch (const std::exception& e) { throw std::runtime_error(std::string(KLayerNames[i]) + " (AMD WMMA): " + e.what()); }
         const std::string splitMeta = directory + "/" + KLayerNames[i] + "_split.bin";
         if (allowSplit && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs && fileExists(splitMeta)) {
@@ -385,6 +400,7 @@ bool Model::hasGameExposure() const { return impl->data.hasGameExposure; }
 bool Model::hasRgb10Output() const { return bool(impl->outputRgb10); }
 bool Model::hasDirectOrigins() const { return impl->data.hasDirectOrigins; }
 unsigned Model::linearLighting() const { return impl->linearLighting; }
+bool Model::dxilNetwork() const { return impl->dxilNetwork; }
 void Model::recordUpload(ID3D12GraphicsCommandList* list) {
     auto& m = *impl;
     if (m.uploaded) throw std::runtime_error("model upload already recorded");
@@ -591,6 +607,9 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
     if (external) {
         if (!external->tokens || !external->head) throw std::runtime_error("an external network needs its tokens and head resources");
         e.external = true; e.externalTokens = external->tokens; e.externalHead = external->head;
+    } else if (!model.impl->dxilNetwork) {
+        throw std::runtime_error("the K package's DXIL network was built for RDNA 4 only and would corrupt the frame on "
+                                 "this GPU: rebuild the engine models on this GPU (install.cmd)");
     }
     if (const char* trim = std::getenv("D4R_ENGINE_K_TRIM")) e.trim = std::strcmp(trim, "0") != 0;
     const auto base = shape.layers[0];

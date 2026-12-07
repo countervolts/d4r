@@ -3996,3 +3996,24 @@ std::string summary()
 }
 
 } // namespace cux
+
+// The original d3d12 methods behind this DLL's vtable hooks, for a peer D3D12 hook (an overlay or another plugin that
+// patches the same vtables) to call past them (#76). `vt` is a command list's or a queue's vtable as the peer sees it;
+// null when this DLL did not hook that vtable (or the slot is past the newest list interface).
+extern "C" __declspec(dllexport) void* CUX_OrigD3D12ListMethod(void** vt, unsigned slot)
+{
+    if (!vt || slot >= 86) return nullptr;
+    const int n = cux::g_nListVts.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++)
+        if (cux::g_listVts[i].vt.load(std::memory_order_acquire) == vt) return cux::g_listVts[i].orig[slot];
+    return nullptr;
+}
+
+extern "C" __declspec(dllexport) void* CUX_OrigD3D12QueueExecute(void** vt)
+{
+    if (!vt) return nullptr;
+    const int n = cux::g_nQueueVts.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++)
+        if (cux::g_queueVts[i].vt.load(std::memory_order_acquire) == vt) return cux::g_queueVts[i].orig[10];  // ExecuteCommandLists
+    return nullptr;
+}

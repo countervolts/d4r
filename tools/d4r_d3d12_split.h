@@ -340,4 +340,41 @@ inline bool begin(ID3D12GraphicsCommandList* list, ID3D12GraphicsCommandList* se
     }
     return false;
 }
+
+// A split whose second part is `second` outlives the owner of its objects: a feature released between the evaluation
+// that split the game's list and the list's submission (issue #75: Delta Force switching DLSS quality on RDNA 3 kept
+// recording into the released second part, and the new feature's first evaluation crashed in it). The split keeps
+// working - the game may still record into its list and execute it - and `release(context, executed)` runs once it
+// has been executed or discarded, in place of its `done`; the objects must then stay alive until its `retire` fence
+// is reached. Its fence is signalled to its value now, as its owner will not do it any more. False: no split uses
+// `second` (nothing changes).
+inline bool orphan(ID3D12GraphicsCommandList* second, void (*release)(void*, bool), void* context)
+{
+    using namespace detail;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto& split : splits)
+    {
+        if (split.list.load() == nullptr || split.second != second)
+            continue;
+        split.done = release;
+        split.owner = context;
+        if (split.fence != nullptr)
+            split.fence->Signal(split.value);
+        return true;
+    }
+    return false;
+}
+
+// Whether a split that has not finished yet runs `beforeOwner`'s hook between its parts: that owner must stay alive.
+inline bool uses(const void* beforeOwner)
+{
+    using namespace detail;
+    if (active.load(std::memory_order_acquire) == 0)
+        return false;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto& split : splits)
+        if (split.list.load() != nullptr && split.beforeOwner == beforeOwner)
+            return true;
+    return false;
+}
 } // namespace d4r_split
