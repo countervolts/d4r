@@ -146,17 +146,16 @@ version file, set `D4R_VERSION=0.1.5-nightly.20261024`. The layout and installer
 are the same as the normal release; `ExperimentalVkHip` is true by default.
 
 Set `D4R_INSTALL_MODE=asi` to build `d4r-<version>-asi.zip` for an existing
-game-local OptiScaler installation. Its only top-level entries are `d4r.asi`
-and `d4r/`, ready to extract into the configured plugin folder. It omits
-OptiScaler's DLL/INI and does not require `D4R_OPTISCALER`. The runtime and
-`install.sh` are inside `d4r/`; the NVIDIA installer also accepts its original
-proxy-package layout. The native `d4r/d4r-setup.exe` helper installs the supplied
-D3D12 pair beside the game EXE and merges the NGX route into the active loader's
-INI (including GE-Proton's prefix-local INI) with backups, after
-waiting for the invoking game process to exit. Subsequent unchanged launches do
-nothing. `InitializeASI` launches setup without GPU work under the loader lock.
+game-local OptiScaler installation. Its top-level entries are `d4r.asi`, `d4r/`,
+`install.sh`, `install.ps1`, `install.cmd` and `uninstall.sh`, ready to extract into the
+configured plugin folder. It omits OptiScaler's DLL/INI and does not require
+`D4R_OPTISCALER`. Running the installer once downloads NVIDIA's DLLs, builds the models,
+and calls `d4r/d4r_asi_install.py` (`packaging/d4r_asi_install.py`), which copies the
+D3D12 pair beside the game EXE and merges the NGX route into OptiScaler.ini with
+backups. `InitializeASI` only logs; nothing is set up at game launch. There is no
+Windows-side ASI package builder yet (`package_release_windows.sh` builds the proxy package).
 
-The build writes `build/d4r.asi` and `build/d4r-setup.exe`.
+The build writes `build/d4r.asi`.
 See [ASI_README.txt](../packaging/ASI_README.txt).
 
 The script:

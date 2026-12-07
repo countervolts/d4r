@@ -98,6 +98,19 @@ if (Test-Path -LiteralPath $hip) {
             else { Note "GPU $name ($arch): no native kernels for it in this release (the CUDA path runs, slower)" }
         }
     } else { Note 'HIP lists no GPU' }
+
+    # VRAM interop imports D3D12 buffers into HIP (tools/wine_nvcuda_bridge.c, d4rImportD3D12Memory). Without these
+    # exports d4r stages every frame through system memory and runs far slower (the log says "import 801").
+    Add-Type -Namespace D4r -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Ansi)] public static extern System.IntPtr GetProcAddress(System.IntPtr module, string name);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string path);
+'@
+    $module = [D4r.Native]::LoadLibraryW($hip)
+    $missing = @('hipImportExternalMemory', 'hipExternalMemoryGetMappedBuffer', 'hipDestroyExternalMemory') |
+        Where-Object { $module -eq [IntPtr]::Zero -or [D4r.Native]::GetProcAddress($module, $_) -eq [IntPtr]::Zero }
+    if ($missing) {
+        Note "AMD HIP runtime lacks $($missing -join ', '): VRAM interop is unavailable, so DLSS copies every frame through system memory (large fps loss). Update AMD's Adrenalin driver"
+    } else { Ok 'AMD HIP runtime has the D3D12 memory import functions (VRAM interop possible)' }
 }
 # RDNA2 (gfx103x): the native engine needs RDNA 3 or later, so no models are built and DLSS runs on ZLUDA
 $rdna2Only = $script:gpuArchs.Count -gt 0 -and -not ($script:gpuArchs | Where-Object { $_ -notlike 'gfx103*' })

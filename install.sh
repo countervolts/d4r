@@ -62,6 +62,12 @@ ROOT=$(cd -- "${1:-$(dirname -- "${BASH_SOURCE[0]}")}" && pwd)
 RUNTIME="$ROOT/d4r"
 [[ ! -f "$ROOT/d4r.ini" ]] || RUNTIME="$ROOT"
 [[ -f "$RUNTIME/nvngx.dll" && -f "$RUNTIME/d4r.ini" ]] || fail "Extract the release ZIP first; no d4r runtime found in $ROOT"
+GAME=$(dirname -- "$RUNTIME")
+if [[ -f "$ROOT/d4r.asi" ]]; then   # ASI package: the game folder is the one with OptiScaler.ini, above the plugin folder
+  GAME=$ROOT
+  while [[ "$GAME" != / && ! -f "$GAME/OptiScaler.ini" ]]; do GAME=$(dirname -- "$GAME"); done
+  [[ -f "$GAME/OptiScaler.ini" ]] || GAME=$ROOT
+fi
 command -v sha256sum >/dev/null || fail 'Missing sha256sum (install coreutils).'
 valid() { [[ -f "$1" ]] && [[ $(sha256sum -- "$1" | cut -d' ' -f1) == "$2" ]]; }
 CACHE="${D4R_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/d4r}"
@@ -227,7 +233,7 @@ for n in sys.argv[3:]:
 setup_fg() {
   (( DO_FG )) || return 0
   local game feat="$RUNTIME/d4r-features.py" out was_off=0 sl='' extra=()
-  game=$(dirname -- "$RUNTIME")
+  game=$GAME
   [[ -f "$feat" && -f "$RUNTIME/fg/dlssg/nvngx.dll_dlssg_host.dll" && -f "$game/OptiScaler.ini" ]] || return 0
   command -v python3 >/dev/null || { echo 'DLSS Frame Generation: not set up (python3 is missing).'; return 0; }
   fg_gpu "$feat" || { echo 'DLSS Frame Generation: not set up (it runs on RDNA3 and RDNA4 GPUs).'; return 0; }
@@ -260,9 +266,18 @@ f.set_d4r_ini(Path(sys.argv[2]), "off")' "$feat" "$RUNTIME" || true
     echo "DLSS Frame Generation: not set up ($(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1))"
   fi
 }
+# d4r.asi beside this installer: connect it to OptiScaler (D3D12 pair, OptiScaler.ini)
+setup_asi() {
+  [[ -f "$ROOT/d4r.asi" ]] || return 0
+  command -v python3 >/dev/null || fail 'python3 is required to set up d4r.asi.'
+  python3 "$RUNTIME/d4r_asi_install.py" "$ROOT" ${D4R_OPTISCALER_INI:+--ini "$D4R_OPTISCALER_INI"} || fail 'could not set up d4r.asi (see above).'
+}
 done_msg() {
+  setup_asi
   setup_fg
-  if [[ -f "$(dirname -- "$RUNTIME")/d4r_boot.dll" ]]; then
+  if [[ -f "$ROOT/d4r.asi" ]]; then
+    echo 'Done. Start the game and select DLSS; no launch options are needed.'
+  elif [[ -f "$(dirname -- "$RUNTIME")/d4r_boot.dll" ]]; then
     echo 'Done. No Steam launch options are needed; select DLSS in the game (see the included README).'
   else
     echo 'Done. Follow the included README for Steam launch options.'

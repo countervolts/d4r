@@ -112,7 +112,7 @@ fi
 # dxgi.dll imports d4r_boot.dll, the in-process NVIDIA identity that replaces the Steam launch options
 python3 "$ROOT/scripts/stage_optiscaler.py" --boot "$ROOT/build/d4r_boot.dll" "$OPTI" "$STAGE"
 else
-  cp "$ROOT/build/d4r-setup.exe" "$STAGE/d4r/d4r-setup.exe"
+  cp "$ROOT/packaging/d4r_asi_install.py" "$STAGE/d4r/d4r_asi_install.py"
   # Same NGX exports and implementation, delivered through the ASI loader.
   # A custom plugin path requires placing this file in that existing folder.
   cp "$ROOT/build/d4r_nvngx.dll" "$STAGE/d4r.asi"
@@ -179,10 +179,8 @@ if [[ "$VARIANT" != clean ]]; then
     cp "$D4R_BUNDLE_NGX" "$STAGE/d4r/ngx/_nvngx.dll"
     [[ -z "${D4R_BUNDLE_DLSSD:-}" ]] || cp "$D4R_BUNDLE_DLSSD" "$STAGE/d4r/nvngx_dlssd.dll"
   else
-    installer_dir="$STAGE"
-    [[ "$INSTALL_MODE" != asi ]] || installer_dir="$STAGE/d4r"
-    cp "$ROOT/install.sh" "$installer_dir/install.sh"
-    chmod +x "$installer_dir/install.sh"
+    cp "$ROOT/install.sh" "$STAGE/install.sh"
+    chmod +x "$STAGE/install.sh"
     # install.sh builds the engine's models from the downloaded DLLs (D4R_GLSLANG, D4R_GLSLANG_LICENSE)
     "$ROOT/scripts/stage_engine_kit.sh" "$STAGE/d4r"
     # The downloader is pinned to DLSS 310.7.0: refuse mismatched release inputs.
@@ -195,9 +193,14 @@ if [[ "$VARIANT" != clean ]]; then
 else
   printf 'Put NVIDIA'"'"'s NGX runtime, _nvngx.dll, in this folder (see D4R_README.txt).\r\n' > "$STAGE/d4r/ngx/README.txt"
 fi
-# every variant: uninstall.sh where install.sh goes (the game folder; ASI: the plugin's d4r folder)
+# ASI add-on, every variant: the installer sits beside d4r.asi (it connects the ASI to OptiScaler)
+if [[ "$INSTALL_MODE" == asi ]]; then
+  cp "$ROOT/install.sh" "$STAGE/install.sh"
+  chmod +x "$STAGE/install.sh"
+  cp "$ROOT/install.ps1" "$ROOT/install.cmd" "$STAGE/"
+fi
+# every variant: uninstall.sh where install.sh goes (the game folder; ASI: beside d4r.asi)
 uninstaller_dir="$STAGE"
-[[ "$INSTALL_MODE" != asi ]] || uninstaller_dir="$STAGE/d4r"
 cp "$ROOT/uninstall.sh" "$uninstaller_dir/uninstall.sh"
 chmod +x "$uninstaller_dir/uninstall.sh"
 if [[ -n "${D4R_BUNDLE_ENGINE:-}" ]]; then
@@ -256,7 +259,7 @@ sed -e "s/@VERSION@/$VERSION/g" "$ROOT/packaging/D4R_README.txt" | variant | sed
 if [[ "$INSTALL_MODE" == asi ]]; then
   rm "$STAGE/D4R_README.txt"
   cp "$ROOT/packaging/ASI_README.txt" "$STAGE/d4r/README.txt"
-  printf '\nASI delivery: drop d4r.asi and d4r/ into the existing plugin folder.\nd4r.asi is d4r/nvngx.dll renamed; d4r/d4r-setup.exe (tools/d4r_asi_setup.cpp) installs the D3D12 pair and configures its route automatically after the game closes.\nThe dxgi.dll / OptiScaler.ini entries above apply only to proxy packages.\nIn ASI mode install.sh, d3d12.dll and the private d4r12core.dll are inside d4r/. The forwarder loader strings are retargeted by scripts/private_d3d12_core.py without changing code addresses.\n' >> "$STAGE/d4r/source/SOURCES.txt"
+  printf '\nASI delivery: drop d4r.asi, d4r/ and the installer into the existing plugin folder, then run install.sh or install.ps1.\nd4r.asi is d4r/nvngx.dll renamed; install.sh / install.ps1 (beside d4r.asi, with d4r/d4r_asi_install.py) install the D3D12 pair and configure the OptiScaler.ini route.\nThe dxgi.dll / OptiScaler.ini entries above apply only to proxy packages.\nIn ASI mode install.sh, d3d12.dll and the private d4r12core.dll are inside d4r/. The forwarder loader strings are retargeted by scripts/private_d3d12_core.py without changing code addresses.\n' >> "$STAGE/d4r/source/SOURCES.txt"
 fi
 
 # Last line of defence for the published zip: only what this variant contains, never values read from DLSS.

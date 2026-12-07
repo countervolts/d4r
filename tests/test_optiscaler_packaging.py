@@ -135,7 +135,6 @@ class OptiScalerConfigTests(unittest.TestCase):
             if not build_elf_library(elf, 'int fixture(void) { return 0; }\n'):
                 self.skipTest('needs a compiler that links Linux ELF libraries (on Windows: a clang with lld)')
             fixture(repo / 'build/d4r_nvngx.dll')
-            fixture(repo / 'build/d4r-setup.exe')
             fixture(repo / 'build/d4r_nvapi64.dll')
             fixture(repo / 'build/wine-nvcuda/x86_64-unix/nvcuda.dll.so', elf.read_bytes())
             fixture(inputs / 'zluda/libnvcuda.so', elf.read_bytes())
@@ -166,6 +165,10 @@ class OptiScalerConfigTests(unittest.TestCase):
                                   for line in installer.splitlines()) + '\n'
             (repo / 'install.sh').write_text(installer, newline='\n')
             shutil.copy2(ROOT / 'uninstall.sh', repo / 'uninstall.sh')
+            for extra in ('install.ps1', 'install.cmd'):
+                shutil.copy2(ROOT / extra, repo / extra)
+            (repo / 'packaging').mkdir(exist_ok=True)
+            shutil.copy2(ROOT / 'packaging/d4r_asi_install.py', repo / 'packaging/d4r_asi_install.py')
             license_path = fixture(inputs / 'license.txt')
             for name in ('LICENSE-APACHE', 'LICENSE-MIT', 'ext/llvm-project/llvm/LICENSE.TXT', 'LICENSE', 'COPYING'):
                 fixture(inputs / 'source' / name)
@@ -239,14 +242,14 @@ class OptiScalerConfigTests(unittest.TestCase):
                             self.assertNotIn('dxgi.dll', archive.namelist())
                             self.assertNotIn('d4r_boot.dll', archive.namelist())
                             self.assertEqual(archive.read('d4r.asi'), archive.read('d4r/nvngx.dll'))
-                            self.assertIn('d4r/d4r-setup.exe', archive.namelist())
-                            self.assertEqual('d4r/install.sh' in archive.namelist(), bundled == 'installer')
-                            self.assertIn('d4r/uninstall.sh', archive.namelist())
+                            self.assertIn('d4r/d4r_asi_install.py', archive.namelist())
+                            for installer in ('install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh'):
+                                self.assertIn(installer, archive.namelist())
                             if bundled != 'installer':
-                                self.assertFalse(any(n.endswith('.py') and n != 'd4r/d4r-features.py'
+                                self.assertFalse(any(n.endswith('.py') and n not in ('d4r/d4r-features.py', 'd4r/d4r_asi_install.py')
                                                      for n in archive.namelist()))
                             self.assertIn(b'ASI add-on', archive.read('d4r/README.txt'))
-                            self.assertEqual({n.split('/')[0] for n in archive.namelist()}, {'d4r.asi', 'd4r'})
+                            self.assertEqual({n.split('/')[0] for n in archive.namelist()}, {'d4r.asi', 'd4r', 'install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh'})
                             self.assertIn('d4r/d3d12.dll', archive.namelist())
                             self.assertIn('d4r/d4r12core.dll', archive.namelist())
                             self.assertNotIn('d4r/d3d12core.dll', archive.namelist())
@@ -263,7 +266,7 @@ class OptiScalerConfigTests(unittest.TestCase):
                             self.assertEqual(archive.read(kit + 'bin/glslangValidator'), validator.read_bytes())
                             self.assertEqual(archive.read('d4r/licenses/glslang-LICENSE.txt'), license_path.read_bytes())
                             self.assertIn(kit + 'bin/d3d12_dlss_harness.exe', archive.namelist())
-                            self.assertFalse(any(n.endswith('.py') and n != 'd4r/d4r-features.py' and not n.startswith(kit)
+                            self.assertFalse(any(n.endswith('.py') and n not in ('d4r/d4r-features.py', 'd4r/d4r_asi_install.py') and not n.startswith(kit)
                                                  for n in archive.namelist()))
                             self.assertNotIn(kit + 'engine/weights.bin', archive.namelist())
                             self.assertNotIn(kit + 'engine/test_unrelated.py', archive.namelist())
