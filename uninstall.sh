@@ -58,7 +58,7 @@ remove() { [[ -e "$1" || -L "$1" ]] && REMOVE+=("$1"); return 0; }
 note() { NOTES+=("$*"); }
 
 if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; then
-  # --- ASI: d4r.asi + d4r/ in OptiScaler's plugin folder; d4r-setup put the D3D12 pair beside the game -----------
+  # --- ASI: d4r.asi + d4r/ in OptiScaler's plugin folder; install.sh put the D3D12 pair beside the game -----------
   MODE=asi
   PLUGIN_DIR=$(dirname -- "$RUNTIME")
   remove "$PLUGIN_DIR/d4r.asi"

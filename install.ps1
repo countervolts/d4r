@@ -81,7 +81,14 @@ if (-not (Test-Path (Join-Path $Runtime 'nvngx.dll')) -or -not (Test-Path (Join-
 # What games need here to offer DLSS, which an OptiScaler.ini from an earlier Windows release may lack: without an
 # NVAPI (AMD's driver has no nvapi64.dll) games such as Cyberpunk 2077 offer FSR, and OptiScaler's fakenvapi answers
 # them; OptiScaler treats non-NVIDIA GPUs as not DLSS capable unless told otherwise (ForceNvidia, d4r's patch).
-$optiIni = Join-Path $Root 'OptiScaler.ini'
+# ASI package (d4r.asi beside this installer): the game folder is the one with OptiScaler.ini, above the plugin folder
+$Game = $Root
+if (Test-Path -LiteralPath (Join-Path $Root 'd4r.asi')) {
+    for ($dir = $Root; $dir; $dir = Split-Path -Parent $dir) {
+        if (Test-Path -LiteralPath (Join-Path $dir 'OptiScaler.ini')) { $Game = $dir; break }
+    }
+}
+$optiIni = Join-Path $Game 'OptiScaler.ini'
 if ((Test-Path -LiteralPath $optiIni) -and -not (Test-Path -LiteralPath "$env:SystemRoot\System32\nvapi64.dll")) {
     $lines = [Collections.Generic.List[string]]([IO.File]::ReadAllText($optiIni) -split "`n")
     $changed = @()
@@ -307,7 +314,7 @@ function Install-Engine {
 function Install-FrameGeneration {
     $setup = Join-Path $Runtime 'tools\fg_install.py'
     if ($NoFrameGeneration -or -not (Test-Path $setup) -or -not (Test-Path (Join-Path $Runtime 'fg\dlssg\nvngx.dll_dlssg_host.dll'))) { return }
-    if (-not (Test-Path (Join-Path $Root 'OptiScaler.ini'))) { return }
+    if (-not (Test-Path (Join-Path $Game 'OptiScaler.ini'))) { return }
     $python = Get-Python
     Native { & $python $setup $Runtime --check }
     if ($LASTEXITCODE -ne 0) { return }
@@ -355,9 +362,18 @@ function Install-FrameGeneration {
     if ($LASTEXITCODE -ne 0) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
 }
 
+# d4r.asi beside this installer: connect it to OptiScaler (D3D12 pair, OptiScaler.ini)
+function Install-Asi {
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'd4r.asi'))) { return }
+    $python = Get-Python
+    Native { & $python (Join-Path $Runtime 'd4r_asi_install.py') $Root }
+    if ($LASTEXITCODE -ne 0) { Fail 'could not set up d4r.asi (see above).' }
+}
+
 try {
     if ($EngineOnly) { $NoEngine = $false } else { Install-Dlls }
     Install-Engine
+    Install-Asi
     Install-FrameGeneration
     Write-Host 'Done.'
 } finally {

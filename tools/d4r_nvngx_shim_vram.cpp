@@ -574,8 +574,13 @@ bool create_native_vram_buffer(VramBuffer& target, size_t bytes)
     }
     if (FAILED(hr) || imported != 0)
     {
-        logf("native VRAM: shared buffer of %zu bytes failed (HRESULT 0x%08lx, import %d)", bytes,
-             static_cast<unsigned long>(hr), imported);
+        const char* why = imported == 500   ? "the HIP runtime lacks the D3D12 external-memory exports (update AMD's driver)"
+                          : imported == 801 ? "the bridge nvcuda.dll was built without native Windows support (stale or wrong DLL)"
+                          : imported == 205 ? "HIP imported the buffer but could not map it"
+                          : imported == 1   ? "HIP rejected the D3D12 shared handle"
+                                            : "";
+        logf("native VRAM: shared buffer of %zu bytes failed (HRESULT 0x%08lx, import %d%s%s)", bytes,
+             static_cast<unsigned long>(hr), imported, *why ? ": " : "", why);
         if (SUCCEEDED(hr) && !g_dxv.importFailed.exchange(true))
             logf("native VRAM: off for this session (HIP cannot import D3D12 shared buffers here); features stage "
                  "through host memory from their next frame");

@@ -69,6 +69,7 @@ enum
     CUDA_ERROR_NOT_INITIALIZED = 3,
     CUDA_ERROR_INVALID_VALUE = 1,
     CUDA_ERROR_OUT_OF_MEMORY = 2,
+    CUDA_ERROR_MAP_FAILED = 205,
     CUDA_ERROR_NOT_FOUND = 500,
     CUDA_ERROR_NOT_READY = 600,
     CUDA_ERROR_LAUNCH_FAILED = 719,
@@ -4105,8 +4106,9 @@ CUresult WINAPI d4rImportD3D12Memory(void* nt_handle, uint64_t bytes, CUdevicept
     HIP_DESTROY_EXTERNAL_MEMORY_FN destroy = (HIP_DESTROY_EXTERNAL_MEMORY_FN)hip_symbol("hipDestroyExternalMemory");
     if (import == NULL || map == NULL || destroy == NULL)
     {
-        tracef("d4rImportD3D12Memory: HIP external memory unavailable");
-        return CUDA_ERROR_NOT_SUPPORTED;
+        tracef("d4rImportD3D12Memory: the HIP runtime has no hipImportExternalMemory/hipExternalMemoryGetMappedBuffer/"
+               "hipDestroyExternalMemory");
+        return CUDA_ERROR_NOT_FOUND; /* 500: the shim's log names this as a missing HIP export (801 is a build without D4R_NATIVE_WINDOWS) */
     }
     D4rHipExternalMemoryHandleDesc desc;
     memset(&desc, 0, sizeof(desc));
@@ -4131,7 +4133,7 @@ CUresult WINAPI d4rImportD3D12Memory(void* nt_handle, uint64_t bytes, CUdevicept
     {
         tracef("d4rImportD3D12Memory: hipExternalMemoryGetMappedBuffer failed: %d", result);
         destroy(external);
-        return CUDA_ERROR_INVALID_VALUE;
+        return CUDA_ERROR_MAP_FAILED; /* 205: imported, but HIP could not map it */
     }
     *pointer = (CUdeviceptr)(uintptr_t)device;
     *memory = external;

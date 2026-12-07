@@ -478,13 +478,20 @@ static void setup_dlssg(void)
     wine_get_unix_file_name_fn unix_name = (wine_get_unix_file_name_fn)(void *)GetProcAddress(
         GetModuleHandleW(L"kernel32.dll"), "wine_get_unix_file_name");
     HMODULE bridge_module = LoadLibraryW(bridge);
+    const DWORD bridge_error = bridge_module ? 0 : GetLastError();
     d4rSetEnv_fn set_env = bridge_module ? (d4rSetEnv_fn)(void *)GetProcAddress(bridge_module, "d4rSetEnv") : NULL;
     wchar_t layer_dir[MAX_PATH + 64];
     _snwprintf(layer_dir, MAX_PATH + 64, L"%ls\\d4r\\fg\\dlssg\\layer", g_dir);
     char *unix_layer = unix_name ? unix_name(layer_dir) : NULL;
     if (!set_env || !unix_layer) {
+        char overrides[512];
+        DWORD n = GetEnvironmentVariableA("WINEDLLOVERRIDES", overrides, sizeof(overrides));
         logf_("frame generation: cannot reach the Linux environment (bridge %p, d4rSetEnv %p, path %s)",
               (void *)bridge_module, (void *)set_env, unix_layer ? unix_layer : "-");
+        /* a bridge that fails to load by path is usually Proton's nvcuda override ('d', or builtin only) refusing the file */
+        logf_("frame generation: LoadLibrary(%ls) error %lu, wine_get_unix_file_name %s, WINEDLLOVERRIDES=%s", bridge,
+              (unsigned long)bridge_error, unix_name ? "present" : "missing",
+              n > 0 && n < sizeof(overrides) ? overrides : "(unset)");
         return;
     }
     char value[4096];
