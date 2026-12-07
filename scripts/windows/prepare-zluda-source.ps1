@@ -14,10 +14,12 @@ try {
     if ($dirty.Count) { throw 'ZLUDA source has tracked modifications. Keep this prepared checkout; do not reapply patches.' }
     & git switch -c windows-rdna4
     if ($LASTEXITCODE) { throw 'Could not create the local ZLUDA branch.' }
+    # The LLVM submodule's changes come from patches/zluda-llvm (build-zluda-llvm.ps1 applies and audits them; 0002 is
+    # 0009's LLVM part, issue #68), so they are left out here.
     foreach ($patch in (Get-ChildItem -LiteralPath (Join-Path $repo 'patches/zluda') -Filter '*.patch' | Sort-Object Name)) {
-        & git apply --check $patch.FullName
+        & git apply --check --exclude='ext/llvm-project/*' $patch.FullName
         if ($LASTEXITCODE) { throw "Patch check failed: $($patch.Name)" }
-        & git apply --whitespace=nowarn $patch.FullName
+        & git apply --whitespace=nowarn --exclude='ext/llvm-project/*' $patch.FullName
         if ($LASTEXITCODE) { throw "Patch failed: $($patch.Name)" }
         Write-Host "Applied $($patch.Name)"
     }

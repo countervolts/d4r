@@ -672,6 +672,50 @@ bool create_native_split(Feature& feature)
     return SUCCEEDED(g.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&feature.splitFence)));
 }
 
+// The second parts of released features that a split still used (d4r_split::orphan): kept until the split has
+// finished and its second part has run on the GPU (`retire` reached), then released.
+namespace {
+struct OrphanedSplitPart
+{
+    Feature::SplitPart part;
+    ID3D12Fence* fence = nullptr; // the feature's splitFence, which the split waits on
+    bool finished = false;        // under g_orphanMutex
+};
+std::mutex g_orphanMutex;
+std::vector<OrphanedSplitPart*> g_orphans;
+
+void free_orphan(OrphanedSplitPart* orphan)
+{
+    if (orphan->part.list != nullptr) orphan->part.list->Release();
+    if (orphan->part.allocator != nullptr) orphan->part.allocator->Release();
+    if (orphan->part.retire != nullptr) orphan->part.retire->Release();
+    if (orphan->fence != nullptr) orphan->fence->Release();
+    delete orphan;
+}
+
+void reap_orphaned_splits()
+{
+    std::lock_guard<std::mutex> lock(g_orphanMutex);
+    g_orphans.erase(std::remove_if(g_orphans.begin(), g_orphans.end(), [](OrphanedSplitPart* orphan) {
+        if (!orphan->finished || orphan->part.retire->GetCompletedValue() < orphan->part.retireValue)
+            return false;
+        free_orphan(orphan);
+        return true;
+    }), g_orphans.end());
+}
+
+// d4r_split's `done` for an orphaned part (split mutex held): a discarded part never runs, so its retire value is
+// reached at once
+void orphan_finished(void* context, bool executed)
+{
+    auto* orphan = static_cast<OrphanedSplitPart*>(context);
+    if (!executed)
+        orphan->part.retire->Signal(orphan->part.retireValue);
+    std::lock_guard<std::mutex> lock(g_orphanMutex);
+    orphan->finished = true;
+}
+} // namespace
+
 // SplitCommandListForExternalWait's native counterpart: the rest of `list` goes into this output slot's second
 // list, which runs once splitFence reaches `frame`. `beforeSecond` runs between the two parts (d3dhip: the network);
 // `back`, when not null, receives that second list, which is open and must be recorded into before the game closes
@@ -679,6 +723,7 @@ bool create_native_split(Feature& feature)
 
 bool native_split_frame(Feature& feature,  ID3D12GraphicsCommandList* list,  uint32_t frame,  void (*beforeSecond)(void*, ID3D12CommandQueue*),  void* beforeOwner,  ID3D12GraphicsCommandList** back)
 {
+    reap_orphaned_splits();
     Feature::SplitPart& part = feature.splitParts[frame % kOutputSlots];
     if (part.list == nullptr)
     {
@@ -728,8 +773,34 @@ bool native_split_frame(Feature& feature,  ID3D12GraphicsCommandList* list,  uin
 
 void release_native_split(Feature& feature)
 {
+    reap_orphaned_splits();
     for (Feature::SplitPart& part : feature.splitParts)
     {
+        // a split recorded with this part that has not been executed or discarded yet: the game's list still records
+        // into the part and will execute it, so the split takes the part over (issue #75)
+        if (part.list != nullptr && part.retire != nullptr)
+        {
+            auto* orphan = new OrphanedSplitPart{part, feature.splitFence, false};
+            if (feature.splitFence != nullptr) feature.splitFence->AddRef();
+            {
+                // registered before the split can finish, so the reaper sees it
+                std::lock_guard<std::mutex> lock(g_orphanMutex);
+                g_orphans.push_back(orphan);
+            }
+            if (d4r_split::orphan(part.list, orphan_finished, orphan))
+            {
+                logf("feature %u released while its command list was still split: the split keeps its second part "
+                     "until it has run", feature.handle.Id);
+                part = Feature::SplitPart{};
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_orphanMutex);
+                g_orphans.erase(std::remove(g_orphans.begin(), g_orphans.end(), orphan), g_orphans.end());
+            }
+            orphan->part = Feature::SplitPart{};
+            free_orphan(orphan);
+        }
         if (part.list != nullptr) part.list->Release();
         if (part.allocator != nullptr) part.allocator->Release();
         if (part.retire != nullptr) part.retire->Release();

@@ -388,6 +388,9 @@ def main():
                     if v in models:
                         b.python(f'{v}.log', engine / 'compile_k.py', work / 'k' / 'model', work / 'k' / 'case' /
                                  'lut.bin', work / f'{v}-out', '--dxil', 'yes', *hip_args,
+                                 # the D3D12 layers for this GPU's WMMA layout: RDNA 4's kernels corrupt the frame on
+                                 # RDNA 3 (issue #75)
+                                 *(['--gpu-arch', arch] if arch else []),
                                  *(['--ldr'] if v == 'k-ldr' else []))
                         b.place(v, work / f'{v}-out')
             else:

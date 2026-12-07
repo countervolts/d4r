@@ -16,8 +16,9 @@
 // GetModuleHandleEx), hence this DLL's name. The name must not end in "nvngx.dll": OptiScaler answers such loads.
 //
 // Config: dlssg_host.ini next to this DLL, section [Host]: Next=<next core | none> (default: d4r\d4r_dlssg_next.dll
-// when present, else none), FG=<DLSS-G DLL> (default nvngx_dlssg.dll; relative paths are taken from the game's
-// executable folder), ArchID=0x1b0,
+// when present, else none), FG=<DLSS-G DLL> (default nvngx_dlssg.dll; relative paths are taken from this DLL's
+// folder when the file is there, else from the game's executable folder), ArchID=0x1b0, FlipMeterBridge=1 (see
+// EvalFixup),
 // FGEnabled=1, LogLevel=1 (0 off, 1 on, 2 verbose), Timing=1, Log=1, Lite=0 (1: FG Lite, DLSS-G >= 310.9.16, UI
 // recomposition off), RrCreateMatrices=1 (see rrCreateMatrices), DumpDir/DumpAt/DumpReal (test captures).
 // Log: dlssg_host.log next to this DLL.
@@ -28,6 +29,7 @@
 #include <devguid.h>
 #include <cwchar>
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -57,6 +59,7 @@ namespace ms {
 template <typename F> F slot(void* obj, int i) { return reinterpret_cast<F>((*reinterpret_cast<void***>(obj))[i]); }
 void setU(void* p, const char* n, unsigned v) { slot<void (*)(void*, const char*, unsigned)>(p, kSetU)(p, n, v); }
 void setI(void* p, const char* n, int v) { slot<void (*)(void*, const char*, int)>(p, kSetI)(p, n, v); }
+void setF(void* p, const char* n, float v) { slot<void (*)(void*, const char*, float)>(p, kSetF)(p, n, v); }
 void setPtr(void* p, const char* n, void* v) { slot<void (*)(void*, const char*, void*)>(p, kSetPtr)(p, n, v); }
 NgxResult getU(void* p, const char* n, unsigned* v) { return slot<NgxResult (*)(void*, const char*, unsigned*)>(p, kGetU)(p, n, v); }
 NgxResult getI(void* p, const char* n, int* v) { return slot<NgxResult (*)(void*, const char*, int*)>(p, kGetI)(p, n, v); }
@@ -125,6 +128,7 @@ unsigned g_rrCreateMatrices = 1; // RrCreateMatrices=1: camera matrices on Ray R
 unsigned g_lite = 0;             // Lite=1: create DLSS-G with DLSSG.LiteCandidateBlendingEnabled (DLSS-G >= 310.9.16)
 std::wstring g_dumpDir;          // DumpDir=<dir>: write the inputs + parameters of DumpReal real frames (test captures)
 unsigned g_dumpAt = 600, g_dumpReal = 0;
+bool g_flipMeterBridge = true;   // FlipMeterBridge=0: leave the inputs of IsRecording = 1 evaluates as they come (EvalFixup)
 unsigned g_mfcOverride = 0;      // d4r.ini [FrameGeneration] MultiFrameCountMax (0 = auto): the multi-frame capability published
 unsigned g_mfcSeen = 0;          // the highest DLSSG.MultiFrameCountMax DLSS-G reported in this process
 void* g_device = nullptr;
@@ -326,22 +330,25 @@ void load()
     if (iniUInt(L"Log", 1))
         g_log = CreateFileW((g_base + L".log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    // relative Next/FG paths (and the defaults) are taken from the game's executable folder
+    // relative Next/FG paths: next to this DLL when the file is there (a host deployed in OptiScaler's
+    // custom\d4r\dlssg\ folder, #76), else the game's executable folder (and the defaults are taken from there)
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring exe_path = exe;
     std::wstring exe_dir = exe_path.substr(0, exe_path.find_last_of(L"\\/") + 1);
     auto resolve = [&](std::wstring p) {
         bool abs = (p.size() > 1 && p[1] == L':') || (!p.empty() && (p[0] == L'\\' || p[0] == L'/'));
-        return abs || _wcsicmp(p.c_str(), L"none") == 0 ? p : exe_dir + p;
+        if (abs || _wcsicmp(p.c_str(), L"none") == 0) return p;
+        const std::wstring local = dir + p;
+        return GetFileAttributesW(local.c_str()) != INVALID_FILE_ATTRIBUTES ? local : exe_dir + p;
     };
     // default next core: d4r's shim under a name OptiScaler's nvngx.dll load hook leaves alone (dlssg-install
     // keeps that copy in sync), else none
     std::wstring d4r_core = exe_dir + L"d4r\\d4r_dlssg_next.dll";
     std::wstring next = resolve(iniString(L"Next",
         GetFileAttributesW(d4r_core.c_str()) != INVALID_FILE_ATTRIBUTES ? d4r_core.c_str() : L"none"));
-    // d4r.ini: the game's d4r folder, or two levels above this DLL (d4r\fg\dlssg)
-    for (std::wstring p : {exe_dir + L"d4r\\d4r.ini", dir + L"..\\..\\d4r.ini"})
+    // d4r.ini: next to this DLL (#76), the game's d4r folder, or two levels above this DLL (d4r\fg\dlssg)
+    for (std::wstring p : {dir + L"d4r.ini", exe_dir + L"d4r\\d4r.ini", dir + L"..\\..\\d4r.ini"})
         if (g_d4rIni.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) g_d4rIni = p;
     // Model: full (DLSS-G's full model) or lite (NVIDIA FG Lite, DLSS-G >= 310.9.16); auto: Lite on RDNA3, full on
     // RDNA4 (as on Linux), by the GPU in the PnP tree, else by the kernel cache's generation. Each model has its DLL:
@@ -377,6 +384,7 @@ void load()
     g_dumpDir = iniString(L"DumpDir", L"");
     g_dumpAt = iniUInt(L"DumpAt", 600);
     g_dumpReal = iniUInt(L"DumpReal", 0);
+    g_flipMeterBridge = iniUInt(L"FlipMeterBridge", 1) != 0;
     {
         const std::wstring frames = d4rString(L"MultiFrameCountMax", L"D4R_FG_MULTI_FRAME_MAX", L"auto");
         wchar_t* end = nullptr;
@@ -568,17 +576,27 @@ void initFg(unsigned long long appId, const wchar_t* dataPath, void* device, uns
 void addFgCaps(void* params)
 {
     if (!params || !g_fg) return;
-    ms::setI(params, "FrameGeneration.Available", g_fgInited ? 1 : 0);
+    // OptiScaler's Nvngx_Custom asks for the capabilities before NVSDK_NGX_D3D12_Init_Ext (#76) and gives up on FG
+    // when it is reported unavailable then: with FG enabled and its DLL loaded it is offered, with the session's
+    // multi-frame capability (d4r.ini MultiFrameCountMax, else DLSS-G's 5), until init answers for itself.
+    const int available = g_fgInited || g_fgEnabled ? 1 : 0;
+    ms::setI(params, "FrameGeneration.Available", available);
     ms::setI(params, "FrameGeneration.NeedsUpdatedDriver", 0);
-    ms::setI(params, "FrameGeneration.FeatureInitResult", g_fgInited ? 1 : 0);
+    ms::setI(params, "FrameGeneration.FeatureInitResult", available);
     ms::setU(params, "FrameGeneration.MinDriverVersionMajor", 0);
     ms::setU(params, "FrameGeneration.MinDriverVersionMinor", 0);
-    ms::setI(params, "FrameInterpolation.Available", g_fgInited ? 1 : 0);
+    ms::setI(params, "FrameInterpolation.Available", available);
     ms::setI(params, "FrameInterpolation.NeedsUpdatedDriver", 0);
-    ms::setI(params, "FrameInterpolation.FeatureInitResult", g_fgInited ? 1 : 0);
+    ms::setI(params, "FrameInterpolation.FeatureInitResult", available);
     ms::setU(params, "FrameInterpolation.MinDriverVersionMajor", 0);
     ms::setU(params, "FrameInterpolation.MinDriverVersionMinor", 0);
-    if (!g_fgInited) return;
+    if (!g_fgInited) {
+        if (available) {
+            std::lock_guard<std::mutex> l(g_lock);
+            ms::setU(params, "DLSSG.MultiFrameCountMax", g_mfcOverride ? g_mfcOverride : g_mfcSeen ? g_mfcSeen : 5u);
+        }
+        return;
+    }
     using T = NgxResult (*)(void*);
     auto pop = fn<T>(g_fg, "NVSDK_NGX_D3D12_PopulateParameters_Impl");
     NgxResult r = pop ? pop(params) : kFail;
@@ -748,6 +766,8 @@ EXPORT NgxResult NVSDK_NGX_D3D12_GetScratchBufferSize(unsigned int feature, cons
         auto f = fn<T>(g_fg, "NVSDK_NGX_D3D12_GetScratchBufferSize");
         return f ? f(feature, params, size) : kFail;
     }
+    // no next core (#76): FG before init is not initialized yet, any other feature is not this host's
+    if (g_standalone) return feature == kFeatureFG && g_fg ? kNotInit : kNotFound;
     NEXT(T, "NVSDK_NGX_D3D12_GetScratchBufferSize", feature, params, size);
 }
 
@@ -815,6 +835,17 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
     load();
     if (feature == kFeatureFG && g_fg) {
         if (!g_fgInited) { logf("CreateFeature(FG) before dlssg init"); return kNotInit; }
+        if (params) {
+            // OptiScaler's FlipMeterFG_Dx12 calls NGX directly and passes Width/Height, not DLSSG.Width/Height (#76)
+            for (const char* axis : {"Width", "Height"}) {
+                unsigned value = 0;
+                const std::string key = std::string("DLSSG.") + axis;
+                if ((failed(ms::getU(params, key.c_str(), &value)) || !value) && !failed(ms::getU(params, axis, &value)) && value) {
+                    ms::setU(params, key.c_str(), value);
+                    logf("CreateFeature(FG): %s %u taken from %s", key.c_str(), value, axis);
+                }
+            }
+        }
         if (params && g_lite) {
             // FG Lite (DLSS-G >= 310.9.16): lighter candidate blending, no DL2Net refinement pass. DLSS-G uses it only
             // when UI recomposition is off (measured: with UserInterfaceRecompositionEnabled = 1 at create it silently
@@ -1124,6 +1155,119 @@ struct Dumper {
 };
 static Dumper g_dump;
 
+// Corrections to an evaluate's parameters for callers that do not follow Streamline's contract (#76), undone once
+// DLSS-G has recorded, as the caller owns the parameter block and the resources' states:
+// - DLSSG.ClipToPrevClip / PrevClipToClip / ClipToLensClip passed as all zeros (some OptiScaler/Streamline paths) break
+//   DLSS-G's reprojection (heavy ghosting and warping): an identity matrix stands in.
+// - OptiScaler's FlipMeterFG_Dx12 (AMD frame pacing) calls NGX directly with DLSSG.IsRecording = 1: its depth, motion
+//   and HUD-less inputs are still in COPY_DEST, its MvecScale is in pixels rather than normalised units, and it fills
+//   only BackbufferSubrect*, not InputBackbufferSubrect*. A state the barrier tracker has seen is used instead of
+//   COPY_DEST (a mismatched transition hangs the GPU, as in #72). FlipMeterBridge=0 turns this part off.
+struct EvalFixup {
+    static constexpr int kMatrices = 3, kInputs = 3;
+    void* p = nullptr;
+    ID3D12GraphicsCommandList* cl = nullptr;
+    void* savedMatrix[kMatrices] = {};
+    bool scaleSaved = false;
+    float scaleX = 0.0f, scaleY = 0.0f;
+    D3D12_RESOURCE_BARRIER barriers[kInputs] = {};
+    UINT transitions = 0;
+
+    static constexpr const char* kMatrixKeys[kMatrices] = {"DLSSG.ClipToPrevClip", "DLSSG.PrevClipToClip", "DLSSG.ClipToLensClip"};
+
+    static bool zero(const void* matrix)
+    {
+        const float* f = static_cast<const float*>(matrix);
+        for (int i = 0; i < 16; ++i)
+            if (f[i] != 0.0f) return false;
+        return true;
+    }
+
+    EvalFixup(void* params, ID3D12GraphicsCommandList* list) : p(params), cl(list)
+    {
+        if (!p) return;
+        static float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        static std::atomic<bool> loggedMatrix{false};
+        for (int i = 0; i < kMatrices; ++i) {
+            void* m = nullptr;
+            if (failed(ms::getPtr(p, kMatrixKeys[i], &m)) || !m || !zero(m)) continue;
+            savedMatrix[i] = m;
+            ms::setPtr(p, kMatrixKeys[i], identity);
+            if (!loggedMatrix.exchange(true))
+                logf("Evaluate(FG): %s is all zeros; an identity matrix stands in (logged once)", kMatrixKeys[i]);
+        }
+        unsigned recording = 0;
+        if (!g_flipMeterBridge || !cl || failed(ms::getU(p, "DLSSG.IsRecording", &recording)) || recording != 1) return;
+        static const char* inputs[kInputs] = {"DLSSG.Depth", "DLSSG.MVecs", "DLSSG.HUDLess"};
+        ID3D12Resource* motion = nullptr;
+        for (int i = 0; i < kInputs; ++i) {
+            ID3D12Resource* r = nullptr;
+            if (failed(ms::getD3D12(p, inputs[i], &r)) || !r) continue;
+            if (i == 1) motion = r;
+            bool seen = false;
+            for (UINT j = 0; j < transitions; ++j) seen |= barriers[j].Transition.pResource == r;
+            if (seen) continue;
+            unsigned tracked = 0;
+            const auto before = g_cubin && cux::resourceState(r, &tracked) ? (D3D12_RESOURCE_STATES)tracked
+                                                                          : D3D12_RESOURCE_STATE_COPY_DEST;
+            if (before & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) continue; // readable as it is
+            D3D12_RESOURCE_BARRIER& b = barriers[transitions++];
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = r;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = before;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        }
+        if (transitions) cl->ResourceBarrier(transitions, barriers);
+        unsigned mvW = 0, mvH = 0;
+        ms::getU(p, "DLSSG.MVecsSubrectWidth", &mvW);
+        ms::getU(p, "DLSSG.MVecsSubrectHeight", &mvH);
+        if ((!mvW || !mvH) && motion) {
+            const D3D12_RESOURCE_DESC d = motion->GetDesc();
+            if (!mvW) mvW = (unsigned)d.Width;
+            if (!mvH) mvH = d.Height;
+        }
+        float sx = 0.0f, sy = 0.0f;
+        if (mvW && mvH && !failed(ms::getF(p, "DLSSG.MvecScaleX", &sx)) && !failed(ms::getF(p, "DLSSG.MvecScaleY", &sy))) {
+            scaleX = sx; scaleY = sy; scaleSaved = true;
+            ms::setF(p, "DLSSG.MvecScaleX", sx / (float)mvW);
+            ms::setF(p, "DLSSG.MvecScaleY", sy / (float)mvH);
+        }
+        unsigned inputWidth = 0, w = 0, h = 0, x = 0, y = 0;
+        if ((failed(ms::getU(p, "DLSSG.InputBackbufferSubrectWidth", &inputWidth)) || !inputWidth) &&
+            !failed(ms::getU(p, "DLSSG.BackbufferSubrectWidth", &w)) && w &&
+            !failed(ms::getU(p, "DLSSG.BackbufferSubrectHeight", &h)) && h) {
+            ms::getU(p, "DLSSG.BackbufferSubrectBaseX", &x);
+            ms::getU(p, "DLSSG.BackbufferSubrectBaseY", &y);
+            ms::setU(p, "DLSSG.InputBackbufferSubrectBaseX", x);
+            ms::setU(p, "DLSSG.InputBackbufferSubrectBaseY", y);
+            ms::setU(p, "DLSSG.InputBackbufferSubrectWidth", w);
+            ms::setU(p, "DLSSG.InputBackbufferSubrectHeight", h);
+        }
+        static std::atomic<bool> loggedBridge{false};
+        if (!loggedBridge.exchange(true))
+            logf("Evaluate(FG): IsRecording = 1 (OptiScaler FlipMeter): motion %ux%u, MvecScale %.4f,%.4f -> %.6f,%.6f, "
+                 "%u input transition%s (FlipMeterBridge=0 in dlssg_host.ini turns this off; logged once)", mvW, mvH, sx, sy,
+                 mvW ? sx / (float)mvW : sx, mvH ? sy / (float)mvH : sy, transitions, transitions == 1 ? "" : "s");
+    }
+
+    ~EvalFixup()
+    {
+        if (!p) return;
+        if (transitions) {
+            for (UINT i = 0; i < transitions; ++i)
+                std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+            cl->ResourceBarrier(transitions, barriers);
+        }
+        if (scaleSaved) {
+            ms::setF(p, "DLSSG.MvecScaleX", scaleX);
+            ms::setF(p, "DLSSG.MvecScaleY", scaleY);
+        }
+        for (int i = 0; i < kMatrices; ++i)
+            if (savedMatrix[i]) ms::setPtr(p, kMatrixKeys[i], savedMatrix[i]);
+    }
+};
+
 static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params, void* cb)
 {
     using T = NgxResult (*)(void*, const NgxHandle*, void*, void*);
@@ -1185,6 +1329,7 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
     }
     NgxResult r;
     {
+        EvalFixup fixup(params, cl);
         cux::FgScope scope(g_cubin ? list : nullptr);
         r = f ? f(list, h->inner, params, cb) : kFail;
     }

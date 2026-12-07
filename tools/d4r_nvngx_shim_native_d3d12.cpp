@@ -86,15 +86,22 @@ static std::string engine_model_directory(const char* variable, const wchar_t* f
     return directory;
 }
 
+static bool rdna4_installed();
+
 static void load_engine_dx_model(std::unique_ptr<d4r::dx::Model>& model, const char* variable, const wchar_t* folder)
 {
     const std::string directory = engine_model_directory(variable, folder);
     try
     {
-        model = std::make_unique<d4r::dx::Model>(g.device, directory);
-        logf("engine backend (D3D12): model %s loaded%s", directory.c_str(),
+        // a K package built for RDNA 4 reads the WMMA registers in RDNA 4's layout: its DXIL network stays off other
+        // GPUs (issue #75)
+        const bool gfx12 = rdna4_installed();
+        model = std::make_unique<d4r::dx::Model>(g.device, directory, gfx12);
+        logf("engine backend (D3D12): model %s loaded%s%s", directory.c_str(),
              model->linearLighting() == 100 ? ", linear lighting full" :
-             model->linearLighting() == 50  ? ", linear lighting half" : "");
+             model->linearLighting() == 50  ? ", linear lighting half" : "",
+             !model->dxilNetwork() ? "; its DXIL network was built for RDNA 4 only (rebuild the engine models on this "
+                                     "GPU with install.cmd): preset K runs only with the HIP layers (d3dhip) here" : "");
     }
     catch (const std::exception& error)
     {
@@ -435,6 +442,10 @@ static void reap_engine_dx()
     const auto now = std::chrono::steady_clock::now();
     auto& retired = g_engineDx.retired;
     retired.erase(std::remove_if(retired.begin(), retired.end(), [&](const std::unique_ptr<EngineDxFeature>& state) {
+        // a d3dhip split recorded before the release and not executed yet still runs this state's network between
+        // its parts (issue #75); asked before the state's lock, which the split's hook takes under the split's
+        if (d4r_split::uses(state.get()))
+            return false;
         std::lock_guard<std::mutex> stateLock(state->mutex);
         return !state->pending && (state->idle() || now - state->released > std::chrono::seconds(5));
     }), retired.end());

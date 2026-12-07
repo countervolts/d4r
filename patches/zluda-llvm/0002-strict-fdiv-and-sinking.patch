@@ -1,0 +1,116 @@
+diff --git a/llvm/lib/Target/AMDGPU/SIISelLowering.cpp b/llvm/lib/Target/AMDGPU/SIISelLowering.cpp
+--- a/llvm/lib/Target/AMDGPU/SIISelLowering.cpp
++++ b/llvm/lib/Target/AMDGPU/SIISelLowering.cpp
+@@ -12501,8 +12501,13 @@
+ 
+   SDLoc SL(Op);
+   EVT VT = Op.getValueType();
+-  SDValue LHS = Op.getOperand(0);
+-  SDValue RHS = Op.getOperand(1);
++  // ZLUDA changes start
++  // A strict node carries the chain in operand 0, so the value operands are
++  // shifted by one (see FPExpansionBuilder).
++  FPExpansionBuilder B(Op, DAG);
++  SDValue LHS = B.getOperand(0);
++  SDValue RHS = B.getOperand(1);
++  // ZLUDA changes end
+ 
+   SDValue LHSExt = DAG.getNode(ISD::FP_EXTEND, SL, MVT::f32, LHS);
+   SDValue RHSExt = DAG.getNode(ISD::FP_EXTEND, SL, MVT::f32, RHS);
+@@ -12611,8 +12616,13 @@
+   Flags.setNoFPExcept(true);
+ 
+   SDLoc SL(Op);
+-  SDValue LHS = Op.getOperand(0);
+-  SDValue RHS = Op.getOperand(1);
++  // ZLUDA changes start
++  // A strict node carries the chain in operand 0, so the value operands are
++  // shifted by one (see FPExpansionBuilder).
++  FPExpansionBuilder B(Op, DAG);
++  SDValue LHS = B.getOperand(0);
++  SDValue RHS = B.getOperand(1);
++  // ZLUDA changes end
+ 
+   const SDValue One = DAG.getConstantFP(1.0, SL, MVT::f32);
+ 
+@@ -12741,8 +12751,13 @@
+     return FastLowered;
+ 
+   SDLoc SL(Op);
+-  SDValue X = Op.getOperand(0);
+-  SDValue Y = Op.getOperand(1);
++  // ZLUDA changes start
++  // A strict node carries the chain in operand 0, so the value operands are
++  // shifted by one (see FPExpansionBuilder).
++  FPExpansionBuilder B(Op, DAG);
++  SDValue X = B.getOperand(0);
++  SDValue Y = B.getOperand(1);
++  // ZLUDA changes end
+ 
+   const SDValue One = DAG.getConstantFP(1.0, SL, MVT::f64);
+ 
+diff --git a/llvm/lib/CodeGen/CodeGenPrepare.cpp b/llvm/lib/CodeGen/CodeGenPrepare.cpp
+--- a/llvm/lib/CodeGen/CodeGenPrepare.cpp
++++ b/llvm/lib/CodeGen/CodeGenPrepare.cpp
+@@ -7815,17 +7815,13 @@
+   bool Changed = false;
+   SmallVector<Use *, 4> ToReplace;
+   Instruction *InsertPoint = I;
+-  DenseMap<const Instruction *, unsigned long> InstOrdering;
+-  unsigned long InstNumber = 0;
+-  for (const auto &I : *TargetBB)
+-    InstOrdering[&I] = InstNumber++;
+ 
+   for (Use *U : reverse(OpsToSink)) {
+     auto *UI = cast<Instruction>(U->get());
+     if (isa<PHINode>(UI))
+       continue;
+     if (UI->getParent() == TargetBB) {
+-      if (InstOrdering[UI] < InstOrdering[InsertPoint])
++      if (UI->comesBefore(InsertPoint))
+         InsertPoint = UI;
+       continue;
+     }
+diff --git a/llvm/lib/Transforms/Scalar/Sink.cpp b/llvm/lib/Transforms/Scalar/Sink.cpp
+--- a/llvm/lib/Transforms/Scalar/Sink.cpp
++++ b/llvm/lib/Transforms/Scalar/Sink.cpp
+@@ -30,11 +30,6 @@
+ static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
+                          SmallPtrSetImpl<Instruction *> &Stores) {
+ 
+-  if (Inst->mayWriteToMemory()) {
+-    Stores.insert(Inst);
+-    return false;
+-  }
+-
+   // Don't sink static alloca instructions.  CodeGen assumes allocas outside the
+   // entry block are dynamically sized stack objects.
+   if (AllocaInst *AI = dyn_cast<AllocaInst>(Inst))
+@@ -104,9 +99,12 @@
+                             SmallPtrSetImpl<Instruction *> &Stores,
+                             DominatorTree &DT, LoopInfo &LI, AAResults &AA) {
+ 
+-  // Check if it's safe to move the instruction.
+-  if (!isSafeToMove(Inst, AA, Stores))
+-    return false;
++  // Record writes even when this instruction has no sink target: preceding
++  // reads must not be moved across them.
++  if (Inst->mayWriteToMemory()) {
++    Stores.insert(Inst);
++    return false;
++  }
+ 
+   // FIXME: This should include support for sinking instructions within the
+   // block they are currently in to shorten the live ranges.  We often get
+@@ -155,6 +153,11 @@
+   if (!SuccToSinkTo)
+     return false;
+ 
++  // Alias checks can scan every following write. Avoid doing that work for
++  // instructions whose uses already rule out sinking.
++  if (!isSafeToMove(Inst, AA, Stores))
++    return false;
++
+   LLVM_DEBUG(dbgs() << "Sink" << *Inst << " (";
+              Inst->getParent()->printAsOperand(dbgs(), false); dbgs() << " -> ";
+              SuccToSinkTo->printAsOperand(dbgs(), false); dbgs() << ")\n");
