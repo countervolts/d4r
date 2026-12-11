@@ -114,7 +114,7 @@ SHIM_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -DD4R_E
   -MMD -I"$ROOT/build/vulkan-include" -I"$ROOT/build/vulkan-staging" -I"$SPLIT_DIR")
 SHIM_CORE="$ROOT/tools/d4r_nvngx_shim.cpp"
 SHIM_HEADER="$ROOT/tools/d4r_nvngx_shim_internal.h"
-SHIM_SOURCES=("$ROOT"/tools/d4r_nvngx_shim*.cpp)
+SHIM_SOURCES=("$ROOT"/tools/d4r_nvngx_shim*.cpp "$ROOT/tools/d4r_d3d11_bridge.cpp")
 SHIM_OBJ_DIR="$ROOT/build/shim-objects"
 SHIM_ID_FILE="$SHIM_OBJ_DIR/.build-id"
 SHIM_FLAGS_FILE="$SHIM_OBJ_DIR/.flags"

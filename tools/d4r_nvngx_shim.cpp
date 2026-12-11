@@ -790,6 +790,13 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
         set_cuda_adapter_luid(luid);
         std::string adapterDetail, adapterPci;
         d4r_true_identity(device, adapterDetail, &adapterPci);
+        // A native Windows device has no vkd3d-proton interop to read the bus address from; ask the kernel thunks, so
+        // the bridge still finds the rendering GPU's target with an iGPU installed (else it drops the native kernels)
+        if (adapterPci.empty())
+        {
+            adapterPci = render_adapter_pci_address(device);
+            if (!adapterPci.empty()) adapterDetail += " (PCI address from the kernel adapter query)";
+        }
         SetEnvironmentVariableA("D4R_RENDER_PCI", adapterPci.empty() ? nullptr : adapterPci.c_str());
         logf("CUDA adapter mapping: %s; PCI match %s", adapterDetail.c_str(),
              adapterPci.empty() ? "unavailable (multiple compute devices will be refused)" : adapterPci.c_str());
@@ -2907,6 +2914,154 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_Shutdown1(ID3D12Device*)
     return NVSDK_NGX_D3D12_Shutdown();
 }
 
+// --- exported NGX D3D11 API -------------------------------------------------------
+//
+// d4r runs no engine on a D3D11 device. OptiScaler's D3D11 route (Dx11Upscaler = dlss_12) copies the game's textures
+// to its own D3D12 device and drives the D3D12 exports above; what it needs from this DLL beforehand is the D3D11
+// side of the handshake: its NVNGXProxy resolves NVSDK_NGX_D3D11_Init / _Init_Ext / _Init_ProjectID / capability
+// queries from the NGX library it loads, and treats DLSS as unavailable for a D3D11-only game without them.
+// Init therefore records the call and succeeds without starting anything: the real initialization (CUDA / engine
+// route, device-specific setup) happens at NVSDK_NGX_D3D12_Init on the D3D12 device that OptiScaler creates.
+// CreateFeature / EvaluateFeature on a D3D11 context are refused: no D3D11 resource is ever handed to the engine.
+
+static std::atomic<bool> g_d3d11Initialized{false};
+// Native D3D11 route (d4r_d3d11_native.inl, after the Vulkan frontend): DXVK's Vulkan device through the d3d11 bridge.
+static void d11_record_init(unsigned long long id, const wchar_t* dataPath, void* device, unsigned int sdkVersion,
+                            const NgxFeatureCommonInfo* info, const ProjectIdentity* project);
+static NgxResult d11_create_feature(void* context, unsigned int featureId, void* parameters, NgxHandle** handle);
+static NgxResult d11_evaluate_feature(void* context, const NgxHandle* handle, void* parameters, void* callback);
+static NgxResult d11_release_feature(NgxHandle* handle);
+static void d11_shutdown();
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_Init(unsigned long long applicationId, const wchar_t* dataPath, void* device,
+                                          const NgxFeatureCommonInfo* info, unsigned int sdkVersion)
+{
+    d11_record_init(applicationId, dataPath, device, sdkVersion, info, nullptr);
+    logf("NVSDK_NGX_D3D11_Init(app=%llu, device=%p, sdk=0x%x): recorded; the engine starts at the D3D12 Init",
+         applicationId, device, sdkVersion);
+    g_d3d11Initialized = true;
+    return NGX_SUCCESS;
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_Init_Ext(unsigned long long applicationId, const wchar_t* dataPath, void* device,
+                                              unsigned int sdkVersion, const NgxFeatureCommonInfo* info)
+{
+    d11_record_init(applicationId, dataPath, device, sdkVersion, info, nullptr);
+    logf("NVSDK_NGX_D3D11_Init_Ext(app=%llu, device=%p, sdk=0x%x): recorded", applicationId, device, sdkVersion);
+    g_d3d11Initialized = true;
+    return NGX_SUCCESS;
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_Init_ProjectID(const char* projectId, int engineType, const char* engineVersion,
+                                                    const wchar_t* dataPath, void* device, unsigned int sdkVersion,
+                                                    const NgxFeatureCommonInfo* info)
+{
+    ProjectIdentity project;
+    project.id = projectId != nullptr ? projectId : "";
+    project.engineType = engineType;
+    project.engineVersion = engineVersion != nullptr ? engineVersion : "";
+    d11_record_init(0, dataPath, device, sdkVersion, info, &project);
+    logf("NVSDK_NGX_D3D11_Init_ProjectID(project=%s, engine=%d %s, device=%p, sdk=0x%x): recorded",
+         projectId != nullptr ? projectId : "", engineType, engineVersion != nullptr ? engineVersion : "", device,
+         sdkVersion);
+    g_d3d11Initialized = true;
+    return NGX_SUCCESS;
+}
+
+// Capabilities for a D3D11 caller: the D3D12 answer once the engine is up, otherwise what the native route reports
+// (Super Sampling offered, nothing else), which needs no device.
+static NgxResult fill_d3d11_capabilities(void* parameters)
+{
+    if (g.ngxInitialized)
+        return fill_capabilities(parameters);
+    d4r_ngx_set_int(parameters, "SuperSampling.Available", 1);
+    d4r_ngx_set_int(parameters, "SuperSampling.NeedsUpdatedDriver", 0);
+    d4r_ngx_set_int(parameters, "SuperSampling.FeatureInitResult", NGX_SUCCESS);
+    d4r_ngx_set_int(parameters, "SuperSamplingDenoising.Available", 0);
+    d4r_ngx_set_int(parameters, "SuperSamplingDenoising.FeatureInitResult", NGX_FAIL_FEATURE_NOT_SUPPORTED);
+    d4r_ngx_set_int(parameters, "SuperSamplingDenoising.NeedsUpdatedDriver", 0);
+    d4r_ngx_set_uint(parameters, "SuperSampling.MinDriverVersionMajor", 0);
+    d4r_ngx_set_uint(parameters, "SuperSampling.MinDriverVersionMinor", 0);
+    d4r_ngx_set_uint(parameters, "SuperSamplingDenoising.MinDriverVersionMajor", 0);
+    d4r_ngx_set_uint(parameters, "SuperSamplingDenoising.MinDriverVersionMinor", 0);
+    d4r_ngx_set_void(parameters, "DLSSOptimalSettingsCallback", reinterpret_cast<void*>(&native_optimal_settings));
+    return NGX_SUCCESS;
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_GetParameters(void** parameters)
+{
+    if (parameters == nullptr)
+        return NGX_FAIL_INVALID_PARAMETER;
+    *parameters = new_parameters();
+    return fill_d3d11_capabilities(*parameters);
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_AllocateParameters(void** parameters)
+{
+    if (parameters == nullptr)
+        return NGX_FAIL_INVALID_PARAMETER;
+    *parameters = new_parameters();
+    return NGX_SUCCESS;
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_GetCapabilityParameters(void** parameters)
+{
+    if (parameters == nullptr)
+        return NGX_FAIL_INVALID_PARAMETER;
+    *parameters = new_parameters();
+    const NgxResult result = fill_d3d11_capabilities(*parameters);
+    int available = -1;
+    d4r_ngx_get_int(*parameters, "SuperSampling.Available", &available);
+    logf("NVSDK_NGX_D3D11_GetCapabilityParameters -> 0x%08x, SuperSampling.Available=%d", result, available);
+    return result;
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_DestroyParameters(void* parameters)
+{
+    return NVSDK_NGX_D3D12_DestroyParameters(parameters);
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_GetScratchBufferSize(unsigned int feature, const void* parameters, size_t* size)
+{
+    return NVSDK_NGX_D3D12_GetScratchBufferSize(feature, parameters, size);
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_GetFeatureRequirements(void* adapter, const void* discovery,
+                                                          NgxFeatureRequirement* requirement)
+{
+    return NVSDK_NGX_D3D12_GetFeatureRequirements(adapter, discovery, requirement);
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_CreateFeature(void* context, unsigned int featureId, void* parameters,
+                                                   NgxHandle** handle)
+{
+    return d11_create_feature(context, featureId, parameters, handle);
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_EvaluateFeature(void* context, const NgxHandle* handle, void* parameters,
+                                                     void* callback)
+{
+    return d11_evaluate_feature(context, handle, parameters, callback);
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_ReleaseFeature(NgxHandle* handle)
+{
+    return d11_release_feature(handle);
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_Shutdown()
+{
+    logf("NVSDK_NGX_D3D11_Shutdown");
+    g_d3d11Initialized = false;
+    d11_shutdown();
+    return NGX_SUCCESS;
+}
+
+D4R_EXPORT NgxResult NVSDK_NGX_D3D11_Shutdown1(void*)
+{
+    return NVSDK_NGX_D3D11_Shutdown();
+}
+
 D4R_EXPORT NgxResult NVSDK_NGX_UpdateFeature(const void*, unsigned int)
 {
     return NGX_SUCCESS;
@@ -2915,6 +3070,7 @@ D4R_EXPORT NgxResult NVSDK_NGX_UpdateFeature(const void*, unsigned int)
 #include "d4r_fsr_rr_backend.inl"
 
 #include "d4r_vulkan_frontend.inl"
+#include "d4r_d3d11_native.inl"
 
 // OptiScaler calls this after LoadLibrary returns, outside our DllMain. Nothing runs here but a log line: the
 // installer (install.sh / install.ps1) has already set up the D3D12 pair and OptiScaler.ini. GPU and CUDA/NGX work

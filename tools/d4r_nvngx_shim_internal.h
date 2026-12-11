@@ -1168,6 +1168,7 @@ enum class AmdGeneration { Unknown, Older, Rdna3, Rdna4 }; // ordered: newer com
 // The render GPU's driver version as four 16-bit fields (a.b.c.d), 0 when unknown; set by amd_render_generation.
 inline uint64_t g_renderDriverVersion = 0;
 AmdGeneration amd_render_generation(ID3D12Device* renderDevice);
+std::string render_adapter_pci_address(ID3D12Device* device);
 d4r::dx::MModel* native_engine_m(bool ldr, bool presetL = false);
 d4r::dx::rdna3::MModel* native_engine_m_rdna3(bool ldr, bool presetL);
 // --- per-feature state ---------------------------------------------------------

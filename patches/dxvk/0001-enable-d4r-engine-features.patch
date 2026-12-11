@@ -1,0 +1,72 @@
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+index 96dfa5d1..215e64a8 100644
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -252,6 +252,67 @@ namespace dxvk {
+     for (const auto& ext : extensions)
+       extensionNames.push_back(ext.extensionName);
+ 
++    // d4r: DLSS in D3D11. The upscaler records its compute work on this device (through IDXGIVkInteropDevice), so the
++    // device needs the extensions its network uses. Done here, on the way into vkCreateDevice, and not through
++    // DxvkDeviceFeatures / DxvkDeviceExtensions: those structs are shared with dxgi.dll (which builds the adapters),
++    // and a different layout in d3d11.dll alone breaks every DXVK build whose dxgi.dll is not ours. Off unless
++    // D4R_DXVK_ENGINE=1, and only what the GPU supports is turned on.
++    VkPhysicalDeviceShaderFloat8FeaturesEXT d4rFloat8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT };
++    VkPhysicalDeviceCooperativeMatrixFeaturesKHR d4rCoopMat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
++    VkPhysicalDevicePipelineBinaryFeaturesKHR d4rPipelineBinary = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR };
++    if (env::getEnvVar("D4R_DXVK_ENGINE") == "1") {
++      uint32_t d4rCount = 0u;
++      vk->vkEnumerateDeviceExtensionProperties(m_handle, nullptr, &d4rCount, nullptr);
++      std::vector<VkExtensionProperties> d4rAvailable(d4rCount);
++      vk->vkEnumerateDeviceExtensionProperties(m_handle, nullptr, &d4rCount, d4rAvailable.data());
++
++      auto d4rHas = [&] (const char* name) {
++        for (const auto& e : d4rAvailable)
++          if (!std::strcmp(e.extensionName, name))
++            return true;
++        return false;
++      };
++      auto d4rHasEnabled = [&] (const char* name) {
++        for (const char* e : extensionNames)
++          if (!std::strcmp(e, name))
++            return true;
++        return false;
++      };
++
++      VkPhysicalDeviceFeatures2 d4rQuery = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
++      void** d4rTail = &d4rQuery.pNext;
++      auto d4rLink = [&] (auto& feature) { *d4rTail = &feature; d4rTail = &feature.pNext; };
++
++      const bool useFloat8 = d4rHas(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
++      const bool useCoopMat = d4rHas(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
++      const bool usePipelineBinary = d4rHas(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
++      if (useFloat8) d4rLink(d4rFloat8);
++      if (useCoopMat) d4rLink(d4rCoopMat);
++      if (usePipelineBinary) d4rLink(d4rPipelineBinary);
++      vk->vkGetPhysicalDeviceFeatures2(m_handle, &d4rQuery);
++
++      // chain what the GPU supports onto the end of DXVK's own feature chain, and add its extensions
++      auto d4rTailOf = const_cast<VkPhysicalDeviceFeatures2*>(features);
++      VkBaseOutStructure* d4rLast = reinterpret_cast<VkBaseOutStructure*>(d4rTailOf);
++      while (d4rLast->pNext)
++        d4rLast = d4rLast->pNext;
++      void** d4rEnd = reinterpret_cast<void**>(&d4rLast->pNext);
++      auto d4rAdd = [&] (auto& feature, const char* name) {
++        feature.pNext = nullptr;
++        *d4rEnd = &feature;
++        d4rEnd = reinterpret_cast<void**>(&feature.pNext);
++        if (!d4rHasEnabled(name))
++          extensionNames.push_back(name);
++      };
++      if (useFloat8 && d4rFloat8.shaderFloat8) d4rAdd(d4rFloat8, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
++      if (useCoopMat && d4rCoopMat.cooperativeMatrix) d4rAdd(d4rCoopMat, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
++      if (usePipelineBinary && d4rPipelineBinary.pipelineBinaries) d4rAdd(d4rPipelineBinary, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
++      if (d4rQuery.features.shaderStorageImageExtendedFormats)
++        const_cast<VkPhysicalDeviceFeatures2*>(features)->features.shaderStorageImageExtendedFormats = VK_TRUE;
++      Logger::info(str::format("d4r engine features: float8 ", d4rFloat8.shaderFloat8, ", cooperative matrix ",
++        d4rCoopMat.cooperativeMatrix, ", pipeline binary ", d4rPipelineBinary.pipelineBinaries));
++    }
++
+     // Query queue infos
+     DxvkDeviceQueueMapping queueMapping = caps.getQueueMapping();
+ 
