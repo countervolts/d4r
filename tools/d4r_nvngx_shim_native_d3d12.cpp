@@ -173,6 +173,20 @@ static bool render_adapter_address(ID3D12Device* device, DWORD& bus, DWORD& addr
     return found;
 }
 
+// The render adapter's PCI address as "0000:bb:dd.f" (empty when the kernel thunks cannot answer). The CUDA bridge
+// selects its native kernels by the GPU target of the rendering GPU; with an iGPU beside the Radeon card it can only
+// tell them apart by this address, and a native Windows device (not vkd3d-proton's) has no other source for it.
+std::string render_adapter_pci_address(ID3D12Device* device)
+{
+    DWORD bus = 0, address = 0;
+    if (!render_adapter_address(device, bus, address))
+        return {};
+    char text[32];
+    std::snprintf(text, sizeof(text), "0000:%02x:%02x.%x", static_cast<unsigned>(bus & 0xff),
+                  static_cast<unsigned>((address >> 16) & 0x1f), static_cast<unsigned>(address & 0x7));
+    return text;
+}
+
 // The architecture of the AMD GPU the game renders on, from the PnP tree's PCI ids. When the render adapter's
 // address cannot be read, the newest AMD GPU installed (an iGPU beside a Radeon card is the older one).
 // Unknown: no AMD GPU found, or the PnP tree could not be read.

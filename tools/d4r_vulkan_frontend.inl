@@ -1394,7 +1394,8 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
     if (!native_vk_engine_image(state, resources[0], false, color) || !native_vk_engine_image(state, resources[1], false, depth) ||
         !native_vk_engine_image(state, resources[2], false, motion) || !native_vk_engine_image(state, resources[4], true, output))
         return refuse("a resource is not a single-mip, single-layer 2D image view");
-    const bool gameExposure = !presetM && !ldr && !autoExposure;
+    // no exposure texture and no AutoExposure: NGX uses exposure 1 (GameFrame::exposure empty), D3D11 callers often pass none
+    const bool gameExposure = !presetM && !ldr && !autoExposure && resources[3] != nullptr;
     if (gameExposure && !native_vk_engine_image(state, resources[3], false, exposure))
         return refuse("exposure without AutoExposure needs an exposure texture");
     color.x = params.colorBaseX; color.y = params.colorBaseY;

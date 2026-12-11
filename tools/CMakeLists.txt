@@ -253,6 +253,8 @@ if(MINGW)
                  INCLUDES "${Vulkan_INCLUDE_DIRS}" LIBS d3d12 dxgi)
         d4r_tool(vulkan_dlss_harness SOURCES vulkan_dlss_harness.cpp d4r_ngx_param_host.cpp "${NGX_PARAM}"
                  INCLUDES "${Vulkan_INCLUDE_DIRS}")
+        d4r_tool(d3d11_bridge_harness SOURCES d3d11_bridge_harness.cpp d4r_d3d11_bridge.cpp d4r_ngx_param_host.cpp
+                 "${NGX_PARAM}" INCLUDES "${Vulkan_INCLUDE_DIRS}" LIBS d3d11 dxgi uuid)
         d4r_tool(rr_backend_check SOURCES rr_backend_check.cpp d4r_ngx_param_host.cpp "${NGX_PARAM}"
                  LIBS d3d12 dxgi)
     endif()
