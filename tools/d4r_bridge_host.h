@@ -146,7 +146,21 @@ static const char* d4r_default_capture_dir(void)
 #else
 #include <dlfcn.h>
 #define D4R_HOST_ABI __attribute__((sysv_abi))
-static const char* d4r_default_capture_dir(void) { return "/tmp/d4r-dlss-cuda-modules"; }
+/* per-user, never /tmp (another user could create it first); "" means no capture */
+static const char* d4r_default_capture_dir(void)
+{
+    static char path[1024];
+    if (path[0] == '\0')
+    {
+        const char* xdg = getenv("XDG_CACHE_HOME");
+        const char* home = getenv("HOME");
+        if (xdg != NULL && xdg[0] == '/')
+            snprintf(path, sizeof(path), "%s/d4r-dlss-cuda-modules", xdg);
+        else if (home != NULL && home[0] == '/')
+            snprintf(path, sizeof(path), "%s/.cache/d4r-dlss-cuda-modules", home);
+    }
+    return path;
+}
 #define D4R_HIP_LIBRARY "libamdhip64.so.7"
 #define D4R_HIP_LIBRARY_FALLBACK "libamdhip64.so"
 #endif
