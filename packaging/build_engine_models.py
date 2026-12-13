@@ -64,16 +64,23 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+# the targets whose K layers the model gets as its HIP network: RDNA3 (vkhip), RDNA4 (d3dhip and vkhip), RDNA2
+# (unofficially, on AMD's driver only)
+HIP_K_ARCHS = ('gfx110', 'gfx120', 'gfx103')
+
+
 def vkhip_kernels(runtime, arch=''):
-    """The release's native K layers for vkhip (RDNA3; RDNA2 unofficially, on AMD's driver only): kernels/<ARCH>, the
-    target hip_device_only() read from HIP (D4R_GPU_ARCH overrides it there), or, when that is unknown, the one
-    gfx110x / gfx103x folder the release holds. A release ships every gfx110x folder, so without ARCH this found none
-    and K was packaged without its HIP layers (7800 XT / 7900 XT: "k has no HIP layers (hipnet.bin)"). None when no
-    folder fits."""
+    """The release's native K layers for the model's HIP network (RDNA3 and RDNA4; RDNA2 unofficially, on AMD's driver
+    only): kernels/<ARCH>, the target hip_device_only() read from HIP (D4R_GPU_ARCH overrides it there), or, when that
+    is unknown, the one gfx110x / gfx120x / gfx103x folder the release holds. A release ships every gfx110x folder, so
+    without ARCH this found none and K was packaged without its HIP layers (7800 XT / 7900 XT: "k has no HIP layers
+    (hipnet.bin)"); RDNA4 was left out altogether, which sent its Vulkan games' K to the slow Vulkan network. None when
+    no folder fits."""
     arch = arch or os.environ.get('D4R_GPU_ARCH', '')
     candidates = [runtime / 'kernels' / arch] if arch else \
-        sorted((runtime / 'kernels').glob('gfx110[0-3]')) + sorted((runtime / 'kernels').glob('gfx103[0-6]'))
-    candidates = [c for c in candidates if c.name.startswith(('gfx110', 'gfx103')) and
+        sorted((runtime / 'kernels').glob('gfx110[0-3]')) + sorted((runtime / 'kernels').glob('gfx120[01]')) + \
+        sorted((runtime / 'kernels').glob('gfx103[0-6]'))
+    candidates = [c for c in candidates if c.name.startswith(HIP_K_ARCHS) and
                   (c / 'dltss_pwin_enc0_layer.hsaco').is_file()]
     return candidates[0] if len(candidates) == 1 else None
 
@@ -333,6 +340,12 @@ def main():
         if not (kit / 'bin' / required).is_file():
             fail(f'{required} is missing from {kit / "bin"} (an incomplete d4r folder; extract the release again)')
     os.environ['D4R_DXC'] = str(kit / 'bin' / 'dxc.exe')
+    # SPIRV-Tools' optimizer: AMD's Windows driver (LLPC) compiles RR F's enc0 / dec0_1 and preset L's matrix stages
+    # only after spirv-opt -O (<stage>_llpc.spv); without it RR F crashes on the Vulkan route and L runs its slow
+    # soft-dot2 stages there
+    if not (kit / 'bin' / 'spirv-opt.exe').is_file():
+        fail(f'spirv-opt.exe is missing from {kit / "bin"} (an incomplete d4r folder; extract the release again)')
+    os.environ['D4R_SPIRV_OPT'] = str(kit / 'bin' / 'spirv-opt.exe')
     # an RDNA3 GPU: its own RR D / E packages beside the FP8 ones (which only an RDNA4 GPU loads)
     if arch.startswith('gfx110'):
         for name in ('rr-d', 'rr-e'):
@@ -394,11 +407,13 @@ def main():
                                  *(['--ldr'] if v == 'k-ldr' else []))
                         b.place(v, work / f'{v}-out')
             else:
-                # RDNA 3: the ten Swin layers as the native HIP network (the release's kernels/<target>-swin-hip, the
-                # dataflow set), which the D3D12 engine runs between its own stages (d3dhip): M 8.3 -> 5.5 ms, L
-                # 11.4 -> 8.9 ms at 720p -> 1440p on an RX 7700 XT
+                # RDNA 3 and RDNA 4: the ten Swin layers as the native HIP network (the release's
+                # kernels/<target>-swin-hip, the dataflow set), which the D3D12 engine runs between its own stages
+                # (d3dhip) and Vulkan games through vkhip: M 8.3 -> 5.5 ms, L 11.4 -> 8.9 ms at 720p -> 1440p on an
+                # RX 7700 XT; on an RX 9070 XT without it Vulkan M fell back to CUDA staging (29.6 ms) and L crashed
                 swin = runtime / 'kernels' / f'{arch}-swin-hip'
-                m_hip = ['--hip', swin] if arch.startswith('gfx110') and (swin / 'rrlite_enc1_4x4.hsaco').is_file() else []
+                m_hip = ['--hip', swin] if arch.startswith(('gfx110', 'gfx120')) and \
+                    (swin / 'rrlite_enc1_4x4.hsaco').is_file() else []
                 for v in (name, f'{name}-ldr'):
                     if v in models:
                         b.python(f'{v}.log', engine / 'compile_m.py', work / name, work / f'{v}-out', '--dxil', 'yes',

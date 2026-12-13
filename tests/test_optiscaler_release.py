@@ -69,6 +69,17 @@ class OptiScalerReleaseTests(unittest.TestCase):
             self.assertEqual(list(provenance['patched']['patches']), ['0001-fixture.patch'])
             self.assertEqual(provenance['release'], {'version': 'custom v10 input'})
 
+            # native Windows: the release's INI unchanged, d4r's values (Windows ones winning) for install.ps1
+            stock = Path(temporary) / 'stock'
+            stage(source, stock, windows, patched=built, stock_ini=True)
+            self.assertEqual((stock / 'OptiScaler.ini').read_bytes(), (source / 'OptiScaler.ini').read_bytes())
+            settings = (stock / 'd4r/optiscaler.settings').read_bytes()
+            self.assertIn(b'Spoofing.ForceNvidia=true\r\n', settings)
+            self.assertIn(b'fakenvapi.UseFakenvapi=true\r\n', settings)
+            self.assertNotIn(b'UseFakenvapi=false', settings)
+            provenance = json.loads((stock / 'd4r/source/optiscaler.json').read_text())
+            self.assertEqual(provenance['patched']['replaces'], ['OptiScaler.dll'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -46,7 +46,7 @@ if (Test-Path -LiteralPath $Ini) {
         Ok "OptiScaler NGX routing: NvngxPath=$path (d4r shim)"
         if ($normalized -ne $absolute) { Note 'a relative NvngxPath needs the game''s working directory to be this folder' }
     } else {
-        Misconfigured 'OptiScaler NGX routing: set [Libraries] NvngxPath=d4r\nvngx.dll (exactly once)'
+        Misconfigured 'OptiScaler NGX routing: set [Libraries] NvngxPath=d4r\nvngx.dll (exactly once; install.cmd writes it)'
         Note 'd4r\ngx\_nvngx.dll is the NVIDIA core for the shim, not the OptiScaler target'
     }
 } else { Bad "OptiScaler config: $Ini (re-extract the d4r zip)" }
