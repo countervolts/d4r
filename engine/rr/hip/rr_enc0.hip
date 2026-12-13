@@ -10,6 +10,9 @@
 #ifndef W_WIDE
 #error "W_WIDE (the widened weight copy's f16 element offset) is required"
 #endif
+#ifndef W_WIDT
+#error "W_WIDT (the engine's block-transposed widened copy, engine/rr/hip/build.sh) is required"
+#endif
 #define HEAD (W_WK1 - W_WK0)
 #define BRANCH (W_W1_1 - W_W1_0)
 
@@ -25,15 +28,27 @@ struct RrArgs {
 
 #define TS(o) ((tsharp_t*)(a.desc + (o)))
 #define LDA(base, k, mt, kt) lda_at(W, W_WIDE + (base) + 256u * ((mt) * ((k) / 16u) + (kt)) + 16u * g11_row(col))
+// RR_LDBT (build.sh D4R_RR_HIP_LDBT): B weight operands from the engine's transposed copy (two 16-byte loads) instead
+// of sixteen strided 2-byte loads; the same values, faster or slower per stage
+#if RR_LDBT
+#define LDB(base, n, kt, nt) ldbt_at(W, W_WIDT + (base) + 256u * ((kt) * ((n) / 16u) + (nt)) + 16u * col)
+#else
 #define LDB(base, n, kt, nt) ldb_at(W, W_WIDE + (base) + 256u * ((kt) * ((n) / 16u) + (nt)), col)
+#endif
 #define XF KVS   // before the attention: the key pixels' 32 FP8 features (plane 0 | plane 1), slot-major
+// the attention's K (96 rows of 16 words) and V^T (32 rows of V_S, padded against LDS bank conflicts) in KVS, both
+// widened (rr_hip.h stw8 / ldw8a): decoded once at the store instead of by every wave that reads them
+#define V_S 52u
+#define VS0 1536u
 
 KERNEL128 void rr_enc0(RrArgs a)
 {
-    SHARED uint32_t KVS[2u * 768u];   // the key features, then the current head's K (0..767) and V^T (768..)
+    SHARED uint32_t KVS[1536u + 32u * V_S];   // the key features, then the current head's K and V^T
     SHARED uint32_t XT[96u * 8u];     // the normalised key tokens; then the merge rows (16 x 128 FP8)
-    SHARED uint32_t NOISE[200u];      // the noise grid (sh words 0-199)
-    SHARED f16 O112[64u * 4u];
+    // at the outputs, in KVS once the attention has read it: the noise grid (sh words 0-199), then surface 112's values
+    typedef f16 f16a __attribute__((may_alias));
+    uint32_t* const NOISE = KVS;
+    f16a* const O112 = reinterpret_cast<f16a*>(KVS + 200u);
     const uint32_t tid = TID(), wv = tid >> 5u, lane = tid & 31u;
     const uint32_t hl = lane >> 4u, col = lane & 15u;
     const bool H = hl != 0u;
@@ -54,7 +69,6 @@ KERNEL128 void rr_enc0(RrArgs a)
 #pragma unroll
         for (uint32_t wd = 0u; wd < 4u; ++wd) { XF[tid * 8u + wd] = f0[wd]; XF[tid * 8u + 4u + wd] = f1[wd]; }
     }
-    for (uint32_t i = tid; i < 200u; i += 128u) NOISE[i] = ld32(G, sh + 4u * i);
     SYNC();
     // the embedding x = W2 q8(relu(W1 f + b1)) + b2 for token tiles n = wv (this wave's queries: x is also their
     // residual) and n = wv + 4 (the border keys, waves 0 and 1), then each key's norm in registers to XT
@@ -133,24 +147,25 @@ KERNEL128 void rr_enc0(RrArgs a)
             const u8v xa0 = lds8a(XT, n * 128u, 8u, col), xa1 = lds8a(XT, n * 128u + 4u, 8u, col);
             f8v ak = (f8v)0.0f, av = (f8v)0.0f;
             k32(ak, LDA(W_WK0 + HEAD * hd, 32u, c, 0u), xb0, LDA(W_WK0 + HEAD * hd, 32u, c, 1u), xb1);
-            st8(KVS, codes8(ak), n * 128u + 4u * c, 8u, lane);
+            stw8(KVS, codes8(ak), n * 256u + 8u * c, 16u, lane);
             k32(av, xa0, LDB(W_WV0 + HEAD * hd, 32u, 0u, c), xa1, LDB(W_WV0 + HEAD * hd, 32u, 1u, c));
-            st8(KVS, codes8(av), 768u + c * 384u + 4u * n, 24u, lane);
+            stw8(KVS, codes8(av), VS0 + c * 16u * V_S + 8u * n, V_S, lane);
         }
         SYNC();
         u8v Ob[2];
         {   // engine/rr/rr_attn.glsl
             u8v Qb[2];
 #pragma unroll
-            for (uint32_t c = 0u; c < 2u; ++c) Qb[c] = lds8b(KVS, wv * 128u + 4u * c, 8u, col);
+            for (uint32_t c = 0u; c < 2u; ++c) Qb[c] = ldw8b(KVS, wv * 256u + 8u * c, 16u, col);
             hv2 ep[6][4];
 #pragma unroll
             for (uint32_t kt = 0u; kt < 6u; ++kt) {
+                __builtin_amdgcn_sched_barrier(0);
                 f8v cc;
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
                     cc[i] = (float)w16(W, (W_BIAS0 + HEAD * hd) / 2u + kt * 1024u + 16u * wv + (8u * hl + (uint32_t)i) * 64u + col);
-                k32(cc, lds8a(KVS, kt * 128u, 8u, col), Qb[0], lds8a(KVS, kt * 128u + 4u, 8u, col), Qb[1]);
+                k32(cc, ldw8a(KVS, kt * 256u, 16u, col), Qb[0], ldw8a(KVS, kt * 256u + 8u, 16u, col), Qb[1]);
                 f16 e[8];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) e[i] = hb(ld16(W, W_CUBIC + 2u * bh((f16)cc[i])));
@@ -170,23 +185,25 @@ KERNEL128 void rr_enc0(RrArgs a)
             const f16 rs = o.x + o.y;
             const f16 r = h16(__builtin_amdgcn_rcpf((float)rs));
             const hv2 r2 = (hv2){r, r};
-            u8v Pb[6];
+            // P V: the probabilities of one k32 step at a time (both channel tiles' sums keep their k order)
+            f8v o8[2] = {(f8v)0.0f, (f8v)0.0f};
 #pragma unroll
-            for (uint32_t kt = 0u; kt < 6u; ++kt) {
-                u4v pw;
+            for (uint32_t ks = 0u; ks < 3u; ++ks) {
+                __builtin_amdgcn_sched_barrier(0);
+                u8v Pb[2];
 #pragma unroll
-                for (uint32_t q = 0u; q < 4u; ++q) pw[q] = wid2(pk(ep[kt][q] * r2));
-                Pb[kt] = g11_bw(pw, H);
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    u4v pw;
+#pragma unroll
+                    for (uint32_t q = 0u; q < 4u; ++q) pw[q] = wid2(pk(ep[2u * ks + h][q] * r2));
+                    Pb[h] = g11_bw(pw, H);
+                }
+#pragma unroll
+                for (uint32_t c = 0u; c < 2u; ++c)
+                    k32(o8[c], ldw8a(KVS, VS0 + c * 16u * V_S + 16u * ks, V_S, col), Pb[0], ldw8a(KVS, VS0 + c * 16u * V_S + 16u * ks + 8u, V_S, col), Pb[1]);
             }
 #pragma unroll
-            for (uint32_t c = 0u; c < 2u; ++c) {
-                f8v o8 = (f8v)0.0f;
-#pragma unroll
-                for (uint32_t ks = 0u; ks < 3u; ++ks)
-                    k32(o8, lds8a(KVS, 768u + c * 384u + 8u * ks, 24u, col), Pb[2u * ks], lds8a(KVS, 768u + c * 384u + 8u * ks + 4u, 24u, col),
-                        Pb[2u * ks + 1u]);
-                Ob[c] = g11_bw(wid8(o8), H);
-            }
+            for (uint32_t c = 0u; c < 2u; ++c) Ob[c] = g11_bw(wid8(o8[c]), H);
         }
 #pragma unroll
         for (uint32_t m = 0u; m < 2u; ++m) k32(R[m], LDA(W_WO0 + HEAD * hd, 32u, m, 0u), Ob[0], LDA(W_WO0 + HEAD * hd, 32u, m, 1u), Ob[1]);
@@ -240,6 +257,10 @@ KERNEL128 void rr_enc0(RrArgs a)
     }
 #pragma unroll
     for (uint32_t br = 0u; br < 4u; ++br) {
+        // scheduling fences in the MLP and the attention: the compiler would otherwise hoist every branch's / step's
+        // independent loads and conversions together, past the register budget of 8 waves per SIMD (exactly the same
+        // operations; the occupancy is what changes)
+        __builtin_amdgcn_sched_barrier(0);
         const uint32_t w1 = W_W1_0 + BRANCH * br, b1 = W_B1_0 + BRANCH * br, w2 = W_W2_0 + BRANCH * br;
         u8v Hb[2];
 #pragma unroll
@@ -266,7 +287,10 @@ KERNEL128 void rr_enc0(RrArgs a)
         const uint32_t mr = (ty2 >> 1u) < 2u ? 2u * (tx2 >> 1u) + (ty2 >> 1u) : 8u + 2u * (tx2 >> 1u) + (ty2 >> 1u) - 2u;
         const uint32_t blk = 2u * (ty2 & 1u) + (tx2 & 1u);
         const uint32_t o = outOff + (uint32_t)(ty * ex + tx) * 32u;
-        SYNC();   // XT is read; the merge rows reuse it
+        const uint32_t nz0 = ld32(G, sh + 4u * tid), nz1 = ld32(G, sh + 4u * (tid + 128u));
+        SYNC();   // XT and KVS are read; the merge rows reuse XT, the noise grid KVS
+        NOISE[tid] = nz0;
+        if (tid < 72u) NOISE[tid + 128u] = nz1;
 #pragma unroll
         for (uint32_t m = 0u; m < 2u; ++m) {
             const u2v tc = codes8(R[m]);
@@ -280,6 +304,7 @@ KERNEL128 void rr_enc0(RrArgs a)
     {   // the 32 -> 16 head and encoder 0's filter of the noise grid (two f16 fma chains, taps even / odd)
         f8v hv = ldh8(W, W_BH + 2u * (8u * hl));
         k32(hv, LDA(W_WH, 32u, 0u, 0u), Tb[0], LDA(W_WH, 32u, 0u, 1u), Tb[1]);
+        SYNC();   // the noise grid is in KVS
         f16 l[12];
 #pragma unroll
         for (int i = 0; i < 8; ++i) l[i] = (f16)hv[i];

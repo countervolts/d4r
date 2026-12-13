@@ -117,8 +117,14 @@ uint g11_row(uint r) { return (r >> 1u) | ((r & 1u) << 3u); }
 // FP8 vectors in the accumulator layout: element i of a lane (row i + 8 half) as byte i & 3 of word i >> 2
 #define F8V uvec2
 // the codes of an accumulator that holds binary16 values
+// RR_G11_CODE1: a code per conversion (g11_code) instead of two (g11_code2), for a stage where that is faster
+#if defined(RR_G11_FAST) && !defined(RR_G11_CODES) && !defined(RR_G11_CODE1)   // (G11_DIRECT, below: g11_code2)
+#define G11_CODES(dst, src) { (dst) = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
+    (dst)[i_ >> 2] |= g11_code2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1]))) << (8u * uint(i_ & 3)); }
+#else
 #define G11_CODES(dst, src) { (dst) = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
     (dst)[i_ >> 2] |= g11_code2f(float((src)[i_]), float((src)[i_ + 1])) << (8u * uint(i_ & 3)); }
+#endif
 // the B operand that is the accumulator-layout codes c (the gfx12 elementwise conversion of an accumulator into B):
 // rows 0..7 are half-wave 0's codes, 8..15 half-wave 1's
 #define G11_B(dst, c) { const uvec2 o_ = uvec2(subgroupShuffleXor((c).x, 16u), subgroupShuffleXor((c).y, 16u)); \
@@ -128,3 +134,44 @@ uint g11_row(uint r) { return (r >> 1u) | ((r & 1u) << 3u); }
 // an FP8 A (the accumulator's transpose) stored row-major leaves; each half-wave writes its 8 rows
 #define G11_ST(c, ARR, off, stride) { const uint b_ = (off) + (gl_SubgroupInvocationID & 15u) * (stride) + \
     (gl_SubgroupInvocationID >= 16u ? 2u : 0u); ARR[b_] = (c).x; ARR[b_ + 1u] = (c).y; }
+// G11_DIRECT: the B operands built straight from binary16 values (below) instead of through the codes; RR_G11_CODES
+// keeps the codes for a stage where that is faster (preset F's dec0_1 tail)
+#if defined(RR_G11_FAST) && !defined(RR_G11_CODES)
+#define G11_DIRECT
+#endif
+#ifdef RR_G11_FAST
+// operands straight from binary16 values (engine/rr/hip/rr_hip.h wid2, in RR_G11_FAST's form): the widened value of two
+// binary16 values' codes, g11_sc4(g11_code(x) | g11_code(y) << 8).x without the codes. Normals: RNE to 3 mantissa bits
+// in the bits, saturated at 448 (infinities and NaN too, as g11_code), the bias change; e4m3 subnormals (|x| < 2^-6):
+// |x| + 2 rounds |x| to a multiple of 2^-9 (nearest even) and the fma gives that times 2^-8 exactly; the sign kept.
+// Equal for all 65536 inputs (checked on the CPU).
+uint g11_wid2(f16vec2 v)
+{
+    const u16vec2 hv = u16vec2(float16BitsToUint16(v)), m = hv & uint16_t(0x7fffu);
+    const u16vec2 rn = (m + ((m >> uint16_t(7u)) & uint16_t(1u)) + uint16_t(0x3fu)) & uint16_t(0xff80u);
+    const u16vec2 wn = min(rn, u16vec2(uint16_t(0x5f00u))) - uint16_t(0x2000u);
+    precise f16vec2 sm = uint16BitsToFloat16(m) + f16vec2(2.0hf);
+    precise f16vec2 ws = fma(sm, f16vec2(0.00390625hf), f16vec2(-0.0078125hf));
+    const u16vec2 w = mix(wn, float16BitsToUint16(ws), lessThan(m, u16vec2(uint16_t(0x2400u))));
+    return pack32(w | (hv & uint16_t(0x8000u)));
+}
+// two codes from one g11_wid2 word (a widened value is its code at bits 7..14 with the sign at 15, never bit 14 set):
+// g11_code(v.x) | g11_code(v.y) << 8
+uint g11_code2(f16vec2 v)
+{
+    const uint w = g11_wid2(v), c = ((w >> 7u) & 0x007f007fu) | ((w >> 8u) & 0x00800080u);
+    return (c & 0xffu) | (c >> 8u);
+}
+// the B operand from the accumulator-layout widened pairs W_ (elements (0,1) (2,3) (4,5) (6,7) of each half-wave):
+// G11_B without the codes; rows 0..7 are half-wave 0's
+#define G11_BW(dst, W_) { const uvec4 o_ = uvec4(subgroupShuffleXor((W_).x, 16u), subgroupShuffleXor((W_).y, 16u), \
+    subgroupShuffleXor((W_).z, 16u), subgroupShuffleXor((W_).w, 16u)); const bool h_ = gl_SubgroupInvocationID >= 16u; \
+    const uvec4 a_ = h_ ? o_ : (W_), b_ = h_ ? (W_) : o_; f16vec2 l_; \
+    l_ = unpackFloat2x16(a_.x); (dst)[0] = l_.x; (dst)[1] = l_.y; l_ = unpackFloat2x16(a_.z); (dst)[2] = l_.x; (dst)[3] = l_.y; \
+    l_ = unpackFloat2x16(b_.x); (dst)[4] = l_.x; (dst)[5] = l_.y; l_ = unpackFloat2x16(b_.z); (dst)[6] = l_.x; (dst)[7] = l_.y; \
+    l_ = unpackFloat2x16(a_.y); (dst)[8] = l_.x; (dst)[9] = l_.y; l_ = unpackFloat2x16(a_.w); (dst)[10] = l_.x; (dst)[11] = l_.y; \
+    l_ = unpackFloat2x16(b_.y); (dst)[12] = l_.x; (dst)[13] = l_.y; l_ = unpackFloat2x16(b_.w); (dst)[14] = l_.x; (dst)[15] = l_.y; }
+// an accumulator that holds binary16 values as that B operand
+#define G11_BWA(dst, src) { uvec4 w_; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
+    w_[i_ >> 1] = g11_wid2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1]))); G11_BW(dst, w_) }
+#endif

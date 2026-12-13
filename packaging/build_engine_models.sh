@@ -172,6 +172,7 @@ if (( DO_RR )); then
       if (( gfx11 )) && [[ -f "$hip_set/rr-hip.txt" ]]; then
         if cmp -s "$hip_set/rr-hip.txt" <(python3 "$MODEL_TOOLS" rr-hip-signature "$WORK/$name"); then
           mkdir -p "$WORK/$name/hip"; cp -- "$hip_set"/*.hsaco "$WORK/$name/hip/"; extra=(hip)
+          [[ -f "$WORK/$name/enc0_gather.spv" ]] && extra+=(enc0_gather.spv)
         else
           echo "  $name: this model's layout differs from the prebuilt HIP stages; it keeps the Vulkan stages"
         fi

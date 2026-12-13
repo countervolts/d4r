@@ -401,7 +401,7 @@ int main(int argc, char** argv) try {
                 .write(static_cast<const char*>(staging.mapped), static_cast<std::streamsize>(bytes));
         }
         // D4R_ENGINE_RR_ARENA_SNAP=1: the arena after every network stage, F-arena-STAGE.bin (stage 0 = enc0 ... 10 = dec0)
-        for (unsigned st = 0; st <= 10; ++st) {
+        for (unsigned st = 0; st < 16; ++st) {   // (preset F: 0 - 15)
             size_t bytes = 0;
             if (const void* snap = engine.debugArenaSnapshot(st, bytes))
                 std::ofstream(outDir + "/" + std::to_string(f) + "-arena-" + std::to_string(st) + ".bin", std::ios::binary)

@@ -8,6 +8,9 @@
 #ifndef W_WIDE
 #error "W_WIDE (the widened weight copy's f16 element offset) is required"
 #endif
+#ifndef W_WIDT
+#error "W_WIDT (the engine's block-transposed widened copy, engine/rr/hip/build.sh) is required"
+#endif
 #define HEAD (W_WK1 - W_WK0)
 #define BRANCH (W_W1_1 - W_W1_0)
 
@@ -23,11 +26,21 @@ struct RrArgs {
 
 #define TS(o) ((tsharp_t*)(a.desc + (o)))
 #define LDA(base, k, mt, kt) lda_at(W, W_WIDE + (base) + 256u * ((mt) * ((k) / 16u) + (kt)) + 16u * g11_row(col))
+// RR_LDBT (build.sh D4R_RR_HIP_LDBT): B weight operands from the engine's transposed copy (two 16-byte loads) instead
+// of sixteen strided 2-byte loads; the same values, faster or slower per stage
+#if RR_LDBT
+#define LDB(base, n, kt, nt) ldbt_at(W, W_WIDT + (base) + 256u * ((kt) * ((n) / 16u) + (nt)) + 16u * col)
+#else
 #define LDB(base, n, kt, nt) ldb_at(W, W_WIDE + (base) + 256u * ((kt) * ((n) / 16u) + (nt)), col)
-// shared words: [LOW (48 x 16) | EX (36 x 32 used of 48 x 32)], then the attention's K (0..767) and V^T (768..)
-#define EX_AT 768u
+#endif
+// shared words: [LOW (48 x 32, widened) | EX (36 x 32 used of 48 x 32)], then the attention's K (0..1535) and V^T
+// (1536..), both widened (rr_hip.h stw8 / ldw8a: f16 value * 2^-8 pairs, decoded once at the store instead of by
+// every wave that reads them)
+#define LOW_S 36u   // padded row strides (words) against LDS bank conflicts
+#define V_S 52u
+#define EX_AT (48u * LOW_S)
 #define KS0 0u
-#define VS0 768u
+#define VS0 1536u   // K: 96 rows of 16 words; V^T: 32 rows of V_S
 
 // NVIDIA's tanh (dec0_m.comp tanhNV): the GPU's exp and reciprocal instructions
 DEV float tanhNV(float t)
@@ -41,10 +54,13 @@ DEV float tanhNV(float t)
 
 KERNEL128 void rr_dec0(RrArgs a)
 {
-    SHARED uint32_t POOL[48u * 16u + 48u * 32u];
+    SHARED uint32_t POOL[48u * LOW_S + 48u * 32u];
     SHARED uint32_t XT[96u * 8u];
-    SHARED f16 XR[64u * 32u];   // the window tokens before the norm, then (OUTF) the final tokens, natural channels
-    SHARED f16 TAP[100u * 4u];
+    // in the pool's LOW part once the expansion has read it: XR, the window tokens before the norm (read for the
+    // residual before the attention overwrites it), then (OUTF) the final tokens, natural channels; TAP after it
+    typedef f16 f16a __attribute__((may_alias));
+    f16a* const XR = reinterpret_cast<f16a*>(POOL);
+    f16a* const TAP = reinterpret_cast<f16a*>(POOL + 1024u);
     const uint32_t tid = TID(), wv = tid >> 5u, lane = tid & 31u;
     const uint32_t hl = lane >> 4u, col = lane & 15u;
     const bool H = hl != 0u;
@@ -64,7 +80,7 @@ KERNEL128 void rr_dec0(RrArgs a)
             const int X = mirror(X0 + (int)(r % 6u), hx), Y = mirror(Y0 + (int)(r / 6u), hy);
             u = ld32(A, loOff + (wd >> 3u) * lplane + (uint32_t)(Y * hx + X) * 32u + 4u * (wd & 7u));
         }
-        POOL[i] = u;
+        stw4(POOL + r * LOW_S + 2u * wd, u);
     }
     SYNC();
     {
@@ -77,7 +93,7 @@ KERNEL128 void rr_dec0(RrArgs a)
         for (uint32_t n = 0u; n < 3u; ++n) {
             u8v lb[4];
 #pragma unroll
-            for (uint32_t kt = 0u; kt < 4u; ++kt) lb[kt] = lds8b(POOL, n * 256u + 4u * kt, 16u, col);
+            for (uint32_t kt = 0u; kt < 4u; ++kt) lb[kt] = ldw8b(POOL, n * 16u * LOW_S + 8u * kt, LOW_S, col);
 #pragma unroll
             for (uint32_t mm = 0u; mm < 2u; ++mm) {
                 const uint32_t m = 2u * wv + mm;
@@ -154,31 +170,32 @@ KERNEL128 void rr_dec0(RrArgs a)
     // ---------------------------------------------------------------- attention, two heads
 #pragma unroll
     for (uint32_t hd = 0u; hd < 2u; ++hd) {
-        if (hd == 1u) SYNC();
+        SYNC();   // head 0: the residual is read from XR; head 1: the previous head's K and V are read
         for (uint32_t j = 0u; j < 3u; ++j) {   // 12 jobs (token tile n, channel tile c)
             const uint32_t job = wv + 4u * j, n = job >> 1u, c = job & 1u;
             const u8v xb0 = lds8b(XT, n * 128u, 8u, col), xb1 = lds8b(XT, n * 128u + 4u, 8u, col);
             const u8v xa0 = lds8a(XT, n * 128u, 8u, col), xa1 = lds8a(XT, n * 128u + 4u, 8u, col);
             f8v ak = (f8v)0.0f, av = (f8v)0.0f;
             k32(ak, LDA(W_WK0 + HEAD * hd, 32u, c, 0u), xb0, LDA(W_WK0 + HEAD * hd, 32u, c, 1u), xb1);
-            st8(POOL, codes8(ak), KS0 + n * 128u + 4u * c, 8u, lane);
+            stw8(POOL, codes8(ak), KS0 + n * 256u + 8u * c, 16u, lane);
             k32(av, xa0, LDB(W_WV0 + HEAD * hd, 32u, 0u, c), xa1, LDB(W_WV0 + HEAD * hd, 32u, 1u, c));
-            st8(POOL, codes8(av), VS0 + c * 384u + 4u * n, 24u, lane);
+            stw8(POOL, codes8(av), VS0 + c * 16u * V_S + 8u * n, V_S, lane);
         }
         SYNC();
         u8v Ob[2];
         {   // engine/rr/rr_attn.glsl
             u8v Qb[2];
 #pragma unroll
-            for (uint32_t c = 0u; c < 2u; ++c) Qb[c] = lds8b(POOL, KS0 + wv * 128u + 4u * c, 8u, col);
+            for (uint32_t c = 0u; c < 2u; ++c) Qb[c] = ldw8b(POOL, KS0 + wv * 256u + 8u * c, 16u, col);
             hv2 ep[6][4];
 #pragma unroll
             for (uint32_t kt = 0u; kt < 6u; ++kt) {
+                __builtin_amdgcn_sched_barrier(0);
                 f8v cc;
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
                     cc[i] = (float)w16(W, (W_BIAS0 + HEAD * hd) / 2u + kt * 1024u + 16u * wv + (8u * hl + (uint32_t)i) * 64u + col);
-                k32(cc, lds8a(POOL, KS0 + kt * 128u, 8u, col), Qb[0], lds8a(POOL, KS0 + kt * 128u + 4u, 8u, col), Qb[1]);
+                k32(cc, ldw8a(POOL, KS0 + kt * 256u, 16u, col), Qb[0], ldw8a(POOL, KS0 + kt * 256u + 8u, 16u, col), Qb[1]);
                 f16 e[8];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) e[i] = hb(ld16(W, W_CUBIC + 2u * bh((f16)cc[i])));
@@ -198,23 +215,25 @@ KERNEL128 void rr_dec0(RrArgs a)
             const f16 rs = o.x + o.y;
             const f16 r = h16(__builtin_amdgcn_rcpf((float)rs));
             const hv2 r2 = (hv2){r, r};
-            u8v Pb[6];
+            // P V: the probabilities of one k32 step at a time (both channel tiles' sums keep their k order)
+            f8v o8[2] = {(f8v)0.0f, (f8v)0.0f};
 #pragma unroll
-            for (uint32_t kt = 0u; kt < 6u; ++kt) {
-                u4v pw;
+            for (uint32_t ks = 0u; ks < 3u; ++ks) {
+                __builtin_amdgcn_sched_barrier(0);
+                u8v Pb[2];
 #pragma unroll
-                for (uint32_t q = 0u; q < 4u; ++q) pw[q] = wid2(pk(ep[kt][q] * r2));
-                Pb[kt] = g11_bw(pw, H);
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    u4v pw;
+#pragma unroll
+                    for (uint32_t q = 0u; q < 4u; ++q) pw[q] = wid2(pk(ep[2u * ks + h][q] * r2));
+                    Pb[h] = g11_bw(pw, H);
+                }
+#pragma unroll
+                for (uint32_t c = 0u; c < 2u; ++c)
+                    k32(o8[c], ldw8a(POOL, VS0 + c * 16u * V_S + 16u * ks, V_S, col), Pb[0], ldw8a(POOL, VS0 + c * 16u * V_S + 16u * ks + 8u, V_S, col), Pb[1]);
             }
 #pragma unroll
-            for (uint32_t c = 0u; c < 2u; ++c) {
-                f8v o8 = (f8v)0.0f;
-#pragma unroll
-                for (uint32_t ks = 0u; ks < 3u; ++ks)
-                    k32(o8, lds8a(POOL, VS0 + c * 384u + 8u * ks, 24u, col), Pb[2u * ks], lds8a(POOL, VS0 + c * 384u + 8u * ks + 4u, 24u, col),
-                        Pb[2u * ks + 1u]);
-                Ob[c] = g11_bw(wid8(o8), H);
-            }
+            for (uint32_t c = 0u; c < 2u; ++c) Ob[c] = g11_bw(wid8(o8[c]), H);
         }
 #pragma unroll
         for (uint32_t m = 0u; m < 2u; ++m) k32(R[m], LDA(W_WO0 + HEAD * hd, 32u, m, 0u), Ob[0], LDA(W_WO0 + HEAD * hd, 32u, m, 1u), Ob[1]);
@@ -268,6 +287,10 @@ KERNEL128 void rr_dec0(RrArgs a)
     }
 #pragma unroll
     for (uint32_t br = 0u; br < 4u; ++br) {
+        // scheduling fences in the MLP and the attention: the compiler would otherwise hoist every branch's / step's
+        // independent loads and conversions together, past the register budget of 8 waves per SIMD (exactly the same
+        // operations; the occupancy is what changes)
+        __builtin_amdgcn_sched_barrier(0);
         const uint32_t w1 = W_W1_0 + BRANCH * br, b1 = W_B1_0 + BRANCH * br, w2 = W_W2_0 + BRANCH * br;
         u8v Hb[2];
 #pragma unroll
@@ -285,6 +308,7 @@ KERNEL128 void rr_dec0(RrArgs a)
     }
 
     // ---------------------------------------------------------------- outputs, one token per thread
+    SYNC();   // the attention's K and V are read (XR reuses the pool)
     {
         const uint32_t t = inter(16u * wv + col);
 #pragma unroll

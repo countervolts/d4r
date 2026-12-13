@@ -55,11 +55,20 @@ GFX11 = os.environ.get('D4R_RR_GFX11') == '1'
 GFX11_DEFS = ['-DRR_GFX11', '-DRR_G11_FAST'] if GFX11 else []
 # the stages whose shared operand arrays hold widened binary16 instead of FP8 codes (rr2_m.comp RR_G11_WIDE: the same
 # values; faster where the stage's occupancy does not drop; RX 7900 XTX, 1280x720 -> 3840x2160, 2026-11-15)
-GFX11_WIDE = {'enc0', 'enc4', 'dec4_0', 'dec4_1', 'dec0_1'}
+GFX11_WIDE = set(os.environ.get('D4R_RR_G11_WIDE', 'enc0 enc4 dec4_0 dec4_1').split())   # D4R_RR_G11_WIDE overrides
+
+
+# the stages that build their B operands through the FP8 codes (RR_G11_CODES) instead of straight from the binary16
+# values (rr_gfx11.glsl G11_DIRECT); D4R_RR_G11_CODES overrides the list (space-separated)
+GFX11_CODES = set(os.environ.get('D4R_RR_G11_CODES', '').split())
+# the stages that convert into FP8 one value at a time (RR_G11_CODE1) instead of two (g11_code2): faster there
+GFX11_CODE1 = set(os.environ.get('D4R_RR_G11_CODE1', 'dec4_0').split())
 
 
 def gfx11_defs(stage):
-    return GFX11_DEFS + (['-DRR_G11_WIDE'] if GFX11 and stage in GFX11_WIDE else [])
+    return GFX11_DEFS + (['-DRR_G11_WIDE'] if GFX11 and stage in GFX11_WIDE else []) + \
+        (['-DRR_G11_CODES'] if GFX11 and stage in GFX11_CODES else []) + \
+        (['-DRR_G11_CODE1'] if GFX11 and stage in GFX11_CODE1 else [])
 RELAXED = 0 if GFX11 else int(os.environ.get('D4R_RR_RELAXED', '3') or 0)
 # the stages that have a one-wave shader for level 3 (engine/rr/rr2_w.comp: byte-identical to rr2_m.comp there, faster)
 ONE_WAVE = {'dec0_0'} if (sys.platform == 'win32' and os.environ.get('D4R_RR2_ONE_WAVE_ENC0') != '1') else {'dec0_0', 'enc0'}

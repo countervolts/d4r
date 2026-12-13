@@ -271,6 +271,9 @@ DEV u8v lda_at(const Buf& w, uint32_t element)
     const u4v u0 = ld128(w, 2u * element), u1 = ld128(w, 2u * element + 16u);
     return (u8v){u0.x, u0.z, u1.x, u1.z, u0.y, u0.w, u1.y, u1.w};
 }
+// a B operand from the block-transposed widened copy (W_WIDT, appended by the engine): this lane's column of the tile
+// is 16 contiguous elements at `element`, so it loads as lda_at does (the same values as ldb_at's strided loads)
+DEV u8v ldbt_at(const Buf& w, uint32_t element) { return lda_at(w, element); }
 // a B operand from a row-major 16 x 16 f16 tile at element `element`: this lane's column, k in order
 DEV u8v ldb_at(const Buf& w, uint32_t element, uint32_t col)
 {

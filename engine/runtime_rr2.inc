@@ -243,6 +243,15 @@ struct R2Engine {
     // every parameter block of the frame in one buffer (one upload per frame): the network stages', per tile the two
     // output passes', the pooling pass's and the exposure's, each at a 256-byte boundary
     Buffer paramAll;
+    Buffer snaps;
+    void snapArena(VkCommandBuffer cb, unsigned stage) {
+        if (!snaps.handle) return;
+        memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const VkBufferCopy region{0, arena.size * stage, arena.size};
+        vkCmdCopyBuffer(cb, arena.handle, snaps.handle, 1, &region);
+        memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    }
     std::array<VkDeviceSize, R2Network> paramAt{};
     std::vector<VkDeviceSize> postAt, downAt;
     VkDeviceSize pooledAt = 0, expAt = 0, paramBytes = 0;
@@ -454,7 +463,9 @@ struct R2Engine {
                     records[stage] = records[other] && R2Level[other] == R2Level[stage];
         const uint64_t arenaTotal = std::max({tileEnd, model.gather ? tail + gatherTail : 0, recordsAt + recordBytes});
         if (arenaTotal > 0xffffffffull) throw std::runtime_error("Ray Reconstruction: the render size is too large for the arena");
-        arena.create(d, arenaTotal, storage, debug, arenaAddress);
+        arena.create(d, arenaTotal, storage | (std::getenv("D4R_ENGINE_RR_ARENA_SNAP") ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u), debug, arenaAddress);
+        // debugging: D4R_ENGINE_RR_ARENA_SNAP=1, the arena after every network stage (host-visible)
+        if (std::getenv("D4R_ENGINE_RR_ARENA_SNAP")) snaps.create(d, arena.size * R2Network, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         values.create(d, 16, storage, debug);
         dummy.create(d, 4096, storage);
         exposure.blocksX = (rw + 15) / 16; exposure.blocks = exposure.blocksX * ((rh + 15) / 16);
@@ -842,6 +853,7 @@ struct R2Engine {
             if (recorder && recorder->recordStage(cb, stage, gx, gy, shift)) {
                 step();
                 stageStamp();
+                snapArena(cb, stage);
                 continue;
             }
             if (st.deferred && !b.network[stage][cur]) {   // the first frame (and input set) that runs this stage here
@@ -859,6 +871,7 @@ struct R2Engine {
                 step();
             }
             stageStamp();
+            snapArena(cb, stage);
         }
         stamp(2);
         // timing only: D4R_ENGINE_RR_SKIP=post,down,pooled leaves those passes out (the picture is wrong then)

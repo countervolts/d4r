@@ -19,6 +19,9 @@
 #ifndef W_WIDE
 #error "W_WIDE (the widened weight copy's f16 element offset) is required"
 #endif
+#ifndef W_WIDT
+#error "W_WIDT (the engine's block-transposed widened copy, engine/rr/hip/build.sh) is required"
+#endif
 #define KC (C / 32)
 #define MT (C / 16)
 #define NB (C / 8)
@@ -103,7 +106,13 @@ struct RrArgs {
 
 #define TS(o) ((tsharp_t*)(a.desc + (o)))
 #define LDA(base, k, mt, kt) lda_at(W, W_WIDE + (base) + 256u * ((mt) * ((k) / 16u) + (kt)) + 16u * g11_row(col))
+// RR_LDBT (build.sh D4R_RR_HIP_LDBT): B weight operands from the engine's transposed copy (two 16-byte loads) instead
+// of sixteen strided 2-byte loads; the same values, faster or slower per stage
+#if RR_LDBT
+#define LDB(base, n, kt, nt) ldbt_at(W, W_WIDT + (base) + 256u * ((kt) * ((n) / 16u) + (nt)) + 16u * col)
+#else
 #define LDB(base, n, kt, nt) ldb_at(W, W_WIDE + (base) + 256u * ((kt) * ((n) / 16u) + (nt)), col)
+#endif
 
 DEV void stx2(uint32_t* s, uint32_t at, u2v v, uint32_t lane) { s[at + 2u * lane] = v.x; s[at + 2u * lane + 1u] = v.y; }
 DEV u2v ldx2(const uint32_t* s, uint32_t at, uint32_t lane) { return (u2v){s[at + 2u * lane], s[at + 2u * lane + 1u]}; }

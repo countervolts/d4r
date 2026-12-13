@@ -8,7 +8,8 @@ usage: gen_enc0_m.py ENC0.generated.comp OUT.comp [--gather | --gather-hip]
 the scratch after the arena, window i (row-major) at the arena's end - (i + 1) x 4000 bytes (engine/runtime.h
 RGatherBytes)
 --gather-hip: only the translated gather, then each window's shared buffer sh (1000 words: the noise grid, then the two
-feature planes) to binding 23 at word 1000 x (window), for engine/rr/hip/rr_enc0.hip's native rest (vkhip).
+feature planes) to the binding after the stage's last (23 for preset D) at word 1000 x (window), for engine/rr/hip/rr_enc0.hip's native
+rest (vkhip).
 
 The translation's main is cut at its first workgroup barrier: by then the 10 x 10 pixels' features and the noise grid
 are in its shared buffer sh and the state surfaces 304 / 1016 are written. Model data derived from the user's DLL is in
@@ -50,7 +51,10 @@ def main():
     post = prologue[end + 1:]
     head = head.replace('shared uint mms[384];', 'shared uint mms[384 * 4];')
     if gather_hip:
-        decl = ('layout(set = 0, binding = 23, std430) writeonly buffer GatherOut { uint g[]; } gout;\n')
+        # after the stage's buffers, textures and surfaces, as engine/runtime_rr.inc binds it (23 for preset D; preset
+        # E's encoder 0 has five more textures and one more surface: 29)
+        binding = 1 + max(int(b) for b in re.findall(r'layout\(set = 0, binding = (\d+)', head))
+        decl = f'layout(set = 0, binding = {binding}, std430) writeonly buffer GatherOut {{ uint g[]; }} gout;\n'
         tail = ('    memoryBarrierShared(); barrier();\n'
                 '    {   // the window\'s sh to the gather buffer\n'
                 '        const uint win = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;\n'

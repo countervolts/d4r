@@ -117,8 +117,20 @@ layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
 #define Q8R(x) q8h(x)
 #ifdef RR_GFX11
 // dst: a uvec2 of codes in accumulator layout (zero before the first element); elements i and i + 1 of one word
+#if defined(G11_DIRECT) && !defined(RR_G11_CODE1)
+#define Q8R2(dst, i, x0, x1) { (dst)[uint(i) >> 2u] |= g11_code2(f16vec2(float16_t(x0), float16_t(x1))) << (8u * (uint(i) & 3u)); }
+#else
 #define Q8R2(dst, i, x0, x1) { const uint s_ = 8u * (uint(i) & 3u); (dst)[uint(i) >> 2u] |= (q8h(float16_t(x0)) << s_) | (q8h(float16_t(x1)) << (s_ + 8u)); }
+#endif
+#ifdef G11_DIRECT
+// q8(act(h)) widened, from the weight file's widened copy of the table (W_WIDE): that copy turns the NaN code into a
+// NaN; RR_G11_FAST's widening (g11_sc4) clears bit 14, which only that code sets
+#define ACTW(h) uint(w16u.w[W_WIDE + W_ACT + bh(h)])
+#define ACT8(dst, h) { uvec4 aw_; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
+    aw_[i_ >> 1] = (ACTW(float16_t((h)[i_])) | (ACTW(float16_t((h)[i_ + 1])) << 16u)) & 0xbfffbfffu; G11_BW(dst, aw_) }
+#else
 #define ACT8(dst, h) { F8V hc_; ACTQ8C(hc_, h) G11_B(dst, hc_) }
+#endif
 #else
 #define Q8R2(dst, i, x0, x1) { const vec2 v_ = vec2((x0), (x1)); fe4m3vec2 t_; saturatedConvertEXT(t_, v_); (dst)[i] = t_.x; (dst)[(i) + 1] = t_.y; }
 #define ACT8(dst, h) [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (dst)[i_] = ACTQ(float16_t((h)[i_]));
@@ -561,6 +573,9 @@ void main()
         B8 Pb[4];
 #ifdef RR_GFX11
         uvec2 PbC[4] = uvec2[4](uvec2(0u), uvec2(0u), uvec2(0u), uvec2(0u));
+#ifdef G11_DIRECT
+        uvec4 PbW[4];
+#endif
 #endif
         {
             float16_t e[4][8];
@@ -617,14 +632,18 @@ void main()
             [[unroll]] for (uint kt = 0u; kt < 4u; ++kt)
                 [[unroll]] for (uint q = 0u; q < 4u; ++q) {
                     precise f16vec2 pv = ep[kt][q] * r2;
-#ifdef RR_GFX11
+#if defined(RR_GFX11) && defined(G11_DIRECT)
+                    PbW[kt][q] = g11_wid2(pv);   // the widened pair straight from the binary16 values
+#elif defined(RR_GFX11)
                     PbC[kt][q >> 1u] |= (q8h(pv.x) | (q8h(pv.y) << 8u)) << (16u * (q & 1u));
 #else
                     { const fe4m3vec2 t_ = fe4m3vec2(pv); Pb[kt][2u * q] = t_.x; Pb[kt][2u * q + 1u] = t_.y; }
 #endif
                 }
         }
-#ifdef RR_GFX11
+#if defined(RR_GFX11) && defined(G11_DIRECT)
+        [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) G11_BW(Pb[kt], PbW[kt])
+#elif defined(RR_GFX11)
         [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) G11_B(Pb[kt], PbC[kt])
 #endif
         // O^T = V^T P^T, then the out-projection
@@ -641,7 +660,11 @@ void main()
 #if RR2_PHASE == 1
             Q8STB(o, arena.w, scBase() + SC_OB + (hd * 4u + wv) * 128u + c * 64u, 4u)
 #else
+#ifdef G11_DIRECT
+            G11_BWA(Ob[c], o)
+#else
             { F8V oc_; G11_CODES(oc_, o) G11_B(Ob[c], oc_) }
+#endif
 #endif
 #else
             Q8(Ob[c], o)
@@ -678,6 +701,9 @@ void main()
 #ifdef RR_GFX11
         NbC[m] = uvec2(0u);
 #endif
+#if defined(RR_GFX11) && defined(G11_DIRECT) && RR2_PHASE != 2
+        uvec4 NbW;
+#endif
 #if KIND != 2
         const uint xa = (16u * wv + col) * (C / 4u) + 4u * m + 2u * hl;
 #ifndef RR_G11_WIDE
@@ -700,13 +726,17 @@ void main()
             RESID(r1, AT[m][i + 1], s1, xb1)
             rv[m][i] = r0;
             rv[m][i + 1] = r1;
-#ifdef RR_GFX11
+#if defined(RR_GFX11) && defined(G11_DIRECT) && RR2_PHASE != 2
+            NbW[i >> 1] = g11_wid2(f16vec2(float16_t(r0), float16_t(r1)));   // straight from the binary16 values
+#elif defined(RR_GFX11)
             Q8R2(NbC[m], i, r0, r1)
 #else
             Q8R2(Nb[m], i, r0, r1)
 #endif
         }
-#if defined(RR_GFX11) && RR2_PHASE != 2   // (phase 2 only stores the codes: Mesa 26.1 crashes on a matrix that is built and never used)
+#if defined(RR_GFX11) && defined(G11_DIRECT) && RR2_PHASE != 2
+        G11_BW(Nb[m], NbW)
+#elif defined(RR_GFX11) && RR2_PHASE != 2   // (phase 2 only stores the codes: Mesa 26.1 crashes on a matrix that is built and never used)
         G11_B(Nb[m], NbC[m])
 #endif
     }

@@ -1201,8 +1201,11 @@ bool RRStages::create(VkPhysicalDevice physical, PFN_vkGetInstanceProcAddr insta
         FLoaded l{}; l.index = i; l.name = name;
         if (!l.module.parse(code->second)) { error = l.module.error; return false; }
         auto& module = l.module;
-        if (module.mach != gfx12Mach(120000) && module.mach != gfx12Mach(120001)) {
-            error = "preset F vkhip requires RDNA4"; return false;
+        // RDNA4 (FP8 matrices) or RDNA3 (kernels/rr/build_vkhip_f.sh on gfx11: the RR_GFX11 stages, f16 matrices)
+        const bool fGfx11 = module.mach == gfx11Mach(110000) || module.mach == gfx11Mach(110001) ||
+                            module.mach == gfx11Mach(110002) || module.mach == gfx11Mach(110003);
+        if (module.mach != gfx12Mach(120000) && module.mach != gfx12Mach(120001) && !fGfx11) {
+            error = "preset F vkhip requires RDNA3 or RDNA4"; return false;
         }
         if (files.mach && module.mach != files.mach) { error = "preset F code object targets another GPU"; return false; }
         auto k = module.kernels.find(name);
