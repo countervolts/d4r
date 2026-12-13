@@ -9,6 +9,7 @@ param(
     [switch]$EngineOnly,     # only the engine models (the DLLs are already installed)
     [switch]$RebuildEngine,  # build the models again even when a cached build fits
     [switch]$NoFrameGeneration,  # leave DLSS Frame Generation (RDNA3 / RDNA4) as it is
+    [switch]$NoOptiPatcher,  # do not add OptiPatcher (OptiScaler's ASI plugin for DLSS inputs in supported games)
     [string]$Folder = $PSScriptRoot
 )
 # Windows PowerShell 5.1 (what install.cmd runs) leaves $PSScriptRoot empty in parameter defaults
@@ -44,6 +45,12 @@ $SlFiles = [ordered]@{
     'sl.reflex.dll' = '443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122'
     'sl.pcl.dll' = '5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770'
 }
+# OptiPatcher (MIT, github.com/optiscaler/OptiPatcher): an OptiScaler ASI plugin that makes supported games hand
+# OptiScaler their DLSS inputs on AMD without spoofing. Spider-Man 2 on its FFX inputs smears trails (#73); with it the
+# game sends DLSS's own inputs. In games it does not support it does nothing.
+$OptiPatcherVersion = '0.42'
+$OptiPatcherUrl = "https://github.com/optiscaler/OptiPatcher/releases/download/v$OptiPatcherVersion/OptiPatcher_v$OptiPatcherVersion.asi"
+$OptiPatcherSha256 = '2a6e033aeda72d63281889480b2380da830530cf6e1e448e2056d451ade75f1b'
 
 function Fail([string]$Message) { Write-Host "install.ps1: $Message" -ForegroundColor Red; exit 1 }
 function Sha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -89,32 +96,51 @@ if (Test-Path -LiteralPath (Join-Path $Root 'd4r.asi')) {
     }
 }
 $optiIni = Join-Path $Game 'OptiScaler.ini'
-if ((Test-Path -LiteralPath $optiIni) -and -not (Test-Path -LiteralPath "$env:SystemRoot\System32\nvapi64.dll")) {
+# OptiScaler.ini KEY in [SECTION]: its value ($null when unset), or with VALUE, set it (only when unset, or also over
+# another value with -Overwrite). Returns whether it changed the file. Keeps the file's line endings.
+function Opti-Key([string]$Section, [string]$Key, [string]$Value = $null, [switch]$Overwrite) {
+    if (-not (Test-Path -LiteralPath $optiIni)) { return $null }
     $lines = [Collections.Generic.List[string]]([IO.File]::ReadAllText($optiIni) -split "`n")
+    $current = ''; $header = -1; $at = -1; $old = $null
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i].Trim()
+        if ($line -match '^\[(.+)\]') { $current = $Matches[1].Trim(); if ($current -eq $Section -and $header -lt 0) { $header = $i } }
+        elseif ($current -eq $Section -and $line -match "^$([regex]::Escape($Key))\s*=\s*(.*)$") { $at = $i; $old = $Matches[1].Trim(); break }
+    }
+    if (-not $PSBoundParameters.ContainsKey('Value')) { return $old }
+    if ($at -ge 0 -and ($old -eq $Value -or -not $Overwrite)) { return $false }
+    $cr = $(if ($lines.Count -and $lines[0].EndsWith("`r")) { "`r" } else { '' })
+    if ($at -ge 0) { $lines[$at] = "$Key=$Value$cr" }
+    elseif ($header -ge 0) { $lines.Insert($header + 1, "$Key=$Value$cr") }
+    else { $lines.Add("[$Section]$cr"); $lines.Add("$Key=$Value$cr") }
+    [IO.File]::WriteAllText($optiIni, ($lines -join "`n"), (New-Object Text.UTF8Encoding $false))
+    return $true
+}
+function Opti-True([string]$Value) { $Value -match '^(true|1|yes|on)$' }
+# d4r's OptiScaler values (d4r\optiscaler.settings: the release ships OptiScaler's own OptiScaler.ini): each key that is
+# missing or auto, so a value the user chose stays on a second run
+$optiSettings = Join-Path $Runtime 'optiscaler.settings'
+if ((Test-Path -LiteralPath $optiIni) -and (Test-Path -LiteralPath $optiSettings)) {
+    $set = @()
+    foreach ($line in Get-Content -LiteralPath $optiSettings) {
+        $line = $line.Trim()
+        if (-not $line -or $line.StartsWith('#') -or $line -notmatch '^([^.=]+)\.([^=]+)=(.*)$') { continue }
+        $section, $key, $value = $Matches[1], $Matches[2], $Matches[3]
+        $old = Opti-Key $section $key
+        if ($null -ne $old -and $old -ne '' -and $old -ne 'auto') { continue }
+        if (Opti-Key $section $key $value -Overwrite) { $set += "[$section] $key=$value" }
+    }
+    if ($set) { Write-Host "OptiScaler.ini: set d4r's values: $($set -join ', ')" }
+}
+if ((Test-Path -LiteralPath $optiIni) -and -not (Test-Path -LiteralPath "$env:SystemRoot\System32\nvapi64.dll")) {
     $changed = @()
     foreach ($want in @(@('fakenvapi', 'UseFakenvapi'), @('Spoofing', 'ForceNvidia'))) {
-        $section = ''; $header = -1; $found = $false
-        for ($i = 0; $i -lt $lines.Count; $i++) {
-            $line = $lines[$i].Trim()
-            if ($line -match '^\[(.+)\]') { $section = $Matches[1].Trim(); if ($section -eq $want[0]) { $header = $i } }
-            elseif ($section -eq $want[0] -and $line -match "^$($want[1])\s*=\s*(\S*)") {
-                $found = $true
-                if ($Matches[1] -notmatch '^(true|1|yes|on)$') {
-                    $lines[$i] = "$($want[1])=true" + $(if ($lines[$i].EndsWith("`r")) { "`r" } else { '' })
-                    $changed += "[$($want[0])] $($want[1])=true"
-                }
-                break
-            }
-        }
-        if (-not $found -and $header -ge 0) {
-            $lines.Insert($header + 1, "$($want[1])=true" + $(if ($lines[$header].EndsWith("`r")) { "`r" } else { '' }))
-            $changed += "[$($want[0])] $($want[1])=true"
-        }
+        $old = Opti-Key $want[0] $want[1]
+        # only in a section the file has (an older OptiScaler without ForceNvidia keeps its file as it is)
+        if ($null -eq $old -and -not (Select-String -LiteralPath $optiIni -SimpleMatch "[$($want[0])]" -Quiet)) { continue }
+        if (-not (Opti-True $old) -and (Opti-Key $want[0] $want[1] 'true' -Overwrite)) { $changed += "[$($want[0])] $($want[1])=true" }
     }
-    if ($changed) {
-        [IO.File]::WriteAllText($optiIni, ($lines -join "`n"), (New-Object Text.UTF8Encoding $false))
-        Write-Host "OptiScaler.ini: set $($changed -join ', '), which games need to offer DLSS here."
-    }
+    if ($changed) { Write-Host "OptiScaler.ini: set $($changed -join ', '), which games need to offer DLSS here." }
 }
 
 $Cache = if ($env:D4R_CACHE_DIR) { $env:D4R_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'd4r' }
@@ -362,6 +388,41 @@ function Install-FrameGeneration {
     if ($LASTEXITCODE -ne 0) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
 }
 
+# OptiPatcher in OptiScaler's plugin folder ([Plugins] Path: d4r.asi's folder in an ASI install, else v10's default
+# OptiScaler\plugins), with OptiScaler's ASI loading on. When it applies, OptiScaler turns DXGI spoofing off for that
+# game by itself ("(OP) Yes, Spoof No" in its menu). Cached in %LOCALAPPDATA%\d4r like NVIDIA's files. A failure is
+# reported, not fatal.
+function Install-OptiPatcher {
+    if ($NoOptiPatcher -or -not (Test-Path -LiteralPath $optiIni)) { return }
+    $path = Opti-Key 'Plugins' 'Path'
+    $plugins = $(if (-not $path -or $path -eq 'auto') { Join-Path $Game 'OptiScaler\plugins' }
+                 elseif ([IO.Path]::IsPathRooted($path)) { $path } else { Join-Path $Game $path })
+    $target = Join-Path $plugins 'OptiPatcher.asi'
+    if ((Valid $target $OptiPatcherSha256) -and (Opti-True (Opti-Key 'Plugins' 'LoadAsiPlugins'))) {
+        Write-Host "OptiPatcher $OptiPatcherVersion is already installed."; return
+    }
+    $cached = Join-Path $Cache "optipatcher\OptiPatcher_v$OptiPatcherVersion.asi"
+    if (-not (Valid $cached $OptiPatcherSha256)) {
+        Write-Host 'OptiPatcher (MIT, https://github.com/optiscaler/OptiPatcher) makes supported games, such as Spider-Man 2,'
+        Write-Host "hand OptiScaler DLSS's own inputs on AMD GPUs; other games are left as they are."
+        if (-not (Ask "Download OptiPatcher $OptiPatcherVersion (~105 KiB) and add it to OptiScaler's plugins?" $true)) {
+            Write-Host 'OptiPatcher: not installed (-NoOptiPatcher skips this question).'; return
+        }
+        $file = Join-Path $Tmp 'OptiPatcher.asi'
+        try { Invoke-WebRequest -Uri $OptiPatcherUrl -OutFile $file -UseBasicParsing }
+        catch { Write-Host "OptiPatcher: not installed, download failed ($($_.Exception.Message))." -ForegroundColor Yellow; return }
+        if (-not (Valid $file $OptiPatcherSha256)) {
+            Write-Host "OptiPatcher: not installed, SHA-256 mismatch for $OptiPatcherUrl." -ForegroundColor Yellow; return
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path $cached) | Out-Null
+        Move-Item -LiteralPath $file -Destination $cached -Force
+    }
+    New-Item -ItemType Directory -Force -Path $plugins | Out-Null
+    Copy-Item -LiteralPath $cached -Destination $target -Force
+    [void](Opti-Key 'Plugins' 'LoadAsiPlugins' 'true' -Overwrite)
+    Write-Host "Installed: $target (OptiScaler.ini [Plugins] LoadAsiPlugins=true)"
+}
+
 # d4r.asi beside this installer: connect it to OptiScaler (D3D12 pair, OptiScaler.ini)
 function Install-Asi {
     if (-not (Test-Path -LiteralPath (Join-Path $Root 'd4r.asi'))) { return }
@@ -374,6 +435,7 @@ try {
     if ($EngineOnly) { $NoEngine = $false } else { Install-Dlls }
     Install-Engine
     Install-Asi
+    Install-OptiPatcher
     Install-FrameGeneration
     Write-Host 'Done.'
 } finally {

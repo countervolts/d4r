@@ -22,6 +22,7 @@
 #   D4R_VCRUNTIME_DIR  Visual C++ runtime for glslangValidator.exe                  (scripts/stage_engine_kit.sh)
 # DLSS Frame Generation (d4r\fg\dlssg; install.ps1 downloads NVIDIA's DLLs and translates their kernels):
 #   D4R_SPIRV_VAL    SPIRV-Tools' spirv-val.exe for the kernel translator     default: $VULKAN_SDK/Bin/spirv-val.exe
+#   D4R_SPIRV_OPT    SPIRV-Tools' spirv-opt.exe for the engine model builder     default: spirv-val.exe's folder
 #   D4R_SPIRV_TOOLS_LICENSE  its LICENSE (Apache-2.0)                                                       (required)
 # The native kernels (scripts/stage_native_kernels.sh):
 #   D4R_ROCM_DIR     AMD HIP SDK with clang                             default: the newest C:/ROCm/<version>
@@ -108,7 +109,9 @@ fi
 # Upstream v10 turns DLSS off on every non-NVIDIA GPU under native Windows: dxgi.dll and the INI come from the
 # release's source commit with patches/optiscaler-windows (Spoofing.ForceNvidia), the rest from the release.
 OPTI_BUILD="${D4R_OPTISCALER_BUILD:-$("$ROOT/scripts/build_optiscaler_windows.sh")}"
-"$PYTHON" "$ROOT/scripts/stage_optiscaler.py" --patched "$OPTI_BUILD" "$OPTI" "$STAGE"   "$ROOT/packaging/optiscaler-windows.settings"
+# OptiScaler.ini stays the release's own; install.ps1 writes d4r's values (d4r\optiscaler.settings) into it
+"$PYTHON" "$ROOT/scripts/stage_optiscaler.py" --patched "$OPTI_BUILD" --stock-ini "$OPTI" "$STAGE" \
+  "$ROOT/packaging/optiscaler-windows.settings"
 
 # d4r itself: the shim, which runs the native D3D12 engine in the game; the CUDA bridge, ZLUDA and NVAPI, which
 # run NGX's CUDA backend for what the engine does not cover and for the model builder's test frames. Their debug
@@ -136,6 +139,11 @@ D4R_KIT_PLATFORM=windows "$ROOT/scripts/stage_engine_kit.sh" "$STAGE/d4r"
 # kernel translator with its T1 kernels and spirv-val; install.ps1 (d4r\tools\fg_install.py) downloads NVIDIA's DLSS-G
 # DLLs and Streamline and translates their kernels on the user's machine. No NVIDIA file is packaged.
 SPIRV_VAL="${D4R_SPIRV_VAL:-${VULKAN_SDK:+$VULKAN_SDK/Bin/spirv-val.exe}}"
+# the engine model builder's spirv-opt (RR F's and preset L's <stage>_llpc.spv for AMD's Windows driver), same
+# SPIRV-Tools release and license as spirv-val
+SPIRV_OPT="${D4R_SPIRV_OPT:-${SPIRV_VAL:+$(dirname "$SPIRV_VAL")/spirv-opt.exe}}"
+[[ -f "$SPIRV_OPT" ]] || { echo "missing spirv-opt.exe (set D4R_SPIRV_OPT or VULKAN_SDK)" >&2; exit 2; }
+cp "$SPIRV_OPT" "$STAGE/d4r/tools/models/bin/spirv-opt.exe"
 : "${D4R_SPIRV_TOOLS_LICENSE:?set D4R_SPIRV_TOOLS_LICENSE to SPIRV-Tools\' LICENSE (Apache-2.0)}"
 FG="$STAGE/d4r/fg/dlssg"
 for f in "$ROOT/fg/dlssg/host/build/nvngx.dll_dlssg_host.dll" "$ROOT/fg/dlssg/host/build/nvxrt-scan.exe" "$SPIRV_VAL"; do
@@ -187,14 +195,19 @@ for pid in "${pending[@]}"; do wait "$pid" || failed=1; done
 [[ "$failed" == 0 ]] || { echo "texture kernel build failed; no release ZIP created" >&2; exit 1; }
 D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCHS="$ARCHS" D4R_PACKAGE_KERNEL_JOBS="$JOBS" \
   "$ROOT/scripts/stage_native_kernels.sh" "$STAGE/d4r" installer
-# RDNA 3 d3dhip for presets M and L: the ten Swin layers as the native HIP network's dataflow set (flag pointers in
-# their parameter blocks, so never ZLUDA's native set), in kernels/<target>-swin-hip; build-engine-models.py packages
-# them into the M and L models (compile_m.py --hip) on a GPU of that target.
+# RDNA 3 and RDNA 4 d3dhip / vkhip for presets M and L: the ten Swin layers as the native HIP network's dataflow set
+# (flag pointers in their parameter blocks, so never ZLUDA's native set), in kernels/<target>-swin-hip;
+# build-engine-models.py packages them into the M and L models (compile_m.py --hip) on a GPU of that target. RDNA 4
+# takes the native FP8 build (the set the 9070 XT climb measured: docs/hillclimb/journal.md).
 for arch in $ARCHS; do
-  [[ "$arch" == gfx110* ]] || continue
+  case "$arch" in gfx110*) fp8=0 ;; gfx120*) fp8=1 ;; *) continue ;; esac
   log="$TMP/swin-hip-$arch.log"
-  D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCH="$arch" D4R_VKHIP_LAYERS=1 "$ROOT/kernels/build.sh" m "$STAGE/d4r/kernels/$arch-swin-hip" \
+  D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCH="$arch" D4R_VKHIP_LAYERS=1 D4R_NATIVE_FP8="$fp8" \
+    "$ROOT/kernels/build.sh" m "$STAGE/d4r/kernels/$arch-swin-hip" \
     > "$log" 2>&1 || { echo "Swin HIP layers for $arch failed:" >&2; tail -20 "$log" >&2; exit 1; }
+  [[ -f "$STAGE/d4r/kernels/$arch-swin-hip/rrlite_enc1_4x4.hsaco" ]] ||
+    { echo "Swin HIP layers for $arch: no rrlite_enc1_4x4.hsaco" >&2; exit 1; }
+  rm -f "$STAGE/d4r/kernels/$arch-swin-hip"/*.resolution.txt
 done
 
 # licenses and sources
