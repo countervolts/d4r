@@ -1115,11 +1115,11 @@ static void load_zluda(void)
         snprintf(root, sizeof(root), "%s", xdg);
     else if (home != NULL)
         snprintf(root, sizeof(root), "%s/.cache", home);
-    if (accuracy)
+    if (accuracy && root[0] != '\0') /* no /tmp fallback: kernels load from this cache */
     {
         /* FAST_MATH is not fingerprinted by older ZLUDA runtimes. Use a separate cache even
            when a previous run explicitly enabled that experimental compiler switch. */
-        if (snprintf(cache_home, sizeof(cache_home), "%s/d4r-accuracy", root[0] != '\0' ? root : "/tmp/.cache") >= (int)sizeof(cache_home))
+        if (snprintf(cache_home, sizeof(cache_home), "%s/d4r-accuracy", root) >= (int)sizeof(cache_home))
         {
             set_load_error("accuracy cache path is too long");
             return;
@@ -2700,7 +2700,9 @@ static void capture_ptx_if_present(const void* image, const char* api)
             DWORD length = GetEnvironmentVariableA("D4R_CUDA_CAPTURE_DIR", capture_dir, sizeof(capture_dir));
             if (length == 0 || length >= sizeof(capture_dir))
                 strcpy(capture_dir, d4r_default_capture_dir());
-            mkdir(capture_dir, 0700);
+            if (capture_dir[0] == '\0')
+                return;
+            make_directories(capture_dir);
 
             pthread_mutex_lock(&trace_lock);
             const unsigned int sequence = ++capture_sequence;
@@ -2764,7 +2766,9 @@ static void capture_ptx_if_present(const void* image, const char* api)
     DWORD length = GetEnvironmentVariableA("D4R_CUDA_CAPTURE_DIR", capture_dir, sizeof(capture_dir));
     if (length == 0 || length >= sizeof(capture_dir))
         strcpy(capture_dir, d4r_default_capture_dir());
-    mkdir(capture_dir, 0700);
+    if (capture_dir[0] == '\0')
+        return;
+    make_directories(capture_dir);
 
     pthread_mutex_lock(&trace_lock);
     const unsigned int sequence = ++capture_sequence;
