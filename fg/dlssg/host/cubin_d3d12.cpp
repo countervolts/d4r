@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <deque>
 #include <map>
 #include <memory>
@@ -271,6 +272,9 @@ struct CuFunction {
     std::map<PipeKey, VkPipeline> pipelines;
     uint64_t launches = 0;
     bool warned = false;
+    int dxUsesGlobal = -1; // -1 unchecked, 0 pure texture/surface kernel (no nvx_mem), 1 uses global pointers
+    bool dxHasExactP64 = false;
+    std::vector<uint32_t> dxP64Offsets; // sorted unique 8-byte-aligned param offsets read by nvx_p64()
 };
 
 // an NvAPI_D3D12_CreateCubinComputeShader* object: a function with its block shape
@@ -1226,7 +1230,7 @@ struct PtrHeap
 {
     ID3D12Heap* heap = nullptr;
     ID3D12Resource* span = nullptr;
-    uint64_t va = 0, size = 0, used = 0;
+    uint64_t va = 0, size = 0, used = 0, peakUsed = 0;
     uint64_t id = 0;     // stable across erases (PtrHeapRef finds its heap by it)
     uint32_t live = 0;   // DLSS-G buffers placed in it and not destroyed yet
 };
@@ -1244,8 +1248,9 @@ void ptrHeapsDropDead(bool keepLast)
     for (size_t i = 0; i < g_ptrHeaps.size();) {
         PtrHeap& c = g_ptrHeaps[i];
         if (c.live != 0 || (keepLast && g_ptrHeaps.size() == 1)) { ++i; continue; }
-        logf("pointer heap: %llu MB at 0x%llx released (its DLSS-G buffers are gone)", (unsigned long long)(c.size >> 20),
-             (unsigned long long)c.va);
+        logf("pointer heap: %llu MB at 0x%llx released (peak used %llu KB / %llu MB, its DLSS-G buffers are gone)",
+             (unsigned long long)(c.size >> 20), (unsigned long long)c.va,
+             (unsigned long long)(c.peakUsed >> 10), (unsigned long long)(c.size >> 20));
         if (c.span) c.span->Release();
         if (c.heap) c.heap->Release();
         g_ptrHeaps.erase(g_ptrHeaps.begin() + i);
@@ -1285,7 +1290,7 @@ static const GUID kPtrHeapRefGuid = {0x6c1f7a52, 0x3d0b, 0x4e8a, {0x9b, 0x61, 0x
 bool g_ptrHeapOff = false;
 bool g_ptrHeapOn = false;   // set by configure(): [Host] Route=dxil (or CUX_PTRHEAP=1)
 void* o_committed = nullptr;
-static const uint64_t kPtrHeapBytes = 256ull << 20;
+uint64_t g_ptrHeapBytes = 256ull << 20;
 
 // Buffers on the game's device that are not in a pointer heap (any thread, any creator): the DXIL route must not run
 // a launch that reaches one (rt.hlsl clamps every offset into the heap: such an access reads or writes the wrong
@@ -1403,7 +1408,7 @@ HRESULT STDMETHODCALLTYPE pCommittedImpl(ID3D12Device* dv, const D3D12_HEAP_PROP
         ptrHeapsDropDead(false);   // a released feature's heap: gone before the new one, so one heap stays
         PtrHeap c;
         c.id = ++g_ptrHeapIds;
-        c.size = std::max<uint64_t>(kPtrHeapBytes, (ai.SizeInBytes + 0xffff) & ~0xffffull);
+        c.size = std::max<uint64_t>(g_ptrHeapBytes, (ai.SizeInBytes + 0xffff) & ~0xffffull);
         D3D12_HEAP_DESC hd{};
         hd.SizeInBytes = c.size;
         hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1450,7 +1455,14 @@ HRESULT STDMETHODCALLTYPE pCommittedImpl(ID3D12Device* dv, const D3D12_HEAP_PROP
              (unsigned long long)va, (unsigned long long)(h->va + off));
         g_ptrHeapOff = true;
     }
+    const uint64_t prevMark = h->peakUsed >> 24;
     h->used = off + ai.SizeInBytes;
+    if (h->used > h->peakUsed) h->peakUsed = h->used;
+    const uint64_t newMark = h->peakUsed >> 24;
+    if (newMark > prevMark)
+        logf("pointer heap %llu: used %llu KB (%llu MB / %llu MB)", (unsigned long long)h->id,
+             (unsigned long long)(h->peakUsed >> 10), (unsigned long long)(h->peakUsed >> 20),
+             (unsigned long long)(h->size >> 20));
     static int logged = 0;
     if (logged++ < 4)
         logf("pointer heap: DLSS-G buffer of %llu bytes placed at offset %llu (0x%llx)", (unsigned long long)d->Width,
@@ -1681,6 +1693,11 @@ struct Chain {
     std::atomic<ID3D12GraphicsCommandList*> target{nullptr};   // null: the list itself
     std::atomic<bool> dirty{false};
     bool closed = false;
+    bool dxBound = false;
+    bool dxNeedsBarrier = false;
+    uint64_t dxSpan = 0;
+    ID3D12Resource* dxSpanRes = nullptr;
+    ID3D12PipelineState* dxPso = nullptr;
     D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     BoundState state;
     std::vector<Batch*> batches;   // batches[k] runs after part k-1 (part -1 = the list itself)
@@ -1707,6 +1724,8 @@ Chain* findChain(void* list)
     return nullptr;
 }
 
+void leaveDx(Chain* c, ID3D12GraphicsCommandList* t);
+
 } // namespace
 } // namespace cux
 
@@ -1721,9 +1740,13 @@ extern "C" void* cux_split_target(void* self, unsigned slot)
     if (g_splitLog) c->trace += " s" + std::to_string(slot);
     // EndQuery (53), SetMarker (56), BeginEvent (57), EndEvent (58) touch nothing the kernels read or write: they go
     // into the next D3D12 part without ending the open kernel batch (a timestamp then lands after the batch)
-    if (!(slot == 53 || slot == 56 || slot == 57 || slot == 58) || g_cfg.splitQueries)
-        c->dirty.store(true, std::memory_order_relaxed);
     ID3D12GraphicsCommandList* t = c->target.load(std::memory_order_acquire);
+    if (!(slot == 53 || slot == 56 || slot == 57 || slot == 58)) {
+        leaveDx(c, t);   // the DXIL route's bindings: the game's own come back before its next call
+        c->dirty.store(true, std::memory_order_relaxed);
+    } else if (g_cfg.splitQueries) {
+        c->dirty.store(true, std::memory_order_relaxed);
+    }
     return t ? t : self;
 }
 
@@ -1757,6 +1780,15 @@ RootArg& arg(Chain* c, int gfx, UINT i)
 // present, aliasing) may make the driver touch the memory and ends the batch as any other recording does.
 // Exact=1 / Barriers=split restores splitting at every barrier.
 bool g_splitBarriers = false;
+// the UAV barrier (all UAVs) between the DXIL route's launches and the game's own work: the DXIL route's bindings
+// stay set across consecutive launches (leaveDx restores the game's), one barrier before each launch that follows
+// another and one when the game's work resumes
+void dxUavBarrier(List* t, ID3D12Resource*)
+{
+    D3D12_RESOURCE_BARRIER ub{};
+    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    orig<void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*)>(t, 26)(t, 1, &ub);
+}
 bool shaderOnly(D3D12_RESOURCE_STATES s)
 {
     const D3D12_RESOURCE_STATES ok = D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
@@ -1791,6 +1823,14 @@ void STDMETHODCALLTYPE sResourceBarrier(List* self, UINT n, const D3D12_RESOURCE
     List* t;
     if (Chain* c = stateChain(self, t)) {
         c->slotCalls[26]++;
+        if (c->dxBound) {
+            for (UINT i = 0; i < n; i++) {
+                if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && b[i].UAV.pResource == nullptr) {
+                    c->dxNeedsBarrier = false;
+                    break;
+                }
+            }
+        }
         bool harmless = !g_splitBarriers;
         for (UINT i = 0; i < n && harmless; i++) {
             if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) continue;
@@ -1817,13 +1857,14 @@ void STDMETHODCALLTYPE sResourceBarrier(List* self, UINT n, const D3D12_RESOURCE
 
 void STDMETHODCALLTYPE sSetPipelineState(List* self, ID3D12PipelineState* p)
 {
-    List* t; if (Chain* c = stateChain(self, t)) c->state.pso = p;
+    List* t; if (Chain* c = stateChain(self, t)) { leaveDx(c, t); c->state.pso = p; }
     orig<void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*)>(t, 25)(t, p);
 }
 void STDMETHODCALLTYPE sSetDescriptorHeaps(List* self, UINT n, ID3D12DescriptorHeap* const* h)
 {
     List* t;
     if (Chain* c = stateChain(self, t)) {
+        leaveDx(c, t);
         c->state.heapCount = std::min<UINT>(n, 2);
         for (UINT i = 0; i < c->state.heapCount; i++) c->state.heaps[i] = h[i];
     }
@@ -1832,19 +1873,20 @@ void STDMETHODCALLTYPE sSetDescriptorHeaps(List* self, UINT n, ID3D12DescriptorH
 template <int Gfx> void STDMETHODCALLTYPE sSetRootSignature(List* self, ID3D12RootSignature* rs)
 {
     List* t;
-    if (Chain* c = stateChain(self, t)) { c->state.rs[Gfx] = rs; c->state.args[Gfx].clear(); }
+    if (Chain* c = stateChain(self, t)) { leaveDx(c, t); c->state.rs[Gfx] = rs; c->state.args[Gfx].clear(); }
     orig<void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*)>(t, 29 + Gfx)(t, rs);
 }
 template <int Gfx> void STDMETHODCALLTYPE sSetTable(List* self, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h)
 {
     List* t;
-    if (Chain* c = stateChain(self, t)) { auto& a = arg(c, Gfx, i); a.kind = 1; a.value = h.ptr; }
+    if (Chain* c = stateChain(self, t)) { leaveDx(c, t); auto& a = arg(c, Gfx, i); a.kind = 1; a.value = h.ptr; }
     orig<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE)>(t, 31 + Gfx)(t, i, h);
 }
 template <int Gfx> void STDMETHODCALLTYPE sSetConstant(List* self, UINT i, UINT v, UINT off)
 {
     List* t;
     if (Chain* c = stateChain(self, t)) {
+        leaveDx(c, t);
         auto& a = arg(c, Gfx, i);
         a.kind = 2;
         if (a.consts.size() <= off) a.consts.resize(off + 1);
@@ -1856,6 +1898,7 @@ template <int Gfx> void STDMETHODCALLTYPE sSetConstants(List* self, UINT i, UINT
 {
     List* t;
     if (Chain* c = stateChain(self, t)) {
+        leaveDx(c, t);
         auto& a = arg(c, Gfx, i);
         a.kind = 2;
         if (a.consts.size() < off + n) a.consts.resize(off + n);
@@ -1866,7 +1909,7 @@ template <int Gfx> void STDMETHODCALLTYPE sSetConstants(List* self, UINT i, UINT
 template <int Gfx, int Kind> void STDMETHODCALLTYPE sSetView(List* self, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
     List* t;
-    if (Chain* c = stateChain(self, t)) { auto& a = arg(c, Gfx, i); a.kind = Kind; a.value = va; }
+    if (Chain* c = stateChain(self, t)) { leaveDx(c, t); auto& a = arg(c, Gfx, i); a.kind = Kind; a.value = va; }
     orig<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(t, 37 + 2 * (Kind - 3) + Gfx)(t, i, va);
 }
 
@@ -1890,6 +1933,26 @@ void replay(Chain* c, List* l)
             default: break;
             }
         }
+    }
+}
+
+void leaveDx(Chain* c, List* t)
+{
+    if (!c || !c->dxBound) return;
+    if (!t) {
+        t = c->target.load(std::memory_order_acquire);
+        if (!t) t = c->list.load(std::memory_order_acquire);
+    }
+    const bool needBar = c->dxNeedsBarrier;
+    ID3D12Resource* heap = c->dxSpanRes;
+    c->dxBound = false;
+    c->dxNeedsBarrier = false;
+    c->dxSpan = 0;
+    c->dxSpanRes = nullptr;
+    c->dxPso = nullptr;
+    if (t) {
+        if (needBar) dxUavBarrier(t, heap);
+        replay(c, t);
     }
 }
 
@@ -2174,6 +2237,10 @@ Chain* chainFor(List* list, bool create)
         c.target.store(nullptr);
         c.dirty.store(false);
         c.closed = false;
+        c.dxBound = false;
+        c.dxNeedsBarrier = false;
+        c.dxSpan = 0;
+        c.dxPso = nullptr;
         c.type = list->GetType();
         c.state = BoundState{};
         c.batches.clear();
@@ -2190,6 +2257,10 @@ Chain* chainFor(List* list, bool create)
 
 void finishChain(Chain* c)
 {
+    c->dxBound = false;
+    c->dxNeedsBarrier = false;
+    c->dxSpan = 0;
+    c->dxPso = nullptr;
     c->list.store(nullptr, std::memory_order_release);
     c->target.store(nullptr);
     c->batches.clear();
@@ -2206,6 +2277,7 @@ Batch* batchFor(List* list)
         logf("launch into a closed list %p", (void*)list);
         return nullptr;
     }
+    leaveDx(c, nullptr);
     if (!c->batches.empty() && !c->dirty.load()) return c->batches.back();
     // nothing to append to: the kernels run after what was recorded so far, later D3D12 work goes into a new part
     ID3D12Device* d3d = nullptr;
@@ -2244,8 +2316,10 @@ HRESULT STDMETHODCALLTYPE hClose(List* list)
         std::lock_guard<std::recursive_mutex> l(g_lock);
         if (Chain* c = findChain(list)) {
             if (c->parts.empty()) {
+                leaveDx(c, list);
                 finishChain(c);   // tracked during an evaluate without launches: nothing to split
             } else if (!c->closed) {
+                leaveDx(c, c->target.load(std::memory_order_acquire));
                 HRESULT worst = S_OK;
                 for (auto& p : c->parts) {
                     HRESULT r = o_close(p.list);
@@ -2713,6 +2787,7 @@ bool dxWanted(const CuFunction& fn)
 
 // records fn as a D3D12 dispatch into the list (the Vulkan batch ends before it); false: the Vulkan route runs it
 bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize);
+
 // [Host] KernelTiming: the CPU time the DXIL route spends per launch (the game's thread records it)
 bool dxLaunch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize)
 {
@@ -2737,40 +2812,256 @@ bool dxLaunch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t
     }
     return r;
 }
+static bool dxIsIdentChar(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static std::string_view dxTrimSv(std::string_view sv)
+{
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+        sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+        sv.remove_suffix(1);
+    return sv;
+}
+
+static size_t dxSkipWs(std::string_view sv, size_t p)
+{
+    while (p < sv.size() && (sv[p] == ' ' || sv[p] == '\t' || sv[p] == '\r' || sv[p] == '\n'))
+        ++p;
+    return p;
+}
+
+static bool dxParseUintLit(std::string_view sv, size_t& pos, uint64_t& val)
+{
+    size_t p = dxSkipWs(sv, pos);
+    if (p >= sv.size() || sv[p] < '0' || sv[p] > '9') return false;
+    uint64_t v = 0;
+    while (p < sv.size() && sv[p] >= '0' && sv[p] <= '9') {
+        v = v * 10 + (uint64_t)(sv[p] - '0');
+        ++p;
+    }
+    while (p < sv.size() && (sv[p] == 'u' || sv[p] == 'U' || sv[p] == 'l' || sv[p] == 'L'))
+        ++p;
+    pos = p;
+    val = v;
+    return true;
+}
+
+static bool dxEvalConstReg(std::string_view sv, std::string_view regName, std::vector<uint64_t>& outVals)
+{
+    outVals.clear();
+    if (regName.empty()) return false;
+    size_t pos = 0;
+    while ((pos = sv.find(regName, pos)) != std::string_view::npos) {
+        const bool leftOk = (pos == 0) || !dxIsIdentChar(sv[pos - 1]);
+        const size_t end = pos + regName.size();
+        const bool rightOk = (end >= sv.size()) || !dxIsIdentChar(sv[end]);
+        pos = end;
+        if (!leftOk || !rightOk) continue;
+
+        size_t p = dxSkipWs(sv, end);
+        if (p >= sv.size()) continue;
+        if (sv[p] == '=') {
+            if (p + 1 < sv.size() && sv[p + 1] == '=') continue; // comparison ==
+            ++p;
+            uint64_t val = 0;
+            if (!dxParseUintLit(sv, p, val)) return false;
+            p = dxSkipWs(sv, p);
+            if (p >= sv.size() || sv[p] != ';') return false;
+            outVals.push_back(val);
+        } else if ((sv[p] == '+' || sv[p] == '-' || sv[p] == '*' || sv[p] == '/' || sv[p] == '%' ||
+                    sv[p] == '&' || sv[p] == '|' || sv[p] == '^') &&
+                   p + 1 < sv.size() && sv[p + 1] == '=') {
+            return false; // compound assignment
+        } else if ((sv[p] == '+' && p + 1 < sv.size() && sv[p + 1] == '+') ||
+                   (sv[p] == '-' && p + 1 < sv.size() && sv[p + 1] == '-')) {
+            return false; // increment / decrement
+        }
+    }
+    return !outVals.empty();
+}
+
+static void dxCollectExactP64Offsets(CuFunction& fn, std::string_view sv)
+{
+    fn.dxHasExactP64 = false;
+    fn.dxP64Offsets.clear();
+    std::vector<uint32_t> offsets;
+    bool exact = true;
+    size_t pos = 0;
+    constexpr std::string_view kNeedle = "nvx_p64(";
+    while ((pos = sv.find(kNeedle, pos)) != std::string_view::npos) {
+        if (pos > 0 && dxIsIdentChar(sv[pos - 1])) {
+            pos += kNeedle.size();
+            continue;
+        }
+        size_t start = pos + kNeedle.size();
+        int depth = 1;
+        size_t cur = start;
+        while (cur < sv.size() && depth > 0) {
+            if (sv[cur] == '(') ++depth;
+            else if (sv[cur] == ')') --depth;
+            ++cur;
+        }
+        if (depth != 0) {
+            exact = false;
+            break;
+        }
+        std::string_view expr = dxTrimSv(sv.substr(start, cur - start - 1));
+        pos = cur;
+
+        size_t p = 0;
+        uint64_t a = 0;
+        if (dxParseUintLit(expr, p, a)) {
+            p = dxSkipWs(expr, p);
+            if (p == expr.size()) {
+                offsets.push_back((uint32_t)a);
+                continue;
+            }
+            if (expr[p] == '+') {
+                ++p;
+                uint64_t b = 0;
+                if (dxParseUintLit(expr, p, b) && dxSkipWs(expr, p) == expr.size()) {
+                    offsets.push_back((uint32_t)(a + b));
+                    continue;
+                }
+            }
+            exact = false;
+            break;
+        }
+        if (expr.size() >= 5 && expr.compare(0, 5, "uint(") == 0) {
+            size_t close = expr.find(')', 5);
+            if (close == std::string_view::npos) {
+                exact = false;
+                break;
+            }
+            std::string_view reg = dxTrimSv(expr.substr(5, close - 5));
+            bool validReg = !reg.empty();
+            for (char c : reg) {
+                if (!dxIsIdentChar(c)) {
+                    validReg = false;
+                    break;
+                }
+            }
+            if (!validReg) {
+                exact = false;
+                break;
+            }
+            uint64_t add = 0;
+            size_t tail = dxSkipWs(expr, close + 1);
+            if (tail < expr.size()) {
+                if (expr[tail] != '+') {
+                    exact = false;
+                    break;
+                }
+                ++tail;
+                if (!dxParseUintLit(expr, tail, add) || dxSkipWs(expr, tail) != expr.size()) {
+                    exact = false;
+                    break;
+                }
+            }
+            std::vector<uint64_t> baseVals;
+            if (!dxEvalConstReg(sv, reg, baseVals)) {
+                exact = false;
+                break;
+            }
+            for (uint64_t bv : baseVals)
+                offsets.push_back((uint32_t)(bv + add));
+            continue;
+        }
+        exact = false;
+        break;
+    }
+    if (exact && !offsets.empty()) {
+        std::sort(offsets.begin(), offsets.end());
+        offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+        fn.dxP64Offsets = std::move(offsets);
+        fn.dxHasExactP64 = true;
+        logf("DXIL route: %s exact nvx_p64 offsets (%zu slots)", fn.name.c_str(), fn.dxP64Offsets.size());
+    }
+}
+
+bool dxFunctionUsesGlobal(CuFunction& fn)
+{
+    if (fn.dxUsesGlobal >= 0) return fn.dxUsesGlobal != 0;
+    fn.dxUsesGlobal = 1; // conservative fallback if HLSL cannot be read
+    if (g_hlslDir.empty() || !fn.module) return true;
+    std::string base = g_hlslDir + "/" + fn.module->hash.substr(0, 8) + "_" + fn.name;
+    static const char* const kVariants[] = {".fa.hw", ".hw", ".fa", ""};
+    for (const char* v : kVariants) {
+        std::vector<uint8_t> text;
+        if (!readFile(base + v + ".hlsl", text)) continue;
+        std::string_view sv(reinterpret_cast<const char*>(text.data()), text.size());
+        const bool uses = sv.find("nvx_ld_Nvx") != std::string_view::npos ||
+                          sv.find("nvx_st_Nvx") != std::string_view::npos ||
+                          sv.find("nvx_atom") != std::string_view::npos ||
+                          sv.find("nvx_mem") != std::string_view::npos;
+        fn.dxUsesGlobal = uses ? 1 : 0;
+        if (!uses)
+            logf("DXIL route: %s uses no global pointers (pure texture/surface kernel)", fn.name.c_str());
+        else
+            dxCollectExactP64Offsets(fn, sv);
+        return uses;
+    }
+    return true;
+}
+
 bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize)
 {
     if (!dxWanted(fn) || psize > 4096 || !dxInit()) return false;
     if (!g.groups.empty() && g.groupFirst.count(fn.gkey)) return false;
+    const bool usesGlobal = dxFunctionUsesGlobal(fn);
     ID3D12Resource* spanRes = nullptr;
     uint64_t spanSize = 0;
     uint64_t first = 0;   // the first pointer-looking parameter picks the heap (same test as below)
-    if (pbuf)
-        for (uint32_t i = 0; i + 8 <= psize && !first; i += 8) {
-            uint64_t v;
-            memcpy(&v, pbuf + i, 8);
-            if (v >= (1ull << 32) && v < (1ull << 40) && (uint32_t)v >= (1u << 20)) first = v;
+    auto pickFirst = [&](uint32_t i) {
+        if (i + 8 > psize) return;
+        uint64_t v;
+        memcpy(&v, pbuf + i, 8);
+        if (v >= (1ull << 32) && v < (1ull << 40) && (uint32_t)v >= (1u << 20)) first = v;
+    };
+    if (usesGlobal && pbuf) {
+        if (fn.dxHasExactP64) {
+            for (uint32_t i : fn.dxP64Offsets) {
+                pickFirst(i);
+                if (first) break;
+            }
+        } else {
+            for (uint32_t i = 0; i + 8 <= psize && !first; i += 8) pickFirst(i);
         }
+    }
     uint64_t span = ptrHeapSpanVa(first, &spanRes, &spanSize);
     if (!span) return false;
     // A real pointer outside the pointer heap (a buffer not created through the redirection): this launch keeps the
     // Vulkan route, which reaches any address. Pointers have large low halves; packed integer pairs (0x50_00000002)
-    // do not.
-    if (pbuf)
-        for (uint32_t i = 0; i + 8 <= psize; i += 8) {
-            uint64_t v;
-            memcpy(&v, pbuf + i, 8);
-            if (v < (1ull << 32) || v >= (1ull << 40) || (v >= span && v < span + spanSize)) continue;
-            uint64_t start = 0;
-            const OutsideBuf* ob = outsideBuf(v, &start);
-            if ((uint32_t)v >= (1u << 20) || ob) {
-                static std::set<std::string> told;
-                if (told.insert(fn.module->hash + fn.name + std::to_string(i)).second)
-                    logf("DXIL route: %s param %u = 0x%llx is outside the pointer heap%s%s: the Vulkan route runs it",
-                         fn.name.c_str(), i, (unsigned long long)v, ob ? ", in the " : " (no known buffer)",
-                         ob ? (ob->how + " at offset " + std::to_string(v - start)).c_str() : "");
-                return false;
-            }
+    // do not. Kernels whose translation names its nvx_p64 offsets exactly check only those parameters.
+    auto checkOutside = [&](uint32_t i) -> bool {
+        if (i + 8 > psize) return true;
+        uint64_t v;
+        memcpy(&v, pbuf + i, 8);
+        if (v < (1ull << 32) || v >= (1ull << 40) || (v >= span && v < span + spanSize)) return true;
+        uint64_t start = 0;
+        const OutsideBuf* ob = outsideBuf(v, &start);
+        if ((uint32_t)v >= (1u << 20) || ob) {
+            static std::set<std::string> told;
+            if (told.insert(fn.module->hash + fn.name + std::to_string(i)).second)
+                logf("DXIL route: %s param %u = 0x%llx is outside the pointer heap%s%s: the Vulkan route runs it",
+                     fn.name.c_str(), i, (unsigned long long)v, ob ? ", in the " : " (no known buffer)",
+                     ob ? (ob->how + " at offset " + std::to_string(v - start)).c_str() : "");
+            return false;
         }
+        return true;
+    };
+    if (usesGlobal && pbuf) {
+        if (fn.dxHasExactP64) {
+            for (uint32_t i : fn.dxP64Offsets)
+                if (!checkOutside(i)) return false;
+        } else {
+            for (uint32_t i = 0; i + 8 <= psize; i += 8)
+                if (!checkOutside(i)) return false;
+        }
+    }
     // T1 kernels: their own block shape and grid, as launch() computes them for the Vulkan route
     uint32_t bk[3] = {block[0], block[1], block[2]}, gr[3] = {grid[0], grid[1], grid[2]};
     const KernelMeta& m = fn.meta;
@@ -2807,22 +3098,34 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     using SetView = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
     using Disp = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
     using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
-    D3D12_RESOURCE_BARRIER ub{};
-    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    orig<Barrier>(t, 26)(t, 1, &ub);
-    ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
-    orig<SetHeaps>(t, 28)(t, 2, heaps);
-    orig<SetRs>(t, 29)(t, g.dxRs);
-    orig<SetPso>(t, 25)(t, pso);
+    if (!c->dxBound || c->dxNeedsBarrier) dxUavBarrier(t, spanRes);
+    if (!c->dxBound) {
+        ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
+        orig<SetHeaps>(t, 28)(t, 2, heaps);
+        orig<SetRs>(t, 29)(t, g.dxRs);
+        orig<SetView>(t, 41)(t, 1, span);
+        orig<SetView>(t, 39)(t, 2, g.dxInfo->GetGPUVirtualAddress());
+        orig<SetView>(t, 41)(t, 3, span);   // AMD's intrinsic slot (WMMA); the driver reads the operations, not the buffer
+        c->dxBound = true;
+        c->dxSpan = span;
+        c->dxSpanRes = spanRes;
+        c->dxPso = nullptr;
+    } else if (span != c->dxSpan) {
+        orig<SetView>(t, 41)(t, 1, span);
+        orig<SetView>(t, 41)(t, 3, span);
+        c->dxSpan = span;
+    }
+    if (pso != c->dxPso) {
+        orig<SetPso>(t, 25)(t, pso);
+        c->dxPso = pso;
+    }
     orig<SetView>(t, 37)(t, 0, g.dxCb->GetGPUVirtualAddress() + off);
-    orig<SetView>(t, 41)(t, 1, span);
-    orig<SetView>(t, 39)(t, 2, g.dxInfo->GetGPUVirtualAddress());
-    orig<SetView>(t, 41)(t, 3, span);   // AMD's intrinsic slot (WMMA); the driver reads the operations, not the buffer
     orig<Disp>(t, 14)(t, grid[0], grid[1], grid[2]);
-    orig<Barrier>(t, 26)(t, 1, &ub);
-    replay(c, t);   // DLSS-G's own heaps, root signature, pipeline and root arguments
+    c->dxNeedsBarrier = true;
     if (g_splitLog) c->trace += " D:" + fn.name.substr(0, 40);
-    if (g.dxLaunches++ < 4) logf("DXIL route: %s grid %ux%ux%u block %ux%ux%u", fn.name.c_str(), grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+    if (g_cfg.trace || g.dxLaunches < 4)   // [Host] Trace: every launch, not only the first four
+        logf("DXIL route: %s grid %ux%ux%u block %ux%ux%u", fn.name.c_str(), grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+    g.dxLaunches++;
     return true;
 }
 
@@ -3017,6 +3320,7 @@ void dxComparePass(Chain* c, List* t, uint32_t realSlot, uint32_t mode, uint32_t
     };
     D3D12_RESOURCE_BARRIER ub{};
     ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    leaveDx(c, t);
     orig<Barrier>(t, 26)(t, 1, &ub);
     if (mode == 1) {
         transition(g_cmp.result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3466,6 +3770,7 @@ void STDMETHODCALLTYPE sClearUav(List* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3
             }
         }
         if (g_splitLog) c->trace += Float ? " s50" : " s49";
+        leaveDx(c, t);
         c->dirty.store(true, std::memory_order_relaxed);
     }
     using Fn = void(STDMETHODCALLTYPE*)(List*, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource*,
@@ -3628,6 +3933,7 @@ void STDMETHODCALLTYPE sCopyResource(List* self, ID3D12Resource* dst, ID3D12Reso
             }
         }
         if (g_splitLog) c->trace += " s17";
+        leaveDx(c, t);
         c->dirty.store(true, std::memory_order_relaxed);
     }
     orig<void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, ID3D12Resource*)>(t, 17)(t, dst, src);
@@ -3932,8 +4238,11 @@ void configure(const Config& config)
     if (g_log == INVALID_HANDLE_VALUE && !config.logPath.empty())
         g_log = CreateFileW(config.logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    logf("cubin executor configured: cache %s, texture-unit filtering %d, fp32 accumulation %d, groups %d",
-         g_cache.c_str(), (int)config.texHw, (int)config.accFast, (int)config.groups);
+    if (config.ptrHeapMB >= 32 && config.ptrHeapMB <= 1024)
+        g_ptrHeapBytes = (uint64_t)config.ptrHeapMB << 20;
+    logf("cubin executor configured: cache %s, texture-unit filtering %d, fp32 accumulation %d, groups %d, ptrHeap %llu MB",
+         g_cache.c_str(), (int)config.texHw, (int)config.accFast, (int)config.groups,
+         (unsigned long long)(g_ptrHeapBytes >> 20));
 }
 
 void* queryInterface(unsigned id)
@@ -3955,7 +4264,7 @@ void attach(void* device)
     hookDevice(static_cast<ID3D12Device*>(device));
 }
 
-FgScope::FgScope(void* list) : outer(t_fg == 0)
+FgScope::FgScope(void* list) : list(list), outer(t_fg == 0)
 {
     t_fg++;
     if (list && g_listHooks) {
@@ -3965,6 +4274,11 @@ FgScope::FgScope(void* list) : outer(t_fg == 0)
 }
 FgScope::~FgScope()
 {
+    if (list && g_listHooks) {
+        std::lock_guard<std::recursive_mutex> l(g_lock);
+        if (Chain* c = chainFor(static_cast<List*>(list), false))
+            leaveDx(c, nullptr);
+    }
     t_fg--;
     if (outer && g.ok && g.launchCount && (g.launchCount % 20000) < 200) {
         std::lock_guard<std::recursive_mutex> l(g_lock);

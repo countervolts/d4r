@@ -9,6 +9,13 @@
 //   ResourceDescriptorHeap[slot] textures, [NVX_UAV_BASE + slot] surfaces; SamplerDescriptorHeap[slot] samplers,
 //   [NVX_SMPN_BASE + slot] their NEAREST companions
 // Compile: dxc -T cs_6_6 -E main -enable-16bit-types -HV 2021 -DNVX_BX=.. -DNVX_BY=.. -DNVX_BZ=.. (-denorm ftz)
+// NVX_RDNA4_FAST (opt-in, from #83; build_hlsl.py adds -DNVX_RDNA4_FAST when NVX_HLSL_FAST=1): native rounding,
+// f32tof16, min/max, SampleLevel filtering and wave-uniform descriptor indices. NOT exact: AMD's f32tof16 truncates,
+// the directed-rounding emulation and the emulated filter are dropped, and WaveReadLaneFirst assumes every lane of
+// a wave uses the same texture / surface / sampler.
+#ifdef NVX_RDNA4_FAST
+#define precise
+#endif
 #define NVX_UAV_BASE 65536u
 #define NVX_SMPN_BASE 1024u
 #define NVX_RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), CBV(b0), UAV(u0), SRV(t0), UAV(u0, space = 2147420894)"
@@ -203,6 +210,20 @@ int nvx_mulhi_s32(int a, int b) { return int((int64_t(a) * int64_t(b)) >> 32); }
 uint nvx_fbits(float x) { return asuint(x); }
 float nvx_next_up(float p) { uint b = asuint(p); if ((isinf(p) && p > 0.0) || isnan(p)) return p; if (p == 0.0) return asfloat(0x00800000u); return asfloat(p > 0.0 ? b + 1u : b - 1u); }
 float nvx_next_down(float p) { uint b = asuint(p); if ((isinf(p) && p < 0.0) || isnan(p)) return p; if (p == 0.0) return asfloat(0x80800000u); return asfloat(p > 0.0 ? b - 1u : b + 1u); }
+#ifdef NVX_RDNA4_FAST
+float nvx_mul_rp(float a, float b) { return a * b; }
+float nvx_mul_rm(float a, float b) { return a * b; }
+float nvx_mul_rz(float a, float b) { return a * b; }
+float nvx_add_rz(float a, float b) { return a + b; }
+float nvx_add_rm(float a, float b) { return a + b; }
+float nvx_add_rp(float a, float b) { return a + b; }
+// PTX min/max.f32: a NaN operand yields the other operand (DXIL FMin / FMax are IEEE minNum / maxNum)
+float nvx_fmin(float a, float b) { return min(a, b); }
+float nvx_fmax(float a, float b) { return max(a, b); }
+float nvx_sat(float x) { return saturate(x); }
+float nvx_rcp(float x) { return rcp(x); }
+float nvx_div_approx(float a, float b) { return a * rcp(b); }
+#else
 float nvx_mul_rp(float a, float b) { precise float p = a * b; precise float e = fma(a, b, -p); return e > 0.0 ? nvx_next_up(p) : p; }
 float nvx_mul_rm(float a, float b) { precise float p = a * b; precise float e = fma(a, b, -p); return e < 0.0 ? nvx_next_down(p) : p; }
 float nvx_mul_rz(float a, float b) { precise float p = a * b; precise float e = fma(a, b, -p); return (p > 0.0 && e < 0.0) ? nvx_next_down(p) : ((p < 0.0 && e > 0.0) ? nvx_next_up(p) : p); }
@@ -223,6 +244,7 @@ float nvx_fmax(float a, float b) { return max(a, b); }
 float nvx_sat(float x) { return x > 0.0 ? (x < 1.0 ? x : 1.0) : 0.0; }
 float nvx_rcp(float x) { precise float r = 1.0 / x; return r; }
 float nvx_div_approx(float a, float b) { precise float r = 1.0 / b; precise float q = a * r; return q; }
+#endif
 float nvx_ex2(float x) { return exp2(x); }
 float nvx_copysign(float a, float b) { return asfloat((asuint(b) & 0x7fffffffu) | (asuint(a) & 0x80000000u)); }
 int nvx_f2i(float x) { if (isnan(x)) return 0; if (x >= 2147483648.0) return 2147483647; if (x <= -2147483648.0) return int(0x80000000u); return int(x); }
@@ -231,6 +253,9 @@ uint nvx_f2u(float x) { if (isnan(x) || x <= 0.0) return 0u; if (x >= 4294967296
 // ---------------------------------------------------------------- f16
 // f32 -> f16 round to nearest even from the bits (AMD's D3D12 compiler converts toward zero; PTX cvt.rn wants RNE).
 // Subnormal results are rounded on the f16 subnormal grid; overflow goes to infinity; NaN stays NaN (quiet).
+#ifdef NVX_RDNA4_FAST
+uint16_t nvx_f32_to_f16_rne(float f) { return uint16_t(f32tof16(f)); }
+#else
 uint16_t nvx_f32_to_f16_rne(float f)
 {
     uint x = asuint(f), s = (x >> 16) & 0x8000u, e = (x >> 23) & 0xffu, m = x & 0x7fffffu;
@@ -248,6 +273,7 @@ uint16_t nvx_f32_to_f16_rne(float f)
     if (rem > 0x1000u || (rem == 0x1000u && (r & 1u) != 0u)) r += 1u;   // a carry into the exponent is correct rounding
     return uint16_t(s | r);
 }
+#endif
 float16_t nvx_cvt_f16(float f) { return asfloat16(nvx_f32_to_f16_rne(f)); }
 float16_t nvx_cvt_f16(float16_t h) { return h; }
 float16_t nvx_cvt_f16(double d) { return nvx_cvt_f16(float(d)); }
@@ -264,8 +290,13 @@ float16_t nvx_h(uint16_t b) { return asfloat16(b); }
 f16vec2 unpackFloat2x16(uint v) { return f16vec2(asfloat16(uint16_t(v & 0xffffu)), asfloat16(uint16_t(v >> 16))); }
 uint packFloat2x16(f16vec2 v) { return uint(asuint16(v.x)) | (uint(asuint16(v.y)) << 16); }
 uint16_t nvx_hb(float16_t h) { return asuint16(h); }
+#ifdef NVX_RDNA4_FAST
+float16_t nvx_hmax(float16_t a, float16_t b) { return max(a, b); }
+float16_t nvx_hmin(float16_t a, float16_t b) { return min(a, b); }
+#else
 float16_t nvx_hmax(float16_t a, float16_t b) { return isnan(a) ? b : (isnan(b) ? a : max(a, b)); }
 float16_t nvx_hmin(float16_t a, float16_t b) { return isnan(a) ? b : (isnan(b) ? a : min(a, b)); }
+#endif
 int nvx_h2i(float16_t h) { return nvx_f2i(float(h)); }
 float nvx_d2f(uint64_t b)
 {
@@ -286,23 +317,101 @@ float nvx_d2f(uint64_t b)
         r += 1u;
     return asfloat(s | r);
 }
+#ifdef NVX_RDNA4_FAST
+uint16_t nvx_f2h(float x) { return uint16_t(f32tof16(x)); }
+uint packHalf2x16(float2 v) { return f32tof16(v.x) | (f32tof16(v.y) << 16); }
+#else
 uint16_t nvx_f2h(float x) { float y = asfloat(asuint(x) ^ nvx_opaque_zero()); return nvx_f32_to_f16_rne(y); }
 uint packHalf2x16(float2 v) { return uint(nvx_f32_to_f16_rne(v.x)) | (uint(nvx_f32_to_f16_rne(v.y)) << 16); }
+#endif
 float2 unpackHalf2x16(uint v) { return float2(float(asfloat16(uint16_t(v & 0xffffu))), float(asfloat16(uint16_t(v >> 16)))); }
 
 // ---------------------------------------------------------------- textures
 uint nvx_ti(uint64_t h) { return uint(h) & 0xfffffu; }
 uint nvx_si(uint64_t h) { return (uint(h) >> 20) & 0xfffu; }
+#ifdef NVX_RDNA4_FAST
+Texture2D<float4> nvx_tex(uint ti) { return ResourceDescriptorHeap[WaveReadLaneFirst(ti)]; }
+Texture2D<uint4> nvx_utex(uint ti) { return ResourceDescriptorHeap[WaveReadLaneFirst(ti)]; }
+RWTexture2D<float4> nvx_img(uint s) { return ResourceDescriptorHeap[NVX_UAV_BASE + WaveReadLaneFirst(s)]; }
+RWTexture2D<uint4> nvx_uimg(uint s) { return ResourceDescriptorHeap[NVX_UAV_BASE + WaveReadLaneFirst(s)]; }
+RWTexture2D<int4> nvx_iimg(uint s) { return ResourceDescriptorHeap[NVX_UAV_BASE + WaveReadLaneFirst(s)]; }
+SamplerState nvx_smp(uint si) { return SamplerDescriptorHeap[WaveReadLaneFirst(si)]; }
+#else
 Texture2D<float4> nvx_tex(uint ti) { return ResourceDescriptorHeap[NonUniformResourceIndex(ti)]; }
 Texture2D<uint4> nvx_utex(uint ti) { return ResourceDescriptorHeap[NonUniformResourceIndex(ti)]; }
 RWTexture2D<float4> nvx_img(uint s) { return ResourceDescriptorHeap[NonUniformResourceIndex(NVX_UAV_BASE + s)]; }
 RWTexture2D<uint4> nvx_uimg(uint s) { return ResourceDescriptorHeap[NonUniformResourceIndex(NVX_UAV_BASE + s)]; }
 RWTexture2D<int4> nvx_iimg(uint s) { return ResourceDescriptorHeap[NonUniformResourceIndex(NVX_UAV_BASE + s)]; }
 SamplerState nvx_smp(uint si) { return SamplerDescriptorHeap[NonUniformResourceIndex(si)]; }
+#endif
 int2 nvx_tsize(uint ti) { uint w, h; nvx_tex(ti).GetDimensions(w, h); return int2(w, h); }
 int2 nvx_utsize(uint ti) { uint w, h; nvx_utex(ti).GetDimensions(w, h); return int2(w, h); }
 int2 nvx_isize(uint s) { uint w, h; nvx_img(s).GetDimensions(w, h); return int2(w, h); }
 int2 nvx_clamp_coord(int2 c, int2 sz, uint smp) { return clamp(c, int2(0, 0), sz - 1); }
+#ifdef NVX_RDNA4_FAST
+bool nvx_border(uint smp) { return nvx_smpinfo(WaveReadLaneFirst(smp)).y == 3u; }
+float4 nvx_fetch_n(uint ti, uint si, int2 c)
+{
+    uint t = WaveReadLaneFirst(ti);
+    Texture2D<float4> tex = ResourceDescriptorHeap[t];
+    int2 p = c;
+    if (!nvx_border(si)) {
+        uint w, h;
+        tex.GetDimensions(w, h);
+        p = clamp(c, int2(0, 0), int2(int(w) - 1, int(h) - 1));
+    }
+    return tex.Load(int3(p, 0));
+}
+uint4 nvx_ufetch_n(uint ti, uint si, int2 c)
+{
+    uint t = WaveReadLaneFirst(ti);
+    Texture2D<uint4> tex = ResourceDescriptorHeap[t];
+    int2 p = c;
+    if (!nvx_border(si)) {
+        uint w, h;
+        tex.GetDimensions(w, h);
+        p = clamp(c, int2(0, 0), int2(int(w) - 1, int(h) - 1));
+    }
+    return tex.Load(int3(p, 0));
+}
+struct NvxTexInfo { uint ti; bool border; int2 maxc; };
+NvxTexInfo nvx_tex_prep(uint64_t h)
+{
+    NvxTexInfo r;
+    r.ti = WaveReadLaneFirst(nvx_ti(h));
+    r.border = nvx_smpinfo(WaveReadLaneFirst(nvx_si(h))).y == 3u;
+    r.maxc = int2(0, 0);
+    if (!r.border) {
+        uint w, h_;
+        nvx_tex(r.ti).GetDimensions(w, h_);
+        r.maxc = int2(int(w) - 1, int(h_) - 1);
+    }
+    return r;
+}
+NvxTexInfo nvx_utex_prep(uint64_t h)
+{
+    NvxTexInfo r;
+    r.ti = WaveReadLaneFirst(nvx_ti(h));
+    r.border = nvx_smpinfo(WaveReadLaneFirst(nvx_si(h))).y == 3u;
+    r.maxc = int2(0, 0);
+    if (!r.border) {
+        uint w, h_;
+        nvx_utex(r.ti).GetDimensions(w, h_);
+        r.maxc = int2(int(w) - 1, int(h_) - 1);
+    }
+    return r;
+}
+float4 nvx_tex_fetch_c(NvxTexInfo t, int x, int y)
+{
+    int2 p = t.border ? int2(x, y) : clamp(int2(x, y), int2(0, 0), t.maxc);
+    return nvx_tex(t.ti).Load(int3(p, 0));
+}
+uint4 nvx_utex_fetch_c(NvxTexInfo t, int x, int y)
+{
+    int2 p = t.border ? int2(x, y) : clamp(int2(x, y), int2(0, 0), t.maxc);
+    return nvx_utex(t.ti).Load(int3(p, 0));
+}
+#else
 bool nvx_border(uint smp) { return nvx_smpinfo(smp).y == 3u; }
 // exact texel fetch at integer coordinates (rt.glsl's NVX_SW_CLAMP path: D3D12 samplers have no unnormalized coordinates)
 float4 nvx_fetch_n(uint ti, uint si, int2 c)
@@ -317,9 +426,16 @@ uint4 nvx_ufetch_n(uint ti, uint si, int2 c)
     if (nvx_border(si) && (any(c < 0) || any(c >= sz))) return uint4(0u, 0u, 0u, 0u);
     return nvx_utex(ti).Load(int3(nvx_clamp_coord(c, sz, si), 0));
 }
+#endif
 float4 nvx_tex_fetch_i(uint64_t h, int x, int y) { return nvx_fetch_n(nvx_ti(h), nvx_si(h), int2(x, y)); }
 uint4 nvx_utex_fetch_i(uint64_t h, int x, int y) { return nvx_ufetch_n(nvx_ti(h), nvx_si(h), int2(x, y)); }
-#ifdef NVX_HW_FILTER
+#if defined(NVX_RDNA4_FAST)
+float4 nvx_tex2d(uint64_t h, float u, float v)
+{
+    return nvx_tex(nvx_ti(h)).SampleLevel(nvx_smp(nvx_si(h)), float2(u, v), 0.0);
+}
+float4 nvx_tex2d_m(uint64_t h, float u, float v, uint m) { return nvx_tex2d(h, u, v); }
+#elif defined(NVX_HW_FILTER)
 float4 nvx_tex2d(uint64_t h, float u, float v)
 {
     uint ti = nvx_ti(h), si = nvx_si(h);
@@ -419,6 +535,17 @@ float4 nvx_tex2d_level(uint64_t h, float u, float v, float lod)
 }
 
 // ---------------------------------------------------------------- surfaces (out-of-range accesses dropped / read 0)
+#ifdef NVX_RDNA4_FAST
+uint nvx_sclass(uint64_t h) { return nvx_simg_class(WaveReadLaneFirst(uint(h) & 0xffffu)) & 0xffu; }
+void nvx_sust_p(uint64_t h, int x, int y, uint4 d)
+{
+    uint s = WaveReadLaneFirst(uint(h) & 0xfffffu);
+    uint cls = nvx_sclass(h);
+    if (cls == 1u) nvx_uimg(s)[int2(x, y)] = d;
+    else if (cls == 2u) nvx_iimg(s)[int2(x, y)] = int4(d);
+    else nvx_img(s)[int2(x, y)] = asfloat(d);
+}
+#else
 uint nvx_sclass(uint64_t h) { return nvx_simg_class(uint(h) & 0xffffu) & 0xffu; }
 void nvx_sust_p(uint64_t h, int x, int y, uint4 d)
 {
@@ -430,6 +557,7 @@ void nvx_sust_p(uint64_t h, int x, int y, uint4 d)
     else if (cls == 2u) nvx_iimg(s)[int2(x, y)] = int4(d);
     else nvx_img(s)[int2(x, y)] = asfloat(d);
 }
+#endif
 uint4 nvx_suld_b_v4(uint64_t h, int xb, int y)
 {
     uint s = uint(h) & 0xfffffu;

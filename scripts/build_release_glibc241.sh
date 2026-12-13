@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${D4R_RELEASE_BUILD_ROOT:?set the build output directory}"
 : "${D4R_ZLUDA_SRC:?set a build-local ZLUDA checkout with patches 0002-0014 applied}"
-: "${D4R_VKD3D_SRC:?set a build-local vkd3d-proton checkout with patches 0001-0005 applied}"
+: "${D4R_VKD3D_SRC:?set a build-local vkd3d-proton checkout with patches/vkd3d-proton applied, plus patches/vkd3d-proton-fsr-rr and dxil-spirv PR 307 (as scripts/build_vkd3d_proton_d4r.sh does) unless D4R_VKD3D_FSR_RR=0}"
 : "${D4R_ROCM_DIR:?set ROCm with clang and device libraries}"
 BUILD="$(realpath -m "$D4R_RELEASE_BUILD_ROOT")"
 [[ "$(getconf GNU_LIBC_VERSION)" == 'glibc 2.41' ]] || {
@@ -60,13 +60,13 @@ command -v lld >/dev/null || { echo 'missing AMDGPU linker' >&2; exit 2; }
 "$ROOT/scripts/build_d4r_nvngx_shim.sh" > "$BUILD/logs/shim.log" 2>&1
 "$ROOT/scripts/build_wine_nvcuda_bridge.sh" > "$BUILD/logs/bridge.log" 2>&1
 "$ROOT/scripts/check_glibc_compat.sh" 2.41 "$ROOT/build/wine-nvcuda/x86_64-unix/nvcuda.dll.so"
-# D4R_VKD3D_FSR_RR=1: the source also carries patches/vkd3d-proton-fsr-rr (AMD FSR Ray Regeneration's RDNA 3 FP8
+# D4R_VKD3D_FSR_RR (default 1; 0 leaves it out): the source also carries patches/vkd3d-proton-fsr-rr (AMD FSR Ray Regeneration's RDNA 3 FP8
 # emulation and its faster layers, active only with DXIL_SPIRV_CONFIG=wmma_rdna3_workaround); built separately
 vkd3d_build="$BUILD/vkd3d-build" vkd3d_options=()
-if [[ "${D4R_VKD3D_FSR_RR:-0}" == 1 ]]; then
+if [[ "${D4R_VKD3D_FSR_RR:-1}" == 1 ]]; then
     vkd3d_build="$BUILD/vkd3d-build-fsrrr" vkd3d_options=(-Denable_extended_emulation=true)
     [[ -f "$D4R_VKD3D_SRC/libs/vkd3d-shader/d4r_builtin_shaders.h" ]] ||
-        { echo "D4R_VKD3D_FSR_RR=1: $D4R_VKD3D_SRC lacks patches/vkd3d-proton-fsr-rr" >&2; exit 2; }
+        { echo "$D4R_VKD3D_SRC lacks patches/vkd3d-proton-fsr-rr (apply them, or D4R_VKD3D_FSR_RR=0 to build without FSR RR)" >&2; exit 2; }
 fi
 if [[ ! -f "$vkd3d_build/build.ninja" ]]; then
     meson setup --cross-file "$D4R_VKD3D_SRC/build-win64.txt" --buildtype release \

@@ -199,7 +199,9 @@ std::vector<Binding> exposure0Bindings() { return {rw(sizeof(ExposureParams)), T
 std::vector<Binding> exposure1Bindings() { return {rw(sizeof(ExposureParams)), rw(4), rw(8), rw(4), rw(4), T}; }
 std::vector<Binding> exposure2Bindings() { return {{Bind::Raw}, T, {Bind::RwRaw}, rw(8), rw(4), rw(4), T}; }
 
-constexpr D3D12_RESOURCE_STATES ParamsReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+// int casts: older mingw-w64 headers (the glibc 2.41 build image) declare the enum's operator| without constexpr
+constexpr D3D12_RESOURCE_STATES ParamsReadState = static_cast<D3D12_RESOURCE_STATES>(
+    int(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) | int(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
 
 const char* const Stages[] = {"input_k", "output_k", "exposure_k0", "exposure_k1"};
 } // namespace

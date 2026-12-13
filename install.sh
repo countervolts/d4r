@@ -12,6 +12,11 @@ DRIVER_SHA256=4a1793d2bc7792f43270fe8286ec381ae24409fe29049dbe1eb8530ed89e19cf
 NGX_SHA256=0e3423b3b7afa1019c7ecac053a8408df8e5d9d9d904434705c6aaeacec02fef
 # DLSS Frame Generation 310.9.16 (FG Lite capable; d4r's tuned RDNA3/RDNA4 kernels match it) and the Streamline 2.14.16
 # DLLs that OptiScaler uses for games without DLSS-G of their own: NVIDIA's Streamline SDK release
+# AMD's FSR Ray Regeneration denoiser (FidelityFX SDK 2.3.0, AMD's signed binary, the one d4r is tested with): the FSR RR
+# choice for Ray Reconstruction ([RayReconstruction] Backend, or the patched OptiScaler's menu while the game runs)
+FSR_RR_URL=https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/60f4ea81909200d8542eca14dccb2628b763a9a3/Kits/FidelityFX/signedbin/amd_fidelityfx_denoiser_dx12.dll
+FSR_RR_SHA256=48f1e5888ba6a0a3d59a98b9751e37c392b0f7b8c223d0082d5c1f40642879d3
+FSR_RR_LICENSE=https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.3.0/Kits/FidelityFX/docs/license.md
 SL_URL=https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip
 SL_SHA256=32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b
 SL_FILES=(
@@ -34,6 +39,7 @@ usage() {
     '  --exact           engine models with NVIDIA'"'"'s exact roundings (slower) instead of the fastest builds' \
     '  --rebuild-engine  build the models again even when a cached build fits' \
     '  --no-fg           do not set up DLSS Frame Generation' \
+    '  --no-fsr-rr       do not download AMD'"'"'s FSR Ray Regeneration denoiser (the FSR RR choice for Ray Reconstruction)' \
     '1. Downloads official NVIDIA DLSS 310.7.0 (Super Resolution), DLSS Ray Reconstruction 310.9.1 and NGX from' \
     '   driver 596.36 (~1 GiB, once: verified copies are kept in ~/.cache/d4r/nvidia).' \
     '2. Builds the native engine'"'"'s models from those DLLs into d4r/engine (once per DLL set and builder version:' \
@@ -43,7 +49,7 @@ usage() {
     'Requires Bash, curl, sha256sum, 7zz/7z/7za, python3 with numpy, and a Proton in Steam (or' \
     'D4R_PROTON=/path/to/proton-folder). No sudo needed. NVIDIA license terms apply. D4R_CACHE_DIR moves the cache.'
 }
-DO_DLLS=1 DO_ENGINE=ask EXACT=ask REBUILD=0 YES=0 DO_FG=1
+DO_DLLS=1 DO_ENGINE=ask EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -53,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --exact) EXACT=1; shift ;;
     --rebuild-engine) REBUILD=1; shift ;;
     --no-fg) DO_FG=0; shift ;;
+    --no-fsr-rr) DO_FSR_RR=0; shift ;;
     -*) usage >&2; exit 2 ;;
     *) break ;;
   esac
@@ -266,6 +273,30 @@ f.set_d4r_ini(Path(sys.argv[2]), "off")' "$feat" "$RUNTIME" || true
     echo "DLSS Frame Generation: not set up ($(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1))"
   fi
 }
+# AMD's FSR Ray Regeneration denoiser in d4r/ (cached in $CACHE/amd), on RDNA3 and RDNA4: FSR RR is then one of Ray
+# Reconstruction's two denoisers. Not fatal: without it Ray Reconstruction uses DLSS RR.
+setup_fsr_rr() {
+  (( DO_FSR_RR )) || return 0
+  local dst="$RUNTIME/amd_fidelityfx_denoiser_dx12.dll" cache="$CACHE/amd/amd_fidelityfx_denoiser_dx12-1.2.0.2740.dll"
+  valid "$dst" "$FSR_RR_SHA256" && return 0
+  if [[ -f "$RUNTIME/d4r-features.py" ]] && command -v python3 >/dev/null && ! fg_gpu "$RUNTIME/d4r-features.py"; then
+    return 0   # RDNA2: FSR RR needs RDNA3's or RDNA4's matrix instructions
+  fi
+  if ! valid "$cache" "$FSR_RR_SHA256"; then
+    echo "FSR Ray Regeneration: AMD's denoiser lets Ray Reconstruction use FSR RR instead of DLSS RR (switchable in"
+    echo "  OptiScaler's menu). AMD's FidelityFX SDK 2.3.0 binary, under AMD's license: $FSR_RR_LICENSE"
+    ask 'Download it now (~14 MiB, once)?' y || { echo 'FSR Ray Regeneration: not downloaded (--no-fsr-rr skips this question).'; return 0; }
+    if ! curl --fail --location --show-error --retry 3 --connect-timeout 30 --progress-bar --proto '=https' \
+        --proto-redir '=https' --output "$TMP/fsr-rr.dll" "$FSR_RR_URL"; then
+      echo 'FSR Ray Regeneration: download failed; Ray Reconstruction uses DLSS RR. Run install.sh again to retry.'; return 0
+    fi
+    valid "$TMP/fsr-rr.dll" "$FSR_RR_SHA256" ||
+      { echo "FSR Ray Regeneration: SHA-256 mismatch for $FSR_RR_URL; not installed."; return 0; }
+    mkdir -p -- "$CACHE/amd" && mv -f -- "$TMP/fsr-rr.dll" "$cache"
+  fi
+  cp -- "$cache" "$dst.tmp" && chmod 644 "$dst.tmp" && mv -f -- "$dst.tmp" "$dst"
+  echo "Installed: $dst"
+}
 # d4r.asi beside this installer: connect it to OptiScaler (D3D12 pair, OptiScaler.ini)
 setup_asi() {
   [[ -f "$ROOT/d4r.asi" ]] || return 0
@@ -274,6 +305,7 @@ setup_asi() {
 }
 done_msg() {
   setup_asi
+  setup_fsr_rr
   setup_fg
   if [[ -f "$ROOT/d4r.asi" ]]; then
     echo 'Done. Start the game and select DLSS; no launch options are needed.'

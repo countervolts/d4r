@@ -298,6 +298,7 @@ void setupCubin(const std::wstring& dir)
     // heap such as Kernel_InputMvecProcessing's and Kernel_ZeroBuffer's in a game) keeps the Vulkan route either way.
     // Ghost of Tsushima 2026-11-16: clean at 2x-6x once glsl2hlsl.py kept the scatter kernels' 64-bit sentinel 64-bit.
     c.dxil = !_wcsicmp(iniString(L"Route", L"dxil").c_str(), L"dxil");
+    c.ptrHeapMB = iniUInt(L"PtrHeapMB", 0);   // #83: peak use measured 96 MB (Lite) / 136 MB (full) at 4K 4x
     std::wstring dxc = dir + L"dxc\\dxc.exe";
     if (GetFileAttributesW(dxc.c_str()) == INVALID_FILE_ATTRIBUTES)
         dxc = dir + L"..\\..\\tools\\models\\bin\\dxc.exe";   // the release: d4r\tools\models\bin

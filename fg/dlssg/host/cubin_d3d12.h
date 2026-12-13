@@ -21,6 +21,7 @@ struct Config {
     bool vkCopies = true;    // CopyResource between kernels runs on the kernels' queue where it is exact (no hand-off)
     unsigned queuePriority = 0; // global priority of the kernels' queue: 0 driver default, 1 low, 2 medium, 3 high, 4 realtime
     bool dxil = false;         // the kernels as D3D12 compute in DLSS-G's own command lists (no Vulkan device)
+    unsigned ptrHeapMB = 0;    // [Host] PtrHeapMB: pointer heap size in MB, 32-1024 (0 = default 256)
     std::wstring dxc;          // dxc.exe that compiles them on first use (CACHE/hlsl -> CACHE/dxil)
     std::wstring dxilCompare;  // [Host] DxilCompare: one kernel on Vulkan as usual and on DXIL into a shadow of its output,
                                // the two compared on the GPU and logged (finds where a translation differs in a game)
@@ -41,6 +42,7 @@ void attach(void* device);
 struct FgScope {
     explicit FgScope(void* list = nullptr);
     ~FgScope();
+    void* list;
     bool outer;
 };
 // Before nvngx_dlssg.dll creates a frame generation feature: its buffers start a pointer heap of their own (the DXIL

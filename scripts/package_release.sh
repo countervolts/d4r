@@ -21,6 +21,7 @@
 #                    gfx1100-gfx1103, gfx1200, gfx1201
 #                    (RDNA4 targets also get a <target>-fp8 folder: the kernels for d4r.ini NativeFp8 = on)
 #   D4R_OPTISCALER_LICENSE  OptiScaler's LICENSE (GPL-3.0) text; default: system SPDX or common-licenses copy
+#   D4R_OPTISCALER_BUILD  scripts/build_optiscaler_linux.sh output to stage (default: run it; needs clang-cl + xwin)
 #   D4R_VKD3D_SRC    vkd3d-proton source checkout, for its license files     default ~/.cache/d4r-vkd3d-proton
 #   D4R_ZLUDA_SRC    ZLUDA source checkout, for its license files            default: D4R_ZLUDA_DIR's ../d4r-zluda-upstream
 #   SOURCE_DATE_EPOCH  timestamp given to every packaged file                default: the last commit's
@@ -32,7 +33,8 @@
 #   D4R_BUNDLE_DLSS  local nvngx_dlss.dll for texture builds (pinned by install.sh in installer mode)
 #   D4R_BUNDLE_NGX   local _nvngx.dll (only required for D4R_BUNDLE_NVIDIA=1)
 #   D4R_BUNDLE_RR_HIP  optional scripts/build_rr_hip_release.sh output: RR's HIP stages for RDNA 3 (d4r/kernels/rr-hip)
-#   D4R_BUNDLE_FSR_RR_DLL  optional AMD amd_fidelityfx_denoiser_dx12.dll (MIT) for [RayReconstruction] Backend = fsr
+#   D4R_BUNDLE_FSR_RR_DLL  optional AMD amd_fidelityfx_denoiser_dx12.dll (AMD's binary license) for FSR RR
+#                    (installers download it otherwise)
 #   D4R_BUNDLE_DLSSD optional nvngx_dlssd.dll to include for Ray Reconstruction (full variant only)
 #   D4R_BUNDLE_TEX   directory with texture-kernel code objects (kernels/build.sh tex), one subdirectory
 #                    per target folder (gfx1101, gfx1201, gfx1201-fp8, ...), or a flat gfx1101 directory for
@@ -109,8 +111,11 @@ else
     *) echo "D4R_OPTISCALER must be a .7z, a .zip or a folder" >&2; exit 2 ;;
   esac
 fi
-# dxgi.dll imports d4r_boot.dll, the in-process NVIDIA identity that replaces the Steam launch options
-python3 "$ROOT/scripts/stage_optiscaler.py" --boot "$ROOT/build/d4r_boot.dll" "$OPTI" "$STAGE"
+# dxgi.dll imports d4r_boot.dll, the in-process NVIDIA identity that replaces the Steam launch options. dxgi.dll is
+# the release's source commit built with d4r's patches (scripts/build_optiscaler_linux.sh: the Ray Reconstruction
+# denoiser switch in OptiScaler's menu); the release supplies everything else.
+OPTI_BUILD="${D4R_OPTISCALER_BUILD:-$("$ROOT/scripts/build_optiscaler_linux.sh")}"
+python3 "$ROOT/scripts/stage_optiscaler.py" --patched "$OPTI_BUILD" --boot "$ROOT/build/d4r_boot.dll" "$OPTI" "$STAGE"
 else
   cp "$ROOT/packaging/d4r_asi_install.py" "$STAGE/d4r/d4r_asi_install.py"
   # Same NGX exports and implementation, delivered through the ASI loader.

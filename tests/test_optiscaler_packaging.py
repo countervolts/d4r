@@ -157,6 +157,11 @@ class OptiScalerConfigTests(unittest.TestCase):
                          'OptiScaler/amd_fidelityfx_framegeneration_dx12.dll'):
                 fixture(inputs / 'opti' / name)
             fixture(inputs / 'opti/OptiScaler.ini', upstream_ini().replace('\n', '\r\n').encode())
+            # scripts/build_optiscaler_linux.sh's output: the patched DLL and INI, plus the applied patch
+            (inputs / 'opti-build').mkdir()
+            for name in ('OptiScaler.dll', 'OptiScaler.ini'):
+                shutil.copy2(inputs / 'opti' / name, inputs / 'opti-build' / name)
+            fixture(inputs / 'opti-build/0008-d4r-rr-denoiser-switch.patch', b'patch')
             dlss = fixture(inputs / 'nvngx_dlss.dll')
             core = fixture(inputs / '_nvngx.dll')
             installer = (ROOT / 'install.sh').read_text()
@@ -184,7 +189,8 @@ class OptiScalerConfigTests(unittest.TestCase):
                 fixture(inputs / 'tex' / prefix / 'd4r-accuracy.txt', b'1\n')
             env = {k: v for k, v in os.environ.items() if not k.startswith('D4R_')}
             env.update(D4R_SKIP_BUILD='1', D4R_GPU_ARCHS='gfx1101', SOURCE_DATE_EPOCH='1700000000',
-                       D4R_OPTISCALER=str(inputs / 'opti'), D4R_DLSS_DLLS=str(dlss),
+                       D4R_OPTISCALER=str(inputs / 'opti'), D4R_OPTISCALER_BUILD=str(inputs / 'opti-build'),
+                       D4R_DLSS_DLLS=str(dlss),
                        D4R_ZLUDA_DIR=str(inputs / 'zluda'), D4R_VKD3D_DIR=str(inputs / 'vkd3d'),
                        D4R_ROCM_RUNTIME=str(inputs / 'rocm'), D4R_OPTISCALER_LICENSE=str(license_path),
                        D4R_ZLUDA_SRC=str(inputs / 'source'), D4R_VKD3D_SRC=str(inputs / 'source'),

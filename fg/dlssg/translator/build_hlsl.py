@@ -21,6 +21,8 @@ import glsl2hlsl  # noqa: E402
 AGS_WMMA = os.path.join(HERE, 'ags_wmma.hlsli')
 if not os.path.exists(AGS_WMMA):
     AGS_WMMA = os.path.join(HERE, '..', '..', '..', 'engine', 'd3d12', 'ags_wmma.hlsli')
+# NVX_HLSL_FAST=1: rt.hlsl's NVX_RDNA4_FAST path (faster on RDNA 4, not exact; see rt.hlsl)
+FAST = os.environ.get('NVX_HLSL_FAST') == '1'
 RUNTIME = [os.path.join(HERE, 'rt.hlsl'), os.path.join(HERE, 'rt_smem.hlsli'), os.path.join(HERE, 'wmma_emul.hlsli'),
            AGS_WMMA]
 
@@ -50,6 +52,8 @@ def main():
                 failed.append('%s: %s' % (name, e))
                 continue
             # the dxc flags the kernel's float modes need, for the host (first line)
+            if FAST:
+                flags = flags + ['-DNVX_RDNA4_FAST']
             open(os.path.join(out, name + '.hlsl'), 'w', encoding='utf-8', newline='\n').write(
                 '// dxc: %s\n%s' % (' '.join(flags), text))
             ok += 1

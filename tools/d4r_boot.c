@@ -92,11 +92,26 @@ static void env_default(const wchar_t *name, const wchar_t *value)
     _snwprintf(both, 128, L"%ls=%ls", name, value);
     both[127] = 0;
     _wputenv(both);
-    HMODULE msvcrt = LoadLibraryW(L"msvcrt.dll");
-    int(__cdecl * msvcrt_wputenv)(const wchar_t *) =
-        msvcrt ? (int(__cdecl *)(const wchar_t *))(void *)GetProcAddress(msvcrt, "_wputenv") : NULL;
-    if (msvcrt_wputenv)
-        msvcrt_wputenv(both);
+    /* Each C runtime keeps its own copy of the environment from its start, which SetEnvironmentVariable does not
+     * change: update both, whichever this DLL links (the release toolchain links msvcrt, others UCRT). Proton's
+     * amdxc64.dll reads DXIL_SPIRV_CONFIG through ucrtbase's getenv; without it there, AMD's FSR RR denoiser finds no
+     * FP8 support and offers no provider. The values are ASCII, so the narrow copies get them too. */
+    char narrow[128];
+    WideCharToMultiByte(CP_ACP, 0, both, -1, narrow, sizeof(narrow), NULL, NULL);
+    narrow[127] = 0;
+    static const wchar_t *const crts[] = {L"msvcrt.dll", L"ucrtbase.dll"};
+    for (size_t i = 0; i < sizeof(crts) / sizeof(crts[0]); ++i)
+    {
+        HMODULE crt = LoadLibraryW(crts[i]);
+        if (!crt)
+            continue;
+        int(__cdecl * crt_wputenv)(const wchar_t *) = (int(__cdecl *)(const wchar_t *))(void *)GetProcAddress(crt, "_wputenv");
+        int(__cdecl * crt_putenv)(const char *) = (int(__cdecl *)(const char *))(void *)GetProcAddress(crt, "_putenv");
+        if (crt_wputenv)
+            crt_wputenv(both);
+        if (crt_putenv)
+            crt_putenv(narrow);
+    }
     logf_("set %ls=%ls", name, value);
 }
 
@@ -557,7 +572,10 @@ static void setup_dlssg(void)
 
 /* [RayReconstruction] Backend = fsr runs AMD's denoiser, whose FP8 matrix shaders need dxil-spirv's RDNA 3 emulation
  * (and enable d4r's vkd3d built-in replacements of its slowest layers): DXIL_SPIRV_CONFIG=wmma_rdna3_workaround,
- * read by vkd3d-proton through GetEnvironmentVariableA after this runs. A value already in the environment wins. */
+ * read by vkd3d-proton through GetEnvironmentVariableA after this runs, so only when the game creates its device. The
+ * patched OptiScaler's menu can switch Ray Reconstruction to FSR RR later in the game, so it is also set whenever AMD's
+ * denoiser is installed (d4r\amd_fidelityfx_denoiser_dx12.dll or [RayReconstruction] FsrDenoiser). A value already in
+ * the environment wins. */
 /* ---------------------------------------------------------------- experimental: one 64-bit game value */
 
 /* D4R_BOOT_PATCH_U64=VALUE:BITS (hex): a thread waits for VALUE to appear in the game's committed read-write memory,
@@ -669,8 +687,17 @@ static void setup_fsr_rr(void)
     wchar_t backend[32];
     if (!GetEnvironmentVariableW(L"D4R_RR_BACKEND", backend, 32))
         ini_read_section(L"RayReconstruction", L"Backend", L"dlss", backend, 32);
-    if (_wcsicmp(backend, L"fsr"))
-        return;
+    if (_wcsicmp(backend, L"fsr")) {
+        wchar_t denoiser[MAX_PATH], path[MAX_PATH + 64];
+        ini_read_section(L"RayReconstruction", L"FsrDenoiser", L"", denoiser, MAX_PATH);
+        _snwprintf(path, MAX_PATH + 64, L"%ls\\d4r\\amd_fidelityfx_denoiser_dx12.dll", g_dir);
+        path[MAX_PATH + 63] = 0;
+        const int installed = (denoiser[0] && _wcsicmp(denoiser, L"auto")) ||
+                              GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+        if (!installed)
+            return;
+        logf_("FSR RR: AMD's denoiser is installed, so Ray Reconstruction can switch to it in game");
+    }
     env_default(L"DXIL_SPIRV_CONFIG", L"wmma_rdna3_workaround");
 }
 
