@@ -30,35 +30,42 @@ else:
     sys.exit("cannot recover W_WIDE from " + sys.argv[1])
 EOF
 }
+# W_WIDT: the block-transposed widened copy the engine appends in memory at the file size rounded up to 512 bytes
+# (engine/runtime_rr.inc rAppendTransposedWide), as an f16 element offset
+widt() { echo $(( ($(stat -c %s "$1") + 511) / 512 * 256 )); }
+# D4R_RR_HIP_LDBT: the stages whose B weight operands come from that copy (rr_hip.h ldbt_at; RX 7700 XT, 2026-12-12)
+ldbt() { [[ " ${D4R_RR_HIP_LDBT-enc0 enc1 enc2 enc3 dec3 dec2 dec1} " == *" $1 "* ]] && echo 1 || echo 0; }
 PRESET="$(awk '$1 == "preset" { print $2 }' "$MODEL/rr.txt")"
 for s in "${STAGES[@]}"; do
     if [[ "$s" == enc0 ]]; then   # encoder 0's native rest (rr_enc0.hip); its gather is MODEL/enc0_gather.spv
-        ww="$(wide "$MODEL/weights-enc0m.bin")"
+        ww="$(wide "$MODEL/weights-enc0m.bin")"; wt="$(widt "$MODEL/weights-enc0m.bin")"
         "$ROCM/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
-            -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/enc0" -I"$HERE" -DW_WIDE="${ww}u" ${D4R_RR_HIP_CFLAGS:-} \
+            -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/enc0" -I"$HERE" -DW_WIDE="${ww}u" -DW_WIDT="${wt}u" -DRR_LDBT=$(ldbt "$s") ${D4R_RR_HIP_CFLAGS:-} \
             -o "$OUT/enc0.hsaco" "$HERE/rr_enc0.hip"
         echo "enc0: $OUT/enc0.hsaco (W_WIDE $ww, rr_enc0.hip)"
         continue
     fi
     if [[ "$s" == dec0 ]]; then   # decoder 0: its own kernel (rr_dec0.hip) and header
-        ww="$(wide "$MODEL/weights-dec0m.bin")"
+        ww="$(wide "$MODEL/weights-dec0m.bin")"; wt="$(widt "$MODEL/weights-dec0m.bin")"
         defs=(); [[ "$PRESET" == 4 ]] && defs=(-DRR_PRESET_D)
         "$ROCM/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
-            -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/dec0" -I"$HERE" -DW_WIDE="${ww}u" "${defs[@]}" ${D4R_RR_HIP_CFLAGS:-} \
+            -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/dec0" -I"$HERE" -DW_WIDE="${ww}u" -DW_WIDT="${wt}u" -DRR_LDBT=$(ldbt "$s") "${defs[@]}" ${D4R_RR_HIP_CFLAGS:-} \
             -o "$OUT/dec0.hsaco" "$HERE/rr_dec0.hip"
         echo "dec0: $OUT/dec0.hsaco (W_WIDE $ww, rr_dec0.hip, preset $PRESET)"
         continue
     fi
     hdr="$MODEL/native-work/$s/swin_stage.h"
     [[ -f "$hdr" ]] || { echo "no $hdr (build the model with engine/rr/build_native_model.sh, D4R_RR_GFX11=1)" >&2; exit 1; }
-    ww="$(wide "$MODEL/weights-${s}m.bin")"
+    ww="$(wide "$MODEL/weights-${s}m.bin")"; wt="$(widt "$MODEL/weights-${s}m.bin")"
     # D4R_RR_HIP_WIDE: the stages built from the sixteen-wave form (rr_swin_wide.hip, kernel rr_swin_w16)
     src="$HERE/rr_swin.hip"
     [[ " ${D4R_RR_HIP_WIDE:-enc4 enc5 dec4 dec3} " == *" $s "* ]] && src="$HERE/rr_swin_wide.hip"
     # D4R_RR_HIP_ROLLED: the four-wave stages built with rolled loops (rr_swin.hip RR_ROLLED)
     rolled=0; [[ " ${D4R_RR_HIP_ROLLED:-enc3 dec2} " == *" $s "* ]] && rolled=1
+    # D4R_RR_HIP_SCHED: the four-wave stages built with scheduling fences (rr_swin.hip RR_SCHED)
+    sched=0; [[ " ${D4R_RR_HIP_SCHED-enc1} " == *" $s "* ]] && sched=1
     "$ROCM/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
-        -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/$s" -I"$HERE" -DW_WIDE="${ww}u" -DRR_ROLLED=$rolled ${D4R_RR_HIP_CFLAGS:-} \
+        -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/$s" -I"$HERE" -DW_WIDE="${ww}u" -DW_WIDT="${wt}u" -DRR_LDBT=$(ldbt "$s") -DRR_ROLLED=$rolled -DRR_SCHED=$sched ${D4R_RR_HIP_CFLAGS:-} \
         -o "$OUT/$s.hsaco" "$src"
     echo "$s: $OUT/$s.hsaco (W_WIDE $ww, $(basename "$src"))"
 done

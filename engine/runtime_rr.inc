@@ -64,6 +64,32 @@ std::string rHipDirectory(const std::string& model) {
     const std::string d = dir && *dir ? std::string(dir) : model + "/hip";
     return std::ifstream(d + "/enc1.hsaco").good() ? d : std::string();
 }
+// The HIP stages' B operands from weight tiles (engine/rr/hip LDB): a gfx11 weight file (the image padded to 512 bytes,
+// then the widened copy, two bytes per image byte: engine/rr/widen_weights.py) gets, in memory only, a block-transposed
+// copy of its widened copy at the file size rounded up to 512 bytes: element 256 b + 16 j + i of it is element
+// 256 b + 16 i + j of the widened copy, so a B operand column is two 16-byte loads like an A row (rr_hip.h ldbt_at). The
+// same values, so the results are those of the strided loads; the file and the GLSL stages are unchanged.
+// engine/rr/hip/build.sh compiles the offset in (W_WIDT). Files without the widened layout are left alone.
+void rAppendTransposedWide(std::vector<char>& blob) {
+    const size_t total = blob.size();
+    size_t base = 0;
+    for (; base <= total; base += 512) {
+        const size_t n = (total - base) / 2;
+        if ((total - base) % 2 == 0 && (n + 511) / 512 * 512 == base) break;
+    }
+    if (base > total || base == 0) return;
+    const size_t wide = base / 2, elements = (total - base) / 2, blocks = (elements + 255) / 256;
+    const size_t at = (total + 511) / 512 * 512;
+    blob.resize(at + blocks * 512, 0);
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(blob.data()) + wide;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(blob.data() + at);
+    for (size_t b = 0; b < blocks; ++b)
+        for (size_t i = 0; i < 16; ++i)
+            for (size_t j = 0; j < 16; ++j) {
+                const size_t e = 256 * b + 16 * i + j;
+                dst[256 * b + 16 * j + i] = e < elements ? src[e] : 0;
+            }
+}
 // vkhip's donor keys must differ between pipelines and between processes (vkhip_net.cpp firstPipelineId)
 std::atomic<uint64_t> rHipNextId{[] {
     uint64_t x = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^
@@ -151,6 +177,7 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
                 m.enc0Gather.create(device, directory + "/enc0_g.spv", types, subgroup, cache, flags, specialization);
             }
             auto blob = read(directory + "/" + weightFile);
+            if (!hipDir.empty() && m.gfx11 && stage <= RDec0) rAppendTransposedWide(blob);
             const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             m.weights[stage].create(m.device, blob.size(), usage, false, !hipDir.empty());
             m.weightBytes[stage] = std::move(blob);
@@ -550,6 +577,11 @@ RStageResources REngine::stageResources(unsigned stage) const {
 const void* REngine::debugArenaSnapshot(unsigned stage, size_t& bytes) const {
     const auto& e = *impl;
     bytes = 0;
+    if (e.v2) {   // preset F: the 16 network stages
+        if (!e.v2->snaps.mapped || stage >= R2Network) return nullptr;
+        bytes = e.v2->arena.size;
+        return static_cast<const uint8_t*>(e.v2->snaps.mapped) + e.v2->arena.size * stage;
+    }
     if (e.v2 || e.v3 || !e.snaps.mapped || stage > RDec0) return nullptr;
     bytes = e.arena.size;
     return static_cast<const uint8_t*>(e.snaps.mapped) + e.arena.size * stage;

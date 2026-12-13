@@ -21,6 +21,27 @@
 
 #define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) throw std::runtime_error(std::string(#x) + ": " + hipGetErrorString(e_)); } while (0)
 
+// the engine's block-transposed widened copy (engine/runtime_rr.inc rAppendTransposedWide; the kernels' W_WIDT)
+static void appendTransposedWide(std::vector<uint8_t>& blob)
+{
+    const size_t total = blob.size();
+    size_t base = 0;
+    for (; base <= total; base += 512) {
+        const size_t n = (total - base) / 2;
+        if ((total - base) % 2 == 0 && (n + 511) / 512 * 512 == base) break;
+    }
+    if (base > total || base == 0) return;
+    const size_t wide = base / 2, elements = (total - base) / 2, blocks = (elements + 255) / 256, at = (total + 511) / 512 * 512;
+    blob.resize(at + blocks * 512, 0);
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(blob.data()) + wide;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(blob.data() + at);
+    for (size_t b = 0; b < blocks; ++b)
+        for (size_t i = 0; i < 16; ++i)
+            for (size_t j = 0; j < 16; ++j) {
+                const size_t e = 256 * b + 16 * i + j;
+                dst[256 * b + 16 * j + i] = e < elements ? src[e] : 0;
+            }
+}
 static std::vector<uint8_t> readFile(const std::string& path)
 {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -118,7 +139,8 @@ int main(int argc, char** argv) try
     auto img = [&](const std::string& n) { return readFile(ref + "/" + frame + "-" + n + ".bin"); };
 
     const auto param = readFile(ref + "/" + frame + "-" + stage + ".bin");
-    const auto weights = readFile(weightsPath);
+    auto weights = readFile(weightsPath);
+    appendTransposedWide(weights);
     const auto before = readFile(ref + "/" + frame + "-arena-" + std::to_string(si - 1) + ".bin");
     const auto after = readFile(ref + "/" + frame + "-arena-" + std::to_string(si) + ".bin");
     uint32_t p[36];

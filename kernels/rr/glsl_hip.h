@@ -17,6 +17,8 @@ typedef _Float16 f16vec4 __attribute__((ext_vector_type(4)));
 typedef uint uvec2 __attribute__((ext_vector_type(2)));
 typedef uint uvec4 __attribute__((ext_vector_type(4)));
 typedef int ivec2 __attribute__((ext_vector_type(2)));
+typedef int16_t i16vec2 __attribute__((ext_vector_type(2)));
+typedef uint16_t u16vec2 __attribute__((ext_vector_type(2)));
 #define GD __device__ __forceinline__
 // everything in namespace glsl, so that GLSL's overloads hide HIP's math wrappers (glsl2hip.py wraps the shader too)
 namespace glsl {
@@ -43,6 +45,10 @@ GD _Float16 uint16BitsToFloat16(uint16_t b) { return __builtin_bit_cast(_Float16
 GD uint16_t float16BitsToUint16(_Float16 h) { return __builtin_bit_cast(uint16_t, h); }
 GD uint packFloat2x16(f16vec2 v) { return __builtin_bit_cast(uint, v); }
 GD f16vec2 unpackFloat2x16(uint v) { return __builtin_bit_cast(f16vec2, v); }
+GD u16vec2 unpack16(uint v) { return __builtin_bit_cast(u16vec2, v); }
+GD uint pack32(u16vec2 v) { return __builtin_bit_cast(uint, v); }
+GD uint pack32(i16vec2 v) { return __builtin_bit_cast(uint, v); }
+GD float roundEven(float v) { return __builtin_rintf(v); }   // round to nearest even (the default mode)
 GD bool isnan(float v) { return __builtin_isnan(v); }
 GD bool isinf(float v) { return __builtin_isinf(v); }
 GD bool isnan(_Float16 v) { return __builtin_isnan(v); }
@@ -92,6 +98,18 @@ template <class A, class B, class C, class E> GD f16vec4 glslH4(A a, B b, C c, E
 GD f16vec4 glslH4(f16vec3 a, _Float16 b) { return f16vec4{a.x, a.y, a.z, b}; }
 template <class A, class B> GD uvec2 glslU2(A a, B b) { return uvec2{uint(a), uint(b)}; }
 template <class A> GD uvec2 glslU2(A a) { return uvec2{uint(a), uint(a)}; }
+template <class A, class B, class C, class D> GD uvec4 glslU4(A a, B b, C c, D d) { return uvec4{uint(a), uint(b), uint(c), uint(d)}; }
+template <class A> GD uvec4 glslU4(A a) { return uvec4{uint(a), uint(a), uint(a), uint(a)}; }
+GD u16vec2 glslU16x2(u16vec2 a) { return a; }
+template <class A, class B> GD u16vec2 glslU16x2(A a, B b) { return u16vec2{uint16_t(a), uint16_t(b)}; }
+template <class A> GD u16vec2 glslU16x2(A a) { return u16vec2{uint16_t(a), uint16_t(a)}; }
+// the u16vec2 operations of rr_gfx11.glsl g11_wid2
+struct glslB2 { bool x, y; };
+GD u16vec2 float16BitsToUint16(f16vec2 h) { return __builtin_bit_cast(u16vec2, h); }
+GD f16vec2 uint16BitsToFloat16(u16vec2 b) { return __builtin_bit_cast(f16vec2, b); }
+GD u16vec2 min(u16vec2 a, u16vec2 b) { return __builtin_elementwise_min(a, b); }
+GD glslB2 lessThan(u16vec2 a, u16vec2 b) { return {a.x < b.x, a.y < b.y}; }
+GD u16vec2 mix(u16vec2 a, u16vec2 b, glslB2 m) { return u16vec2{m.x ? b.x : a.x, m.y ? b.y : a.y}; }
 
 // ---------------------------------------------------------------- FP8 (e4m3)
 // GLSL_FP8_SAT: MODE.FP16_OVFL is set (glslInit), so the conversion itself saturates (one instruction); it also
@@ -170,12 +188,23 @@ GD void barrier() {
 // accumulators row 8 (l >> 4) + i, column l & 15
 enum : int { gl_ScopeSubgroup = 3, gl_MatrixUseA = 0, gl_MatrixUseB = 1, gl_MatrixUseAccumulator = 2,
              gl_CooperativeMatrixLayoutRowMajor = 0, gl_CooperativeMatrixLayoutColumnMajor = 1 };
+#ifdef GLSL_GFX11
+// gfx11 (RDNA3, GLSL_GFX11: the RR_GFX11 stages): RADV's layouts, which are the instruction's: an A operand lane l holds
+// row l & 15, a B operand column l & 15, element i = k i (16 binary16 per lane, both half-waves alike); an accumulator
+// lane holds column l & 15, element i = row 2i + (l >> 4) (8 per lane, also for binary16 accumulators)
+constexpr int glslElems(int U) { return U == 2 ? 8 : 16; }
+#else
+constexpr int glslElems(int) { return 8; }
+#endif
 template <class T, int S, int M, int N, int U> struct coopmat {
-    T v[8];
+    T v[glslElems(U)];
     GD coopmat() = default;
-    GD explicit coopmat(float x) { for (int i = 0; i < 8; ++i) v[i] = T(x); }
+    GD explicit coopmat(float x) { for (int i = 0; i < glslElems(U); ++i) v[i] = T(x); }
+    // an elementwise conversion between accumulators (or operands) of the same use
+    template <class T2> GD explicit coopmat(const coopmat<T2, S, M, N, U>& o) { for (int i = 0; i < glslElems(U); ++i) v[i] = T(o.v[i]); }
     GD T& operator[](int i) { return v[i]; }
     GD const T& operator[](int i) const { return v[i]; }
+    static constexpr int length() { return glslElems(U); }
 };
 template <int S, int M, int N, int U> struct coopmat<floate4m3_t, S, M, N, U> {
     uint w[2] = {0, 0};
@@ -197,6 +226,42 @@ template <int S, int U> GD void glslSetPair(coopmat<floate4m3_t, S, 16, 16, U>& 
                 : uint(__builtin_amdgcn_cvt_pk_fp8_f32(t.src.x, t.src.y, int(w), false));
 }
 GD void glslSetPair(floate4m3_t* d, uint i, const fe4m3vec2& t) { d[i] = t.x; d[i + 1] = t.y; }
+// any other pair of words (the gfx11 stages' widened FP8 codes)
+template <class T> GD void glslSetPair(T* d, uint i, uvec2 t) { d[i] = t.x; d[i + 1] = t.y; }
+#ifdef GLSL_GFX11
+template <class T, int S, int U, class P>
+GD void coopMatLoad(coopmat<T, S, 16, 16, U>& dst, const P* src, uint offset, uint stride, int layout) {
+    const uint lane = threadIdx.x & 31u, col = lane & 15u, hl = lane >> 4;
+    _Pragma("unroll") for (uint i = 0; i < uint(glslElems(U)); ++i) {
+        const uint row = U == 0 ? col : U == 1 ? i : 2 * i + hl, column = U == 0 ? i : col;
+        const char* p = (const char*)src + (offset + (layout == 0 ? row : column) * stride) * sizeof(P) + (layout == 0 ? column : row) * sizeof(T);
+        dst[i] = *(const T*)p;
+    }
+}
+template <class T, int S, int U, class P>
+GD void coopMatStore(const coopmat<T, S, 16, 16, U>& src, P* dst, uint offset, uint stride, int layout) {
+    const uint lane = threadIdx.x & 31u, col = lane & 15u, hl = lane >> 4;
+    _Pragma("unroll") for (uint i = 0; i < uint(glslElems(U)); ++i) {
+        const uint row = U == 0 ? col : U == 1 ? i : 2 * i + hl, column = U == 0 ? i : col;
+        if (U != 2 && hl) continue;   // operands: both half-waves hold the same values
+        char* p = (char*)dst + (offset + (layout == 0 ? row : column) * stride) * sizeof(P) + (layout == 0 ? column : row) * sizeof(T);
+        *(T*)p = src[i];
+    }
+}
+typedef _Float16 glslH16 __attribute__((ext_vector_type(16)));
+typedef float glslF8v __attribute__((ext_vector_type(8)));
+template <int S>
+GD coopmat<float, S, 16, 16, 2> coopMatMulAdd(const coopmat<_Float16, S, 16, 16, 0>& a, const coopmat<_Float16, S, 16, 16, 1>& b,
+                                              const coopmat<float, S, 16, 16, 2>& c) {
+    const glslF8v r = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(glslH16, a.v), __builtin_bit_cast(glslH16, b.v),
+                                                                 __builtin_bit_cast(glslF8v, c.v));
+    // pinned where the shader has it: LLVM otherwise sinks a product (and the shuffles that feed its operands) into a
+    // branch that only some lanes take, where the instruction reads the inactive lanes' stale operands
+    glslF8v p = r;
+    __asm__ volatile("" : "+v"(p));
+    return __builtin_bit_cast(coopmat<float, S, 16, 16, 2>, p);
+}
+#else
 template <class T, int S, int U, class P>
 GD void coopMatLoad(coopmat<T, S, 16, 16, U>& dst, const P* src, uint offset, uint stride, int layout) {
     const uint lane = threadIdx.x & 31u, col = lane & 15u, hl = lane >> 4;
@@ -215,6 +280,7 @@ GD void coopMatStore(const coopmat<T, S, 16, 16, U>& src, P* dst, uint offset, u
         *(T*)p = src[i];
     }
 }
+#endif
 // FP8 operands: eight consecutive bytes per lane when the layout runs along k, else eight byte accesses
 template <int S, int U, class P>
 GD void coopMatLoad(coopmat<floate4m3_t, S, 16, 16, U>& dst, const P* src, uint offset, uint stride, int layout) {

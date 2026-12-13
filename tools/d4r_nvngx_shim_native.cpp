@@ -1819,13 +1819,17 @@ bool engine_rr_vkhip_capable(int slot)
     const unsigned requested = env_uint("D4R_ENGINE_RR_VKHIP", 2); // 2: not set (auto)
     if (requested == 0 || !env_uint("D4R_ENGINE_VKHIP", 1)) return false;
     std::string gfx, reason; uint32_t mach = 0; bool binaries = false; float period = 0;
-    if (!vkhip_adapter(true, true, mach, binaries, gfx, period, reason) ||
-        (!binaries && mach != vkhip::gfx12Mach(120000) && mach != vkhip::gfx12Mach(120001))) {
+    // preset F on RDNA3 (kernels/rr/build_vkhip_f.sh --gfx11): the stages it ships beat RADV's, so on by default
+    const bool adapter = vkhip_adapter(true, true, mach, binaries, gfx, period, reason);
+    const bool gfx11F = slot == 2 && (mach == vkhip::gfx11Mach(110000) || mach == vkhip::gfx11Mach(110001) ||
+                                      mach == vkhip::gfx11Mach(110002) || mach == vkhip::gfx11Mach(110003));
+    if (!adapter ||
+        (!binaries && mach != vkhip::gfx12Mach(120000) && mach != vkhip::gfx12Mach(120001) && !gfx11F)) {
         logf("experimental vkhip (RR %c) unavailable: %s; using Vulkan", g_rrLetter[slot],
              reason.empty() ? "requires RDNA4" : reason.c_str());
         return false;
     }
-    if (slot == 2 && requested == 2 && !binaries) return false; // F under RADV: opt-in
+    if (slot == 2 && requested == 2 && !binaries && !gfx11F) return false; // F on RDNA4 under RADV: opt-in
     return true;
 }
 

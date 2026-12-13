@@ -137,6 +137,12 @@ glsl "$OUT/enc0_m.spv" "$d/enc0_m.comp" "$d" "$RR" $(widen "$OUT/weights-enc0m.b
 if (( GFX11 == 0 )); then
     python3 "$RR/gen_enc0_m.py" "$OUT/enc0.generated.comp" "$d/enc0_g.comp" --gather > /dev/null
     glsl "$OUT/enc0_g.spv" "$d/enc0_g.comp" "$d" "$RR"
+else
+    # RDNA3 (presets D and E): the gather alone for the HIP encoder 0 (engine/rr/hip/rr_enc0.hip); the engine runs that
+    # stage on HIP only when MODEL/enc0_gather.spv exists. Its output buffer follows the stage's last binding (preset
+    # E has more textures and surfaces; with the old fixed binding 23 E's HIP encoder 0 read garbage).
+    python3 "$RR/gen_enc0_m.py" "$OUT/enc0.generated.comp" "$d/enc0_gather.comp" --gather-hip > /dev/null
+    glsl "$OUT/enc0_gather.spv" "$d/enc0_gather.comp" "$d" "$RR"
 fi
 native enc0 weights-enc0m.bin
 

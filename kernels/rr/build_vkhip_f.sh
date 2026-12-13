@@ -4,9 +4,51 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL="$(realpath "${1:?usage: build_vkhip_f.sh MODEL_DIR}")"
 ROCM="${D4R_ROCM_DIR:-/opt/rocm}"
 ARCH="${D4R_GPU_ARCH:-gfx1201}"
-[[ "$ARCH" == gfx1200 || "$ARCH" == gfx1201 ]] || { echo 'preset F vkhip requires RDNA4' >&2; exit 2; }
 [[ "$(head -1 "$MODEL/rr.txt")" == D4RR0002 ]] || { echo 'preset F model required' >&2; exit 2; }
 [[ -f "$MODEL/native-work/dec0_0/rr2_stage.h" ]] || { echo 'rebuild the F model with compile_rr2.py to retain native-work' >&2; exit 2; }
+LIB=(); [[ -d "$ROCM/lib/llvm/amdgcn/bitcode" ]] && LIB+=(--rocm-device-lib-path="$ROCM/lib/llvm/amdgcn/bitcode")
+case "$(uname -s)" in MSYS*|MINGW*|CYGWIN*) LIB+=(-Xclang -fno-cuda-host-device-constexpr) ;; esac
+# RDNA3 (the model D4R_RR_GFX11=1 builds, rr-f-gfx11: f16 matrices, rr_gfx11.glsl): the model's own stage shaders
+# translated with glsl_hip.h's gfx11 matrices (GLSL_GFX11), byte-identical to RADV's. Only encoder 0 after the gather
+# (the hybrid stage, rr2_hybrid_prep.py) beats RADV there: at 1707x960 -> 2560x1440 (RX 7700 XT, 2026-12-12) 5.17 ->
+# 4.60 ms (RADV's was 5.49 before rr_gfx11.glsl G11_DIRECT); the translated Swin stages measured 4-60% slower than RADV's (LLVM needs more registers than ACO for them,
+# and any lower register target spills), so D4R_RRVK_GFX11_STAGES adds them only as an experiment (they need no
+# scratch: vkhip refuses scratch on gfx11). -amdgpu-use-amdgpu-trackers: enc0 and enc1 without spills.
+if [[ "$ARCH" == gfx110[0-3] ]]; then
+    grep -q '^arithmetic gfx11$' "$MODEL/rr.txt" || { echo 'RDNA3 needs the gfx11 F model (D4R_RR_GFX11=1)' >&2; exit 2; }
+    grep -q '^stage enc0g ' "$MODEL/rr.txt" || { echo 'the F model has no gather pass (enc0g)' >&2; exit 2; }
+    GLSLANG="$(command -v glslangValidator || echo "${VULKAN_SDK:-C:/VulkanSDK/1.4.341.1}/Bin/glslangValidator.exe")"
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+    mkdir -p "$MODEL/hip"
+    # the f16 element where the weight file's widened copy starts (engine/rr/widen_weights.py appended it)
+    wide() { python3 -c "import os,sys
+t = os.path.getsize(sys.argv[1])
+print(next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if (n + 511) // 512 * 512 + 2 * n == t))" "$1"; }
+    G11=(-mllvm -amdgpu-use-amdgpu-trackers=1)
+    for STAGE in enc0 ${D4R_RRVK_GFX11_STAGES:-}; do
+        WIDE=(); case " ${D4R_RR_G11_WIDE-enc0 enc4 dec4_0 dec4_1} " in *" $STAGE "*) WIDE=(-DRR_G11_WIDE) ;; esac
+        DEFS=(-DRR_EXACT_CONVERT -DRR_GFX11 -DRR_G11_FAST "${WIDE[@]}" -DW_WIDE="$(wide "$MODEL/weights-${STAGE}m.bin")u")
+        if [[ "$STAGE" == enc0 ]]; then
+            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/enc0" -I"$HERE/../../engine/rr" "$MODEL/native-work/enc0/enc0_m.comp" \
+                > "$TMP/enc0_m.preprocessed.comp"
+            python3 "$HERE/rr2_hybrid_prep.py" "$TMP/enc0_m.preprocessed.comp" "$TMP/enc0.comp"
+            python3 "$HERE/glsl2hip.py" --rolled=hd,br --include=glsl_hip_hybrid.h "$TMP/enc0.comp" rr2_enc0 "$TMP/rr2_enc0.hip"
+        else
+            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$STAGE" -I"$HERE/../../engine/rr" "$HERE/../../engine/rr/rr2_m.comp" \
+                > "$TMP/$STAGE.comp"
+            python3 "$HERE/glsl2hip.py" '--rolled=hd,br,ks>2' "$TMP/$STAGE.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
+        fi
+        "$ROCM/lib/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode -DGLSL_GFX11 \
+            -fno-hip-fp32-correctly-rounded-divide-sqrt ${D4R_RRVK_FLAGS:-} --rocm-path="$ROCM" ${LIB[@]+"${LIB[@]}"} -I"$HERE" "${G11[@]}" \
+            --no-gpu-bundle-output -o "$TMP/rr2_$STAGE.hsaco" "$TMP/rr2_$STAGE.hip"
+        "$ROCM/lib/llvm/bin/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
+            { echo "rr2_$STAGE spills to scratch" >&2; exit 1; }
+        cp "$TMP/rr2_$STAGE.hsaco" "$MODEL/hip/rr2_$STAGE.hsaco"
+    done
+    exit 0
+fi
+[[ "$ARCH" == gfx1200 || "$ARCH" == gfx1201 ]] || { echo 'preset F vkhip requires RDNA3 or RDNA4' >&2; exit 2; }
 python3 - "$MODEL/dec0_0_m.build.json" <<'PYCODE'
 import json, sys
 args = json.load(open(sys.argv[1]))['argv']
@@ -19,8 +61,6 @@ mkdir -p "$MODEL/hip"
 # Windows' ROCm keeps the device library under lib/llvm, where clang does not look with --rocm-path alone, and the
 # MSVC <cmath> overloads it then compiles (isgreater & co., implicitly __host__ __device__ as constexpr) clash with
 # clang's own __device__ declarations, which -fno-cuda-host-device-constexpr avoids
-LIB=(); [[ -d "$ROCM/lib/llvm/amdgcn/bitcode" ]] && LIB+=(--rocm-device-lib-path="$ROCM/lib/llvm/amdgcn/bitcode")
-case "$(uname -s)" in MSYS*|MINGW*|CYGWIN*) LIB+=(-Xclang -fno-cuda-host-device-constexpr) ;; esac
 # Stages built from the engine's own stage shader (the model's <stage>_m.preprocessed.comp, translated by glsl2hip.py)
 # instead of the native block: faster on gfx1201; same output as the native blocks. D4R_RRVK_TRANSLATED overrides the
 # list (space-separated, empty for none; the rest are native blocks). Per stage, from sweeps

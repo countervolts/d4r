@@ -9,12 +9,20 @@
 #ifndef W_WIDE
 #error "W_WIDE (the widened weight copy's f16 element offset) is required"
 #endif
+#ifndef W_WIDT
+#error "W_WIDT (the engine's block-transposed widened copy, engine/rr/hip/build.sh) is required"
+#endif
 // RR_ROLLED=1 (build.sh D4R_RR_HIP_ROLLED): the prologue and the K / V loop rolled, for stages whose few windows run
 // their code from cold instruction caches; unrolled otherwise (faster with many windows)
 #if RR_ROLLED
 #define RR_ROLL _Pragma("unroll 1")
 #else
 #define RR_ROLL _Pragma("unroll")
+#endif
+// RR_SCHED (build.sh D4R_RR_HIP_SCHED): scheduling fences in the K / V jobs, the scores and the MLP, which keep the
+// compiler from hoisting every step's loads and conversions together (fewer registers, more waves; the same operations)
+#ifndef RR_SCHED
+#define RR_SCHED 0
 #endif
 #define KC (C / 32)
 #define MT (C / 16)
@@ -66,7 +74,13 @@ struct RrArgs {
 #define TS(o) ((tsharp_t*)(a.desc + (o)))
 
 #define LDA(base, k, mt, kt) lda_at(W, W_WIDE + (base) + 256u * ((mt) * ((k) / 16u) + (kt)) + 16u * g11_row(col))
+// RR_LDBT (build.sh D4R_RR_HIP_LDBT): B weight operands from the engine's transposed copy (two 16-byte loads) instead
+// of sixteen strided 2-byte loads; the same values, faster or slower per stage
+#if RR_LDBT
+#define LDB(base, n, kt, nt) ldbt_at(W, W_WIDT + (base) + 256u * ((kt) * ((n) / 16u) + (nt)) + 16u * col)
+#else
 #define LDB(base, n, kt, nt) ldb_at(W, W_WIDE + (base) + 256u * ((kt) * ((n) / 16u) + (nt)), col)
+#endif
 
 KERNEL128 void rr_swin(RrArgs a)
 {
@@ -231,6 +245,9 @@ RR_ROLL
             f8v ak = (f8v)0.0f, av = (f8v)0.0f;
 RR_ROLL
             for (uint32_t kt = 0u; kt < 2u * KC; kt += 2u) {
+#if RR_SCHED
+                __builtin_amdgcn_sched_barrier(0);
+#endif
                 const u8v xb0 = lds8b(SM, XT_AT + n * 4u * C + 4u * kt, C / 4u, col);
                 const u8v xb1 = lds8b(SM, XT_AT + n * 4u * C + 4u * kt + 4u, C / 4u, col);
                 const u8v xa0 = lds8a(SM, XT_AT + n * 4u * C + 4u * kt, C / 4u, col);
@@ -252,6 +269,9 @@ RR_ROLL
             hv2 ep[6][4];
 #pragma unroll
             for (uint32_t kt = 0u; kt < 6u; ++kt) {
+#if RR_SCHED
+                __builtin_amdgcn_sched_barrier(0);
+#endif
                 f8v cc;
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
@@ -277,24 +297,27 @@ RR_ROLL
             const f16 rs = o.x + o.y;
             const f16 r = h16(__builtin_amdgcn_rcpf((float)rs));
             const hv2 r2 = (hv2){r, r};
-            u8v Pb[6];
+            // O^T = V^T P^T, the probabilities of one k32 step at a time (both channel tiles' sums keep their k order)
+            f8v o8[2] = {(f8v)0.0f, (f8v)0.0f};
 #pragma unroll
-            for (uint32_t kt = 0u; kt < 6u; ++kt) {
-                u4v pw;
+            for (uint32_t ks = 0u; ks < 3u; ++ks) {
+#if RR_SCHED
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                u8v Pb[2];
 #pragma unroll
-                for (uint32_t q = 0u; q < 4u; ++q) pw[q] = wid2(pk(ep[kt][q] * r2));
-                Pb[kt] = g11_bw(pw, H);
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    u4v pw;
+#pragma unroll
+                    for (uint32_t q = 0u; q < 4u; ++q) pw[q] = wid2(pk(ep[2u * ks + h][q] * r2));
+                    Pb[h] = g11_bw(pw, H);
+                }
+#pragma unroll
+                for (uint32_t c = 0u; c < 2u; ++c)
+                    k32(o8[c], lds8a(SM, VS0 + c * 384u + 8u * ks, 24u, col), Pb[0], lds8a(SM, VS0 + c * 384u + 8u * ks + 4u, 24u, col), Pb[1]);
             }
-            // O^T = V^T P^T
 #pragma unroll
-            for (uint32_t c = 0u; c < 2u; ++c) {
-                f8v o8 = (f8v)0.0f;
-#pragma unroll
-                for (uint32_t ks = 0u; ks < 3u; ++ks)
-                    k32(o8, lds8a(SM, VS0 + c * 384u + 8u * ks, 24u, col), Pb[2u * ks], lds8a(SM, VS0 + c * 384u + 8u * ks + 4u, 24u, col),
-                        Pb[2u * ks + 1u]);
-                Ob[c] = g11_bw(wid8(o8), H);
-            }
+            for (uint32_t c = 0u; c < 2u; ++c) Ob[c] = g11_bw(wid8(o8[c]), H);
         }
         // the out-projection onto the residual
 #pragma unroll
@@ -362,6 +385,9 @@ RR_ROLL
         u8v Hb[2];
 #pragma unroll
         for (uint32_t c = 0u; c < 2u; ++c) {
+#if RR_SCHED
+            __builtin_amdgcn_sched_barrier(0);
+#endif
             f8v hh = ldh8(W, b1 + 2u * (16u * c + 8u * hl));
 #pragma unroll
             for (uint32_t kt = 0u; kt < MT; kt += 2u) k32(hh, LDA(w1, C, c, kt), Nb[kt], LDA(w1, C, c, kt + 1u), Nb[kt + 1u]);

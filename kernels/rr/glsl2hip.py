@@ -10,7 +10,8 @@ usage: glsl2hip.py [--sat] [--rolled=VAR,...] [--v-layout=rr2_stage.h] [--record
 --rolled=hd,br,ks>2: loops over these variables stay rolled; VAR>N only those with more than N iterations
 --record=rv,xr: these per-thread two-dimensional float or float16_t arrays (rr2_m.comp's residual r, a decoder's skip
   input) in the window's record in the arena, one after another, instead of registers (the runtime reserves the
-  records of the levels with phases for vkhip); needs --v-layout
+  records of the levels with phases for vkhip); needs --v-layout or --stage-header
+--stage-header=H: the stage's rr2_stage.h for --record alone, without the V transpose (the gfx11 stages: f16 weights)
 --v-layout=H: the stage's rr2_stage.h (rr2_pack.py); the loader then transposes the heads' V weight tiles (rr2_v_layout,
   engine/vkhip/vkhip_net.cpp), the only B operands read from the weights, and their loads become 8 bytes per lane
 --include=H: a header included after glsl_hip.h (glsl_hip_hybrid.h: what the hybrid stages enc0 and dec0_1 need besides)
@@ -24,7 +25,7 @@ BINDINGS = {'0': 'args.param', '1': 'args.weights', '2': 'args.arena', '3': 'gls
 FINITE = re.compile(r'\(isinf\(( ?[\w()\[\]+*. ]+?)\) \? uintBitsToFloat\(0x7fc00000u\) : \(( ?[\w()\[\]+*. ]+?)\)\)')
 
 
-def translate(src, kernel, sat=False, rolled=(), v_layout=None, record=(), include=None):
+def translate(src, kernel, sat=False, rolled=(), v_layout=None, record=(), include=None, stage_header=None):
     out, buffers, names, threads = [], [], [], 32
     images = False   # binding 3: descriptor set 0's table of storage images (GLSL_IMAGES, glslImageTable)
     for line in src.split('\n'):
@@ -68,6 +69,8 @@ def translate(src, kernel, sat=False, rolled=(), v_layout=None, record=(), inclu
         raise SystemExit('glsl2hip: module-scope private variables are not supported')
     if 'gl_NumWorkGroups.x' in text:   # HIP's hidden arguments, which vkhip's kernel ABI has no room for
         raise SystemExit('glsl2hip: gl_NumWorkGroups.x is not supported')
+    # array constructors in initializers (TYPE[N](a, b, ...) on one line): a brace list
+    text = re.sub(r'= *\w+\[\d*\] *\((.*)\);$', r'= {\1};', text, flags=re.M)
     text = re.sub(r'\binout\s+', '', text)
     text = re.sub(r'\bout\s+(\w+)\s+(\w+)', r'\1& \2', text)
     # inout parameters are references
@@ -91,9 +94,9 @@ def translate(src, kernel, sat=False, rolled=(), v_layout=None, record=(), inclu
     # whole stage): at levels 3 - 5 a window's latency is the stage's time, and r's 80 registers (read only after the
     # MLP) leave LLVM none to issue the weight loads early with; in LDS they would cost the CU its second workgroup
     if record:
-        if 'ParamBlock { uint p[]; } param;' not in src or not v_layout:
-            raise SystemExit('glsl2hip: --record needs the stage parameter block and --v-layout')
-        d = dict(re.findall(r'^#define (\w+) (\d+)u?\b', v_layout, flags=re.M))
+        if 'ParamBlock { uint p[]; } param;' not in src or not (v_layout or stage_header):
+            raise SystemExit('glsl2hip: --record needs the stage parameter block and --v-layout or --stage-header')
+        d = dict(re.findall(r'^#define (\w+) (\d+)u?\b', v_layout or stage_header, flags=re.M))
         nh, mt, nb = int(d['NH']), int(d['C']) // 16, int(d['NB'])
         sc_win = nh * 512 + mt * 256 + mt * 1024 + nb * 512   # SC_WIN: the runtime's words per window
         grid = '((param.p[0] + (param.p[20] & 0xffffu) + 7u) >> 3u)'
@@ -119,12 +122,15 @@ def translate(src, kernel, sat=False, rolled=(), v_layout=None, record=(), inclu
             text = (text[:m.start()] + f'{ind}uint* const {name}_rec = &arena.w[(param.p[26] >> 2u) + (gl_WorkGroupID.y * {grid}'
                     f' + gl_WorkGroupID.x) * {sc_win}u + {at}u];' + rest)
             at += size
+    # binary16 literals (GL_EXT_shader_explicit_arithmetic_types' hf suffix)
+    text = re.sub(r'(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?)hf(?![\w.])', r'((_Float16)\1f)', text)
     # GLSL floating literals are single precision
     text = re.sub(r'(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?)(?![\w.])', r'\1f', text)
     # 1 / x as RADV compiles it, v_rcp_f32: LLVM would fold float16_t(1.0f / float(h)) into v_rcp_f16, another rounding
     text = re.sub(r'(?<![\w.])1\.0f / (\w+(?:\([^()]*\))?)', r'__builtin_amdgcn_rcpf(\1)', text)
     # constructors of vector types
-    for t, f in (('vec2', 'glslVec2'), ('f16vec2', 'glslH2'), ('f16vec3', 'glslH3'), ('f16vec4', 'glslH4'), ('uvec2', 'glslU2')):
+    for t, f in (('vec2', 'glslVec2'), ('f16vec2', 'glslH2'), ('f16vec3', 'glslH3'), ('f16vec4', 'glslH4'), ('uvec2', 'glslU2'), ('uvec4', 'glslU4'),
+                 ('u16vec2', 'glslU16x2')):
         text = re.sub(r'(?<![\w.])' + t + r'\(', f + '(', text)
     main = re.search(r'^void main\(\)\s*\n\{', text, flags=re.M)
     if not main:
@@ -177,9 +183,10 @@ def main():
     src, kernel, dst = args
     rolled = [v for a in sys.argv if a.startswith('--rolled=') for v in a[9:].split(',') if v]
     v_layout = next((open(a[11:]).read() for a in sys.argv if a.startswith('--v-layout=')), None)
+    stage_header = next((open(a[15:]).read() for a in sys.argv if a.startswith('--stage-header=')), None)
     record = [v for a in sys.argv if a.startswith('--record=') for v in a[9:].split(',') if v]
     include = next((a[10:] for a in sys.argv if a.startswith('--include=')), None)
-    open(dst, 'w').write(translate(open(src).read(), kernel, '--sat' in sys.argv, rolled, v_layout, record, include))
+    open(dst, 'w').write(translate(open(src).read(), kernel, '--sat' in sys.argv, rolled, v_layout, record, include, stage_header))
 
 
 if __name__ == '__main__':
