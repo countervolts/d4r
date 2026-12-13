@@ -9,6 +9,7 @@ param(
     [switch]$EngineOnly,     # only the engine models (the DLLs are already installed)
     [switch]$RebuildEngine,  # build the models again even when a cached build fits
     [switch]$NoFrameGeneration,  # leave DLSS Frame Generation (RDNA3 / RDNA4) as it is
+    [switch]$NoFsrRr,        # do not download AMD's FSR Ray Regeneration denoiser (Ray Reconstruction's FSR RR choice)
     [switch]$NoOptiPatcher,  # do not add OptiPatcher (OptiScaler's ASI plugin for DLSS inputs in supported games)
     [string]$Folder = $PSScriptRoot
 )
@@ -45,6 +46,11 @@ $SlFiles = [ordered]@{
     'sl.reflex.dll' = '443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122'
     'sl.pcl.dll' = '5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770'
 }
+# AMD's FSR Ray Regeneration denoiser (FidelityFX SDK 2.3.0, AMD's signed binary, the one d4r is tested with): the FSR RR
+# choice for Ray Reconstruction ([RayReconstruction] Backend, or the patched OptiScaler's menu while the game runs)
+$FsrRrUrl = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/60f4ea81909200d8542eca14dccb2628b763a9a3/Kits/FidelityFX/signedbin/amd_fidelityfx_denoiser_dx12.dll'
+$FsrRrSha256 = '48f1e5888ba6a0a3d59a98b9751e37c392b0f7b8c223d0082d5c1f40642879d3'
+$FsrRrLicense = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.3.0/Kits/FidelityFX/docs/license.md'
 # OptiPatcher (MIT, github.com/optiscaler/OptiPatcher): an OptiScaler ASI plugin that makes supported games hand
 # OptiScaler their DLSS inputs on AMD without spoofing. Spider-Man 2 on its FFX inputs smears trails (#73); with it the
 # game sends DLSS's own inputs. In games it does not support it does nothing.
@@ -388,6 +394,39 @@ function Install-FrameGeneration {
     if ($LASTEXITCODE -ne 0) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
 }
 
+# AMD's FSR Ray Regeneration denoiser in d4r\ (cached in %LOCALAPPDATA%\d4r\amd), on RDNA3 and RDNA4: FSR RR is then one
+# of Ray Reconstruction's two denoisers. Not fatal: without it Ray Reconstruction uses DLSS RR.
+function Install-FsrRr {
+    if ($NoFsrRr) { return }
+    $dst = Join-Path $Runtime 'amd_fidelityfx_denoiser_dx12.dll'
+    if (Valid $dst $FsrRrSha256) { return }
+    # RDNA2 (the model builder builds nothing there): FSR RR needs RDNA3's or RDNA4's matrix instructions
+    $builder = Join-Path $Runtime 'tools\build-engine-models.py'
+    if (-not $NoEngine -and (Test-Path $builder)) {
+        $listed = Native { & (Get-Python) $builder --list-models $Runtime 2>$null }
+        if ($LASTEXITCODE -eq 0 -and "$listed".Trim() -eq 'none') { return }
+    }
+    $cached = Join-Path $Cache 'amd\amd_fidelityfx_denoiser_dx12-1.2.0.2740.dll'
+    if (-not (Valid $cached $FsrRrSha256)) {
+        Write-Host "FSR Ray Regeneration: AMD's denoiser lets Ray Reconstruction use FSR RR instead of DLSS RR (switchable in"
+        Write-Host "  OptiScaler's menu). AMD's FidelityFX SDK 2.3.0 binary, under AMD's license: $FsrRrLicense"
+        if (-not (Ask 'Download it now (~14 MiB, once)?' $true)) {
+            Write-Host 'FSR Ray Regeneration: not downloaded (-NoFsrRr skips this question).'; return
+        }
+        $file = Join-Path $Tmp 'fsr-rr.dll'
+        try { Invoke-WebRequest -Uri $FsrRrUrl -OutFile $file -UseBasicParsing }
+        catch { Write-Host "FSR Ray Regeneration: download failed ($($_.Exception.Message)); Ray Reconstruction uses DLSS RR." -ForegroundColor Yellow; return }
+        if (-not (Valid $file $FsrRrSha256)) {
+            Write-Host "FSR Ray Regeneration: SHA-256 mismatch for $FsrRrUrl; not installed." -ForegroundColor Yellow; return
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path $cached) | Out-Null
+        Move-Item -LiteralPath $file -Destination $cached -Force
+    }
+    Copy-Item -LiteralPath $cached -Destination "$dst.tmp" -Force
+    Move-Item -LiteralPath "$dst.tmp" -Destination $dst -Force
+    Write-Host "Installed: $dst"
+}
+
 # OptiPatcher in OptiScaler's plugin folder ([Plugins] Path: d4r.asi's folder in an ASI install, else v10's default
 # OptiScaler\plugins), with OptiScaler's ASI loading on. When it applies, OptiScaler turns DXGI spoofing off for that
 # game by itself ("(OP) Yes, Spoof No" in its menu). Cached in %LOCALAPPDATA%\d4r like NVIDIA's files. A failure is
@@ -435,6 +474,7 @@ try {
     if ($EngineOnly) { $NoEngine = $false } else { Install-Dlls }
     Install-Engine
     Install-Asi
+    Install-FsrRr
     Install-OptiPatcher
     Install-FrameGeneration
     Write-Host 'Done.'

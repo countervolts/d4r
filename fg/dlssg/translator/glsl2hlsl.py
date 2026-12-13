@@ -107,7 +107,9 @@ def call_args(s, i):
 def convert_coopmat(s):
     s = CM_GLSL.sub(r'NVXCM_\1_\2', s)   # no commas inside the type: arguments split at top-level commas
     types = {}
-    for m in re.finditer(CM.pattern + r'\s+(\w+)\s*(?:\[[^\]]*\])?\s*;', s):
+    # a matrix variable's type: a declaration with or without an initializer (T1: "... acc = ...(c16);"),
+    # a function parameter, an array element
+    for m in re.finditer(CM.pattern + r'\s+(\w+)', s):
         types[m.group(3)] = CODE[(m.group(1), m.group(2))]
 
     def type_of(expr):

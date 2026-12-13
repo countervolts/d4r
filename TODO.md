@@ -9,7 +9,6 @@
 
 ## 3. Frame generation
 
-- [ ] Improved frame pacing (not started; the Minecraft engine's game-frame-time pacer in d17fb5f is a model).
 - [ ] **#72 (RE Requiem, 9070 XT): trails on hair and hand edges that get worse with the multiplier.** The params to
       check are placeholder camera vectors, identity `ClipToPrevClip`, MVs that are not dilated, and no HUD-less or
       UI inputs. 77ce9c3's all-zero-matrix guard (#76) may already cover the `ClipToPrevClip` case.

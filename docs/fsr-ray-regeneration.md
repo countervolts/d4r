@@ -43,7 +43,8 @@ never upscaled noisy as if it had been denoised.
   `48f1e5888ba6a0a3d59a98b9751e37c392b0f7b8c223d0082d5c1f40642879d3`, file version 1.2.0.2740.
   Put it in the d4r folder, or set `[RayReconstruction] FsrDenoiser`. It is AMD's binary under
   AMD's terms, not part of this repository.
-- d4r's vkd3d-proton built with `D4R_VKD3D_FSR_RR=1 scripts/build_vkd3d_proton_d4r.sh OUT`. This build
+- d4r's vkd3d-proton with its FSR RR changes (`scripts/build_vkd3d_proton_d4r.sh OUT` includes them by default;
+  `D4R_VKD3D_FSR_RR=0` leaves them out). This build
   adds upstream dxil-spirv's accepted scalar FP8 fallback (PR 307) and extended emulation.
 - `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` in the game's environment.
 - Proton's `amdxc64.dll`. vkd3d-proton loads it only when the GPU is reported as AMD, so under

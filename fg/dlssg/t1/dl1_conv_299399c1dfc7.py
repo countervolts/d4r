@@ -5,6 +5,10 @@ HASH = '299399c1dfc7fe5141148eae8e3f63cd11a956b0e0a5214fef4205bd16345eaf'
 ENTRY = 'k_conv_fp16_nhwc'
 
 def build(src, hooks=None):
-    glsl, meta = _dl1.kconv_g(KS=1, NCH=8, NT=2, NTALL=4, BIAS=16384, order='c',
-                              TH=8, R=4, warps=4, act='leaky', hooks=hooks)
-    return glsl, meta + ['t1_grid 1 1 1 8 1 1']
+    if _dl1._conv.GFX11:
+        args, grid = dict(NT=2, NTALL=4, BIAS=16384, order='c', TH=8, R=4, warps=4), '1 1 1 8 1 1'
+    else:
+        # RDNA 4 (gfx1201, 64 CUs) retune from #83: 8 warps, R=2, PF=1 (0.0087 -> 0.0078 ms/frame); bit-identical
+        args, grid = dict(NT=2, NTALL=4, BIAS=16384, order='c', TH=8, R=2, warps=8, PF=1), '1 1 1 8 1 1'
+    glsl, meta = _dl1.kconv_g(KS=1, NCH=8, act='leaky', hooks=hooks, **args)
+    return glsl, meta + ['t1_grid ' + grid]
