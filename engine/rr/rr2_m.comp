@@ -15,7 +15,7 @@
 // [channel tile][token] accumulators: one workgroup per 8x8-token window, four waves, wave w owning the token slots
 // 16w ... 16w + 15; token and channel slot j holds the natural index inter(j) (NVIDIA's k order, which is also the
 // arena's byte order within a 32-channel plane).
-// RR2_PHASE 1 - 4 (KIND 0 and 3) splits a window over several workgroups, for stages with fewer windows than the GPU
+// RR2_PHASE 1 - 4 (KIND 0, 2 and 3) splits a window over several workgroups, for stages with fewer windows than the GPU
 // has compute units: 1 one head per workgroup, 2 the heads' out-projections and r, 3 one MLP branch per workgroup,
 // 4 the MLP's up-projections and everything after; the values handed over (Ob, Nb, Hb as FP8 tiles, r) go through a
 // record per window in the arena, so every window computes exactly what the whole shader (RR2_PHASE 0) computes.
@@ -160,12 +160,25 @@ layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
 #endif
 const uint HEAD = W_WQK1 - W_WQK0, BRANCH = W_WD1 - W_WD0;
 #define BRANCHB BRANCH
+// RR_G11_WIDE_XT (RDNA3): only XT widened (RR_G11_WIDE below), for the stages with an XT of their own (KIND 0, 2, 3):
+// it is read once per head and product, so its widening runs once instead of each time; KVS stays in codes
+#if defined(RR_G11_WIDE_XT) && (KIND == 1 || KIND == 4 || KIND == 5)
+#undef RR_G11_WIDE_XT
+#endif
+#if defined(RR_G11_WIDE) || defined(RR_G11_WIDE_XT)
+#define SC_XTW 2u
+#else
+#define SC_XTW 1u
+#endif
 #ifndef RR2_PHASE
 #define RR2_PHASE 0
 #endif
 #if RR2_PHASE != 0
-#if KIND != 0 && KIND != 3
-#error rr2_m.comp: RR2_PHASE is for KIND 0 and 3
+#if KIND != 0 && KIND != 2 && KIND != 3
+#error rr2_m.comp: RR2_PHASE is for KIND 0, 2 and 3
+#endif
+#if RR2_PHASE == 5 && KIND != 2
+#error rr2_m.comp: RR2_PHASE 5 (the input pass) is for KIND 2
 #endif
 // phases 1 and 3: workgroup x = part * windows + window (part: the head, the MLP branch)
 #if RR2_PHASE == 1 || RR2_PHASE == 3
@@ -179,7 +192,9 @@ const uint HEAD = W_WQK1 - W_WQK0, BRANCH = W_WD1 - W_WD0;
 #endif
 // the window's record (32-bit words): Ob of every head, Nb, r, Hb of every branch (FP8 tiles of 64 words, r per lane);
 // argument 104 holds the records' byte address in the arena (the runtime's, engine/runtime_rr2.inc)
-const uint SC_OB = 0u, SC_NB = SC_OB + NH * 512u, SC_RV = SC_NB + MT * 256u, SC_HB = SC_RV + MT * 1024u, SC_WIN = SC_HB + NB * 512u;
+// KIND 2 also: XT (the block's input as FP8, SC_XTW * 16 C words), which phase 5 computes once per window for every head
+const uint SC_OB = 0u, SC_NB = SC_OB + NH * 512u, SC_RV = SC_NB + MT * 256u, SC_HB = SC_RV + MT * 1024u, SC_XT = SC_HB + NB * 512u,
+           SC_WIN = SC_XT + (KIND == 2 ? 16u * C * SC_XTW : 0u);
 uint scBase() { return (PRM(26) >> 2u) + (gl_WorkGroupID.y * RR2_GXW + RR2_WGX) * SC_WIN; }
 uint scRv(uint m, int i) { return scBase() + SC_RV + ((m * 8u + uint(i)) * 4u + gl_SubgroupID) * 32u + gl_SubgroupInvocationID; }
 #endif
@@ -201,7 +216,7 @@ uint scRv(uint m, int i) { return scBase() + SC_RV + ((m * 8u + uint(i)) * 4u + 
 #else
 #define SHWK 1u
 #endif
-#if defined(RR_G11_WIDE) || defined(RR_G11_WIDE_KVS)
+#if defined(RR_G11_WIDE) || defined(RR_G11_WIDE_KVS) || defined(RR_G11_WIDE_XT)
 #define G11_FILLW(m, u0, u1, u2, u3, u4, u5, u6, u7) { f16vec2 l_; \
     l_ = unpackFloat2x16(u0); (m)[0] = l_.x; (m)[1] = l_.y; l_ = unpackFloat2x16(u1); (m)[8] = l_.x; (m)[9] = l_.y; \
     l_ = unpackFloat2x16(u2); (m)[2] = l_.x; (m)[3] = l_.y; l_ = unpackFloat2x16(u3); (m)[10] = l_.x; (m)[11] = l_.y; \
@@ -231,7 +246,11 @@ uint scRv(uint m, int i) { return scBase() + SC_RV + ((m * 8u + uint(i)) * 4u + 
 #define SHM_EX W
 #define SHM_LOW W
 #else
+#ifdef RR_G11_WIDE_XT
+#define SHM_XT W
+#else
 #define SHM_XT N
+#endif
 #define SHM_GT N
 #define SHM_EX N
 #define SHM_LOW N
@@ -273,7 +292,7 @@ shared uint SM[2 * 1024 * SHW];
 #define RSW(w) SM[w]
 #define MSW(w) SM[1024u * SHW + (w)]
 #else
-shared uint XT[16 * C * SHW];          // the window's tokens: [token slot][C FP8 channels in slot order]; later the merge rows
+shared uint XT[16 * C * SC_XTW];          // the window's tokens: [token slot][C FP8 channels in slot order]; later the merge rows
 shared uint KVS[2 * 512 * SHWK];        // the current head's QK ([token slot][32]), then V^T ([32][token slot])
 #define KVA(o) (o)
 #endif
@@ -372,7 +391,17 @@ void main()
     const bool inside = tx >= 0 && ty >= 0 && tx < ex && ty < ey;
 
     // ---------------------------------------------------------------- the block's input x: one token per thread
-#if RR2_PHASE >= 3   // (phases 3 and 4 start from the record)
+#if RR2_PHASE == 3 || RR2_PHASE == 4   // (phases 3 and 4 start from the record)
+#elif KIND == 2 && RR2_PHASE == 1
+    // a decoder's first kernel, phase 1: the block's input (FP8) from the record, where phase 5 left it
+    for (uint i = tid; i < 16u * C * SC_XTW; i += 128u) XT[i] = arena.w[scBase() + SC_XT + i];
+    barrier();
+#elif KIND == 2 && RR2_PHASE == 2
+    // a decoder's first kernel, phase 2: x from the record's r slots, where phase 5 left it (this lane reads its own
+    // slots before it writes r there)
+    float16_t xr[MT][8];
+    [[unroll]] for (uint m = 0u; m < MT; ++m)
+        [[unroll]] for (int i = 0; i < 8; ++i) xr[m][i] = uint16BitsToFloat16(uint16_t(arena.w[scRv(m, i)] & 0xffffu));
 #elif KIND == 0 || KIND == 3 || KIND == 5
     if (tid < 64u) {
         const uint k = inter(tid);
@@ -481,17 +510,29 @@ void main()
                         xr[m][4u * h2 + b + 1u] = x.y;
                     }
                 }
+#if RR2_PHASE == 5
+                [[unroll]] for (int i = 0; i < 8; ++i) arena.w[scRv(m, i)] = uint(float16BitsToUint16(xr[m][i]));   // x for phase 2
+#endif
+                const uint xa = (16u * wv + col) * (C / 4u) + 4u * m + 2u * hl;
+#if defined(RR_GFX11) && defined(G11_DIRECT)
+                // two codes per conversion (g11_code2: equal to two g11_code, rr_gfx11.glsl)
+                SHPUT(XT, xa, g11_code2(f16vec2(xr[m][0], xr[m][1])) | (g11_code2(f16vec2(xr[m][2], xr[m][3])) << 16u))
+                SHPUT(XT, xa + 1u, g11_code2(f16vec2(xr[m][4], xr[m][5])) | (g11_code2(f16vec2(xr[m][6], xr[m][7])) << 16u))
+#else
                 F8 c[8];
                 Q8X(c, xr[m])
-                const uint xa = (16u * wv + col) * (C / 4u) + 4u * m + 2u * hl;
                 SHPUT(XT, xa, pack4(c[0], c[1], c[2], c[3]))
                 SHPUT(XT, xa + 1u, pack4(c[4], c[5], c[6], c[7]))
+#endif
             }
         }
         barrier();
     }
 #endif
 
+#if RR2_PHASE == 5
+    for (uint i = tid; i < 16u * C * SC_XTW; i += 128u) arena.w[scBase() + SC_XT + i] = XT[i];   // the input for phase 1
+#else
     // ---------------------------------------------------------------- attention: the heads' out-projections sum up
 #if RR2_PHASE == 0 || RR2_PHASE == 2
     RAC AT[MT];
@@ -706,7 +747,7 @@ void main()
 #endif
 #if KIND != 2
         const uint xa = (16u * wv + col) * (C / 4u) + 4u * m + 2u * hl;
-#ifndef RR_G11_WIDE
+#if !defined(RR_G11_WIDE) && !defined(RR_G11_WIDE_XT)
         const uvec2 xw = uvec2(XT[xa], XT[xa + 1u]);
 #endif
 #endif
@@ -715,7 +756,7 @@ void main()
 #if KIND == 2
             const float16_t xb0 = xr[m][i], xb1 = xr[m][i + 1];
 #else
-#ifdef RR_G11_WIDE
+#if defined(RR_G11_WIDE) || defined(RR_G11_WIDE_XT)
             const f16vec2 xp_ = SHPAIR(XT, xa + uint(i >> 2), (uint(i) & 3u) >> 1u);
             const RVT xb0 = xp_.x, xb1 = xp_.y;
 #else
@@ -1019,4 +1060,5 @@ void main()
 #endif   // RR2_PHASE != 3
 #endif   // RR2_PHASE != 2
 #endif   // RR2_PHASE != 1
+#endif   // RR2_PHASE != 5
 }

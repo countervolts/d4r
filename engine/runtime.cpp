@@ -207,7 +207,11 @@ struct Pipeline {
     // K's input, output and exposure stages: the same shader with CANONICAL_INPUT (specialization constant 7)
     // false, for frames that do not take the conversion (no conversion code at all): see FrameFlagCanonicalColor
     VkPipeline f16Inputs = VK_NULL_HANDLE;
+    // K's output stages: both again with HEAD32 (specialization constant 8), for a network that writes the compact head
+    VkPipeline head32 = VK_NULL_HANDLE, head32F16 = VK_NULL_HANDLE;
     ~Pipeline() {
+        if (head32) vkDestroyPipeline(device, head32, nullptr);
+        if (head32F16) vkDestroyPipeline(device, head32F16, nullptr);
         if (f16Inputs) vkDestroyPipeline(device, f16Inputs, nullptr);
         if (handle) vkDestroyPipeline(device, handle, nullptr);
         if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
@@ -215,7 +219,7 @@ struct Pipeline {
     }
     void create(VkDevice dev, const std::string& file, const std::vector<VkDescriptorType>& types,
                 uint32_t subgroup, VkPipelineCache cache, VkPipelineCreateFlags flags = 0,
-                const VkSpecializationInfo* specialization = nullptr, bool f16InputVariant = false) {
+                const VkSpecializationInfo* specialization = nullptr, bool f16InputVariant = false, bool head32Variant = false) {
         device = dev;
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for (uint32_t i = 0; i < types.size(); ++i)
@@ -249,6 +253,17 @@ struct Pipeline {
             const VkSpecializationInfo variant{1, &entry, sizeof(canonical), &canonical};
             ci.stage.pSpecializationInfo = &variant;
             result = vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, &f16Inputs);
+        }
+        if (result == VK_SUCCESS && head32Variant) {
+            const VkBool32 values[2] = {VK_FALSE, VK_TRUE};   // canonical input off, compact head on
+            const VkSpecializationMapEntry entries[2] = {{8, sizeof(VkBool32), sizeof(VkBool32)}, {7, 0, sizeof(VkBool32)}};
+            VkSpecializationInfo variant{1, entries, sizeof(values), values};
+            ci.stage.pSpecializationInfo = &variant;
+            result = vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, &head32);
+            if (result == VK_SUCCESS && f16InputVariant) {
+                variant.mapEntryCount = 2;
+                result = vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, &head32F16);
+            }
         }
         vkDestroyShaderModule(dev, shader, nullptr);
         check(result, "vkCreateComputePipelines");
@@ -293,8 +308,10 @@ void bindImage(VkDevice device, VkDescriptorSet set, uint32_t binding, VkImageVi
     vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
 }
 void dispatch(VkCommandBuffer cb, const Pipeline& pipeline, VkDescriptorSet set, uint32_t x, uint32_t y, bool f16Inputs = false,
-              uint32_t z = 1) {
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, f16Inputs && pipeline.f16Inputs ? pipeline.f16Inputs : pipeline.handle);
+              uint32_t z = 1, bool head32 = false) {
+    const VkPipeline handle = head32 ? (f16Inputs && pipeline.head32F16 ? pipeline.head32F16 : pipeline.head32)
+                                     : f16Inputs && pipeline.f16Inputs ? pipeline.f16Inputs : pipeline.handle;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, handle);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
     vkCmdDispatch(cb, x, y, z);
 }
@@ -334,7 +351,8 @@ struct Model::Impl {
     }
     std::array<Pipeline, 2> exposure;
     bool uploaded = false, hasExposure = false, hasDirectOrigins = false, hasRegularDepth = false, hasDisplayMotion = false,
-         hasGameExposure = false, hasRatioTables = false, accuracyStages = false, dot2 = false;
+         hasGameExposure = false, hasRatioTables = false, accuracyStages = false, dot2 = false, planarHistory = false,
+         head32 = false;   // the fast output stages also exist for the compact head (Pipeline::head32)
     unsigned linearLighting = 0;   // percent of the K reconstruction's blend done in linear light (output_k.comp LIN_BLEND)
     Impl(VkPhysicalDevice physical, VkDevice dev) : device(physical, dev) {}
 };
@@ -409,7 +427,21 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     const char* waveEnv = std::getenv("D4R_ENGINE_K_STAGE_WAVE");
     const uint32_t wave = waveEnv && !std::strcmp(waveEnv, "32") ? 32 : 64;
     const uint32_t stageWave = waveEnv ? wave : m.dot2 ? 32 : 64;
-    m.input.create(device, directory + "/input_k.spv", {b,t,t,t,t,t,b}, stageWave, cache, 0, nullptr, true);
+    // A package with this marker has its input and output stages built with HIST_PLANAR: the colour history is three
+    // images (Y and Co; Cg; alpha) instead of one RGBA16F image, with the two extra ones on bindings past the usual
+    // ones. The input stage takes no alpha and is bound by how much memory it reads: at 2560x1440 that is 22 MB of
+    // history instead of 29.5 MB (RX 7700 XT: input stage 126 -> 100 us, output stage +12 us; the same frames).
+    if (exists(directory + "/history_planes.bin")) {
+        const auto marker = read(directory + "/history_planes.bin");
+        if (marker.size() != 8 || std::memcmp(marker.data(), "D4RH0001", 8))
+            throw std::runtime_error("unsupported history layout: " + directory + "/history_planes.bin");
+        m.planarHistory = true;
+    }
+    const std::vector<VkDescriptorType> inTypes = m.planarHistory ? std::vector<VkDescriptorType>{b,t,t,t,t,t,b,t}
+                                                                  : std::vector<VkDescriptorType>{b,t,t,t,t,t,b};
+    const std::vector<VkDescriptorType> outTypes = m.planarHistory ? std::vector<VkDescriptorType>{b,t,t,t,t,t,s,s,s,s,b,b,t,t,s,s}
+                                                                   : std::vector<VkDescriptorType>{b,t,t,t,t,t,s,s,s,s,b,b};
+    m.input.create(device, directory + "/input_k.spv", inTypes, stageWave, cache, 0, nullptr, true);
     // Older packages retain their existing stage. New accuracy packages provide a separate shader for each
     // final-store format; the fast paths continue to load exactly their original files.
     m.accuracyStages = accuracy && exists(directory + "/output_k_accuracy.spv");
@@ -433,17 +465,19 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
             return directory + "/" + name + linSuffix + ".spv";
         return directory + "/" + name + (m.accuracyStages ? "_accuracy.spv" : ".spv");
     };
-    m.output.create(device, outputFile("output_k"), {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
+    // A package whose native layers include the compact-head dec0 gets the output stages for it as well.
+    m.head32 = !m.accuracyStages && exists(directory + "/hip/dltss_pwin_dec0_layer_h32.hsaco");
+    m.output.create(device, outputFile("output_k"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
     if (exists(outputFile("output_k_rgb10")))
-        m.outputRgb10.create(device, outputFile("output_k_rgb10"), {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
+        m.outputRgb10.create(device, outputFile("output_k_rgb10"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
     if (exists(outputFile("output_k_store_rgba8")))
-        m.outputRgba8.create(device, outputFile("output_k_store_rgba8"), {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
+        m.outputRgba8.create(device, outputFile("output_k_store_rgba8"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
     if (exists(outputFile("output_k_store_r11g11b10")))
-        m.outputR11.create(device, outputFile("output_k_store_r11g11b10"), {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
+        m.outputR11.create(device, outputFile("output_k_store_r11g11b10"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
     const std::pair<Pipeline*, const char*> copyStores[] = {{&m.outputRgba32, "output_k_store_rgba32f"},
         {&m.outputBgra8, "output_k_store_bgra8"}, {&m.outputE5, "output_k_store_e5b9g9r9"}};
     for (const auto& [pipeline, name] : copyStores)
-        if (exists(outputFile(name))) pipeline->create(device, outputFile(name), {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
+        if (exists(outputFile(name))) pipeline->create(device, outputFile(name), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
     if (exists(directory + "/exposure_k0.spv") && exists(directory + "/exposure_k1.spv")) {
         m.exposure[0].create(device, directory + "/exposure_k0.spv", {b,t,b}, wave, cache, 0, nullptr, true);
         const std::string update = directory + (m.accuracyStages && exists(directory + "/exposure_k1_accuracy.spv")
@@ -459,6 +493,8 @@ bool Model::hasDisplayMotion() const { return impl->hasDisplayMotion; }
 bool Model::hasGameExposure() const { return impl->hasGameExposure; }
 bool Model::hasRatioTables() const { return impl->hasRatioTables; }
 bool Model::hasAccuracyStages() const { return impl->accuracyStages; }
+bool Model::hasPlanarHistory() const { return impl->planarHistory; }
+bool Model::hasCompactHead() const { return impl->head32; }
 unsigned Model::linearLighting() const { return impl->linearLighting; }
 bool Model::hasRgb10Output() const { return impl->outputRgb10.handle != VK_NULL_HANDLE; }
 bool Model::hasDirectOutput(VkFormat format) const { return impl->outputFor(format) != nullptr; }
@@ -484,7 +520,22 @@ struct Engine::Impl {
     std::array<Buffer, KLayers> layerParams;
     std::array<Buffer, 2> main;
     std::array<Buffer, 5> skip;
-    struct History { Image color, luma, feature; };
+    struct History {
+        Image color, luma, feature;
+        Image cg, alpha;    // Model::Impl::planarHistory: color is then Y and Co (RG16F), these Cg and alpha (R16F)
+        std::vector<Image*> images() {
+            std::vector<Image*> all{&color, &luma, &feature};
+            if (cg.handle) { all.push_back(&cg); all.push_back(&alpha); }
+            return all;
+        }
+        // the planes on the input set's binding 7 and the output set's 12 to 15 (dest: the history being written)
+        void bindPlanes(VkDevice dev, VkDescriptorSet in, VkDescriptorSet out, History& dest, VkSampler linear) {
+            if (!cg.handle) return;
+            bindImage(dev, in, 7, cg.sample, linear);
+            bindImage(dev, out, 12, cg.sample, linear); bindImage(dev, out, 13, alpha.sample, linear);
+            bindImage(dev, out, 14, dest.cg.storage); bindImage(dev, out, 15, dest.alpha.storage);
+        }
+    };
     std::array<History, 2> history;
     // The engine's own output, only for frames that do not write the caller's image (each created on first use): the
     // half image for a blit, or one per layout a raw copy takes (Model::Impl::ownStoreFor).
@@ -503,6 +554,7 @@ struct Engine::Impl {
     const Pipeline* finalStore = nullptr; // setFrame: the final-store pipeline for the frame's output
     bool f16Inputs = false;  // the frame's colour and motion are exact in binary16: the stages without the conversion
     bool external = false;   // the caller owns the token and head buffers; the layers run outside
+    bool compactHead = false; // ExternalNetwork::compactHead
     bool trim = true;        // only the windows the results depend on (kLayerGroups)
     bool frontDone = false;  // recordFront has run and recordBack is due
     // Recorded into each frame's command buffer, so a frame still queued on the GPU keeps its own values.
@@ -534,6 +586,8 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
     auto base = shape.layers[0];
     validateKShape(shape);
     e.external = external != nullptr;
+    e.compactHead = external && external->compactHead;
+    if (e.compactHead && !e.model.head32) throw std::runtime_error("the network writes the compact head but the model has no output stage for it");
     if (const char* trim = std::getenv("D4R_ENGINE_K_TRIM")) e.trim = std::strcmp(trim, "0") != 0;
     if (e.external && (!external->tokens || !external->head)) throw std::runtime_error("external network without its buffers");
     for (unsigned i = 0; i < KLayers; ++i) {
@@ -563,7 +617,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         e.skip[i].create(d, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         e.activations += e.skip[i].size;
     }
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, e.external ? 16u : 96u + 7u * KLayers}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, e.external ? 16u : 96u + 7u * KLayers}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 30}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12}};   // with the history planes
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = e.external ? 6u : 17u + KLayers; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
     VKCHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &e.pool));
@@ -614,7 +668,12 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         // NGX's histories cover the output padded to 16 pixels (its output kernel's 16x16 blocks write the padding,
         // and the bilinear history fetches near the last row and column read it)
         const uint32_t hw = (shape.outputWidth + 15) / 16 * 16, hh = (shape.outputHeight + 15) / 16 * 16;
-        h.color.create(d, hw, hh);
+        if (e.model.planarHistory) {
+            h.color.create(d, hw, hh, false, VK_FORMAT_R16G16_SFLOAT);
+            h.cg.create(d, hw, hh, false, VK_FORMAT_R16_SFLOAT);
+            h.alpha.create(d, hw, hh, false, VK_FORMAT_R16_SFLOAT);
+        } else
+            h.color.create(d, hw, hh);
         h.luma.create(d, hw * 2, hh * 2, true);
         h.feature.create(d, base.w, base.h);
     }
@@ -643,6 +702,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         bindImage(dev, out, 2, h.color.sample, e.linear); bindImage(dev, out, 3, h.luma.sample, e.linear);
         bindImage(dev, out, 6, dest.color.storage); bindImage(dev, out, 7, dest.luma.storage);
         bindImage(dev, out, 8, dest.feature.storage);   // binding 9, the output: setFrame
+        h.bindPlanes(dev, e.inputSets[i], out, dest, e.linear);
     }
 }
 Engine::~Engine() = default;
@@ -656,7 +716,7 @@ void Engine::recordInitialize(VkCommandBuffer cb) {
                      VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         vkCmdClearColorImage(cb, image.handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     };
-    for (auto& history : e.history) { init(history.color); init(history.luma); init(history.feature); }
+    for (auto& history : e.history) for (auto* image : history.images()) init(*image);
     if (e.model.hasExposure) {
         const float one[2] = {1, 1};
         vkCmdUpdateBuffer(cb, e.exposureState.handle, 0, sizeof(one), one);
@@ -716,7 +776,7 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
             binding.exposureUpdate = e.exposureSets[1];
         } else {
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 30}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12}};
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             info.maxSets = 6; info.poolSizeCount = 3; info.pPoolSizes = sizes;
             VKCHECK(vkCreateDescriptorPool(dev, &info, nullptr, &binding.pool));
@@ -761,6 +821,7 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
                 bindImage(dev, out, 6, dest.color.storage); bindImage(dev, out, 7, dest.luma.storage);
                 bindImage(dev, out, 8, dest.feature.storage);
                 bindImage(dev, out, 9, finalOutput.view ? finalOutput.view : e.finalCopy->storage);
+                h.bindPlanes(dev, in, out, dest, e.linear);
             }
             e.bindings.push_back(binding);
         } catch (...) {
@@ -798,7 +859,7 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     }
     if (e.reset) {
         VkClearColorValue zero{}; VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        for (auto& h : e.history) for (auto* im : {&h.color, &h.luma, &h.feature})
+        for (auto& h : e.history) for (auto* im : h.images())
             vkCmdClearColorImage(cb, im->handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     }
     memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -837,7 +898,7 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     }
     memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     dispatch(cb, *e.finalStore, e.outputSets[e.previous],
-             (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs);
+             (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs, 1, e.compactHead);
     mark(4 + KLayers);
     memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -858,7 +919,7 @@ void Engine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
     if (e.exposureOn) vkCmdUpdateBuffer(cb, e.exposureParams.handle, 0, sizeof(ExposureParams), &e.exposure);
     if (e.reset) {
         VkClearColorValue zero{}; VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        for (auto& h : e.history) for (auto* im : {&h.color, &h.luma, &h.feature})
+        for (auto& h : e.history) for (auto* im : h.images())
             vkCmdClearColorImage(cb, im->handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     }
     memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, compute, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -891,7 +952,7 @@ void Engine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) 
     auto stamp = [&] { if (stamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stamps, query++); };
     stamp(); // before the final store
     dispatch(cb, *e.finalStore, e.outputSets[e.previous],
-             (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs);
+             (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs, 1, e.compactHead);
     memoryBarrier(cb, compute, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     stamp(); // after the final store
     e.previous = 1 - e.previous; e.frameSet = false; e.frontDone = false;

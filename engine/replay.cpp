@@ -370,6 +370,8 @@ int run(const std::string& modelDir, const std::string& caseFile, const std::str
     auto base = shape.layers[0];
     Buffer seedColor(context,seedHistory ? VkDeviceSize(w)*h*8 : 16), seedLuma(context,seedHistory ? VkDeviceSize(w)*h*8 : 16), seedFeature(context,seedHistory ? VkDeviceSize(base.w)*base.h*8 : 16);
     if (seedHistory) { seedColor.load(historyFiles[0]); seedLuma.load(historyFiles[1]); seedFeature.load(historyFiles[2]); }
+    if (readback && model.hasPlanarHistory())
+        throw std::runtime_error("the history readback needs stages built with K_HIST_PLANAR=0 (" + modelDir + " has history_planes.bin)");
     Buffer result(context,readback ? VkDeviceSize(w)*h*8 : 16), color(context,readback ? VkDeviceSize(w)*h*8 : 16),
            luma(context,readback ? VkDeviceSize(w)*h*8 : 16), feature(context,readback ? VkDeviceSize(base.w)*base.h*8 : 16),
            head(context,readback ? engine.headBytes() : 16), tokens(context,readback ? VkDeviceSize(base.w)*base.h*16*2 : 16);

@@ -41,13 +41,13 @@ struct R2Stage {
     // "phases": the stage split over several workgroups per window (engine/rr/rr2_m.comp RR2_PHASE 1 - 4): one head per
     // workgroup, the heads' sum and r, one MLP branch per workgroup, the rest; a window's values pass through a record
     // of recordWords 32-bit words in the arena. Null pipelines: the model has none (or not all four files)
-    std::array<Pipeline, 4> phases;
+    std::array<Pipeline, 5> phases;   // [4]: a decoder's first kernel's input pass ("phasesx"), run before the others
     uint32_t heads = 0, branches = 0, recordWords = 0;
     // AMD's Windows driver (LLPC) crashes on some of preset F's stage shaders and compiles the network's FP8
     // cooperative-matrix ones slowly, so on that driver a stage a stage recorder runs (vkhip: the model has the
     // stage's HIP kernel) is compiled on the first frame that runs it here instead of at load (R2Model::ensureStage).
     // Linux keeps the model's stages exactly as they are.
-    std::string file, phaseFile[4];   // the shaders to build, after the _llpc variant choice
+    std::string file, phaseFile[5];   // the shaders to build, after the _llpc variant choice
     std::vector<VkDescriptorType> types;
     uint32_t subgroup = 32;
     bool deferred = false;
@@ -61,6 +61,7 @@ struct R2Model {
     Pipeline exposureOne;         // both exposure passes in one (exposure_f2.spv, 64-bit atomics); else null
     bool particles = false;       // the model has R2DownP
     bool gather = false;          // the model has R2Gather
+    bool gfx11 = false;           // "arithmetic gfx11" (RDNA3: f16 matrices, engine/rr/rr_gfx11.glsl)
     // AMD's own Windows driver (LLPC) crashes on preset F's encoder 0 and decoder 0 kernel 1 shaders (the translated
     // code around the native block: a null read in the driver's compiler) and compiles the network's FP8
     // cooperative-matrix stages slowly. compile_rr2.py writes <shader>_llpc.spv, the same shaders with SPIRV-Tools'
@@ -82,7 +83,7 @@ struct R2Model {
             const VkDevice dev = deviceHandle;
             traceStage(directory + "/" + st.file);
             st.pipeline.create(dev, directory + "/" + st.file, st.types, st.subgroup, cache, 0, specialization);
-            for (int k = 0; k < 4; ++k)
+            for (int k = 0; k < 5; ++k)
                 if (!st.phaseFile[k].empty()) {
                     traceStage(directory + "/" + st.phaseFile[k]);
                     st.phases[k].create(dev, directory + "/" + st.phaseFile[k], {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, 32, cache, 0, specialization);
@@ -116,19 +117,25 @@ struct R2Model {
         while (std::getline(lines, line)) {
             std::istringstream f(line);
             std::string key; f >> key;
-            if (key == "phases") {   // "phases STAGE P1 P2 P3 P4 HEADS BRANCHES WORDS" (after the stage's own line)
-                std::string name, files[4];
+            if (key == "arithmetic") { std::string kind; f >> kind; gfx11 = kind == "gfx11"; continue; }
+            // "phases STAGE P1 P2 P3 P4 HEADS BRANCHES WORDS" (after the stage's own line); "phasesx ... WORDS P5" for a
+            // decoder's first kernel, whose phase 5 computes the block's input once per window for the others (a line
+            // older runtimes skip: they run the stage's own shader)
+            if (key == "phases" || key == "phasesx") {
+                std::string name, files[5];
                 uint32_t heads = 0, branches = 0, words = 0;
                 f >> name >> files[0] >> files[1] >> files[2] >> files[3] >> heads >> branches >> words;
+                if (key == "phasesx") f >> files[4];
                 unsigned stage = 0;
                 while (stage < R2Network && name != R2Names[stage]) ++stage;
                 if (stage >= R2Network || !seen[stage] || !heads || !branches || !words)
                     throw std::runtime_error("rr.txt: invalid phases line: " + line);
                 bool all = true;
-                for (const auto& file : files) all = all && exists(directory + "/" + file);
+                for (const auto& file : files) all = all && (file.empty() || exists(directory + "/" + file));
                 if (!all) continue;   // a model packaged without them runs the stage's own shader
                 auto& st = stages[stage];
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < 5; ++k) {
+                    if (files[k].empty()) continue;
                     st.phaseFile[k] = shaderFile(directory, files[k]);
                     if (st.deferred) continue;   // with the stage (ensureStage)
                     traceStage(directory + "/" + st.phaseFile[k]);
@@ -439,7 +446,11 @@ struct R2Engine {
         // the phases' records: past the network's regions, where only the tile slots (live in the output stage) and the
         // gather records' last rows (live in encoder 0) lie
         const char* splitEnv = std::getenv("D4R_RR2_SPLIT_WINDOWS");
-        const uint32_t splitWindows = splitEnv ? static_cast<uint32_t>(std::strtoul(splitEnv, nullptr, 10)) : 48u;
+        // RDNA3 (gfx11 models): the single shaders of the deep stages spill registers to scratch under RADV (up to 86 VGPRs
+        // at level 4), their phases do not, so splitting pays well past the compute units: 160 runs level 4 in phases at
+        // every render size and level 3 at 853x480 (RX 7700 XT, 2560x1440 output, 2026-12-13: Quality 25.51 -> 25.20 ms,
+        // Balanced 20.04 -> 19.92, Performance 14.87 -> 14.71, Ultra Performance 7.34 -> 7.23; byte-identical)
+        const uint32_t splitWindows = splitEnv ? static_cast<uint32_t>(std::strtoul(splitEnv, nullptr, 10)) : model.gfx11 ? 160u : 48u;
         uint64_t recordBytes = 0;
         recordsAt = (arenaBytes + 255) & ~uint64_t(255);
         for (unsigned stage = 0; stage < R2Network; ++stage) {
@@ -862,6 +873,10 @@ struct R2Engine {
             }
             if (split[stage]) {   // the phases: heads, their sum and r, MLP branches, the rest
                 const uint32_t parts[4] = {st.heads, 1, st.branches, 1};
+                if (!st.phaseFile[4].empty()) {   // a decoder's first kernel: its input, once per window
+                    dispatch(cb, st.phases[4], b.network[stage][cur], gx, gy);
+                    step();
+                }
                 for (int k = 0; k < 4; ++k) {
                     dispatch(cb, st.phases[k], b.network[stage][cur], gx * parts[k], gy);
                     step();

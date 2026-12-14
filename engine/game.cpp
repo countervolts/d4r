@@ -107,7 +107,7 @@ void GameUpscaler::enableHistoryDump(const std::string& directory, uint32_t fram
     g.dumpDir = directory; g.dumpFrames = frames;
 }
 void GameUpscaler::Impl::dumpHistories(VkCommandBuffer cb) {
-    if (!dumpBuffer || dumpDone >= dumpFrames) return;
+    if (!dumpBuffer || dumpDone >= dumpFrames || model.hasPlanarHistory()) return;   // the dump's layout is the single colour image
     const HistoryImages h = engine.historyImages();
     const VkImage images[3] = {h.color, h.luma, h.feature};
     const uint32_t hw = (shape.outputWidth + 15) / 16 * 16, hh = (shape.outputHeight + 15) / 16 * 16;

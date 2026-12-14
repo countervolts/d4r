@@ -100,7 +100,7 @@ rm -f "$OUT/d4r-accuracy.txt"
 # HIP source -> raw code object (the kernel name inside matches the DLSS kernel it replaces)
 build_hip() {
     local src="$1" extra="${2:-}" name
-    name="$(basename "$src" .hip)"
+    name="$(basename "$src" .hip)${3:-}"   # $3: suffix of the output file (a variant of the same kernel)
     local tmp flags
     tmp="$(mktemp -d)"
     # per-kernel compiler flags from a "// d4r-build-flags: ..." line in the source. A line for the target
@@ -161,6 +161,9 @@ if [[ "$WHAT" == all || "$WHAT" == k ]]; then
     [[ "${D4R_VKHIP_LAYERS:-0}" == 1 ]] && pwin_flags+=" -DPWIN_DATAFLOW"
     pwin_flags+=" ${D4R_PWIN_CFLAGS:-}"
     for src in "$HERE"/k/dltss_pwin_*.hip; do job build_hip "$src" "$pwin_flags"; done
+    # RDNA3 and RDNA 3.5 fast sets: dec0 once more with the compact head (32 values per token), for vkhip only
+    # (engine/vkhip/head32.h; the engine's model packages it and its output stages take the matching variant)
+    [[ "$ARCH" == gfx11* && "$ACCURACY" != 1 ]] && job build_hip "$HERE/k/dltss_pwin_dec0_layer.hip" "$pwin_flags -DPWIN_HEAD32" _h32
     drain
 fi
 if [[ "$RDNA2" == 0 && ( "$WHAT" == all || "$WHAT" == m || "$WHAT" == l ) ]]; then

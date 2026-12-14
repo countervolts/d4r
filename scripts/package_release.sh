@@ -216,6 +216,8 @@ if [[ -n "${D4R_BUNDLE_ENGINE:-}" ]]; then
   cp "$D4R_BUNDLE_ENGINE"/*.spv "$STAGE/d4r/engine/k/"
   # d4r's own shader-revision marker; every other .bin in the model holds values read from NVIDIA's DLSS
   [[ ! -f "$D4R_BUNDLE_ENGINE/direct_origins.bin" ]] || cp "$D4R_BUNDLE_ENGINE/direct_origins.bin" "$STAGE/d4r/engine/k/"
+  # and the marker of the stages' history layout (the stages in the folder are built for it)
+  [[ ! -f "$D4R_BUNDLE_ENGINE/history_planes.bin" ]] || cp "$D4R_BUNDLE_ENGINE/history_planes.bin" "$STAGE/d4r/engine/k/"
   printf 'The native engine needs weights.bin, offsets.bin and lut.bin here (see D4R_README.txt).\r\n' > "$STAGE/d4r/engine/k/README.txt"
 fi
 D4R_ROCM_DIR="$ROCM" D4R_GPU_ARCHS="$ARCHS" "$ROOT/scripts/stage_native_kernels.sh" "$STAGE/d4r" "$VARIANT"

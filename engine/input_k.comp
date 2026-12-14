@@ -68,6 +68,17 @@ layout(set = 0, binding = 4) uniform sampler2D depthTex;
 layout(set = 0, binding = 5) uniform sampler2D featTex;        // previous frame's token feature; bilinear
 layout(set = 0, binding = 6, std430) writeonly buffer Out { f16vec4 v[]; } outb;
 #endif
+// HIST_PLANAR: the colour history is three images, and this stage reads the two that hold Y, Co and Cg (histTex is
+// then Y and Co). The filter works per channel, so the samples are the ones the single image gives.
+#ifndef HIST_PLANAR
+#define HIST_PLANAR 0
+#endif
+#if HIST_PLANAR && !defined(D4R_HLSL)
+layout(set = 0, binding = 7) uniform sampler2D histCgTex;
+vec3 historyAt(vec2 uv) { return vec3(textureLod(histTex, uv, 0.0).rg, textureLod(histCgTex, uv, 0.0).r); }
+#else
+vec3 historyAt(vec2 uv) { return textureLod(histTex, uv, 0.0).rgb; }
+#endif
 
 float roundHalfAway(float x) { const float t = trunc(x); return abs(x - t) >= 0.5 ? t + sign(x) : t; }
 #if D4R_INPUT_SUBBLOCK
@@ -272,7 +283,7 @@ void body(const bool staged)
             const vec2 dqj = motionOf((p.flags & 4u) != 0u ? X + ivec2(j & 1, j >> 1) : nearest(pc), staged);
             const vec2 q = pc + dqj, qv = q * p.invValid;
             invalid = invalid || qv.x < 0.0 || qv.x > 1.0 || qv.y < 0.0 || qv.y > 1.0;
-            const vec3 h = textureLod(histTex, q * p.invHist, 0.0).rgb;
+            const vec3 h = historyAt(q * p.invHist);
 #if LDR
             const vec3 lj = h;
 #else
