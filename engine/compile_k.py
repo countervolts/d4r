@@ -146,6 +146,14 @@ def package_hip(output, kernels, capture, accuracy=None):
             if not src.exists():
                 raise ValueError(f'{src} is missing')
             (output / folder / src.name).write_bytes(src.read_bytes())
+        # dec0 with the compact head (kernels/build.sh builds it for RDNA3): vkhip takes it when the fast set has it,
+        # and its presence makes the engine create the output stages' variant for it
+        compact = source / f'{HIP_KERNEL.format("dec0")}_h32.hsaco'
+        target = output / folder / compact.name
+        if folder == 'hip' and compact.exists() and 'dec0' not in rounded:
+            target.write_bytes(compact.read_bytes())
+        else:
+            target.unlink(missing_ok=True)
     if rounded:
         print(f'hip/: accuracy build for {", ".join(rounded)} (same speed, closer to NVIDIA); fast build for the other layers')
 
@@ -540,8 +548,16 @@ def main():
             if name in DOT2_SPLIT and os.environ.get('K_DOT2_SPLIT', '1') != '0':
                 compile_split(a.output, name, e, nw + extra)
 
+    # The colour history as three images (Y and Co; Cg; alpha) instead of one RGBA16F image: the input stage takes no
+    # alpha and is bound by the memory it reads (RX 7700 XT, 2560x1440: whole frame 28 us faster; the same frames).
+    # The runtime follows the marker. K_HIST_PLANAR=0 builds the single image, which the replay tool's readback wants.
+    HIST = ['-DHIST_PLANAR=1'] if os.environ.get('K_HIST_PLANAR', '1') != '0' else []
+    if HIST:
+        (a.output / 'history_planes.bin').write_bytes(b'D4RH0001')
+    else:
+        (a.output / 'history_planes.bin').unlink(missing_ok=True)
     for name in ('input_k', 'output_k'):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *(['-DLDR=1'] if a.ldr else []),
+        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *(['-DLDR=1'] if a.ldr else []),
                         str(HERE / (name + '.comp')), '-o', str(a.output / (name + '.spv'))], check=True)
     # final stores straight into the game's packed output textures (output_store.glsl); RGBA16F is output_k.spv
     # (output_k_rgb10.spv keeps its name; the newer stores are output_k_store_*.spv, so a stale output_k_rgba8.spv
@@ -549,7 +565,7 @@ def main():
     # The last three have no accuracy build: the accuracy stages keep the CUDA backend's half store and blit
     for define, store in (('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'store_rgba8'), ('OUTPUT_R11G11B10', 'store_r11g11b10'),
                           ('OUTPUT_RGBA32F', 'store_rgba32f'), ('OUTPUT_BGRA8', 'store_bgra8'), ('OUTPUT_E5B9G9R9', 'store_e5b9g9r9')):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', f'-D{define}=1',
+        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-D{define}=1',
                         *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
                         '-o', str(a.output / f'output_k_{store}.spv')], check=True)
     # [DLSS] LinearLighting: the fast HDR stages with half and all of the blend in linear light (output_k.comp LIN_BLEND)
@@ -558,13 +574,13 @@ def main():
             for define, store in ((None, 'output_k'), ('OUTPUT_RGB10', 'output_k_rgb10'), ('OUTPUT_RGBA8', 'output_k_store_rgba8'),
                                   ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),
                                   ('OUTPUT_BGRA8', 'output_k_store_bgra8'), ('OUTPUT_E5B9G9R9', 'output_k_store_e5b9g9r9')):
-                subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', f'-DLIN_BLEND={blend}',
+                subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-DLIN_BLEND={blend}',
                                 *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
                                 '-o', str(a.output / f'{store}{suffix}.spv')], check=True)
     if a.hip_accuracy:
         for define, store in ((None, ''), ('OUTPUT_RGB10', '_rgb10'), ('OUTPUT_RGBA8', '_store_rgba8'),
                               ('OUTPUT_R11G11B10', '_store_r11g11b10')):
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DD4R_ACCURACY=1',
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, '-DD4R_ACCURACY=1',
                             *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []),
                             str(HERE / 'output_k.comp'), '-o', str(a.output / f'output_k{store}_accuracy.spv')], check=True)
         subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DD4R_ACCURACY=1', '-DPASS=1',

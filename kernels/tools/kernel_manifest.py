@@ -56,7 +56,8 @@ def main(argv):
     directory = args.directory
     # preset L's stages for vkhip (kernels/tex/enc0l_net.hip, dec0l_net.hip): compile_m.py packages them with the engine's
     # model; they replace no DLSS kernel, so no hash authorizes them and the bridge never serves them
-    vkhip_only = {'rrlite_enc0l_net', 'rrlite_dec0l_net'}
+    # likewise K's dec0 with the compact head (engine/vkhip/head32.h): its weights and output differ from the kernel it is named after
+    vkhip_only = {'rrlite_enc0l_net', 'rrlite_dec0l_net', 'dltss_pwin_dec0_layer_h32'}
     names = sorted(name[:-len('.hsaco')] for name in os.listdir(directory) if name.endswith('.hsaco') and name[:-len('.hsaco')] not in vkhip_only)
     lines = ['# d4r native kernels: NAME and the FNV-1a 64 hash of the DLSS PTX module each was written for',
              '# (written by kernels/tools/kernel_manifest.py from:']

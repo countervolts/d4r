@@ -122,6 +122,10 @@ bool Module::parse(const std::vector<uint8_t>& f) {
         }
     }
     if (text < 0 || symtab < 0) { error = "no .text or symbol table"; return false; }
+    // The data is placed at its allocation's start plus (address - dataLo), and the allocation is cache-line aligned:
+    // keep the addresses' own alignment (the kernels' weight tables are 64-byte aligned in the code object; 32-byte
+    // rows of a table 16 bytes off that would cross a cache line every second load).
+    if (dataHi > dataLo) dataLo &= ~uint64_t(63);
     if (s[text].offset + s[text].size > f.size() || s[text].size % 4) { error = "bad .text"; return false; }
     textVa = s[text].addr;
     this->text.assign(f.begin() + s[text].offset, f.begin() + s[text].offset + s[text].size);

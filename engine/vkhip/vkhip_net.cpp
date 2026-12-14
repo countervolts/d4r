@@ -3,6 +3,7 @@
 // device-local arena (tokens and head aliased into it), the patched pipelines, the first-record upload and the
 // per-frame dispatch lists.
 #include "vkhip_net.h"
+#include "head32.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -175,7 +176,7 @@ struct Net {
     std::vector<uint8_t> args;  // the kernarg blocks, 256 bytes each, at argsAt
     uint64_t argsAt = 0;
     uint64_t flagsAt = 0, flagsBytes = 0;  // the chained dispatches' completion flags, cleared every evaluation
-    bool uploaded = false;
+    bool uploaded = false, compactHead = false;
     uint32_t frame = 0, windowFrame = 0, phases = 8;
     bool resetWindowCycle = false;
 
@@ -393,7 +394,13 @@ struct Net {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, srcAccess, dstAccess};
         f(cb, src, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    void run(VkCommandBuffer cb, const std::vector<Dispatch>& list) {
+    // K's layers (KNetwork::create only): each buffer of the chain is written by one layer and read only by later ones,
+    // and the frame's first barrier (the front's) invalidates the caches, so no cache holds a line from before its
+    // write: the barrier between two layers only has to wait for the writer. Leaving the cache invalidation out of it
+    // saves about a microsecond per layer (RX 7700 XT, 1440p: network 1.101 -> 1.087 ms). D4R_VKHIP_LIGHT_BARRIERS=0
+    // keeps the full barrier.
+    bool lightBarriers = false;
+    void run(VkCommandBuffer cb, const std::vector<Dispatch>& list, bool light = false) {
         for (const auto& d : list) {
             cmdBind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
             cmdPush(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &d.args);
@@ -402,8 +409,9 @@ struct Net {
             stamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             if (d.chained) continue;
             // the next layer's vector and scalar loads (SHADER_STORAGE_READ invalidates both caches on RADV)
-            barrier(cmdBarrier, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            if (light) barrier(cmdBarrier, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+            else barrier(cmdBarrier, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         }
     }
     // The first evaluation's arena clear (past the tokens and the head), upload and weight preparation
@@ -462,7 +470,7 @@ struct Net {
             barrier(cmdBarrier, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         }
-        run(cb, list);
+        run(cb, list, lightBarriers);
         ++frame;
         ++windowFrame;
         barrier(cmdBarrier, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -528,6 +536,7 @@ KNetwork::KNetwork() : impl(std::make_unique<detail::Net>()) {}
 KNetwork::~KNetwork() = default;
 VkBuffer KNetwork::tokens() const { return impl->tokens; }
 VkBuffer KNetwork::head() const { return impl->head; }
+bool KNetwork::compactHead() const { return impl->compactHead; }
 uint32_t KNetwork::dispatchesPerFrame() const { return uint32_t(impl->nodes[0].size()); }
 void KNetwork::enableDump(const std::string& directory, uint32_t frames) { impl->enableDump(directory, frames); }
 void KNetwork::enableStamps(void (*log)(const char*), float timestampPeriod) { impl->enableStamps(log, timestampPeriod); }
@@ -704,6 +713,18 @@ bool KNetwork::create(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPhy
     if (n.args.size() > 256 * (11 + 8 * 32)) { error = "kernarg space"; return false; }
     for (uint32_t i = 0; i < 11; ++i)
         n.contents.push_back({wAt[i], std::vector<uint8_t>(file.begin() + weightAt[i], file.begin() + weightAt[i] + weightBytes[i])});
+    // a dec0 built for the compact head names where its head's bias and weights are: pack them its way
+    if (const uint32_t headAt = global32(modules[10], "d4r_head_at", 0)) {
+        auto& w = n.contents.back().second;
+        if (!d4r::compactHeadWeights(w.data(), w.size(), headAt, global32(modules[10], "d4r_head_kt", 0))) {
+            error = "dec0: compact head outside its weights"; return false;
+        }
+        n.compactHead = true;
+    }
+    {
+        const char* light = std::getenv("D4R_VKHIP_LIGHT_BARRIERS");
+        n.lightBarriers = !light || std::strcmp(light, "0") != 0;
+    }
     std::vector<const Module*> all;
     for (const auto& m : modules) all.push_back(&m);
     n.finishContents(all, gAt);

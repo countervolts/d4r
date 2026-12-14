@@ -17,4 +17,14 @@
 #define PWIN_RESIDUAL_IN_WO
 #endif
 #include "pwin_pos.h"
+// PWIN_HEAD32 (dltss_pwin_dec0_layer_h32.hsaco, vkhip only): the head without the two channels of each sub-block that
+// nothing reads (2 and 8 of 10), 32 values per token: one cache line per token for the output stage, two N tiles
+// instead of three here. The host packs the head's bias and weights accordingly (engine/vkhip/head32.h, from the two
+// globals below); every stored value is the same accumulation as before.
+#ifdef PWIN_HEAD32
+POS_DECODER(dltss_pwin_dec0_layer, 2, 32, 64, 32, 32, 2)
+extern "C" __device__ __attribute__((used)) uint32_t d4r_head_at = dltss_pwin_dec0_layer_L::CB + dltss_pwin_dec0_layer_L::HB;
+extern "C" __device__ __attribute__((used)) uint32_t d4r_head_kt = dltss_pwin_dec0_layer_L::KT;
+#else
 POS_DECODER(dltss_pwin_dec0_layer, 2, 32, 64, 40, 48, 2)
+#endif

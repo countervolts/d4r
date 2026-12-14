@@ -54,8 +54,13 @@ FUSE_DEFS = ['-DRR_FUSE'] if os.environ.get('D4R_RR_FUSE') == '1' else []
 GFX11 = os.environ.get('D4R_RR_GFX11') == '1'
 GFX11_DEFS = ['-DRR_GFX11', '-DRR_G11_FAST'] if GFX11 else []
 # the stages whose shared operand arrays hold widened binary16 instead of FP8 codes (rr2_m.comp RR_G11_WIDE: the same
-# values; faster where the stage's occupancy does not drop; RX 7900 XTX, 1280x720 -> 3840x2160, 2026-11-15)
-GFX11_WIDE = set(os.environ.get('D4R_RR_G11_WIDE', 'enc0 enc4 dec4_0 dec4_1').split())   # D4R_RR_G11_WIDE overrides
+# values; faster where the stage's occupancy does not drop). None by default: on an RX 7700 XT at 2560x1440 output
+# (2026-12-13) dropping it from enc0, enc4, dec4_0 and dec4_1 (the earlier list, from an RX 7900 XTX at 1280x720 ->
+# 3840x2160, 2026-11-15) is byte-identical and faster in every mode: enc0 4.97 vs 5.33 ms and dec4_0 0.45 vs 0.57 ms at
+# Quality (dec4_0's shared arrays halve); with the runtime's RDNA3 split at 160 windows the frame went Quality 25.63 ->
+# 24.82 ms, Balanced 20.15 -> 19.65, Performance 14.99 -> 14.61, Ultra Performance 7.32 -> 7.18. Without it RADV's
+# enc0 also beats the HIP one (kernels/rr/build_vkhip_f.sh, 5.30 ms). D4R_RR_G11_WIDE overrides (space-separated)
+GFX11_WIDE = set(os.environ.get('D4R_RR_G11_WIDE', '').split())
 
 
 # the stages that build their B operands through the FP8 codes (RR_G11_CODES) instead of straight from the binary16
@@ -63,12 +68,17 @@ GFX11_WIDE = set(os.environ.get('D4R_RR_G11_WIDE', 'enc0 enc4 dec4_0 dec4_1').sp
 GFX11_CODES = set(os.environ.get('D4R_RR_G11_CODES', '').split())
 # the stages that convert into FP8 one value at a time (RR_G11_CODE1) instead of two (g11_code2): faster there
 GFX11_CODE1 = set(os.environ.get('D4R_RR_G11_CODE1', 'dec4_0').split())
+# the stages whose XT alone holds widened binary16 (rr2_m.comp RR_G11_WIDE_XT): only dec0_0 gains (RX 7700 XT, 2026-12-13,
+# 1706x960 -> 2560x1440: 3.77 -> 3.59 ms; Balanced -0.11, Performance and Ultra Performance flat); every other stage
+# with its own XT was slower (its occupancy drops). D4R_RR_G11_WIDE_XT overrides (space-separated)
+GFX11_WIDE_XT = set(os.environ.get('D4R_RR_G11_WIDE_XT', 'dec0_0').split())
 
 
 def gfx11_defs(stage):
     return GFX11_DEFS + (['-DRR_G11_WIDE'] if GFX11 and stage in GFX11_WIDE else []) + \
         (['-DRR_G11_CODES'] if GFX11 and stage in GFX11_CODES else []) + \
-        (['-DRR_G11_CODE1'] if GFX11 and stage in GFX11_CODE1 else [])
+        (['-DRR_G11_CODE1'] if GFX11 and stage in GFX11_CODE1 else []) + \
+        (['-DRR_G11_WIDE_XT'] if GFX11 and stage in GFX11_WIDE_XT else [])
 RELAXED = 0 if GFX11 else int(os.environ.get('D4R_RR_RELAXED', '3') or 0)
 # the stages that have a one-wave shader for level 3 (engine/rr/rr2_w.comp: byte-identical to rr2_m.comp there, faster)
 ONE_WAVE = {'dec0_0'} if (sys.platform == 'win32' and os.environ.get('D4R_RR2_ONE_WAVE_ENC0') != '1') else {'dec0_0', 'enc0'}
@@ -95,7 +105,7 @@ NATIVE = ['enc1', 'enc2', 'enc3', 'enc4', 'enc5', 'dec4_0', 'dec4_1', 'dec3_0', 
 # The deep stages that can also run split over several workgroups per window (rr2_m.comp RR2_PHASE 1 - 4, KIND 0 and 3):
 # <stage>_p1.spv ... _p4.spv and a "phases" line in rr.txt; the runtime uses them for a stage with fewer windows than
 # the GPU has compute units (enc5 at 1280x720) and the single shader otherwise. D4R_RR2_PHASES=0 builds none.
-PHASED = [] if os.environ.get('D4R_RR2_PHASES') == '0' else ['enc3', 'enc4', 'enc5', 'dec4_1', 'dec3_1']
+PHASED = [] if os.environ.get('D4R_RR2_PHASES') == '0' else os.environ.get('D4R_RR2_PHASED', 'enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1').split()
 # --particles: the downsample kernel with the particle layer
 KERNEL['downp'] = 'rr2_downsample_kernel_static_hdr'
 BLOCK['downp'] = '16,16,1'
@@ -209,7 +219,8 @@ def main():
                             str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL)
             defs = ['-DRR_EXACT_CONVERT'] + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights)
             phased = stage in PHASED and not (RELAXED >= 3 and stage in ONE_WAVE)
-            for phase in [0] + ([1, 2, 3, 4] if phased else []):
+            kind2 = '#define KIND 2' in (work / 'rr2_stage.h').read_text()   # a decoder's first kernel: also phase 5, its input
+            for phase in [0] + ([1, 2, 3, 4] + ([5] if kind2 else []) if phased else []):
                 spv = out / (f'{stage}_m.spv' if phase == 0 else f'{stage}_p{phase}.spv')
                 subprocess.run(capped + ['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defs] +
                                ([f'-DRR2_PHASE={phase}'] if phase else []) + [f'-I{work}', f'-I{HERE / "rr"}',
@@ -231,7 +242,10 @@ def main():
                 shape = dict(l.split()[1:3] for l in (work / 'rr2_stage.h').read_text().splitlines() if l.startswith('#define ') and len(l.split()) >= 3)
                 c, nh, nb = (int(shape[k].rstrip('u')) for k in ('C', 'NH', 'NB'))
                 words = nh * 512 + (c // 16) * 256 + (c // 16) * 1024 + nb * 512   # rr2_m.comp SC_WIN
-                lines.append(f'phases {stage} ' + ' '.join(f'{stage}_p{k}.spv' for k in (1, 2, 3, 4)) + f' {nh} {nb} {words}')
+                if kind2:   # (and SC_XT) on a "phasesx" line, with the input pass's shader last
+                    words += 16 * c * (2 if '-DRR_G11_WIDE' in defs else 1)
+                lines.append(f'phases{"x" if kind2 else ""} {stage} ' + ' '.join(f'{stage}_p{k}.spv' for k in (1, 2, 3, 4)) +
+                             f' {nh} {nb} {words}' + (f' {stage}_p5.spv' if kind2 else ''))
             print(f'{stage}: native (engine/rr/rr2_m.comp)' + (', also in four phases' if phased else ''))
             continue
         generated = out / f'{stage}.generated.comp'

@@ -11,7 +11,8 @@ case "$(uname -s)" in MSYS*|MINGW*|CYGWIN*) LIB+=(-Xclang -fno-cuda-host-device-
 # RDNA3 (the model D4R_RR_GFX11=1 builds, rr-f-gfx11: f16 matrices, rr_gfx11.glsl): the model's own stage shaders
 # translated with glsl_hip.h's gfx11 matrices (GLSL_GFX11), byte-identical to RADV's. Only encoder 0 after the gather
 # (the hybrid stage, rr2_hybrid_prep.py) beats RADV there: at 1707x960 -> 2560x1440 (RX 7700 XT, 2026-12-12) 5.17 ->
-# 4.60 ms (RADV's was 5.49 before rr_gfx11.glsl G11_DIRECT); the translated Swin stages measured 4-60% slower than RADV's (LLVM needs more registers than ACO for them,
+# 4.60 ms (RADV's was 5.49 before rr_gfx11.glsl G11_DIRECT; since compile_rr2.py dropped RR_G11_WIDE, 2026-12-13, RADV's
+# enc0 is the faster one: 4.97 vs 5.30 ms at 1706x960 -> 2560x1440, so the RDNA3 models ship without hip/); the translated Swin stages measured 4-60% slower than RADV's (LLVM needs more registers than ACO for them,
 # and any lower register target spills), so D4R_RRVK_GFX11_STAGES adds them only as an experiment (they need no
 # scratch: vkhip refuses scratch on gfx11). -amdgpu-use-amdgpu-trackers: enc0 and enc1 without spills.
 if [[ "$ARCH" == gfx110[0-3] ]]; then
@@ -27,7 +28,7 @@ t = os.path.getsize(sys.argv[1])
 print(next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if (n + 511) // 512 * 512 + 2 * n == t))" "$1"; }
     G11=(-mllvm -amdgpu-use-amdgpu-trackers=1)
     for STAGE in enc0 ${D4R_RRVK_GFX11_STAGES:-}; do
-        WIDE=(); case " ${D4R_RR_G11_WIDE-enc0 enc4 dec4_0 dec4_1} " in *" $STAGE "*) WIDE=(-DRR_G11_WIDE) ;; esac
+        WIDE=(); case " ${D4R_RR_G11_WIDE-} " in *" $STAGE "*) WIDE=(-DRR_G11_WIDE) ;; esac
         DEFS=(-DRR_EXACT_CONVERT -DRR_GFX11 -DRR_G11_FAST "${WIDE[@]}" -DW_WIDE="$(wide "$MODEL/weights-${STAGE}m.bin")u")
         if [[ "$STAGE" == enc0 ]]; then
             "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/enc0" -I"$HERE/../../engine/rr" "$MODEL/native-work/enc0/enc0_m.comp" \

@@ -1933,7 +1933,7 @@ std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& dire
 std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& directory, uint32_t outWidth,
                                                               uint32_t outHeight, size_t tokenBytes, size_t headBytes,
                                                               bool presetM, bool presetL, uint32_t renderWidth,
-                                                              uint32_t renderHeight)
+                                                              uint32_t renderHeight, bool head32)
 {
     if (env_uint("D4R_ENGINE_VKHIP", 1) == 0) return nullptr;
     auto unavailable = [&](const std::string& reason) {
@@ -1976,6 +1976,10 @@ std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& direct
     else
     for (const char* layer : {"enc0", "enc1", "enc2", "enc3", "enc4", "dec5", "dec4", "dec3", "dec2", "dec1", "dec0"}) {
         const std::string name = std::string("dltss_pwin_") + layer + "_layer";
+        // dec0 with the compact head (32 values per token, engine/vkhip/head32.h) where the fast set has it and the
+        // model has the output stages for it; D4R_ENGINE_K_HEAD32=0 keeps the 40-value layer
+        if (head32 && !accuracy && !std::strcmp(layer, "dec0") && env_uint("D4R_ENGINE_K_HEAD32", 1) != 0 &&
+            load(widen(hipDir + name + "_h32.hsaco"), files.code[name])) continue;
         if (!load(widen(hipDir + name + ".hsaco"), files.code[name]))
             return unavailable(name + ".hsaco missing");
     }
@@ -1998,7 +2002,8 @@ bool create_engine_vkhip(Feature& feature, const std::string& directory, size_t 
                          bool presetM, uint32_t renderWidth, uint32_t renderHeight)
 {
     feature.engineVkHip = create_engine_vkhip_k(directory, feature.outWidth, feature.outHeight, tokenBytes, headBytes,
-                                                presetM, feature.preset == 12, renderWidth, renderHeight);
+                                                presetM, feature.preset == 12, renderWidth, renderHeight,
+                                                !presetM && feature.engineHead32);
     return feature.engineVkHip != nullptr;
 }
 

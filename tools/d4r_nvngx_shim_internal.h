@@ -272,7 +272,8 @@ std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& dire
 // (KNetwork::createM: the RDNA3 "wide" models) instead of K's at the output size
 std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& directory, uint32_t outWidth, uint32_t outHeight,
                                                        size_t tokenBytes, size_t headBytes, bool presetM = false,
-                                                       bool presetL = false, uint32_t renderWidth = 0, uint32_t renderHeight = 0);
+                                                       bool presetL = false, uint32_t renderWidth = 0, uint32_t renderHeight = 0,
+                                                       bool head32 = false);   // the model has output stages for the compact head
 bool create_engine_vkhip(Feature& feature, const std::string& directory, size_t tokenBytes, size_t headBytes,
                          bool presetM = false, uint32_t renderWidth = 0, uint32_t renderHeight = 0);
 d4r::FrameSettings engine_k_settings(const Feature& feature, const FrameParams& p, bool ldr, bool displayMotion, bool autoExposure, bool first);
@@ -1902,6 +1903,7 @@ struct Feature
     bool engineViewBudgetReported = false;
     std::vector<std::unique_ptr<EngineBorrowedView>> engineViews; // destroyed after engine descriptor pools
     std::unique_ptr<vkhip::KNetwork> engineVkHip; // buffers outlive the adapter's descriptor sets
+    bool engineHead32 = false; // the K model has output stages for the compact head: vkhip may load that dec0
     std::unique_ptr<d4r::GameUpscaler> engine;
     std::unique_ptr<EngineDxFeature> engineDx; // native D3D12 (no vkd3d-proton): preset K
     std::unique_ptr<vkhip::MNetwork> engineMVkHip; // M's network on vkhip; outlives engineM, which uses its buffers

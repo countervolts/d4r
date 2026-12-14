@@ -29,6 +29,18 @@
 #else
 layout(constant_id = 7) const bool CANONICAL_INPUT = true;
 #endif
+// Specialization constant 8: the network wrote the compact head (engine/vkhip/head32.h): eight values per sub-block,
+// the reference's channels {0, 1, 3, 4, 5, 6, 7, 9}, instead of its ten. The same values at other addresses.
+// (Vulkan fast stages only: the D3D12 build has its own compact head, D4R_COMPACT_HEAD; accuracy keeps ten)
+#if defined(D4R_HLSL) || defined(D4R_ACCURACY)
+#define HEAD_T 40u
+#define HEAD_S 10u
+#define HEAD_L 9u
+#define HEAD_F 3u
+#else
+layout(constant_id = 8) const bool HEAD32 = false;
+const uint HEAD_T = HEAD32 ? 32u : 40u, HEAD_S = HEAD32 ? 8u : 10u, HEAD_L = HEAD32 ? 7u : 9u, HEAD_F = HEAD32 ? 2u : 3u;
+#endif
 #if defined(D4R_HLSL) && K_OUT_2X1
 layout(local_size_x = 8, local_size_y = 16) in;
 #else
@@ -88,7 +100,21 @@ layout(set = 0, binding = 2) uniform sampler2D histTex;       // output resoluti
 layout(set = 0, binding = 3) uniform sampler2D hiresTex;      // 2x output resolution: compressed luma
 layout(set = 0, binding = 4) uniform sampler2D motionTex;
 layout(set = 0, binding = 5) uniform sampler2D depthTex;
+// HIST_PLANAR (a package with history_planes.bin): the colour history is three images, Y and Co here, Cg and alpha
+// on bindings 12 to 15, so that the input stage, which takes no alpha and is bound by the memory it reads, reads
+// three quarters of the bytes. The values stored are the same and the filter works per channel: the same frames.
+#ifndef HIST_PLANAR
+#define HIST_PLANAR 0
+#endif
+#if HIST_PLANAR
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D histOut;
+layout(set = 0, binding = 12) uniform sampler2D histCgTex;
+layout(set = 0, binding = 13) uniform sampler2D histATex;
+layout(set = 0, binding = 14, r16f) uniform writeonly image2D histCgOut;
+layout(set = 0, binding = 15, r16f) uniform writeonly image2D histAOut;
+#else
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D histOut;
+#endif
 layout(set = 0, binding = 7, r16ui) uniform writeonly uimage2D hiresOut;
 layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D tokOut;
 layout(set = 0, binding = 9, FINAL_OUTPUT_FORMAT) uniform writeonly FINAL_OUTPUT_IMAGE finalOut;
@@ -952,13 +978,13 @@ void main()
 #else
     // out2tok is 0.5 (Engine::setFrame requires it) and the pixel is not negative, so shifts give the same token
     const uvec2 tku = uvec2(pix) >> 1u;
-    const uint hbase = (((tku.y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tku.x >> 1u)) * 40u + ((tku.y & 1u) * 2u + (tku.x & 1u)) * 10u;
+    const uint hbase = (((tku.y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tku.x >> 1u)) * HEAD_T + ((tku.y & 1u) * 2u + (tku.x & 1u)) * HEAD_S;
 #endif
     // sigmoid of a head word (the reference's fma chain: y = x * (x^2 + 27) / fma(x^2, 9, 27), sat(0.5*y + 0.5))
 #ifdef D4R_HLSL
     const float x = 0.5 * f16tof32(head_b.Load((hbase + 8u) * 2u) >> 16u);
 #else
-    const float x = 0.5 * float(head.h[hbase + 9u]);
+    const float x = 0.5 * float(head.h[hbase + HEAD_L]);
 #endif
 #endif
     precise const float x2 = x * x;
@@ -989,7 +1015,12 @@ void main()
     const vec2 q = pc + p.mvScale * (mv + p.mvOffs);          // where this pixel was, in output pixels
     const vec2 qv = q * p.invOutValid;
     bool noHist = (p.flags & 1u) != 0u || qv.x < 0.0 || qv.x > 1.0 || qv.y < 0.0 || qv.y > 1.0;
+#if HIST_PLANAR
+    const vec2 huv = q * p.invOut;
+    const vec4 hist = vec4(textureLod(histTex, huv, 0.0).rg, textureLod(histCgTex, huv, 0.0).r, textureLod(histATex, huv, 0.0).r);
+#else
     const vec4 hist = textureLod(histTex, q * p.invOut, 0.0);
+#endif
     // ---------------------------------------------------------------- 3. luma history at the four sub-pixels
     vec4 Hq;
     {
@@ -1564,7 +1595,12 @@ void main()
         if (chroma.x - chroma.y - 1e-5 < -lim) lim = chroma.y - chroma.x + 1e-5;
         if (-chroma.x - chroma.y - 1e-5 < -lim) lim = chroma.x + chroma.y + 1e-5;
         const float sc = lim <= Y ? 1.0 : Y / lim;
-        imageStore(histOut, pix, vec4(Y, chroma * sc, clamp(max(f344 / (f344 + 1.0), p.minAlpha), 0.0, 1.0)));
+        const vec4 hNew = vec4(Y, chroma * sc, clamp(max(f344 / (f344 + 1.0), p.minAlpha), 0.0, 1.0));
+#if HIST_PLANAR
+        imageStore(histOut, pix, vec4(hNew.xy, 0.0, 0.0)); imageStore(histCgOut, pix, vec4(hNew.z)); imageStore(histAOut, pix, vec4(hNew.w));
+#else
+        imageStore(histOut, pix, hNew);
+#endif
     }
     if (pix.x < p.outSize.x && pix.y < p.outSize.y)
     {
@@ -1580,11 +1616,11 @@ void main()
     // ---------------------------------------------------------------- per-token feature for the next frame's input stage
     if (pix.x < p.tokW && pix.y < p.tokH)
     {
-        const uint tb = uint(pix.y * p.tokW + pix.x) * 40u;
+        const uint tb = uint(pix.y * p.tokW + pix.x) * HEAD_T;
         // one precise vector, not filled per component: DXC (1.9, Shader Model 6.9) rejects a precise vector
         // assigned element by element
-#define TOKEN_MEAN(s) 0.2 * (float(head.h[tb + s * 10u + 3u]) + float(head.h[tb + s * 10u + 4u]) + float(head.h[tb + s * 10u + 5u]) \
-                            + float(head.h[tb + s * 10u + 6u]) + float(head.h[tb + s * 10u + 7u]))
+#define TOKEN_MEAN(s) 0.2 * (float(head.h[tb + s * HEAD_S + HEAD_F]) + float(head.h[tb + s * HEAD_S + HEAD_F + 1u]) + float(head.h[tb + s * HEAD_S + HEAD_F + 2u]) \
+                            + float(head.h[tb + s * HEAD_S + HEAD_F + 3u]) + float(head.h[tb + s * HEAD_S + HEAD_F + 4u]))
         precise const vec4 ms = vec4(TOKEN_MEAN(0u), TOKEN_MEAN(1u), TOKEN_MEAN(2u), TOKEN_MEAN(3u));
 #undef TOKEN_MEAN
         // Match the native scalar FMA chain; dot() permits a different association at half-store boundaries.
