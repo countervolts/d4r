@@ -53,6 +53,7 @@ const std::vector<Binding> Enc0LXB{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, 
 const std::vector<Binding> PostB{R, T, T, T, T, TL, T, T, TL, UT, UT, UT, T};
 const std::vector<Binding> Exp0B{US(sizeof(MExposureParams)), T, US(4)};
 const std::vector<Binding> Exp1B{US(sizeof(MExposureParams)), US(4), US(8), US(4), US(4), US(4)};
+const std::vector<Binding> Exp2B{R, T, UR, US(8), US(4), US(4), US(4)};
 const std::vector<Binding> DownB{R, T, UT, T};
 
 } // namespace
@@ -68,7 +69,7 @@ struct MModel::Impl {
     std::array<Pipeline, MLayers> network;
     Pipeline tubeW2;
     uint32_t tubeW2Groups = MTubeW2Groups;
-    Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, downE5, exp0, exp1;
+    Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, downE5, exp0, exp1, exp2;
     // the input and expansion stages with the token buffers in NGX's plane layout, for an external (HIP) network; L's are
     // its input stage's block and its expansion (layer_m.hlsl PLANES, KIND 3 and 4), after the same feature slots
     Pipeline enc0Planes, dec0Planes;
@@ -185,6 +186,9 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     if (std::filesystem::exists(path("down_m_rgb10"))) m.downRgb10.create(device, path("down_m_rgb10"), DownB);
     if (std::filesystem::exists(path("down_m_e5"))) m.downE5.create(device, path("down_m_e5"), DownB);
     m.exp0.create(device, path("exposure_m0"), Exp0B); m.exp1.create(device, path("exposure_m1"), Exp1B);
+    const char* exp2Env = std::getenv("D4R_EXPOSURE_M2");
+    if ((!exp2Env || std::strcmp(exp2Env, "0") != 0) && std::filesystem::exists(path("exposure_m2")))
+        m.exp2.create(device, path("exposure_m2"), Exp2B);
 }
 MModel::~MModel() = default;
 bool MModel::isLdr() const { return impl->ldr; }
@@ -244,7 +248,7 @@ struct MEngine::Impl {
     // and the downsample
     static constexpr UINT LayerBase = 0, Enc0LBase = LayerBase + MLayers * 7, Dec0Base = Enc0LBase + 7, Dec0Slots = 12;
     static constexpr UINT Exp1Base = Dec0Base + 2 * Dec0Slots, BlockBase = Exp1Base + 6;
-    static constexpr UINT Enc0Slot = 0, PostSlot = 28, Exp0Slot = 54, DownSlot = 57, Enc0LXSlot = 64, BlockSlots = 106, Blocks = 16;
+    static constexpr UINT Enc0Slot = 0, PostSlot = 28, Exp0Slot = 54, DownSlot = 57, Enc0LXSlot = 64, Exp2Slot = 106, BlockSlots = 113, Blocks = 16;
     struct Bindings {
         FrameTextures textures{};
         FrameOutput output{};
@@ -421,6 +425,8 @@ void MEngine::Impl::writeBindings(Bindings& b) {
                                              s(hist[i]), s(half[i]), s(packed), motion});
     }
     put(base + Exp0Slot, Exp0B, {s(expP), color, s(expSums)});
+    if (m.exp2)
+        put(base + Exp2Slot, Exp2B, {s(expP), color, s(expSums), s(expState), s(enc0P), s(postP), s(downP)});
     put(base + DownSlot, DownB, {s(downP), color, out, s(packed)});
 }
 
@@ -450,7 +456,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     const uint32_t gw = (renderWidth + 31) / 32 * 32, gh = (renderHeight + 31) / 32 * 32, tw = gw / 2, th = gh / 2;
     e.enc0P = e.buf(sizeof(MEnc0Params)); e.dec0P = e.buf(sizeof(MDec0Params)); e.postP = e.buf(sizeof(MPostParams));
     e.downP = e.buf(sizeof(MDownParams)); e.expP = e.buf(sizeof(MExposureParams)); e.layerP = e.buf(512 * (MLayers + 2));
-    e.expSums = e.buf(UINT64((std::max(outputWidth / 2, 256u) + 31) / 32) * ((std::max(outputHeight / 2, 256u) + 31) / 32) * 4);
+    e.expSums = e.buf(UINT64((std::max(outputWidth / 2, 256u) + 31) / 32) * ((std::max(outputHeight / 2, 256u) + 31) / 32) * 4 + 4);
     e.expState = e.buf(8); e.dummyIn = e.buf(256); e.dummyOut = e.buf(256); e.ags = e.buf(256);
     e.packed = e.tex(e.hw, e.hh, DXGI_FORMAT_R32_UINT);
     auto tok = [&](unsigned scale, unsigned channels) { return e.buf(UINT64(tw / scale) * (th / scale) * channels + 64); };
@@ -646,8 +652,12 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     e.barriers.push_back(uav);
     mark(1);
     if (!m.ldr) {
-        e.dispatch(list, m.exp0, base + Impl::Exp0Slot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
-        e.dispatch(list, m.exp1, Impl::Exp1Base, 1, 1);
+        if (m.exp2)
+            e.dispatch(list, m.exp2, base + Impl::Exp2Slot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+        else {
+            e.dispatch(list, m.exp0, base + Impl::Exp0Slot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+            e.dispatch(list, m.exp1, Impl::Exp1Base, 1, 1);
+        }
     }
     mark(2);
     if (m.enc0LX) e.dispatch(list, m.enc0LX, base + Impl::Enc0LXSlot + 21 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
@@ -724,8 +734,12 @@ void MEngine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     e.barriers.push_back(uav);
     mark(1);
     if (!m.ldr) {
-        e.dispatch(list, m.exp0, base + Impl::Exp0Slot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
-        e.dispatch(list, m.exp1, Impl::Exp1Base, 1, 1);
+        if (m.exp2)
+            e.dispatch(list, m.exp2, base + Impl::Exp2Slot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+        else {
+            e.dispatch(list, m.exp0, base + Impl::Exp0Slot, e.exposure.blocksX, e.exposure.blocks / e.exposure.blocksX);
+            e.dispatch(list, m.exp1, Impl::Exp1Base, 1, 1);
+        }
     }
     mark(2);
     if (m.presetL) {

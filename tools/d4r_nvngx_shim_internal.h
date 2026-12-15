@@ -1090,6 +1090,7 @@ struct Global
     HMODULE cuda = nullptr;
     CudaApi cu;
     bool ngxInitialized = false;
+    unsigned int initRefCount = 0; // under mutex: tracks shared Init/Shutdown across OptiScaler Dlss + Dlssd providers
     bool nativeD3d12Only = false;
     // the native Vulkan frontend (d4r_vulkan_frontend.inl) initialised NGX: its Ray Reconstruction runs on the engine only
     bool nativeVulkan = false;

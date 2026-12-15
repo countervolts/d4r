@@ -206,17 +206,48 @@ void load_portable_config()
     // ASI delivery keeps its runtime in a companion d4r/ folder beside the ASI.
     // DLL delivery stays self-relative.
     const auto dot = dir.find_last_of(L'.');
-    if (dot != std::wstring::npos && _wcsicmp(dir.c_str() + dot, L".asi") == 0)
+    const bool isAsi = dot != std::wstring::npos && _wcsicmp(dir.c_str() + dot, L".asi") == 0;
+    if (isAsi)
     {
         dir.resize(dir.find_last_of(L"\\/"));
-        dir += L"\\d4r";
+        const std::wstring beside = dir + L"\\d4r";
+        const size_t parentSlash = dir.find_last_of(L"\\/");
+        const std::wstring parentD4r =
+            parentSlash != std::wstring::npos ? dir.substr(0, parentSlash) + L"\\d4r" : std::wstring();
+        if (file_exists(beside + L"\\d4r.ini"))
+            dir = beside;
+        else if (!parentD4r.empty() && file_exists(parentD4r + L"\\d4r.ini"))
+            dir = parentD4r;
+        else
+            dir = beside;
     }
     else
         dir.resize(dir.find_last_of(L"\\/"));
     g_portable.dir = dir; // also without d4r.ini: the default log goes here
     std::string text;
     if (!read_whole_file(dir + L"\\d4r.ini", text))
+    {
+        // Standalone d4r.asi dropped into OptiScaler v10's plugins\ folder without a companion d4r.ini:
+        // on native Windows, auto-enable the D3D12 engine if local or %LOCALAPPDATA%\d4r\engine-models\ models exist.
+        if (isAsi && GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") == nullptr)
+        {
+            g_portable.nativeWindows = true;
+            wchar_t local[MAX_PATH] = {};
+            const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+            const bool hasSharedModels =
+                localLen > 0 && localLen < MAX_PATH &&
+                GetFileAttributesW((std::wstring(local, localLen) + L"\\d4r\\engine-models").c_str()) != INVALID_FILE_ATTRIBUTES;
+            const bool hasLocalModels =
+                GetFileAttributesW((dir + L"\\engine").c_str()) != INVALID_FILE_ATTRIBUTES;
+            if (hasLocalModels || hasSharedModels)
+            {
+                portable_set("D4R_ENGINE", "1");
+                portable_set("D4R_ENGINE_K", "0");
+                portable_set(L"D4R_FSR_RR_DLL", dir + L"\\amd_fidelityfx_denoiser_dx12.dll");
+            }
+        }
         return; // developer layout: the launcher's environment has everything
+    }
     const std::vector<IniEntry> ini = parse_ini(text);
     g_portable.active = true;
     // Native Windows (no Wine): ZLUDA's Windows nvcuda.dll and d4r's NVAPI in the folder, HIP from the AMD driver
@@ -476,6 +507,17 @@ void load_portable_config()
                 const DWORD attributes = GetFileAttributesW((dir + L"\\engine\\" + model).c_str());
                 if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
                     on = true;
+            }
+            if (!on && g_portable.nativeWindows)
+            {
+                wchar_t local[MAX_PATH] = {};
+                const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+                if (localLen > 0 && localLen < MAX_PATH)
+                {
+                    const DWORD attr = GetFileAttributesW((std::wstring(local, localLen) + L"\\d4r\\engine-models").c_str());
+                    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+                        on = true;
+                }
             }
         }
         else

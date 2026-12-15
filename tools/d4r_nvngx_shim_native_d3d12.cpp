@@ -77,13 +77,71 @@ static EngineBackendDx g_engineDx;
 static std::string engine_model_directory(const char* variable, const wchar_t* folder)
 {
     std::string directory = env_string(variable);
-    if (directory.empty())
-    {
+    if (!directory.empty())
+        return directory;
+    auto wideToAcp = [](const std::wstring& w) {
         char path[MAX_PATH * 3] = {};
-        WideCharToMultiByte(CP_ACP, 0, (g_portable.dir + folder).c_str(), -1, path, sizeof(path), nullptr, nullptr);
-        directory = path;
+        WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, path, sizeof(path), nullptr, nullptr);
+        return std::string(path);
+    };
+    auto dirExists = [](const std::wstring& w) {
+        const DWORD attr = GetFileAttributesW(w.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    };
+    // 1. Primary: <portable_dir><folder> (e.g. plugins\d4r\engine\k or <game>\d4r\engine\k)
+    const std::wstring primary = g_portable.dir + folder;
+    if (dirExists(primary))
+        return wideToAcp(primary);
+    // 2. Parent fallback: if d4r.asi sits in <game>\plugins\d4r.asi while models are in <game>\d4r\engine\...
+    const size_t slash = g_portable.dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+    {
+        const std::wstring parent = g_portable.dir.substr(0, slash);
+        const size_t parentSlash = parent.find_last_of(L"\\/");
+        if (parentSlash != std::wstring::npos)
+        {
+            const std::wstring sibling = parent.substr(0, parentSlash) + L"\\d4r" + folder;
+            if (dirExists(sibling))
+                return wideToAcp(sibling);
+        }
     }
-    return directory;
+    // 3. Shared user cache fallback: %LOCALAPPDATA%\d4r\engine-models\<newest>\<model>
+    // Lets a standalone d4r.asi in any game's OptiScaler v10 plugins\ folder use the user's built K/M/L/RR models.
+    const wchar_t* sub = folder;
+    if (_wcsnicmp(sub, L"\\engine\\", 8) == 0)
+        sub += 8;
+    else if (sub[0] == L'\\' || sub[0] == L'/')
+        ++sub;
+    wchar_t local[MAX_PATH] = {};
+    const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (localLen > 0 && localLen < MAX_PATH && *sub != L'\0')
+    {
+        const std::wstring root = std::wstring(local, localLen) + L"\\d4r\\engine-models";
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            std::wstring best;
+            FILETIME bestTime{};
+            do
+            {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                    continue;
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+                    continue;
+                const std::wstring cand = root + L"\\" + fd.cFileName + L"\\" + sub;
+                if (dirExists(cand) && (best.empty() || CompareFileTime(&fd.ftLastWriteTime, &bestTime) > 0))
+                {
+                    best = cand;
+                    bestTime = fd.ftLastWriteTime;
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+            if (!best.empty())
+                return wideToAcp(best);
+        }
+    }
+    return wideToAcp(primary);
 }
 
 static bool rdna4_installed();
@@ -1502,13 +1560,15 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
     {
 #ifdef D4R_ENGINE_D3DHIP
         // D4R_D3DACO_K: the same HIP layers, but as D3D12 compute pipelines recorded into the game's own list (engine/d3d12/
-        // aco_net_d3d12.h): no HIP runtime, no second queue, no hand-off and no command-list split. RDNA 3 only (the code objects
-        // are gfx11's). Default 0 (off) until pal_elf.h is checked on hardware; 2: on in the fast set when the package has the
-        // HIP layers and AMD's D3D12 and Vulkan drivers take them; 1 on any RDNA 3 GPU even in the accuracy set. A package or driver it cannot use falls through
-        // to d3dhip and then the DXIL network.
+        // aco_net_d3d12.h): no HIP runtime, no second queue, no hand-off and no command-list split. Supports RDNA 3 (gfx11)
+        // and RDNA 4 (gfx12, with native flat scratch). Default 0 (off) until verified with packaged hipnet.bin; 2: on in the
+        // fast set when the package has the HIP layers and AMD's D3D12 and Vulkan drivers take them; 1 even in the accuracy
+        // set. A package or driver it cannot use falls through to d3dhip and then the DXIL network.
         const unsigned d3dacoK = env_uint("D4R_D3DACO_K", 0);
+        const AmdGeneration gen = amd_render_generation(g.device);
         if (feature.engineDx == nullptr && !feature.engineKAcoFailed && d3dacoK != 0 &&
-            (d3dacoK == 1 || env_uint("D4R_PREFER_ACCURACY", 0) == 0) && amd_render_generation(g.device) == AmdGeneration::Rdna3)
+            (d3dacoK == 1 || env_uint("D4R_PREFER_ACCURACY", 0) == 0) &&
+            (gen == AmdGeneration::Rdna3 || gen == AmdGeneration::Rdna4))
         {
             const std::string directory = ldr ? engine_model_directory("D4R_ENGINE_MODEL_LDR_DIR", L"\\engine\\k-ldr")
                                               : engine_model_directory("D4R_ENGINE_MODEL_DIR", L"\\engine\\k");
