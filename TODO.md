@@ -11,7 +11,6 @@
 
 - [ ] **#73 (Spider-Man 2, 9060 XT): `Input: FFX` smears trails**, and the first launch crashes with an out-of-VRAM
       error. OptiPatcher with `Input: DLSS` works.
-  - [ ] Offer OptiPatcher in install.sh (Linux) too.
   - [ ] Out-of-VRAM crash on first launch: needs a log.
 - [ ] **Crash on boot with spoofing on** (7800 XT, Windows 11). Needs logs.
 - [ ] **Crimson Desert crash** (9060 XT). Needs logs; possibly related to #34.
