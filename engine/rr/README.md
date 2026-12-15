@@ -840,3 +840,35 @@ RX 9070 XT, Windows 11, AMD's driver 26.10.1 (LLPC; `driverVersion` 2.0.416), 12
 | preset F, vkhip network | 3.92 | 55.3 |
 | preset D, Vulkan / vkhip | 5.25 / 4.09 | 52.8 (Vulkan, 1 frame) |
 | preset E, Vulkan / vkhip | 4.97 / 3.78 | — |
+
+### RDNA3 preset F: cheaper FP8 emulation (2026-12-14)
+
+RX 7700 XT, RADV, 1440p output, replay of 6 synthetic frames, 3 interleaved runs. Stubbing the gfx11 FP8 helpers
+showed the emulation was about a fifth of the frame: encoding (g11_wid2) ~2.2 ms and widening codes from shared
+memory (g11_sc4) ~1.8 ms at Balanced. Byte-identical changes (every image of every frame, all three modes; the
+helpers checked on the CPU for every input):
+
+- g11_wid2: clamp to 448 first, then round by adding and removing C' = 2^(max(E, -6) + 7) * 2^-8 (one fma, one
+  subtraction) instead of the integer rounding, the subnormal form and a select per half.
+- g11_code2 / G11_CODES: codes from a widened word with one shift and one bit-insert (bit 14 is always 0).
+- The shared FP8 arrays hold each word's codes in the P order (c2 c0 c3 c1, g11_toP): widening is then two
+  arithmetic shifts, a shift and two masks per word instead of about ten operations, and G11_CODESP writes that order
+  straight from the widened words. The arena keeps the standard order, except encoder 0's gather record, which the
+  gather pass writes in the P order for the block (gen_rr2_enc0.py RR2_RECW). dec0_0's widened XT
+  (RR_G11_WIDE_XT) no longer gains and is off.
+
+Balanced 19.73 -> 17.16 ms, Performance 14.62 -> 12.62, Ultra Performance 7.05 -> 6.17. The RDNA4 model's shaders
+and the RDNA3 presets D / E are unchanged files. Tried, no gain: byte-permute widening of standard-order words (ACO
+builds the bytes one by one), the two MLP chains interleaved (the scheduler already overlaps them), the FP8 weight
+image widened in registers instead of the widened copy (20.9 ms at Balanced: the stages are ALU-bound). What is left:
+the f16 rounding between 32-deep steps (~0.8 ms at Performance), the remaining encode (~1 ms) and widening (~1.4 ms),
+and the output filter (~0.7 ms at every mode).
+
+Decoder 0's first kernel on one wave per window (`rr2_g1.glsl`, rr2_m.comp `RR2_G11_1W`, the default for dec0_0 on
+gfx11): the same values as the four waves, but the low tokens' operands, the head's projection weights, each token
+tile's operands and the key tiles are widened once instead of on every wave. Forcing the four-wave shader from 10 to
+4 waves per SIMD costs it only ~6% (it is bound by its own instruction issue), so the one-wave form's 4 waves per
+SIMD (8 KiB of shared memory per window) cost little. It needs all 256 registers: holding x and the attention sums as
+f32 spilled 62; x recomputed from EX and the skip input, and the attention sums as binary16 pairs, spill none.
+dec0_0 1637 -> 1582 us at Performance; frame (3 interleaved runs) Balanced 17.19 -> 17.08 ms, Performance
+12.58 -> 12.56, Ultra Performance 6.19 -> 6.15. Larger decoders (C >= 64) do not fit one wave's registers.

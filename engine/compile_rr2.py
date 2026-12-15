@@ -70,12 +70,21 @@ GFX11_CODES = set(os.environ.get('D4R_RR_G11_CODES', '').split())
 GFX11_CODE1 = set(os.environ.get('D4R_RR_G11_CODE1', 'dec4_0').split())
 # the stages whose XT alone holds widened binary16 (rr2_m.comp RR_G11_WIDE_XT): only dec0_0 gains (RX 7700 XT, 2026-12-13,
 # 1706x960 -> 2560x1440: 3.77 -> 3.59 ms; Balanced -0.11, Performance and Ultra Performance flat); every other stage
-# with its own XT was slower (its occupancy drops). D4R_RR_G11_WIDE_XT overrides (space-separated)
-GFX11_WIDE_XT = set(os.environ.get('D4R_RR_G11_WIDE_XT', 'dec0_0').split())
+# with its own XT was slower (its occupancy drops). Since the shared arrays hold their codes in the P order
+# (rr_gfx11.glsl g11_toP, 2026-12-14), widening from them is cheap enough that dec0_0 gains nothing either: none by
+# default (RX 7700 XT, 1440p output, 3 interleaved runs: Balanced 17.24 -> 17.16 ms, Performance 12.68 -> 12.62,
+# Ultra Performance 6.20 -> 6.17; the same images). D4R_RR_G11_WIDE_XT overrides (space-separated)
+GFX11_WIDE_XT = set(os.environ.get('D4R_RR_G11_WIDE_XT', '').split())
+# the decoders' first kernels on one wave per window (rr2_m.comp RR2_G11_1W, engine/rr/rr2_g1.glsl: the same values,
+# each FP8 operand widened once instead of on each of four waves): dec0_0 (C = 32) fits in 256 registers without
+# spilling; RX 7700 XT, 1440p output, 3 interleaved runs: Balanced 17.19 -> 17.08 ms, Performance 12.58 -> 12.56,
+# Ultra Performance 6.19 -> 6.15. D4R_RR_G11_1W overrides (space-separated)
+GFX11_1W = set(os.environ.get('D4R_RR_G11_1W', 'dec0_0').split())
 
 
 def gfx11_defs(stage):
     return GFX11_DEFS + (['-DRR_G11_WIDE'] if GFX11 and stage in GFX11_WIDE else []) + \
+        (['-DRR2_G11_1W'] if GFX11 and stage in GFX11_1W else []) + \
         (['-DRR_G11_CODES'] if GFX11 and stage in GFX11_CODES else []) + \
         (['-DRR_G11_CODE1'] if GFX11 and stage in GFX11_CODE1 else []) + \
         (['-DRR_G11_WIDE_XT'] if GFX11 and stage in GFX11_WIDE_XT else [])

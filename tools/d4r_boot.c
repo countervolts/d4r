@@ -455,6 +455,30 @@ static void ini_read_section(const wchar_t *section, const wchar_t *key, const w
     GetPrivateProfileStringW(section, key, def, out, size, path);
 }
 
+/* The process's Linux start-up environment (Z:\proc\self\environ): Wine leaves some Unix variables, such as the
+ * VK_* ones the Steam Linux Runtime sets, out of the Windows environment, so getenv cannot see them. Copies NAME's
+ * value into OUT; returns 0 when it is unset. */
+static int unix_startup_env(const char *name, char *out, size_t size)
+{
+    HANDLE file = CreateFileW(L"Z:\\proc\\self\\environ", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return 0;
+    static char data[256 * 1024];
+    DWORD total = 0, got = 0;
+    while (total < sizeof(data) - 1 && ReadFile(file, data + total, (DWORD)(sizeof(data) - 1 - total), &got, NULL) && got)
+        total += got;
+    CloseHandle(file);
+    data[total] = 0;
+    const size_t length = strlen(name);
+    for (DWORD i = 0; i < total; i += (DWORD)strlen(data + i) + 1)
+        if (!strncmp(data + i, name, length) && data[i + length] == '=') {
+            _snprintf(out, size, "%s", data + i + length + 1);
+            out[size - 1] = 0;
+            return 1;
+        }
+    return 0;
+}
+
 static int same_file_contents(const wchar_t *a, const wchar_t *b)
 {
     WIN32_FILE_ATTRIBUTE_DATA x, y;
@@ -514,6 +538,15 @@ static void setup_dlssg(void)
     _snprintf(value, sizeof(value), "%s%s%s", unix_layer, old && *old ? ":" : "", old ? old : "");
     value[sizeof(value) - 1] = 0;
     set_env("VK_ADD_LAYER_PATH", value, 1);
+    /* The Steam Linux Runtime (pressure-vessel) sets VK_LAYER_PATH, which replaces the loader's search path and makes
+     * it ignore VK_ADD_LAYER_PATH ("Layer VK_LAYER_NVXRT_nvx was not found"): add the layer folder there as well */
+    static char layer_path[4096];
+    if (unix_startup_env("VK_LAYER_PATH", layer_path, sizeof(layer_path)) && layer_path[0] && !strstr(layer_path, unix_layer)) {
+        _snprintf(value, sizeof(value), "%s:%s", unix_layer, layer_path);
+        value[sizeof(value) - 1] = 0;
+        set_env("VK_LAYER_PATH", value, 1);
+        logf_("frame generation: layer folder added to VK_LAYER_PATH (set by the Steam Linux Runtime)");
+    }
     old = getenv("VK_INSTANCE_LAYERS");
     if (!old || !strstr(old, "VK_LAYER_NVXRT_nvx")) {
         _snprintf(value, sizeof(value), "%s%sVK_LAYER_NVXRT_nvx", old && *old ? old : "", old && *old ? ":" : "");
@@ -682,6 +715,37 @@ static void setup_patch(void)
         CloseHandle(thread);
 }
 
+/* [Compat] SteamOverlay = auto | on | off (env D4R_STEAM_OVERLAY): the Steam overlay's Vulkan layer can block the
+ * game's present for good waiting on the overlay process (gameoverlayui): MH Wilds and RE Requiem froze in
+ * vkQueuePresentKHR -> recvmsg on its socket, also with the overlay switched off for a non-Steam shortcut. auto turns
+ * the layer off in RE Engine games (re_chunk_000.pak beside the executable), off turns it off in every game; Shift+Tab is then gone. */
+static void setup_steam_overlay(void)
+{
+    wchar_t mode[16];
+    if (!GetEnvironmentVariableW(L"D4R_STEAM_OVERLAY", mode, 16))
+        ini_read_section(L"Compat", L"SteamOverlay", L"auto", mode, 16);
+    if (!_wcsicmp(mode, L"on"))
+        return;
+    if (_wcsicmp(mode, L"off")) {
+        wchar_t pak[MAX_PATH + 32];
+        _snwprintf(pak, MAX_PATH + 32, L"%ls\\re_chunk_000.pak", g_dir);
+        pak[MAX_PATH + 31] = 0;
+        if (GetFileAttributesW(pak) == INVALID_FILE_ATTRIBUTES)
+            return;
+    }
+    wchar_t bridge[MAX_PATH + 32];
+    _snwprintf(bridge, MAX_PATH + 32, L"%ls\\d4r\\nvcuda.dll", g_dir);
+    HMODULE module = LoadLibraryW(bridge);
+    d4rSetEnv_fn set_env = module ? (d4rSetEnv_fn)(void *)GetProcAddress(module, "d4rSetEnv") : NULL;
+    if (!set_env) {
+        logf_("Steam overlay: cannot reach the Linux environment; its Vulkan layer stays on");
+        return;
+    }
+    set_env("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1", 1);
+    logf_("Steam overlay: Vulkan layer turned off (%ls; [Compat] SteamOverlay = on keeps it)",
+          _wcsicmp(mode, L"off") ? L"RE Engine game" : L"SteamOverlay = off");
+}
+
 static void setup_fsr_rr(void)
 {
     wchar_t backend[32];
@@ -778,6 +842,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     }
     setup();
     setup_dlssg();
+    setup_steam_overlay();
     setup_fsr_rr();
     setup_patch();
     preload_vkd3d();

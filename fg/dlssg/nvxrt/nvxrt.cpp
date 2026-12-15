@@ -545,6 +545,14 @@ struct Device {
     uint32_t next_shadow_slot[2] = {61440, 61440};   // legacy numbering: shadow views (DLSS-G's numbers stay as before)
     bool alloc_shadow = false;
     std::deque<uint32_t> free_slots[2];
+    // a 1x1 image every released slot's descriptors point to, and that launch parameters naming no known view are
+    // redirected to: a stale or missing handle then reads/writes this image instead of freed memory (GPU page fault)
+    VkImage dummy_img = VK_NULL_HANDLE;
+    VkDeviceMemory dummy_mem = VK_NULL_HANDLE;
+    VkImageView dummy_view = VK_NULL_HANDLE;
+    uint32_t dummy_slot = 0;
+    bool dummy_failed = false;
+    std::set<std::pair<const void *, uint32_t>> dummy_logged;
     uint32_t next_sampler = 1;
     std::deque<uint32_t> free_samplers;
     // binding 4: per sampler slot an unnormalized-coordinate NEAREST companion with the same address mode / border
@@ -1205,6 +1213,24 @@ static void view_slot_cross(Device &dev, VkImageView view, int binding)
         view_slot(dev, view, 1 - binding);
 }
 
+// points both bindings' descriptors at SLOT to the dummy image. caller holds dev.mutex
+static void write_dummy_slot(Device &dev, uint32_t slot)
+{
+    if (!dev.dummy_view || slot >= kMaxImages)
+        return;
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, dev.dummy_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (int b = 0; b < 2; b++) {
+        w[b].dstSet = dev.set;
+        w[b].dstBinding = b;
+        w[b].dstArrayElement = slot;
+        w[b].descriptorCount = 1;
+        w[b].descriptorType = b == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[b].pImageInfo = &ii;
+    }
+    dev.d.UpdateDescriptorSets(dev.handle, 2, w, 0, nullptr);
+}
+
 // frees a view's slots (and companion). caller holds dev.mutex
 static void release_view_slots(Device &dev, VkImageView view)
 {
@@ -1220,17 +1246,21 @@ static void release_view_slots(Device &dev, VkImageView view)
         if (g_legacy_slots) {
             if (it->second < 61440)   // (shadow slots of the legacy numbering are not recycled)
                 dev.free_slots[b].push_back(it->second);
+            write_dummy_slot(dev, it->second);
         }
         else if (!freed) {
             dev.free_slots[0].push_back(it->second);
+            write_dummy_slot(dev, it->second);
             freed = true;
         }
         dev.view_slot.erase(it);
     }
     auto vn = dev.view_num.find(view);
     if (vn != dev.view_num.end()) {
-        if (!freed && !g_legacy_slots)
+        if (!freed && !g_legacy_slots) {
             dev.free_slots[0].push_back(vn->second);
+            write_dummy_slot(dev, vn->second);
+        }
         dev.slot_view.erase(vn->second);
         dev.view_num.erase(vn);
     }
@@ -2299,6 +2329,91 @@ static void record_timed_dispatch_begin(Device &dev, VkCommandBuffer cmd, uint32
     dev.d.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dev.qpool, q0);
 }
 
+// creates the dummy image (unified numbering only) and points every free slot at it. caller holds dev.mutex
+static void ensure_dummy(Device &dev, VkCommandBuffer cmd)
+{
+    if (dev.dummy_view || dev.dummy_failed || g_legacy_slots)
+        return;
+    dev.dummy_failed = true;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ci.extent = {1, 1, 1};
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (dev.d.CreateImage(dev.handle, &ci, nullptr, &dev.dummy_img) != VK_SUCCESS)
+        return;
+    VkMemoryRequirements mr;
+    dev.d.GetImageMemoryRequirements(dev.handle, dev.dummy_img, &mr);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = find_memtype(dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX)
+        ai.memoryTypeIndex = find_memtype(dev, mr.memoryTypeBits, 0);
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = dev.dummy_img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ci.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (ai.memoryTypeIndex == UINT32_MAX || dev.d.AllocateMemory(dev.handle, &ai, nullptr, &dev.dummy_mem) != VK_SUCCESS ||
+        dev.d.BindImageMemory(dev.handle, dev.dummy_img, dev.dummy_mem, 0) != VK_SUCCESS ||
+        dev.d.CreateImageView(dev.handle, &vi, nullptr, &dev.dummy_view) != VK_SUCCESS) {
+        logf("dummy image: creation failed; stale image handles stay unguarded");
+        return;
+    }
+    VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = dev.dummy_img;
+    ib.subresourceRange = vi.subresourceRange;
+    dev.d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &ib);
+    if (dev.next_slot[0] >= kMaxImages) {
+        logf("dummy image: no free slot");
+        return;
+    }
+    dev.dummy_slot = dev.next_slot[0]++;
+    write_dummy_slot(dev, dev.dummy_slot);
+    for (uint32_t s : dev.free_slots[0])
+        write_dummy_slot(dev, s);
+    dev.dummy_failed = false;
+    logf("dummy image: slot %u guards released slots and unknown image handles", dev.dummy_slot);
+}
+
+// a copy of the parameter block in OUT with every texture/surface handle that names no known view redirected to the
+// dummy slot (DLSS-G launches with an old or empty handle when it could not get one for a resource: NVAPI
+// GetCudaIndependentDescriptorObject failed). Returns false when nothing changed. caller holds dev.mutex
+static bool guard_image_params(Device &dev, CuFunction &fn, const uint8_t *pbuf, uint32_t psize, uint8_t *out)
+{
+    if (!dev.dummy_view || !fn.meta.huse_info || fn.meta.huse_dynamic)
+        return false;
+    bool changed = false;
+    for (auto &h : fn.meta.huse) {
+        const uint32_t o = h.first;
+        if (!(h.second & (kUseTex | kUseSurf)) || o + 8 > psize)
+            continue;
+        uint64_t v;
+        memcpy(&v, pbuf + o, 8);
+        VkImage img;
+        const ViewInfo *vi;
+        if (param_image(dev, v, h.second, img, vi) || (!(v >> 32) && ((uint32_t)v & 0xfffffu) == dev.dummy_slot))
+            continue;
+        if (!changed)
+            memcpy(out, pbuf, psize);
+        const uint32_t smp = (uint32_t)(v >> 20) & 0xfffu;
+        const uint64_t nv = (uint64_t)dev.dummy_slot | (uint64_t)((v >> 32) || smp >= dev.next_sampler ? 0 : smp) << 20;
+        memcpy(out + o, &nv, 8);
+        changed = true;
+        if (dev.dummy_logged.size() < 256 && dev.dummy_logged.insert({&fn, o}).second)
+            logf("%s+%u: image handle %#" PRIx64 " names no live view: redirected to the dummy image", fn.name.c_str(), o, v);
+    }
+    return changed;
+}
+
 static VKAPI_ATTR void VKAPI_CALL CmdCuLaunchKernelNVX(VkCommandBuffer cmd, const VkCuLaunchInfoNVX *li)
 {
     auto dev = device_of(cmd);
@@ -2342,6 +2457,10 @@ static VKAPI_ATTR void VKAPI_CALL CmdCuLaunchKernelNVX(VkCommandBuffer cmd, cons
     }
     if (!g_exec || !dev->bindless_ok)
         return;
+    ensure_dummy(*dev, cmd);
+    uint8_t guard_pbuf[kBpSlot];
+    if (pbuf && psize <= sizeof guard_pbuf && guard_image_params(*dev, fn, pbuf, psize, guard_pbuf))
+        pbuf = guard_pbuf;
     // NVXRT_SHADOW b/c: handles of shadowed images rewritten in a copy of the parameter block (any size the launch
     // path accepts: a launch the shadow tracking does not see could write an original or read a stale one)
     uint8_t shadow_pbuf[kBpSlot];
@@ -3383,6 +3502,12 @@ static VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocat
                 dev->d.DestroyPipelineCache(device, dev->pcache, nullptr);
             while (!dev->shadows.empty())
                 destroy_shadow(*dev, dev->shadows.begin()->first);
+            if (dev->dummy_view)
+                dev->d.DestroyImageView(device, dev->dummy_view, nullptr);
+            if (dev->dummy_img)
+                dev->d.DestroyImage(device, dev->dummy_img, nullptr);
+            if (dev->dummy_mem)
+                dev->d.FreeMemory(device, dev->dummy_mem, nullptr);
             if (dev->flag_buf)
                 dev->d.DestroyBuffer(device, dev->flag_buf, nullptr);
             if (dev->flag_mem)

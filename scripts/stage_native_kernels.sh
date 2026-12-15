@@ -145,6 +145,8 @@ build_target() {
     for f in "$STAGE/d4r/kernels/$folder"/*.hsaco; do
       # the fast set's native hiluma input kernels have no accuracy build: that set keeps ZLUDA's compile
       [[ "$(basename "$f")" == hiluma_engine_input_* ]] && continue
+      # K's compact-head dec0 (kernels/build.sh _h32) is fast-set only: the shim never loads it in accuracy mode
+      [[ "$(basename "$f")" == *_h32.hsaco ]] && continue
       # preset L's vkhip network kernels (kernels/build.sh build_l_net) have one build for both sets
       if [[ "$(basename "$f")" == rrlite_*l_net.hsaco ]]; then
         [[ -e "$accurate/$(basename "$f")" ]] || cp "$f" "$accurate/"

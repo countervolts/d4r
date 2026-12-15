@@ -151,7 +151,7 @@ def gather_pass(xf_word, head, decls, pre, tail, first, f16vars):
             continue
         seen.add((i, s))
         for q, r in enumerate(mm_[3]):
-            store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * 16u + {(32 * s + 16 * (q >> 1)) // 4}u + t_] = {var(r)};')
+            store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * 16u + {(32 * s + 16 * (q >> 1)) // 4}u + t_] = RR2_RECW({var(r)});')
     for n, v in enumerate(saved):
         bits = f'uint(float16BitsToUint16({v}))' if v in f16vars else v
         store.append(f'        rr2_arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u] = {bits};')
@@ -159,6 +159,9 @@ def gather_pass(xf_word, head, decls, pre, tail, first, f16vars):
     print(f'gather pass: record of {record} words, the tail reads {", ".join(saved) or "nothing"} from it')
     return (head + '\nlayout(set = 0, binding = 2, std430) buffer Rr2Arena { uint w[]; } rr2_arena;\n'
             'uint rr2_uninter(uint c) { return (c & ~31u) | (((c & 15u) >> 1u) << 2u) | (c & 1u) | (((c >> 4u) & 1u) << 1u); }\n\n'
+            '// a record word of four FP8 codes; RDNA3: in the P order the block widens from (rr_gfx11.glsl g11_toP)\n'
+            '#ifdef RR_GFX11\n#define RR2_RECW(w) ((((w) >> 16u) & 0xffu) | (((w) << 8u) & 0xff00u) | (((w) >> 8u) & 0xff0000u) | (((w) << 16u) & 0xff000000u))\n'
+            '#else\n#define RR2_RECW(w) (w)\n#endif\n\n'
             'void main()\n{\n' + '\n'.join(decls) + '\n' + where +
             '    const bool rr2_valid = gl_WorkGroupID.x < rr2_gx;\n'
             '    if (rr2_valid) {   // NVIDIA\'s warp: the translation before the first product\n' + '\n'.join(pre) + '\n    }\n' +

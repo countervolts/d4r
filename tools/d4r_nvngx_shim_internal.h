@@ -65,6 +65,7 @@
 #include "d4r_split_shaders.h"
 #ifdef D4R_ENGINE_D3DHIP
 #include "../engine/d3d12/hip_net_d3d12.h"
+#include "../engine/d3d12/aco_net_d3d12.h"
 #endif
 
 using NgxResult = unsigned int;
@@ -1675,6 +1676,9 @@ struct EngineDxFeature
     // front runs on the game's queue, `front` is signalled after it on the same queue, and the network runs on the CPU
     // between the split list's two parts.
     void* hip = nullptr;
+    // D4R_D3DACO_K: preset K's network as the model's HIP layers wrapped as D3D12 pipelines (aco_net_d3d12.h), recorded between the
+    // front and the back in the game's own list; hipTokens/hipHead retain its two buffers
+    std::unique_ptr<d4r::dx::AcoNetworkDx> aco;
     d4r::dx::ComPtr<ID3D12Resource> hipTokens, hipHead; // the network's shared buffers (retained)
     d4r::dx::ComPtr<ID3D12Fence> front;
     uint64_t frontValue = 0;
@@ -1911,6 +1915,7 @@ struct Feature
     std::unique_ptr<d4r::GameUpscalerM> engineMDynamic; // Vulkan at changing sizes; original HIP resources stay alive
     bool engineMHipFailed = false; // d3dhip could not split the list: this feature's D3D12 engine stays on DXIL
     bool engineKHipFailed = false; // the same for preset K's d3dhip (D4R_D3DHIP_K)
+    bool engineKAcoFailed = false; // preset K's d3daco network could not be created (D4R_D3DACO_K)
     unsigned int engineMLastWidth = 0, engineMLastHeight = 0;
     unsigned int engineMRenderWidth = 0, engineMRenderHeight = 0; // first evaluation's effective extent
     std::unique_ptr<d4r::GameUpscalerE> engineE; // presets E/F (DLSS 3's CNN): fixed render size, rebuilt on a change
