@@ -33,7 +33,8 @@ class ModelBuildTests(unittest.TestCase):
             try:
                 self.assertIsNone(builder.vkhip_kernels(runtime))  # ambiguous without the detected target
                 self.assertEqual(builder.vkhip_kernels(runtime, 'gfx1101'), runtime / 'kernels' / 'gfx1101')
-                self.assertIsNone(builder.vkhip_kernels(runtime, 'gfx1201'))  # RDNA4 has no vkhip
+                # RDNA4 has HIP layers too (a3b559e)
+                self.assertEqual(builder.vkhip_kernels(runtime, 'gfx1201'), runtime / 'kernels' / 'gfx1201')
                 self.assertIsNone(builder.vkhip_kernels(runtime, 'gfx1103'))  # no folder for it
                 os.environ['D4R_GPU_ARCH'] = 'gfx1102'
                 self.assertEqual(builder.vkhip_kernels(runtime), runtime / 'kernels' / 'gfx1102')
