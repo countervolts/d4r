@@ -32,7 +32,11 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #ifndef RR2_EMBED
+#ifdef RR2_G11_1W
+layout(local_size_x = 32) in;   // one wave per window (rr2_g1.glsl)
+#else
 layout(local_size_x = 128) in;
+#endif
 #endif
 #include "rr2_stage.h"
 #include "rr_exact.glsl"
@@ -234,12 +238,24 @@ uint scRv(uint m, int i) { return scBase() + SC_RV + ((m * 8u + uint(i)) * 4u + 
 #define SHPUTW(ARR, idx, w) { const uvec2 s_ = g11_sc4(w); ARR[2u * (idx)] = s_.x; ARR[2u * (idx) + 1u] = s_.y; }
 #define SHPAIRW(ARR, idx, h) (unpackFloat2x16(ARR[2u * (idx) + (h)]) * float16_t(256.0))
 #endif
+#ifdef RR_GFX11
+// RDNA3: the shared FP8 arrays in the P order (rr_gfx11.glsl g11_toP)
+#define SH8AN(m, ARR, off, stride) LD8AP(m, ARR, off, stride)
+#define SH8BN(m, ARR, off, stride) LD8BP(m, ARR, off, stride)
+#define SHQ8STAN(src, ARR, off, stride) Q8STAP(src, ARR, off, stride)
+#define SHQ8STBN(src, ARR, off, stride) Q8STAP(src, ARR, off, stride)
+#define SHPUTN(ARR, idx, w) ARR[idx] = g11_toP(w);
+#define SHPAIRN(ARR, idx, h) e4pair(g11_fromP(ARR[idx]), h)
+#define SHRAWN(x) g11_fromP(x)
+#else
 #define SH8AN(m, ARR, off, stride) LDS8A(m, ARR, off, stride)
 #define SH8BN(m, ARR, off, stride) LDS8B(m, ARR, off, stride)
 #define SHQ8STAN(src, ARR, off, stride) Q8STA(src, ARR, off, stride)
 #define SHQ8STBN(src, ARR, off, stride) Q8STB(src, ARR, off, stride)
 #define SHPUTN(ARR, idx, w) ARR[idx] = (w);
 #define SHPAIRN(ARR, idx, h) e4pair(ARR[idx], h)
+#define SHRAWN(x) (x)
+#endif
 #ifdef RR_G11_WIDE
 #define SHM_XT W
 #define SHM_GT W
@@ -370,6 +386,9 @@ f16vec4 guideAt(uint off, int x, int y, int w)
     return f16vec4(hb(u0 & 0xffffu), hb(u0 >> 16u), hb(u1 & 0xffffu), hb(u1 >> 16u));
 }
 
+#ifdef RR2_G11_1W
+#include "rr2_g1.glsl"
+#else
 #ifdef RR2_EMBED
 void rr2_block()
 #else
@@ -414,7 +433,12 @@ void main()
     // encoder 0: x = bu + sum over two branches of Wu . act(Wd . features + bd)
     {
         B8 fb[4];
+#if defined(RR_GFX11) && defined(RR2_XF_ARENA)
+        // the gather pass writes the record in the P order (gen_rr2_enc0.py RR2_RECW)
+        [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) LD8BP(fb[kt], XF_SRC, XF_AT + wv * 256u + 4u * kt, 16u);
+#else
         [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) LDS8B(fb[kt], XF_SRC, XF_AT + wv * 256u + 4u * kt, 16u);
+#endif
         RAC X[MT];
         [[unroll]] for (uint m = 0u; m < MT; ++m)
             [[unroll]] for (int i = 0; i < 8; ++i) X[m][i] = BV(EBU, 16u * m + 8u * hl + uint(i));
@@ -748,7 +772,7 @@ void main()
 #if KIND != 2
         const uint xa = (16u * wv + col) * (C / 4u) + 4u * m + 2u * hl;
 #if !defined(RR_G11_WIDE) && !defined(RR_G11_WIDE_XT)
-        const uvec2 xw = uvec2(XT[xa], XT[xa + 1u]);
+        const uvec2 xw = uvec2(SHRAWN(XT[xa]), SHRAWN(XT[xa + 1u]));
 #endif
 #endif
         // two elements at a time: the FP8 decodes and the conversions into FP8 work on pairs
@@ -1062,3 +1086,4 @@ void main()
 #endif   // RR2_PHASE != 1
 #endif   // RR2_PHASE != 5
 }
+#endif   // RR2_G11_1W

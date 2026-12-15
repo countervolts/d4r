@@ -229,13 +229,14 @@ struct FsrRrTexture
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL; // while in UNORDERED_ACCESS
 };
 
-// A view of one of the game's textures, kept for the feature's lifetime (the texture is AddRef'd).
+// A view of one of the game's textures (the texture is AddRef'd), kept while the game keeps passing it.
 struct FsrRrBorrowed
 {
     ID3D12Resource* resource = nullptr;
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = 0;
+    uint32_t lastFrame = 0; // the last frame that used it
 };
 
 struct FsrRrFeature
@@ -459,8 +460,11 @@ static bool fsr_rr_create_textures(Feature& feature, FsrRrFeature& fsr)
 }
 
 // A sampled view of one of the game's textures (depth formats through their depth aspect).
+// Views unused for this many frames are released: far beyond the frames the GPU can still have in flight.
+static constexpr uint32_t kFsrRrBorrowIdleFrames = 120;
+
 static bool fsr_rr_borrow(FsrRrFeature& fsr, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
-                          D4rFsrRrImage& image, VkFormat& format)
+                          D4rFsrRrImage& image, VkFormat& format, uint32_t frame)
 {
     UINT64 handle = 0, offset = 0;
     if (FAILED(g_fsr.interop->GetVulkanResourceInfo1(resource, &handle, &offset, &format)) || handle == 0)
@@ -477,7 +481,20 @@ static bool fsr_rr_borrow(FsrRrFeature& fsr, ID3D12Resource* resource, D3D12_RES
     if (found == fsr.borrowed.end())
     {
         if (fsr.borrowed.size() >= 64)
-            return false; // a game cycling through more textures than this is not supported
+        {
+            // Games recreate their render targets (RE Engine on every level load): release the views of
+            // textures no longer passed, so the game's old textures are freed and new ones can be viewed.
+            const auto idle = std::remove_if(fsr.borrowed.begin(), fsr.borrowed.end(), [&](const FsrRrBorrowed& view) {
+                if (frame - view.lastFrame <= kFsrRrBorrowIdleFrames)
+                    return false;
+                g_fsr.passes.destroyView(g_fsr.vkDevice, view.view, nullptr);
+                view.resource->Release();
+                return true;
+            });
+            fsr.borrowed.erase(idle, fsr.borrowed.end());
+            if (fsr.borrowed.size() >= 64)
+                return false; // more than 64 textures within the idle window is not supported
+        }
         VkImageViewUsageCreateInfo usage = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
         usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
         VkImageViewCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage};
@@ -495,6 +512,7 @@ static bool fsr_rr_borrow(FsrRrFeature& fsr, ID3D12Resource* resource, D3D12_RES
         fsr.borrowed.push_back(view);
         found = fsr.borrowed.end() - 1;
     }
+    found->lastFrame = frame;
     image.view = found->view;
     g_fsr.interop->GetVulkanImageLayout(resource, state, &image.layout);
     return true;
@@ -870,7 +888,7 @@ static NgxResult fsr_rr_evaluate(Feature& feature, ID3D12GraphicsCommandList* li
     D4rFsrRrImage images[D4rFsrRrPasses::kPrepareInputs + D4rFsrRrPasses::kPrepareOutputs];
     VkFormat formats[D4rFsrRrPasses::kPrepareInputs] = {};
     for (uint32_t i = 0; i < D4rFsrRrPasses::kPrepareInputs; ++i)
-        if (!fsr_rr_borrow(fsr, inputs[i].resource, sampled, images[i], formats[i]))
+        if (!fsr_rr_borrow(fsr, inputs[i].resource, sampled, images[i], formats[i], frame))
             return refuse("a game texture cannot be viewed through Vulkan");
     static const int kPrepareTargets[D4rFsrRrPasses::kPrepareOutputs] = {
         FsrRrFeature::LinearDepth, FsrRrFeature::Motion, FsrRrFeature::Normals, FsrRrFeature::DiffuseAlbedo,

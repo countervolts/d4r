@@ -18,14 +18,25 @@ gfx1201 dltss_pwin_dec4_layer -DPOS_NORM_LANE
 # dec4, dec3); enc2, dec2 and dec0 keep the sources' gfx11 lines (the swept ones spill 68 / 100 / 36 bytes here); dec1
 # takes the generic line (the sources' gfx11 line spills 96 bytes, the swept one 52). -DPOS_HB_SYNC stays on enc0 /
 # dec0. Only gfx1101 was measured: gfx1100/1102/1103 keep the sources' gfx11 lines.
-gfx1101 dltss_pwin_enc0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DWM_CVT_ASM -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -mllvm -amdgpu-set-wave-priority -DPOS_HB_SYNC
-gfx1101 dltss_pwin_enc1_layer -DPOS_VSHARE1 -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPOS_DIRECT_NORM -DWM_HALF_BPERMUTE
+#
+# gfx1101 on vkhip (RX 7800 XT, AMD 26.11.2, the same clang 24), 2026-11-27: one-flag sweeps of every layer from the
+# lines above, then the winners combined and swept once more, in vulkan_dlss_harness 1280x720 -> 2560x1440 with
+# D4R_VKHIP_STAMPS (per-layer GPU time). Every change keeps the output byte-identical and the layer free of scratch:
+# enc0 POS_VSHARE1 without WM_CVT_ASM 216.7 -> 200.2 us; dec0 wave priority without WM_CVT_ASM 217.6 -> 208.1 us (new
+# line; it had the sources' gfx11 line); dec1 WM_CVT_ASM + WM_PERMLANE_ASM + wave priority + PWIN_PK_ELEM +
+# PWIN_PACKED_RESIDUAL without PWIN_VEC_FROM_WEIGHTS 178.6 -> 154.9 us; enc1 wave priority 127.8 -> 125.3 us; enc4
+# the AMDGPU register-pressure trackers in the scheduler 31.6 -> 29.0 us. Network 1.052 -> 0.997 ms, frame 1.678 ->
+# 1.624 ms; at 1706x960 -> 2560x1440 network 2.106 -> 1.999 ms, frame 3.385 -> 3.258 ms. Not measured on d3dhip,
+# which runs the same code objects.
+gfx1101 dltss_pwin_enc0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -mllvm -amdgpu-set-wave-priority -DPOS_HB_SYNC -DPOS_VSHARE1
+gfx1101 dltss_pwin_enc1_layer -DPOS_VSHARE1 -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPOS_DIRECT_NORM -DWM_HALF_BPERMUTE -mllvm -amdgpu-set-wave-priority
 gfx1101 dltss_pwin_enc3_layer -mllvm -amdgpu-set-wave-priority -DWM_HALF_BPERMUTE
-gfx1101 dltss_pwin_enc4_layer -DWM_HALF_BPERMUTE
+gfx1101 dltss_pwin_enc4_layer -DWM_HALF_BPERMUTE -mllvm -amdgpu-use-amdgpu-trackers=1
 gfx1101 dltss_pwin_dec5_layer -DPOS_NORM_LANE -DPWIN_PACKED_RESIDUAL
 gfx1101 dltss_pwin_dec4_layer -DPOS_NORM_LANE
 gfx1101 dltss_pwin_dec3_layer -DWM_HALF_BPERMUTE -mllvm -amdgpu-set-wave-priority -DPWIN_PK_ELEM
-gfx1101 dltss_pwin_dec1_layer -DPWIN_VEC_FROM_WEIGHTS -DPWIN_QKV_SPLIT
+gfx1101 dltss_pwin_dec1_layer -DPWIN_QKV_SPLIT -DWM_CVT_ASM -DWM_PERMLANE_ASM -mllvm -amdgpu-set-wave-priority -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL
+gfx1101 dltss_pwin_dec0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -DPOS_HB_SYNC -mllvm -amdgpu-set-wave-priority
 # the other gfx12 targets (gfx1200): the sources' gfx12 lines plus the fix
 gfx12 dltss_pwin_enc0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC
 gfx12 dltss_pwin_dec0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC

@@ -1,0 +1,9 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+// d4r's PAL container template (pal_elf.h): AMD's Vulkan driver compiles this to a compute pipeline ELF whose code and
+// compute-stage metadata pal_elf.h replaces. What it computes does not matter. Rebuild pal_template.h with
+// scripts/gen_pal_template.sh after changing it.
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430) buffer Words { uint w[]; };
+layout(push_constant) uniform Args { Words dst; } args;
+void main() { args.dst.w[gl_GlobalInvocationID.x] = gl_LocalInvocationIndex; }

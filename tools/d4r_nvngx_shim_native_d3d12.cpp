@@ -1501,6 +1501,50 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
     try
     {
 #ifdef D4R_ENGINE_D3DHIP
+        // D4R_D3DACO_K: the same HIP layers, but as D3D12 compute pipelines recorded into the game's own list (engine/d3d12/
+        // aco_net_d3d12.h): no HIP runtime, no second queue, no hand-off and no command-list split. RDNA 3 only (the code objects
+        // are gfx11's). Default 0 (off) until pal_elf.h is checked on hardware; 2: on in the fast set when the package has the
+        // HIP layers and AMD's D3D12 and Vulkan drivers take them; 1 on any RDNA 3 GPU even in the accuracy set. A package or driver it cannot use falls through
+        // to d3dhip and then the DXIL network.
+        const unsigned d3dacoK = env_uint("D4R_D3DACO_K", 0);
+        if (feature.engineDx == nullptr && !feature.engineKAcoFailed && d3dacoK != 0 &&
+            (d3dacoK == 1 || env_uint("D4R_PREFER_ACCURACY", 0) == 0) && amd_render_generation(g.device) == AmdGeneration::Rdna3)
+        {
+            const std::string directory = ldr ? engine_model_directory("D4R_ENGINE_MODEL_LDR_DIR", L"\\engine\\k-ldr")
+                                              : engine_model_directory("D4R_ENGINE_MODEL_DIR", L"\\engine\\k");
+            if (GetFileAttributesA((directory + "/hipnet.bin").c_str()) == INVALID_FILE_ATTRIBUTES)
+            {
+                logf("engine backend (D3D12, d3daco): %s has no HIP layers (hipnet.bin)", directory.c_str());
+                feature.engineKAcoFailed = true;
+            }
+            else
+            {
+                try
+                {
+                    auto state = std::make_unique<EngineDxFeature>();
+                    state->aco = std::make_unique<d4r::dx::AcoNetworkDx>(
+                        g.device, directory, feature.outWidth, feature.outHeight,
+                        d4r::dx::GameUpscaler::networkTokenBytes(feature.outWidth, feature.outHeight),
+                        d4r::dx::GameUpscaler::networkHeadBytes(feature.outWidth, feature.outHeight),
+                        [](const char* text) { logf("engine backend (D3D12, d3daco): %s", text); });
+                    state->hipTokens = state->aco->tokens();
+                    state->hipHead = state->aco->head();
+                    const d4r::dx::ExternalNetworkDx external{state->hipTokens.Get(), state->hipHead.Get()};
+                    state->upscaler = std::make_unique<d4r::dx::GameUpscaler>(*model, feature.outWidth, feature.outHeight,
+                                                                              feature.outWidth, feature.outHeight, &external);
+                    feature.engineDx = std::move(state);
+                    logf("engine backend (D3D12): feature %u runs preset K in the game's command list (%ux%u -> %ux%u%s) "
+                         "with its network on the model's HIP layers as D3D12 pipelines (d3daco)",
+                         feature.handle.Id, p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight,
+                         ldr ? ", LDR" : "");
+                }
+                catch (const std::exception& error)
+                {
+                    logf("engine backend (D3D12, d3daco): %s; trying the other networks", error.what());
+                    feature.engineKAcoFailed = true;
+                }
+            }
+        }
         // D4R_D3DHIP_K=1: the network on the model's native HIP layers (compile_k.py --hip; engine\k\hipnet.bin and
         // hip\), between the engine's front and back in the game's split list. Faster than the DXIL network where
         // AMD's driver compiles that network poorly (26.10.1 on RDNA3) and on RDNA4 (RX 9070 XT, 26.10.1: 1.30
@@ -1584,7 +1628,18 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         // the end timestamp goes into the list that records the frame's last work (the split's second part, if any)
         auto endTiming = [&](ID3D12GraphicsCommandList* recorded) { engine_dx_end_timing(state, timing, recorded); };
 #ifdef D4R_ENGINE_D3DHIP
-        if (state.hip != nullptr)
+        if (state.aco != nullptr)
+        {
+            // d3daco: front, network and back in this one list, nothing to hand off
+            std::lock_guard<std::mutex> lock(state.mutex);
+            startTiming(kEngineDxStagesKHip, stage_count(kEngineDxStagesKHip));
+            state.upscaler->recordFront(list, game, marks.profiler(1));
+            state.aco->record(list);
+            state.upscaler->recordBack(list, marks.profiler(5));
+            endTiming(list);
+            state.pending = true;
+        }
+        else if (state.hip != nullptr)
         {
             {
                 std::lock_guard<std::mutex> lock(state.mutex);

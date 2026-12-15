@@ -168,7 +168,7 @@ printf 'compiled %d of %d shim units\n' "$shim_compiled" "${#SHIM_SOURCES[@]}"
   "$ROOT/engine/runtime.cpp" "$ROOT/engine/k_frame.cpp" "$ROOT/engine/game.cpp" "$ROOT/engine/game_m.cpp" "$ROOT/engine/game_rr.cpp" "$ROOT/engine/game_e.cpp" "$ROOT/engine/vk_dispatch.cpp" \
   "$ROOT/engine/d3d12/runtime_d3d12.cpp" "$ROOT/engine/d3d12/game_d3d12.cpp" \
   "$ROOT/engine/d3d12/runtime_rr_d3d12.cpp" "$ROOT/engine/d3d12/game_rr_d3d12.cpp" \
-  "$ROOT/engine/d3d12/runtime_m_d3d12.cpp" "$ROOT/engine/d3d12/game_m_d3d12.cpp" \
+  "$ROOT/engine/d3d12/runtime_m_d3d12.cpp" "$ROOT/engine/d3d12/game_m_d3d12.cpp" "$ROOT/engine/d3d12/aco_net_d3d12.cpp" \
   -ld3d12 -ldxgi -lbcrypt -lsetupapi -Wl,--entry,d4r_dll_entry -o "$ROOT/build/d4r_nvngx.dll"
 printf 'Built %s\n' "$ROOT/build/d4r_nvngx.dll"
 cp "$ROOT/build/d4r_nvngx.dll" "$ROOT/build/d4r.asi"

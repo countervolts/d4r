@@ -261,6 +261,12 @@ QualityRatioUltraPerformance = auto
 ; Any other OptiScaler.ini settings for this launch, "Section.Key=value;Section.Key=value"
 Extra =
 
+[Compat]
+; The Steam overlay's Vulkan layer can freeze a game at present, waiting on the Steam overlay process (seen in
+; RE Engine games: MH Wilds, RE Requiem), even when the overlay is switched off for a non-Steam shortcut.
+; auto = turn the layer off in RE Engine games only, off = in every game, on = leave it. Off means no Shift+Tab.
+SteamOverlay = auto
+
 [Overlay]
 ; MangoHud FPS counter (top right)
 MangoHud = false

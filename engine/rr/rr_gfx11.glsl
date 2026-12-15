@@ -119,8 +119,9 @@ uint g11_row(uint r) { return (r >> 1u) | ((r & 1u) << 3u); }
 // the codes of an accumulator that holds binary16 values
 // RR_G11_CODE1: a code per conversion (g11_code) instead of two (g11_code2), for a stage where that is faster
 #if defined(RR_G11_FAST) && !defined(RR_G11_CODES) && !defined(RR_G11_CODE1)   // (G11_DIRECT, below: g11_code2)
-#define G11_CODES(dst, src) { (dst) = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
-    (dst)[i_ >> 2] |= g11_code2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1]))) << (8u * uint(i_ & 3)); }
+#define G11_CODES(dst, src) { uint t_[4]; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
+    t_[i_ >> 1] = g11_w2c(g11_wid2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1])))); \
+    (dst) = uvec2(g11_c4(t_[0], t_[1]), g11_c4(t_[2], t_[3])); }
 #else
 #define G11_CODES(dst, src) { (dst) = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
     (dst)[i_ >> 2] |= g11_code2f(float((src)[i_]), float((src)[i_ + 1])) << (8u * uint(i_ & 3)); }
@@ -147,21 +148,60 @@ uint g11_row(uint r) { return (r >> 1u) | ((r & 1u) << 3u); }
 // Equal for all 65536 inputs (checked on the CPU).
 uint g11_wid2(f16vec2 v)
 {
-    const u16vec2 hv = u16vec2(float16BitsToUint16(v)), m = hv & uint16_t(0x7fffu);
-    const u16vec2 rn = (m + ((m >> uint16_t(7u)) & uint16_t(1u)) + uint16_t(0x3fu)) & uint16_t(0xff80u);
-    const u16vec2 wn = min(rn, u16vec2(uint16_t(0x5f00u))) - uint16_t(0x2000u);
-    precise f16vec2 sm = uint16BitsToFloat16(m) + f16vec2(2.0hf);
-    precise f16vec2 ws = fma(sm, f16vec2(0.00390625hf), f16vec2(-0.0078125hf));
-    const u16vec2 w = mix(wn, float16BitsToUint16(ws), lessThan(m, u16vec2(uint16_t(0x2400u))));
-    return pack32(w | (hv & uint16_t(0x8000u)));
+    // clamp to 448 (also infinities and NaN), then round to e4m3 by adding and removing C = 2^(max(E, -6) + 7): the sum's
+    // ulp is the e4m3 step at |x|'s exponent, nearest even; the fma gives (sum - C) * 2^-8 exactly. Equal to the
+    // integer form for all 65536 inputs (checked on the CPU).
+    const uint hv = pack32(float16BitsToUint16(v)), m = hv & 0x7fff7fffu;
+    const uint mc = pack32(min(unpack16(m), u16vec2(uint16_t(0x5f00u))));
+    const uint e = pack32(max(unpack16(mc & 0x7c007c00u), u16vec2(uint16_t(0x2400u))));
+    // scaled by 2^-8 throughout: C' = C * 2^-8 (bits e - 0x400); |x| * 2^-8 + C' rounds like |x| + C, and the
+    // subtraction of C' is exact
+    const f16vec2 cp = unpackFloat2x16(e - 0x04000400u);
+    precise f16vec2 sm = fma(unpackFloat2x16(mc), f16vec2(0.00390625hf), cp);
+    precise f16vec2 w = sm - cp;
+    return (hv & 0x80008000u) | packFloat2x16(w);
 }
 // two codes from one g11_wid2 word (a widened value is its code at bits 7..14 with the sign at 15, never bit 14 set):
 // g11_code(v.x) | g11_code(v.y) << 8
+// a g11_wid2 word with each half's code at its high byte: the magnitude up one bit (bit 14 is 0), the sign kept
+uint g11_w2c(uint w) { return (w & 0x80008000u) | ((w << 1u) & 0x7fff7fffu); }
+// four codes from two such words (bytes 1 and 3 of each: one byte permute)
+uint g11_c4(uint a, uint b) { return ((a >> 8u) & 0xffu) | ((a >> 16u) & 0xff00u) | ((b << 8u) & 0xff0000u) | (b & 0xff000000u); }
 uint g11_code2(f16vec2 v)
 {
-    const uint w = g11_wid2(v), c = ((w >> 7u) & 0x007f007fu) | ((w >> 8u) & 0x00800080u);
-    return (c & 0xffu) | (c >> 8u);
+    const uint t = g11_w2c(g11_wid2(v));
+    return ((t >> 8u) & 0xffu) | ((t >> 16u) & 0xff00u);
 }
+
+// Shared-memory FP8 words in the P order (RDNA3): a word of codes c0 c1 c2 c3 is held as bytes c2 c0 c3 c1, so that the
+// operand widening needs no byte moves: bytes 1 and 3 are the pair (c0, c1) at each 16-bit lane's high byte, bytes 0
+// and 2 the pair (c2, c3) one byte down. The values are the same; only shared arrays use it (the arena keeps the
+// standard order).
+uint g11_toP(uint w) { return ((w >> 16u) & 0xffu) | ((w << 8u) & 0xff00u) | ((w >> 8u) & 0xff0000u) | ((w << 16u) & 0xff000000u); }
+uint g11_fromP(uint p) { return ((p >> 8u) & 0xffu) | ((p >> 16u) & 0xff00u) | ((p << 16u) & 0xff0000u) | ((p << 8u) & 0xff000000u); }
+uvec2 g11_sc4p(uint p)
+{
+    return uvec2(pack32(i16vec2(unpack16(p)) >> int16_t(1)) & 0xbf80bf80u, pack32(i16vec2(unpack16(p << 8u)) >> int16_t(1)) & 0xbf80bf80u);
+}
+#define G11_FILLP(m, w0, w1, w2, w3) { \
+    const uvec2 s0_ = g11_sc4p(w0), s1_ = g11_sc4p(w1), s2_ = g11_sc4p(w2), s3_ = g11_sc4p(w3); f16vec2 l_; \
+    l_ = unpackFloat2x16(s0_.x); (m)[0] = l_.x; (m)[1] = l_.y; l_ = unpackFloat2x16(s0_.y); (m)[8] = l_.x; (m)[9] = l_.y; \
+    l_ = unpackFloat2x16(s1_.x); (m)[2] = l_.x; (m)[3] = l_.y; l_ = unpackFloat2x16(s1_.y); (m)[10] = l_.x; (m)[11] = l_.y; \
+    l_ = unpackFloat2x16(s2_.x); (m)[4] = l_.x; (m)[5] = l_.y; l_ = unpackFloat2x16(s2_.y); (m)[12] = l_.x; (m)[13] = l_.y; \
+    l_ = unpackFloat2x16(s3_.x); (m)[6] = l_.x; (m)[7] = l_.y; l_ = unpackFloat2x16(s3_.y); (m)[14] = l_.x; (m)[15] = l_.y; }
+#define LD8AP(m, ARR, off, stride) { const uint b_ = (off) + g11_row(gl_SubgroupInvocationID & 15u) * (stride); \
+    G11_FILLP(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#define LD8BP(m, ARR, off, stride) { const uint b_ = (off) + (gl_SubgroupInvocationID & 15u) * (stride); \
+    G11_FILLP(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#if defined(RR_G11_FAST) && !defined(RR_G11_CODES) && !defined(RR_G11_CODE1)
+// the codes of an accumulator straight in the P order: g11_w2c words hold (c0, c1) and (c2, c3) at bytes 1 and 3
+#define G11_CODESP(dst, src) { uint t_[4]; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
+    t_[i_ >> 1] = g11_w2c(g11_wid2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1])))); \
+    (dst) = uvec2((t_[0] & 0xff00ff00u) | ((t_[1] >> 8u) & 0x00ff00ffu), (t_[2] & 0xff00ff00u) | ((t_[3] >> 8u) & 0x00ff00ffu)); }
+#else
+#define G11_CODESP(dst, src) { G11_CODES(dst, src) (dst) = uvec2(g11_toP((dst).x), g11_toP((dst).y)); }
+#endif
+#define Q8STAP(src, ARR, off, stride) { F8V c_; G11_CODESP(c_, src) G11_ST(c_, ARR, off, stride) }
 // the B operand from the accumulator-layout widened pairs W_ (elements (0,1) (2,3) (4,5) (6,7) of each half-wave):
 // G11_B without the codes; rows 0..7 are half-wave 0's
 #define G11_BW(dst, W_) { const uvec4 o_ = uvec4(subgroupShuffleXor((W_).x, 16u), subgroupShuffleXor((W_).y, 16u), \
