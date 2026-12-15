@@ -704,7 +704,10 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
     std::lock_guard<std::mutex> lock(g.mutex);
     g.shutdownPending = false;
     if (g.ngxInitialized)
+    {
+        ++g.initRefCount;
         return NGX_SUCCESS;
+    }
     if (ensure_workers_started() != NGX_SUCCESS)
         return NGX_FAIL_PLATFORM_ERROR;
     ensure_portable_config();
@@ -750,6 +753,7 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
             return NGX_FAIL_FEATURE_NOT_SUPPORTED;
         }
         g.nativeD3d12Only = g.ngxInitialized = true;
+        g.initRefCount = 1;
         logf("native D3D12 initialized on game device %p (lazy load); K HDR=%d LDR=%d, M HDR=%d LDR=%d, L HDR=%d LDR=%d, RR D=%d E=%d F=%d; no CUDA/NGX runtime",
              device, hdr, ldr, presetML[0][0], presetML[0][1], presetML[1][0], presetML[1][1], rrD, rrE, rrF);
         // FSR RR (Backend = fsr, or D4R_RR_SWITCHABLE=1 from OptiScaler's denoiser switch): its runtime is only looked for
@@ -902,6 +906,8 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
     if (loadError != nullptr && loadError()[0] != '\0')
         logf("nvcuda bridge: %s", loadError());
     g.ngxInitialized = result == NGX_SUCCESS;
+    if (g.ngxInitialized)
+        g.initRefCount = 1;
 
     // The denoiser is not initialised here. The NGX core loads and dispatches
     // nvngx_dlssd.dll itself, so a second init would duplicate that state rather than add
@@ -1292,7 +1298,13 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_GetFeatureRequirements(void* adapter, const
     std::memset(requirement, 0, sizeof(*requirement));
     if (discovery != nullptr && native_d3d12_requested())
     {
-        requirement->FeatureSupported = (feature == NGX_FEATURE_SUPER_SAMPLING || (feature == NGX_FEATURE_RAY_RECONSTRUCTION && rr_enabled() && rr_backend() == RrBackend::Dlss)) ? 0 : 1;
+        const bool rrOk =
+            rr_enabled() &&
+            ((rr_backend() == RrBackend::Dlss &&
+              (native_engine_rr_present(6) || native_engine_rr_present(4) || native_engine_rr_present(5))) ||
+             (rr_backend() == RrBackend::Fsr && (g.ngxInitialized ? fsr_rr_ready() : fsr_rr_present())));
+        requirement->FeatureSupported =
+            (feature == NGX_FEATURE_SUPER_SAMPLING || (feature == NGX_FEATURE_RAY_RECONSTRUCTION && rrOk)) ? 0 : 1;
         return NGX_SUCCESS;
     }
     if (feature != NGX_FEATURE_SUPER_SAMPLING && feature != NGX_FEATURE_RAY_RECONSTRUCTION)
@@ -2880,6 +2892,16 @@ void finish_shutdown()
 D4R_EXPORT NgxResult NVSDK_NGX_D3D12_Shutdown()
 {
     std::lock_guard<std::mutex> apiLock(g_featureApiMutex);
+    {
+        std::lock_guard<std::mutex> lock(g.mutex);
+        if (g.initRefCount > 1)
+        {
+            --g.initRefCount;
+            logf("NVSDK_NGX_D3D12_Shutdown: keeping shared NGX session alive (remaining refs=%u)", g.initRefCount);
+            return NGX_SUCCESS;
+        }
+        g.initRefCount = 0;
+    }
     logf("NVSDK_NGX_D3D12_Shutdown");
     std::vector<Feature*> features;
     {
@@ -3067,6 +3089,13 @@ D4R_EXPORT NgxResult NVSDK_NGX_UpdateFeature(const void*, unsigned int)
     return NGX_SUCCESS;
 }
 
+// OptiScaler v10 queries NVSDK_NGX_GetSnippetVersion on custom OptiProvider_Dlss / OptiProvider_Dlssd providers
+// to determine supported DLSS/DLSSD render presets (A-M for SR, D-F for RR). Report 310.9.0 (0x01360900).
+D4R_EXPORT unsigned int NVSDK_NGX_GetSnippetVersion()
+{
+    return (310u << 16) | (9u << 8) | 0u;
+}
+
 #include "d4r_fsr_rr_backend.inl"
 
 #include "d4r_vulkan_frontend.inl"
@@ -3131,38 +3160,160 @@ void* plugin_dlssg_proc(void*, const char* name)
 void plugin_log(OptiLogLevel level, const std::string& message)
 {
     logf("OptiScaler plugin: %s", message.c_str());
-    if (g_opti != nullptr && g_opti->Log != nullptr)
+    if (OPTI_API_HAS(g_opti, Log))
         g_opti->Log(g_optiPlugin, level, message.c_str());
+}
+
+// Updates both the Win32 environment and the C runtime copy so std::getenv() in engine/d3d12 sees plugin changes.
+void plugin_set_env(const char* name, const char* value)
+{
+    if (value == nullptr || value[0] == '\0')
+    {
+        SetEnvironmentVariableA(name, nullptr);
+        _putenv_s(name, "");
+    }
+    else
+    {
+        SetEnvironmentVariableA(name, value);
+        _putenv_s(name, value);
+    }
+}
+
+void plugin_reinit()
+{
+    if (OPTI_API_HAS(g_opti, ReInitUpscalers))
+        g_opti->ReInitUpscalers(g_optiPlugin);
 }
 
 void plugin_draw_tab(void*)
 {
+    if (g_opti == nullptr)
+        return;
     const OptiPluginApi& api = *g_opti;
-    api.Section("Ray Reconstruction");
-    static const char* names[] = {"DLSS RR", "FSR RR"};
-    static const char* codes[] = {"dlss", "fsr"};
-    int32_t current = rr_backend() == RrBackend::Fsr ? 1 : 0;
-    if (api.Combo("Denoiser", &current, names, 2, nullptr) && current != (rr_backend() == RrBackend::Fsr ? 1 : 0))
-    {
-        g_rrFellBack = false;
-        SetEnvironmentVariableA("D4R_RR_BACKEND", codes[current]);
-        api.SetString(g_optiPlugin, "Denoiser", codes[current]);
-        plugin_log(OptiLog_Info, std::string("Ray Reconstruction denoiser: ") + codes[current]);
-        if (OPTI_API_HAS(&api, ReInitUpscalers))
-            api.ReInitUpscalers(g_optiPlugin);
-    }
-    api.ItemTooltip("Which denoiser d4r runs for the game's Ray Reconstruction.\n\n"
-                    "DLSS RR: NVIDIA's denoiser, which also upscales.\n"
-                    "FSR RR: AMD's FSR Ray Regeneration, then DLSS Super Resolution ([DLSS] Model in d4r.ini).\n"
-                    "Needs amd_fidelityfx_denoiser_dx12.dll in the d4r folder.\n\n"
-                    "Applies at once; Save INI keeps it ([Plugin.d4r] Denoiser).");
-    if (g_rrFellBack)
-        api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, "FSR RR did not start, so d4r uses DLSS RR. See d4r_nvngx.log.");
-    else if (rr_backend() == RrBackend::Fsr && g.ngxInitialized && !fsr_rr_ready())
-        api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, fsr_rr_denial_reason());
 
-    api.Section("About");
-    api.TextDisabled((std::string("d4r runtime ") + D4R_RUNTIME_BUILD_ID).c_str());
+    if (OPTI_API_HAS(&api, Section))
+        api.Section("Super Resolution");
+    if (OPTI_API_HAS(&api, Combo))
+    {
+        static const char* srNames[] = {"Auto (d4r.ini / Game)", "K (DLSS 4)", "M (DLSS 4.5)", "L (DLSS 4.5)", "E (CNN)", "F (CNN)"};
+        static const char* srCodes[] = {"auto", "K", "M", "L", "E", "F"};
+        static const char* srPresets[] = {"", "11", "13", "12", "5", "6"};
+        const std::string curPreset = env_string("D4R_DLSS_PRESET");
+        int32_t srIdx = 0;
+        for (int32_t i = 1; i < 6; ++i)
+            if (curPreset == srPresets[i])
+                srIdx = i;
+        int32_t nextSr = srIdx;
+        if (api.Combo("DLSS Model", &nextSr, srNames, 6, nullptr) && nextSr != srIdx && nextSr >= 0 && nextSr < 6)
+        {
+            plugin_set_env("D4R_DLSS_PRESET", srPresets[nextSr]);
+            if (OPTI_API_HAS(&api, SetString))
+                api.SetString(g_optiPlugin, "Model", srCodes[nextSr]);
+            plugin_log(OptiLog_Info, std::string("DLSS Super Resolution model: ") + srCodes[nextSr]);
+            plugin_reinit();
+        }
+        if (OPTI_API_HAS(&api, ItemTooltip))
+            api.ItemTooltip("Selects the DLSS Super Resolution preset served by d4r.\n"
+                            "Applies immediately; Save INI keeps it ([Plugin.d4r] Model).");
+
+        static const char* linNames[] = {"Off (Default, Bit-Exact)", "Half (50%)", "Full (100%)"};
+        static const char* linCodes[] = {"off", "half", "full"};
+        static const char* linEnv[] = {"0", "50", "100"};
+        const unsigned curLin = env_uint("D4R_ENGINE_K_LINEAR_LIGHTING", 0);
+        int32_t linIdx = curLin >= 100 ? 2 : (curLin >= 50 ? 1 : 0);
+        int32_t nextLin = linIdx;
+        if (api.Combo("Preset K Linear Lighting", &nextLin, linNames, 3, nullptr) && nextLin != linIdx && nextLin >= 0 && nextLin < 3)
+        {
+            plugin_set_env("D4R_ENGINE_K_LINEAR_LIGHTING", linEnv[nextLin]);
+            if (OPTI_API_HAS(&api, SetString))
+                api.SetString(g_optiPlugin, "LinearLighting", linCodes[nextLin]);
+            plugin_log(OptiLog_Info, std::string("Preset K LinearLighting: ") + linCodes[nextLin]);
+            plugin_reinit();
+        }
+        if (OPTI_API_HAS(&api, ItemTooltip))
+            api.ItemTooltip("Blends Preset K highlights in linear light (HDR only). Off is the bit-exact default.");
+    }
+
+    if (OPTI_API_HAS(&api, Section))
+        api.Section("Ray Reconstruction");
+    if (OPTI_API_HAS(&api, Combo))
+    {
+        static const char* names[] = {"DLSS RR", "FSR RR"};
+        static const char* codes[] = {"dlss", "fsr"};
+        int32_t current = rr_backend() == RrBackend::Fsr ? 1 : 0;
+        if (api.Combo("Denoiser", &current, names, 2, nullptr) && current != (rr_backend() == RrBackend::Fsr ? 1 : 0))
+        {
+            g_rrFellBack = false;
+            plugin_set_env("D4R_RR_BACKEND", codes[current]);
+            if (OPTI_API_HAS(&api, SetString))
+                api.SetString(g_optiPlugin, "Denoiser", codes[current]);
+            plugin_log(OptiLog_Info, std::string("Ray Reconstruction denoiser: ") + codes[current]);
+            plugin_reinit();
+        }
+        if (OPTI_API_HAS(&api, ItemTooltip))
+            api.ItemTooltip("Which denoiser d4r runs for the game's Ray Reconstruction.\n\n"
+                            "DLSS RR: d4r native D3D12 RR (D/E/F) or NVIDIA denoiser.\n"
+                            "FSR RR: AMD FSR Ray Regeneration, then DLSS Super Resolution.\n"
+                            "Applies at once; Save INI keeps it ([Plugin.d4r] Denoiser).");
+
+        static const char* rrNames[] = {"Auto (Game / d4r.ini)", "Preset D", "Preset E", "Preset F (DLSS 4.5)"};
+        static const char* rrCodes[] = {"auto", "D", "E", "F"};
+        static const char* rrPresets[] = {"", "4", "5", "6"};
+        const std::string curRr = env_string("D4R_RR_PRESET");
+        int32_t rrIdx = 0;
+        for (int32_t i = 1; i < 4; ++i)
+            if (curRr == rrPresets[i])
+                rrIdx = i;
+        int32_t nextRr = rrIdx;
+        if (api.Combo("RR Model", &nextRr, rrNames, 4, nullptr) && nextRr != rrIdx && nextRr >= 0 && nextRr < 4)
+        {
+            plugin_set_env("D4R_RR_PRESET", rrPresets[nextRr]);
+            if (OPTI_API_HAS(&api, SetString))
+                api.SetString(g_optiPlugin, "RrModel", rrCodes[nextRr]);
+            plugin_log(OptiLog_Info, std::string("Ray Reconstruction model: ") + rrCodes[nextRr]);
+            plugin_reinit();
+        }
+
+        static const char* scaleNames[] = {"1.5x (Default)", "1.25x", "1.0x (Fast)"};
+        static const char* scaleCodes[] = {"1.5", "1.25", "1.0"};
+        const std::string curScale = env_string("D4R_RR2_POST_SCALE");
+        int32_t scIdx = curScale == "1.0" ? 2 : (curScale == "1.25" ? 1 : 0);
+        int32_t nextSc = scIdx;
+        if (api.Combo("RR Preset F Scale", &nextSc, scaleNames, 3, nullptr) && nextSc != scIdx && nextSc >= 0 && nextSc < 3)
+        {
+            plugin_set_env("D4R_RR2_POST_SCALE", nextSc == 0 ? "" : scaleCodes[nextSc]);
+            if (OPTI_API_HAS(&api, SetString))
+                api.SetString(g_optiPlugin, "RrPostScale", scaleCodes[nextSc]);
+            plugin_log(OptiLog_Info, std::string("RR Preset F internal scale: ") + scaleCodes[nextSc]);
+            plugin_reinit();
+        }
+        if (OPTI_API_HAS(&api, ItemTooltip))
+            api.ItemTooltip("Overrides Preset F's internal post-processing resolution multiplier (1.5x default; 1.0x is faster).");
+    }
+    if (OPTI_API_HAS(&api, TextColored))
+    {
+        if (g_rrFellBack)
+            api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, "FSR RR did not start, so d4r uses DLSS RR. See d4r_nvngx.log.");
+        else if (rr_backend() == RrBackend::Fsr && g.ngxInitialized && !fsr_rr_ready())
+            api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, fsr_rr_denial_reason());
+    }
+
+    if (OPTI_API_HAS(&api, Section))
+        api.Section("Status & About");
+    if (OPTI_API_HAS(&api, TextDisabled))
+    {
+        char status[256];
+        std::snprintf(status, sizeof(status), "Models: K=%d M=%d L=%d | RR D=%d E=%d F=%d (%s)",
+                      native_engine_package_present(false) || native_engine_package_present(true) ? 1 : 0,
+                      native_engine_m_present(false, false) || native_engine_m_present(true, false) ? 1 : 0,
+                      native_engine_m_present(false, true) || native_engine_m_present(true, true) ? 1 : 0,
+                      native_engine_rr_present(4) ? 1 : 0, native_engine_rr_present(5) ? 1 : 0,
+                      native_engine_rr_present(6) ? 1 : 0, g.nativeD3d12Only ? "Native D3D12" : "Ready");
+        api.TextDisabled(status);
+        api.TextDisabled((std::string("d4r runtime ") + D4R_RUNTIME_BUILD_ID + " (OptiPlugin API v" +
+                          std::to_string(api.version) + ")")
+                             .c_str());
+    }
 }
 } // namespace
 
@@ -3173,26 +3324,57 @@ bool d4r_plugin_rr_fallback()
     if (env_string("D4R_RR_SWITCHABLE") != "1" || rr_backend() != RrBackend::Fsr || fsr_rr_ready())
         return false;
     logf("Ray Reconstruction: FSR RR is not ready (%s); using DLSS RR", fsr_rr_denial_reason());
-    SetEnvironmentVariableA("D4R_RR_BACKEND", "dlss");
+    plugin_set_env("D4R_RR_BACKEND", "dlss");
     g_rrFellBack = true;
     return true;
 }
 
 D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
 {
-    if (api == nullptr || api->RegisterTab == nullptr)
+    if (api == nullptr || api->size < sizeof(uint32_t) * 2)
         return false;
     g_opti = api;
     g_optiPlugin = plugin;
 
-    // Both RR backends are prepared at NGX init; the saved choice wins over d4r.ini (whose values only fill unset
-    // variables). Nothing here may load a library: OptiScaler can call this from its DllMain.
+    // Both RR backends are prepared at NGX init; saved [Plugin.d4r] values win over d4r.ini (whose values only fill
+    // unset variables). Nothing here may load a library: OptiScaler can call this from its DllMain.
     if (GetEnvironmentVariableA("D4R_RR_SWITCHABLE", nullptr, 0) == 0)
-        SetEnvironmentVariableA("D4R_RR_SWITCHABLE", "1");
-    char saved[16] = {};
-    api->GetString(plugin, "Denoiser", saved, sizeof(saved), "auto");
-    if (_stricmp(saved, "dlss") == 0 || _stricmp(saved, "fsr") == 0)
-        SetEnvironmentVariableA("D4R_RR_BACKEND", _stricmp(saved, "fsr") == 0 ? "fsr" : "dlss");
+        plugin_set_env("D4R_RR_SWITCHABLE", "1");
+    if (OPTI_API_HAS(api, GetString))
+    {
+        char saved[32] = {};
+        if (api->GetString(plugin, "Denoiser", saved, sizeof(saved), "auto"))
+        {
+            if (_stricmp(saved, "dlss") == 0 || _stricmp(saved, "fsr") == 0)
+                plugin_set_env("D4R_RR_BACKEND", _stricmp(saved, "fsr") == 0 ? "fsr" : "dlss");
+        }
+        if (api->GetString(plugin, "Model", saved, sizeof(saved), "auto"))
+        {
+            if (_stricmp(saved, "K") == 0) plugin_set_env("D4R_DLSS_PRESET", "11");
+            else if (_stricmp(saved, "M") == 0) plugin_set_env("D4R_DLSS_PRESET", "13");
+            else if (_stricmp(saved, "L") == 0) plugin_set_env("D4R_DLSS_PRESET", "12");
+            else if (_stricmp(saved, "E") == 0) plugin_set_env("D4R_DLSS_PRESET", "5");
+            else if (_stricmp(saved, "F") == 0) plugin_set_env("D4R_DLSS_PRESET", "6");
+        }
+        if (api->GetString(plugin, "LinearLighting", saved, sizeof(saved), "off"))
+        {
+            if (_stricmp(saved, "half") == 0 || strcmp(saved, "50") == 0)
+                plugin_set_env("D4R_ENGINE_K_LINEAR_LIGHTING", "50");
+            else if (_stricmp(saved, "full") == 0 || _stricmp(saved, "on") == 0 || strcmp(saved, "100") == 0)
+                plugin_set_env("D4R_ENGINE_K_LINEAR_LIGHTING", "100");
+        }
+        if (api->GetString(plugin, "RrModel", saved, sizeof(saved), "auto"))
+        {
+            if (_stricmp(saved, "D") == 0) plugin_set_env("D4R_RR_PRESET", "4");
+            else if (_stricmp(saved, "E") == 0) plugin_set_env("D4R_RR_PRESET", "5");
+            else if (_stricmp(saved, "F") == 0) plugin_set_env("D4R_RR_PRESET", "6");
+        }
+        if (api->GetString(plugin, "RrPostScale", saved, sizeof(saved), "1.5"))
+        {
+            if (strcmp(saved, "1.0") == 0 || strcmp(saved, "1.25") == 0)
+                plugin_set_env("D4R_RR2_POST_SCALE", saved);
+        }
+    }
 
     std::string registered;
     if (OPTI_API_HAS(api, RegisterProvider))
@@ -3205,9 +3387,11 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
             api->RegisterProvider(plugin, "d4r", OptiProvider_Dlssg, &plugin_dlssg_proc, nullptr))
             registered += " dlss-g";
     }
-    api->RegisterTab(plugin, "d4r", "DLSS on Radeon: Ray Reconstruction denoiser", &plugin_draw_tab, nullptr);
-    plugin_log(OptiLog_Info, "plugin API " + std::to_string(api->version) + ", providers:" +
-                                 (registered.empty() ? std::string(" none (OptiScaler too old)") : registered));
+    if (OPTI_API_HAS(api, RegisterTab))
+        api->RegisterTab(plugin, "d4r", "DLSS on Radeon: Models & Ray Reconstruction", &plugin_draw_tab, nullptr);
+    plugin_log(OptiLog_Info, "plugin API v" + std::to_string(api->version) + " (size " + std::to_string(api->size) +
+                                 "), providers:" +
+                                 (registered.empty() ? std::string(" none (NvngxPath fallback)") : registered));
     return true;
 }
 

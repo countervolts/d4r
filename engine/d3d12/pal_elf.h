@@ -222,6 +222,9 @@ inline uint32_t machOf(const Bytes& elf) { return load<Ehdr>(elf, 0).flags & 0xf
 inline bool isGfx11(uint32_t mach) {
     switch (mach) { case 0x41: case 0x46: case 0x47: case 0x44: case 0x43: case 0x4a: case 0x55: case 0x58: return true; default: return false; }
 }
+// RDNA4 (gfx1200, gfx1201)
+inline bool isGfx12(uint32_t mach) { return mach == 0x48 || mach == 0x4e; }
+inline bool isGfx11Or12(uint32_t mach) { return isGfx11(mach) || isGfx12(mach); }
 
 // ---------------------------------------------------------------------------------------------------- the builder
 struct Kernel {
@@ -244,8 +247,12 @@ inline uint64_t mix(uint64_t h, uint64_t v) {
 // The ELF of one PAL compute pipeline running `k`, built from `templ` (an AMD Vulkan driver compute pipeline ELF).
 inline Bytes build(const Bytes& templ, const Kernel& k) {
     // ---- the kernel: what the prologue and the metadata can express
+    const uint32_t templMach = machOf(templ);
+    const bool gfx12 = isGfx12(templMach);
     auto bits = [](uint32_t v, unsigned lo, unsigned n) { return (v >> lo) & ((1u << n) - 1); };
-    if (k.scratch || bits(k.rsrc2, 0, 1)) fail(k.name + " uses scratch");
+    // Flat scratch is architected on gfx12 (RDNA4), so .scratch_en / .scratch_memory_size work directly through PAL
+    // without an HSA private-segment buffer SGPR; gfx11 stays refused.
+    if ((k.scratch || bits(k.rsrc2, 0, 1)) && !gfx12) fail(k.name + " uses scratch");
     // kernel_code_properties: only the kernarg segment pointer among the HSA user SGPRs
     if ((k.props & 0x7f) != 0x08 || bits(k.rsrc2, 1, 5) != 2) fail(k.name + " needs HSA user SGPRs other than the kernarg pointer");
     if (k.entry % 4 || k.entry / 4 >= k.text.size()) fail(k.name + ": entry outside .text");
@@ -375,18 +382,22 @@ inline Bytes build(const Bytes& templ, const Kernel& k) {
     cs->at(".vgpr_count") = Node::uint((bits(k.rsrc1, 0, 6) + 1) * (wave32 ? 8 : 4));
     cs->at(".sgpr_count") = Node::uint(106);  // gfx10+: SGPRs are not allocated per wave
     cs->at(".lds_size") = Node::uint(k.lds);
-    cs->at(".scratch_memory_size") = Node::uint(0);
-    cs->at(".scratch_en") = Node::boolean(false);
+    cs->at(".scratch_memory_size") = Node::uint(k.scratch);
+    cs->at(".scratch_en") = Node::boolean(k.scratch != 0);
     cs->at(".float_mode") = Node::uint(bits(k.rsrc1, 12, 8));
-    cs->at(".dx10_clamp") = Node::boolean(bits(k.rsrc1, 21, 1));
     cs->at(".debug_mode") = Node::boolean(bits(k.rsrc1, 22, 1));
-    cs->at(".ieee_mode") = Node::boolean(bits(k.rsrc1, 23, 1));
-    cs->at(".fp16_overflow") = Node::boolean(bits(k.rsrc1, 26, 1));
+    if (!gfx12) {
+        // gfx12 (RDNA4) dropped these hardware-stage mode keys from its PAL metadata
+        cs->at(".dx10_clamp") = Node::boolean(bits(k.rsrc1, 21, 1));
+        cs->at(".ieee_mode") = Node::boolean(bits(k.rsrc1, 23, 1));
+        cs->at(".fp16_overflow") = Node::boolean(bits(k.rsrc1, 26, 1));
+    }
     cs->at(".wgp_mode") = Node::boolean(bits(k.rsrc1, 29, 1));
     cs->at(".mem_ordered") = Node::boolean(bits(k.rsrc1, 30, 1));
     cs->at(".forward_progress") = Node::boolean(bits(k.rsrc1, 31, 1));
     cs->at(".trap_present") = Node::boolean(bits(k.rsrc2, 6, 1));
-    cs->at(".excp_en_msb") = Node::uint(bits(k.rsrc2, 13, 2));
+    if (!gfx12)
+        cs->at(".excp_en_msb") = Node::uint(bits(k.rsrc2, 13, 2));
     cs->at(".excp_en") = Node::uint(bits(k.rsrc2, 24, 7));
     cs->at(".image_op") = Node::boolean(bits(k.rsrc3, 31, 1));
     Node& cr = pipe.at(".compute_registers");

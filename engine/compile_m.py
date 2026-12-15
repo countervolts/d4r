@@ -179,6 +179,10 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
     for p in '01':
         hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_m{p}.dxil', ['-DMODE=1', '-DPASS=' + p] + rne_ags,
                          wave=32 if target == 'windows' else 64)
+    if target == 'windows':
+        subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
+                        '-I', str(HERE), '-I', str(HERE / 'd3d12'), str(HERE / 'd3d12' / 'exposure_m2.hlsl'),
+                        '-Fo', str(output / 'exposure_m2.dxil')], check=True)
 
 
 def blob_of(directory, ptr_offset=0):

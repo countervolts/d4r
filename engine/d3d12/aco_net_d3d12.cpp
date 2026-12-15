@@ -10,7 +10,7 @@
 #include "pal_template.h"
 #include "../k_trim.h"
 #include "../vkhip/vkhip.h"
-#include <Windows.h>
+#include <windows.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -243,7 +243,9 @@ struct AcoNetworkDx::Impl {
         Module& md = modules[n.mod];
         auto kernel = md.m.kernels.find(n.kernel);
         if (kernel == md.m.kernels.end()) throw std::runtime_error("d3daco: " + md.name + " has no kernel " + n.kernel);
-        if (kernel->second.scratch) throw std::runtime_error("d3daco: " + n.kernel + " uses scratch (spills); not supported");
+        const char* scratchEnv = std::getenv("D4R_VKHIP_SCRATCH");
+        const bool scratchOk = pal::isGfx12(md.m.mach) && !(scratchEnv && scratchEnv[0] == '0');
+        if (kernel->second.scratch && !scratchOk) throw std::runtime_error("d3daco: " + n.kernel + " uses scratch (spills); not supported");
         const pal::Bytes elf = pal::build(*container, palKernel(md.m, kernel->second, md.dataVa, n.bx, n.by, n.bz));
         AmdExtElfInfo info; info.elf = elf.data(); info.size = elf.size();
         info.threads[0] = n.bx; info.threads[1] = n.by; info.threads[2] = n.bz;
@@ -305,7 +307,7 @@ AcoNetworkDx::AcoNetworkDx(ID3D12Device* device, const std::string& directory, u
         Module& md = n.modules[i]; md.name = name;
         md.hsaco = slurp(directory + "/hip/" + name + ".hsaco");
         if (!md.m.parse(md.hsaco)) throw std::runtime_error("d3daco: " + md.name + ": " + md.m.error);
-        if (!pal::isGfx11(md.m.mach)) throw std::runtime_error("d3daco: " + md.name + " is not built for RDNA3 (gfx11)");
+        if (!pal::isGfx11Or12(md.m.mach)) throw std::runtime_error("d3daco: " + md.name + " is not built for RDNA3/RDNA4 (gfx11/gfx12)");
         const uint64_t dataBytes = std::max<uint64_t>(md.m.dataHi - md.m.dataLo, 256);
         md.data = n.deviceBuffer(dataBytes); md.dataVa = md.data->GetGPUVirtualAddress();
         if (!md.m.dataInit.empty()) n.upload(md.data.Get(), 0, md.m.dataInit.data(), md.m.dataInit.size());
@@ -377,7 +379,11 @@ AcoNetworkDx::AcoNetworkDx(ID3D12Device* device, const std::string& directory, u
     const LUID luid = device->GetAdapterLuid();
     const auto container = templateElf(luid, 32, why);
     if (container.empty()) throw std::runtime_error("d3daco: " + why);
-    if (!pal::isGfx11(pal::machOf(container))) throw std::runtime_error("d3daco: the GPU is not RDNA3 (gfx11)");
+    const uint32_t gpuMach = pal::machOf(container);
+    if (!pal::isGfx11Or12(gpuMach)) throw std::runtime_error("d3daco: the GPU is not RDNA3/RDNA4 (gfx11/gfx12)");
+    for (const auto& md : n.modules)
+        if (pal::isGfx11(md.m.mach) != pal::isGfx11(gpuMach) || pal::isGfx12(md.m.mach) != pal::isGfx12(gpuMach))
+            throw std::runtime_error("d3daco: " + md.name + " target architecture does not match the GPU");
     const auto templateDone = std::chrono::steady_clock::now();
     for (auto& nd : n.preps) nd.pso = n.pipelineFor(nd, &container, ext);
     for (auto& ph : n.phase) for (auto& nd : ph) nd.pso = n.pipelineFor(nd, &container, ext);
