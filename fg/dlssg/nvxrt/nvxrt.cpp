@@ -203,6 +203,7 @@ struct InstanceDispatch {
 struct Instance {
     VkInstance handle;
     InstanceDispatch d;
+    uint32_t appApiVersion = VK_API_VERSION_1_0;
 };
 
 static std::mutex g_map_mutex;
@@ -3016,6 +3017,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo 
         return r;
     auto inst = std::make_shared<Instance>();
     inst->handle = *out;
+    inst->appApiVersion =
+        (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion) ? ci->pApplicationInfo->apiVersion
+                                                                   : VK_API_VERSION_1_0;
     inst->d.GetInstanceProcAddr = gipa;
 #define GI(n) inst->d.n = (PFN_vk##n)gipa(*out, "vk" #n)
     GI(DestroyInstance);
@@ -3036,9 +3040,11 @@ static VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance instance, const VkA
     auto inst = instance_of(instance);
     if (!inst)
         return;
+    // Save the dispatch key before the next layer frees the instance's dispatch table (validation layer frees it).
+    void *key = dkey(instance);
     inst->d.DestroyInstance(instance, a);
     std::lock_guard<std::mutex> lk(g_map_mutex);
-    g_instances.erase(dkey(instance));
+    g_instances.erase(key);
 }
 
 // The translated kernels build their WMMA operands in one GPU generation's register layout (wave32): gfx12 (RDNA4)
@@ -3164,6 +3170,25 @@ struct FeatureAdds {
     VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    // Individual structs used when the app already chained individual 1.2/1.3 feature structs. Mixing
+    // VkPhysicalDeviceVulkan12Features with any of them is invalid, so the missing families are appended as
+    // their pre-promotion structs instead.
+    VkPhysicalDeviceShaderFloat16Int8Features f16i8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    VkPhysicalDevice8BitStorageFeatures s8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
+    VkPhysicalDeviceDescriptorIndexingFeatures di{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+    VkPhysicalDeviceShaderAtomicInt64Features ai64{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES};
+    VkPhysicalDeviceVulkanMemoryModelFeatures vmm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+    VkPhysicalDeviceScalarBlockLayoutFeatures sbl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
+    VkPhysicalDeviceHostQueryResetFeatures hqr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+    VkPhysicalDeviceTimelineSemaphoreFeatures ts{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    VkPhysicalDeviceSubgroupSizeControlFeatures ssc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+    VkPhysicalDeviceShaderIntegerDotProductFeatures idp{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+    VkPhysicalDeviceMaintenance4Features m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES};
+    VkPhysicalDevicePrivateDataFeatures pd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES};
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
@@ -3178,6 +3203,7 @@ static void want_v12(VkPhysicalDeviceVulkan12Features &f)
     f.storageBuffer8BitAccess = VK_TRUE;
     f.bufferDeviceAddress = VK_TRUE;
     f.descriptorIndexing = VK_TRUE;
+    f.timelineSemaphore = VK_TRUE;
     f.runtimeDescriptorArray = VK_TRUE;
     f.descriptorBindingPartiallyBound = VK_TRUE;
     f.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
@@ -3197,6 +3223,8 @@ static void want_v13(VkPhysicalDeviceVulkan13Features &f)
     f.subgroupSizeControl = VK_TRUE;
     f.computeFullSubgroups = VK_TRUE;
     f.shaderIntegerDotProduct = VK_TRUE;
+    f.maintenance4 = VK_TRUE;
+    f.privateData = VK_TRUE;
 }
 static void want_core(VkPhysicalDeviceFeatures &f)
 {
@@ -3206,6 +3234,153 @@ static void want_core(VkPhysicalDeviceFeatures &f)
     f.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     f.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     f.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
+}
+
+static bool feature_debug_enabled()
+{
+    static const bool enabled = getenv("NVXRT_FEATURE_LOG") != nullptr;
+    return enabled;
+}
+
+// Diagnostic dump of the device create chain. Enabled only by NVXRT_FEATURE_LOG=1.
+static void log_device_features(const VkDeviceCreateInfo *ci, uint32_t appApi, uint32_t pdApi)
+{
+    logf("FeatureChain: appApi %u.%u.%u, pdApi %u.%u.%u, extensions %u:", VK_VERSION_MAJOR(appApi),
+         VK_VERSION_MINOR(appApi), VK_VERSION_PATCH(appApi), VK_VERSION_MAJOR(pdApi), VK_VERSION_MINOR(pdApi),
+         VK_VERSION_PATCH(pdApi), ci->enabledExtensionCount);
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
+        logf("FeatureChain: ext[%u] %s", i, ci->ppEnabledExtensionNames[i]);
+
+    unsigned n = 0;
+    for (auto *s = (const VkBaseInStructure *) ci->pNext; s; s = s->pNext, n++) {
+        switch (s->sType) {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: {
+            auto *f = (const VkPhysicalDeviceFeatures2 *) s;
+            logf("FeatureChain[%u] Features2: shaderInt64=%u shaderInt16=%u storageImageReadNoFmt=%u "
+                 "storageImageWriteNoFmt=%u sampledArrayDyn=%u storageArrayDyn=%u",
+                 n, f->features.shaderInt64, f->features.shaderInt16,
+                 f->features.shaderStorageImageReadWithoutFormat, f->features.shaderStorageImageWriteWithoutFormat,
+                 f->features.shaderSampledImageArrayDynamicIndexing, f->features.shaderStorageImageArrayDynamicIndexing);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+            auto *f = (const VkPhysicalDeviceVulkan11Features *) s;
+            logf("FeatureChain[%u] Vulkan11: storageBuffer16BitAccess=%u uniformAndStorageBuffer16BitAccess=%u "
+                 "storagePushConstant16=%u multiview=%u", n, f->storageBuffer16BitAccess,
+                 f->uniformAndStorageBuffer16BitAccess, f->storagePushConstant16, f->multiview);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+            auto *f = (const VkPhysicalDeviceVulkan12Features *) s;
+            logf("FeatureChain[%u] Vulkan12: timelineSemaphore=%u descriptorIndexing=%u shaderFloat16=%u shaderInt8=%u "
+                 "storageBuffer8BitAccess=%u bufferDeviceAddress=%u hostQueryReset=%u scalarBlockLayout=%u "
+                 "vulkanMemoryModel=%u vulkanMemoryModelDeviceScope=%u",
+                 n, f->timelineSemaphore, f->descriptorIndexing, f->shaderFloat16, f->shaderInt8,
+                 f->storageBuffer8BitAccess, f->bufferDeviceAddress, f->hostQueryReset, f->scalarBlockLayout,
+                 f->vulkanMemoryModel, f->vulkanMemoryModelDeviceScope);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+            auto *f = (const VkPhysicalDeviceVulkan13Features *) s;
+            logf("FeatureChain[%u] Vulkan13: subgroupSizeControl=%u computeFullSubgroups=%u shaderIntegerDotProduct=%u "
+                 "maintenance4=%u privateData=%u synchronization2=%u",
+                 n, f->subgroupSizeControl, f->computeFullSubgroups, f->shaderIntegerDotProduct, f->maintenance4,
+                 f->privateData, f->synchronization2);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+            logf("FeatureChain[%u] TimelineSemaphoreFeatures: timelineSemaphore=%u", n,
+                 ((const VkPhysicalDeviceTimelineSemaphoreFeatures *) s)->timelineSemaphore);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
+            auto *f = (const VkPhysicalDeviceDescriptorIndexingFeatures *) s;
+            logf("FeatureChain[%u] DescriptorIndexingFeatures: runtimeDescriptorArray=%u "
+                 "partiallyBound=%u sampledUpdateAfterBind=%u storageImageUpdateAfterBind=%u "
+                 "storageBufferUpdateAfterBind=%u sampledNonUniform=%u storageNonUniform=%u",
+                 n, f->runtimeDescriptorArray, f->descriptorBindingPartiallyBound,
+                 f->descriptorBindingSampledImageUpdateAfterBind, f->descriptorBindingStorageImageUpdateAfterBind,
+                 f->descriptorBindingStorageBufferUpdateAfterBind, f->shaderSampledImageArrayNonUniformIndexing,
+                 f->shaderStorageImageArrayNonUniformIndexing);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+            logf("FeatureChain[%u] ShaderFloat16Int8Features: shaderFloat16=%u shaderInt8=%u", n,
+                 ((const VkPhysicalDeviceShaderFloat16Int8Features *) s)->shaderFloat16,
+                 ((const VkPhysicalDeviceShaderFloat16Int8Features *) s)->shaderInt8);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
+            logf("FeatureChain[%u] 8BitStorageFeatures: storageBuffer8BitAccess=%u uniformAndStorage8Bit=%u "
+                 "storagePushConstant8=%u", n,
+                 ((const VkPhysicalDevice8BitStorageFeatures *) s)->storageBuffer8BitAccess,
+                 ((const VkPhysicalDevice8BitStorageFeatures *) s)->uniformAndStorageBuffer8BitAccess,
+                 ((const VkPhysicalDevice8BitStorageFeatures *) s)->storagePushConstant8);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES:
+            logf("FeatureChain[%u] ShaderAtomicInt64Features: shaderBufferInt64Atomics=%u shaderSharedInt64Atomics=%u",
+                 n, ((const VkPhysicalDeviceShaderAtomicInt64Features *) s)->shaderBufferInt64Atomics,
+                 ((const VkPhysicalDeviceShaderAtomicInt64Features *) s)->shaderSharedInt64Atomics);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES:
+            logf("FeatureChain[%u] ScalarBlockLayoutFeatures: scalarBlockLayout=%u", n,
+                 ((const VkPhysicalDeviceScalarBlockLayoutFeatures *) s)->scalarBlockLayout);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES:
+            logf("FeatureChain[%u] VulkanMemoryModelFeatures: vulkanMemoryModel=%u vulkanMemoryModelDeviceScope=%u", n,
+                 ((const VkPhysicalDeviceVulkanMemoryModelFeatures *) s)->vulkanMemoryModel,
+                 ((const VkPhysicalDeviceVulkanMemoryModelFeatures *) s)->vulkanMemoryModelDeviceScope);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:
+            logf("FeatureChain[%u] HostQueryResetFeatures: hostQueryReset=%u", n,
+                 ((const VkPhysicalDeviceHostQueryResetFeatures *) s)->hostQueryReset);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
+            logf("FeatureChain[%u] BufferDeviceAddressFeatures: bufferDeviceAddress=%u", n,
+                 ((const VkPhysicalDeviceBufferDeviceAddressFeatures *) s)->bufferDeviceAddress);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
+            logf("FeatureChain[%u] SubgroupSizeControlFeatures: subgroupSizeControl=%u computeFullSubgroups=%u", n,
+                 ((const VkPhysicalDeviceSubgroupSizeControlFeatures *) s)->subgroupSizeControl,
+                 ((const VkPhysicalDeviceSubgroupSizeControlFeatures *) s)->computeFullSubgroups);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+            logf("FeatureChain[%u] ShaderIntegerDotProductFeatures: shaderIntegerDotProduct=%u", n,
+                 ((const VkPhysicalDeviceShaderIntegerDotProductFeatures *) s)->shaderIntegerDotProduct);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+            logf("FeatureChain[%u] Maintenance4Features: maintenance4=%u", n,
+                 ((const VkPhysicalDeviceMaintenance4Features *) s)->maintenance4);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES:
+            logf("FeatureChain[%u] PrivateDataFeatures: privateData=%u", n,
+                 ((const VkPhysicalDevicePrivateDataFeatures *) s)->privateData);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
+            logf("FeatureChain[%u] Synchronization2Features: synchronization2=%u", n,
+                 ((const VkPhysicalDeviceSynchronization2Features *) s)->synchronization2);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
+            logf("FeatureChain[%u] 16BitStorageFeatures: storageBuffer16BitAccess=%u uniformAndStorage16Bit=%u "
+                 "storagePushConstant16=%u", n,
+                 ((const VkPhysicalDevice16BitStorageFeatures *) s)->storageBuffer16BitAccess,
+                 ((const VkPhysicalDevice16BitStorageFeatures *) s)->uniformAndStorageBuffer16BitAccess,
+                 ((const VkPhysicalDevice16BitStorageFeatures *) s)->storagePushConstant16);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR:
+            logf("FeatureChain[%u] CooperativeMatrixFeaturesKHR: cooperativeMatrix=%u", n,
+                 ((const VkPhysicalDeviceCooperativeMatrixFeaturesKHR *) s)->cooperativeMatrix);
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR: {
+            auto *f = (const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR *) s;
+            logf("FeatureChain[%u] WorkgroupMemoryExplicitLayoutFeaturesKHR: wg=%u wg8=%u wg16=%u wgScalar=%u", n,
+                 f->workgroupMemoryExplicitLayout, f->workgroupMemoryExplicitLayout8BitAccess,
+                 f->workgroupMemoryExplicitLayout16BitAccess, f->workgroupMemoryExplicitLayoutScalarBlockLayout);
+            break;
+        }
+        default:
+            logf("FeatureChain[%u] sType=0x%x", n, (unsigned) s->sType);
+            break;
+        }
+    }
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
@@ -3252,6 +3427,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
     const uint32_t napp = (uint32_t)exts.size();   // the app's extensions without the NVX ones
     VkPhysicalDeviceProperties props;
     inst->d.GetPhysicalDeviceProperties(pd, &props);
+    if (feature_debug_enabled())
+        log_device_features(ci, inst->appApiVersion, props.apiVersion);
     bool v13 = props.apiVersion >= VK_API_VERSION_1_3 &&
                (!ci->pNext || true); // the app's requested API version is not visible here; RADV is 1.4
     if (want_nvx) {
@@ -3267,7 +3444,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
     nci.ppEnabledExtensionNames = exts.data();
     auto adds = std::make_unique<FeatureAdds>();
     if (want_nvx) {
-        bool has11 = false, has12 = false, has13 = false, hascm = false, haswg = false, hasf2 = false;
+        bool has11 = false, has12Full = false, has12Ind = false, has13Full = false, has13Ind = false;
+        bool hascm = false, haswg = false, hasf2 = false;
+        bool hasF16I8 = false, has8Bit = false, hasDescriptor = false, hasAtomic64 = false, hasVmm = false;
+        bool hasScalar = false, hasHostReset = false, hasTimeline = false, hasBda = false;
+        bool hasSSC = false, hasIDP = false, hasM4 = false, hasPrivate = false;
         // The app's own feature structs get the bits we need flipped in place for the driver call and are put back
         // afterwards, so the app (vkd3d keeps these structs as its record of what it enabled) sees no change.
         std::vector<std::pair<VkBaseOutStructure *, std::vector<uint8_t>>> saved;
@@ -3296,6 +3477,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
                 save(s, sizeof(VkPhysicalDevice16BitStorageFeatures));
                 break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceShaderFloat16Int8Features));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
+                save(s, sizeof(VkPhysicalDevice8BitStorageFeatures));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceDescriptorIndexingFeatures));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceShaderAtomicInt64Features));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceVulkanMemoryModelFeatures));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceScalarBlockLayoutFeatures));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceHostQueryResetFeatures));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceTimelineSemaphoreFeatures));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceShaderIntegerDotProductFeatures));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+                save(s, sizeof(VkPhysicalDeviceMaintenance4Features));
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES:
+                save(s, sizeof(VkPhysicalDevicePrivateDataFeatures));
+                break;
             default: break;
             }
         }
@@ -3314,11 +3528,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
                 break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
                 want_v12(*(VkPhysicalDeviceVulkan12Features *)s);
-                has12 = true;
+                has12Full = true;
                 break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
                 want_v13(*(VkPhysicalDeviceVulkan13Features *)s);
-                has13 = true;
+                has13Full = true;
                 break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR:
                 ((VkPhysicalDeviceCooperativeMatrixFeaturesKHR *)s)->cooperativeMatrix = VK_TRUE;
@@ -3340,24 +3554,92 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
                 ((VkPhysicalDeviceSubgroupSizeControlFeatures *)s)->subgroupSizeControl = VK_TRUE;
                 ((VkPhysicalDeviceSubgroupSizeControlFeatures *)s)->computeFullSubgroups = VK_TRUE;
-                has13 = true; // promoted struct present: cannot also chain 1.3
+                hasSSC = true;
+                has13Ind = true; // promoted struct present: cannot also chain 1.3
                 break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
                 ((VkPhysicalDeviceBufferDeviceAddressFeatures *)s)->bufferDeviceAddress = VK_TRUE;
-                has12 = true;
+                hasBda = true;
+                has12Ind = true;
                 break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
+                auto *f = (VkPhysicalDeviceDescriptorIndexingFeatures *)s;
+                f->runtimeDescriptorArray = VK_TRUE;
+                f->descriptorBindingPartiallyBound = VK_TRUE;
+                f->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                f->shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+                f->shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                hasDescriptor = true;
+                has12Ind = true;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+                ((VkPhysicalDeviceShaderFloat16Int8Features *)s)->shaderFloat16 = VK_TRUE;
+                ((VkPhysicalDeviceShaderFloat16Int8Features *)s)->shaderInt8 = VK_TRUE;
+                hasF16I8 = true;
+                has12Ind = true;
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
+                ((VkPhysicalDevice8BitStorageFeatures *)s)->storageBuffer8BitAccess = VK_TRUE;
+                has8Bit = true;
+                has12Ind = true;
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES:
+                ((VkPhysicalDeviceShaderAtomicInt64Features *)s)->shaderBufferInt64Atomics = VK_TRUE;
+                ((VkPhysicalDeviceShaderAtomicInt64Features *)s)->shaderSharedInt64Atomics = VK_TRUE;
+                hasAtomic64 = true;
+                has12Ind = true;
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES:
+                ((VkPhysicalDeviceScalarBlockLayoutFeatures *)s)->scalarBlockLayout = VK_TRUE;
+                hasScalar = true;
+                has12Ind = true;
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES:
-                has12 = true; // individual struct: chaining Vulkan12Features too would be invalid
-                logf("CreateDevice: app uses individual 1.2 feature structs; not all needed bits may be enabled");
+                ((VkPhysicalDeviceVulkanMemoryModelFeatures *)s)->vulkanMemoryModel = VK_TRUE;
+                ((VkPhysicalDeviceVulkanMemoryModelFeatures *)s)->vulkanMemoryModelDeviceScope = VK_TRUE;
+                hasVmm = true;
+                has12Ind = true;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:
+                ((VkPhysicalDeviceHostQueryResetFeatures *)s)->hostQueryReset = VK_TRUE;
+                hasHostReset = true;
+                has12Ind = true;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+                ((VkPhysicalDeviceTimelineSemaphoreFeatures *)s)->timelineSemaphore = VK_TRUE;
+                hasTimeline = true;
+                has12Ind = true;
                 break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
                 ((VkPhysicalDevice16BitStorageFeatures *)s)->storageBuffer16BitAccess = VK_TRUE;
                 has11 = true;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+                ((VkPhysicalDeviceShaderIntegerDotProductFeatures *)s)->shaderIntegerDotProduct = VK_TRUE;
+                hasIDP = true;
+                has13Ind = true;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+                ((VkPhysicalDeviceMaintenance4Features *)s)->maintenance4 = VK_TRUE;
+                hasM4 = true;
+                has13Ind = true;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES:
+                ((VkPhysicalDevicePrivateDataFeatures *)s)->privateData = VK_TRUE;
+                hasPrivate = true;
+                has13Ind = true;
+                break;
+            // Other promoted 1.3 individual structs: the app already chose the individual form, so a full
+            // Vulkan13Features struct must not be appended. The layer does not need to change these bits.
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES:
+                has13Ind = true;
                 break;
             default:
                 break;
@@ -3372,14 +3654,84 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
             want_v11(adds->v11);
             prepend(&adds->v11);
         }
-        if (!has12) {
+        if (!has12Full && !has12Ind) {
             want_v12(adds->v12);
             prepend(&adds->v12);
         }
-        if (!has13) {
+        if (!has13Full && !has13Ind) {
             want_v13(adds->v13);
             prepend(&adds->v13);
         }
+        // The app used individual 1.2/1.3 feature structs; adding a full Vulkan12/13Features struct would be
+        // invalid. Add only the missing feature families as their individual structs so every nvxrt requirement
+        // (and Streamline's timelineSemaphore/descriptorIndexing/privateData) is really enabled.
+        const bool canAdd12 = inst->appApiVersion >= VK_API_VERSION_1_2;
+        const bool canAdd13 = inst->appApiVersion >= VK_API_VERSION_1_3;
+        if (has12Ind && !has12Full && canAdd12) {
+            if (!hasF16I8) {
+                adds->f16i8.shaderFloat16 = adds->f16i8.shaderInt8 = VK_TRUE;
+                prepend(&adds->f16i8);
+            }
+            if (!has8Bit) {
+                adds->s8.storageBuffer8BitAccess = VK_TRUE;
+                prepend(&adds->s8);
+            }
+            if (!hasDescriptor) {
+                auto &f = adds->di;
+                f.runtimeDescriptorArray = VK_TRUE;
+                f.descriptorBindingPartiallyBound = VK_TRUE;
+                f.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                f.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+                f.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                f.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+                f.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                prepend(&adds->di);
+            }
+            if (!hasAtomic64) {
+                adds->ai64.shaderBufferInt64Atomics = adds->ai64.shaderSharedInt64Atomics = VK_TRUE;
+                prepend(&adds->ai64);
+            }
+            if (!hasVmm) {
+                adds->vmm.vulkanMemoryModel = adds->vmm.vulkanMemoryModelDeviceScope = VK_TRUE;
+                prepend(&adds->vmm);
+            }
+            if (!hasScalar) {
+                adds->sbl.scalarBlockLayout = VK_TRUE;
+                prepend(&adds->sbl);
+            }
+            if (!hasHostReset) {
+                adds->hqr.hostQueryReset = VK_TRUE;
+                prepend(&adds->hqr);
+            }
+            if (!hasTimeline) {
+                adds->ts.timelineSemaphore = VK_TRUE;
+                prepend(&adds->ts);
+            }
+            if (!hasBda) {
+                adds->bda.bufferDeviceAddress = VK_TRUE;
+                prepend(&adds->bda);
+            }
+        }
+        if (has13Ind && !has13Full && canAdd13) {
+            if (!hasSSC) {
+                adds->ssc.subgroupSizeControl = adds->ssc.computeFullSubgroups = VK_TRUE;
+                prepend(&adds->ssc);
+            }
+            if (!hasIDP) {
+                adds->idp.shaderIntegerDotProduct = VK_TRUE;
+                prepend(&adds->idp);
+            }
+            if (!hasM4) {
+                adds->m4.maintenance4 = VK_TRUE;
+                prepend(&adds->m4);
+            }
+            if (!hasPrivate) {
+                adds->pd.privateData = VK_TRUE;
+                prepend(&adds->pd);
+            }
+        }
+        if ((has12Ind && !has12Full) || (has13Ind && !has13Full))
+            logf("CreateDevice: individual 1.2/1.3 feature structs present; missing required families supplemented");
         if (!hascm && supported(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
             adds->cm.cooperativeMatrix = VK_TRUE;
             prepend(&adds->cm);
@@ -3402,6 +3754,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
             }
         }
         nci.pNext = head;
+        if (feature_debug_enabled())
+            log_device_features(&nci, inst->appApiVersion, props.apiVersion);
         VkResult r = create(pd, &nci, a, out);
         // our prepended structs point into the app's chain; the app's chain itself was not relinked
         restore();
@@ -3535,9 +3889,12 @@ static VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocat
             dev->companion.clear();
         }
     }
+    // Validation (and some loaders) free the dispatch table in vkDestroyDevice; do not dereference the handle after
+    // the call. This also keeps the nvxrt+validation layer combination usable.
+    void *key = dkey(device);
     dev->d.DestroyDevice(device, a);
     std::lock_guard<std::mutex> lk(g_map_mutex);
-    g_devices.erase(dkey(device));
+    g_devices.erase(key);
     g_dev_gen.fetch_add(1, std::memory_order_release);
 }
 
