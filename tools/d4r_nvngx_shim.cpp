@@ -3289,11 +3289,30 @@ void plugin_draw_tab(void*)
         }
         if (OPTI_API_HAS(&api, ItemTooltip))
             api.ItemTooltip("Overrides Preset F's internal post-processing resolution multiplier (1.5x default; 1.0x is faster).");
+
+        if (rr_backend() == RrBackend::Fsr && OPTI_API_HAS(&api, SliderFloat))
+        {
+            const std::string detStr = env_string("D4R_FSR_RR_DETAIL");
+            float det = detStr.empty() ? 0.0f : std::clamp(static_cast<float>(std::atof(detStr.c_str())), 0.0f, 1.0f);
+            float nextDet = det;
+            if (api.SliderFloat("FSR RR Detail", &nextDet, 0.0f, 1.0f, "%.2f"))
+            {
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), "%.2f", nextDet);
+                plugin_set_env("D4R_FSR_RR_DETAIL", buf);
+                if (OPTI_API_HAS(&api, SetFloat))
+                    api.SetFloat(g_optiPlugin, "FsrDetail", nextDet);
+            }
+            if (OPTI_API_HAS(&api, ItemTooltip))
+                api.ItemTooltip("Share of original colour bypassing the FSR Ray Regeneration denoiser (0 = off).");
+        }
     }
     if (OPTI_API_HAS(&api, TextColored))
     {
         if (g_rrFellBack)
-            api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, "FSR RR did not start, so d4r uses DLSS RR. See d4r_nvngx.log.");
+            api.TextColored(1.0f, 0.75f, 0.2f, 1.0f,
+                            g.nativeD3d12Only ? "FSR RR requires vkd3d-proton (Linux); native Windows uses DLSS RR D/E/F."
+                                              : "FSR RR did not start, so d4r uses DLSS RR. See d4r_nvngx.log.");
         else if (rr_backend() == RrBackend::Fsr && g.ngxInitialized && !fsr_rr_ready())
             api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, fsr_rr_denial_reason());
     }
@@ -3303,12 +3322,13 @@ void plugin_draw_tab(void*)
     if (OPTI_API_HAS(&api, TextDisabled))
     {
         char status[256];
-        std::snprintf(status, sizeof(status), "Models: K=%d M=%d L=%d | RR D=%d E=%d F=%d (%s)",
+        std::snprintf(status, sizeof(status), "Models: K=%d M=%d L=%d | RR D=%d E=%d F=%d FSR=%d (%s)",
                       native_engine_package_present(false) || native_engine_package_present(true) ? 1 : 0,
                       native_engine_m_present(false, false) || native_engine_m_present(true, false) ? 1 : 0,
                       native_engine_m_present(false, true) || native_engine_m_present(true, true) ? 1 : 0,
                       native_engine_rr_present(4) ? 1 : 0, native_engine_rr_present(5) ? 1 : 0,
-                      native_engine_rr_present(6) ? 1 : 0, g.nativeD3d12Only ? "Native D3D12" : "Ready");
+                      native_engine_rr_present(6) ? 1 : 0, fsr_rr_present() ? 1 : 0,
+                      g.nativeD3d12Only ? "Native D3D12" : "Ready");
         api.TextDisabled(status);
         api.TextDisabled((std::string("d4r runtime ") + D4R_RUNTIME_BUILD_ID + " (OptiPlugin API v" +
                           std::to_string(api.version) + ")")
@@ -3321,9 +3341,13 @@ void plugin_draw_tab(void*)
 // of failing every feature creation. Returns true when it fell back.
 bool d4r_plugin_rr_fallback()
 {
-    if (env_string("D4R_RR_SWITCHABLE") != "1" || rr_backend() != RrBackend::Fsr || fsr_rr_ready())
+    if (env_string("D4R_RR_SWITCHABLE") != "1" || rr_backend() != RrBackend::Fsr)
         return false;
-    logf("Ray Reconstruction: FSR RR is not ready (%s); using DLSS RR", fsr_rr_denial_reason());
+    if (fsr_rr_ready() && !g.nativeD3d12Only)
+        return false;
+    logf("Ray Reconstruction: FSR RR %s; using DLSS RR",
+         g.nativeD3d12Only ? "conversion passes require vkd3d-proton (unavailable on native Windows D3D12)"
+                           : fsr_rr_denial_reason());
     plugin_set_env("D4R_RR_BACKEND", "dlss");
     g_rrFellBack = true;
     return true;
@@ -3373,6 +3397,16 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
         {
             if (strcmp(saved, "1.0") == 0 || strcmp(saved, "1.25") == 0)
                 plugin_set_env("D4R_RR2_POST_SCALE", saved);
+        }
+    }
+    if (OPTI_API_HAS(api, GetFloat))
+    {
+        const float savedDet = api->GetFloat(plugin, "FsrDetail", -1.0f);
+        if (savedDet >= 0.0f && savedDet <= 1.0f)
+        {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%.2f", savedDet);
+            plugin_set_env("D4R_FSR_RR_DETAIL", buf);
         }
     }
 

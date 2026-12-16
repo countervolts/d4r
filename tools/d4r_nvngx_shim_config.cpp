@@ -243,7 +243,13 @@ void load_portable_config()
             {
                 portable_set("D4R_ENGINE", "1");
                 portable_set("D4R_ENGINE_K", "0");
-                portable_set(L"D4R_FSR_RR_DLL", dir + L"\\amd_fidelityfx_denoiser_dx12.dll");
+                const std::wstring localFsr = dir + L"\\amd_fidelityfx_denoiser_dx12.dll";
+                const std::wstring sharedFsr =
+                    localLen > 0 && localLen < MAX_PATH
+                        ? std::wstring(local, localLen) + L"\\d4r\\amd_fidelityfx_denoiser_dx12.dll"
+                        : std::wstring();
+                portable_set(L"D4R_FSR_RR_DLL",
+                             file_exists(localFsr) || sharedFsr.empty() || !file_exists(sharedFsr) ? localFsr : sharedFsr);
             }
         }
         return; // developer layout: the launcher's environment has everything

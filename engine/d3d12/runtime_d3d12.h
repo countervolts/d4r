@@ -79,6 +79,7 @@ public:
     // False: the package's DXIL network was built for RDNA 4 only (d3d12_k_layout.bin "gfx12", or a package from before
     // that marker) and this GPU is not RDNA 4. Only an external network (d3dhip) may then run with this model.
     bool dxilNetwork() const;
+    bool compactHead() const;
     // The package's DXIL files that are missing ("" when complete).
     static std::string missingShaders(const std::string& directory);
 private:
