@@ -16,6 +16,9 @@ shift 2
 STAGES=("$@"); (( ${#STAGES[@]} )) || STAGES=(enc0 enc1 enc2 enc3 enc4 enc5 dec4 dec3 dec2 dec1 dec0)
 ROCM="${D4R_ROCM_DIR:-/opt/rocm}"
 ARCH="${D4R_GPU_ARCH:-gfx1101}"
+# ROCm's clang: llvm/bin on Linux, lib/llvm/bin in the Windows HIP SDK
+CLANG="$ROCM/llvm/bin/clang++"
+[[ -x "$CLANG" || -x "$CLANG.exe" ]] || CLANG="$ROCM/lib/llvm/bin/clang++"
 mkdir -p "$OUT"
 # W_WIDE: the weight file is the original image padded to 512 bytes, then two bytes per original byte
 wide() {
@@ -39,7 +42,7 @@ PRESET="$(awk '$1 == "preset" { print $2 }' "$MODEL/rr.txt")"
 for s in "${STAGES[@]}"; do
     if [[ "$s" == enc0 ]]; then   # encoder 0's native rest (rr_enc0.hip); its gather is MODEL/enc0_gather.spv
         ww="$(wide "$MODEL/weights-enc0m.bin")"; wt="$(widt "$MODEL/weights-enc0m.bin")"
-        "$ROCM/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
+        "$CLANG" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
             -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/enc0" -I"$HERE" -DW_WIDE="${ww}u" -DW_WIDT="${wt}u" -DRR_LDBT=$(ldbt "$s") ${D4R_RR_HIP_CFLAGS:-} \
             -o "$OUT/enc0.hsaco" "$HERE/rr_enc0.hip"
         echo "enc0: $OUT/enc0.hsaco (W_WIDE $ww, rr_enc0.hip)"
@@ -48,7 +51,7 @@ for s in "${STAGES[@]}"; do
     if [[ "$s" == dec0 ]]; then   # decoder 0: its own kernel (rr_dec0.hip) and header
         ww="$(wide "$MODEL/weights-dec0m.bin")"; wt="$(widt "$MODEL/weights-dec0m.bin")"
         defs=(); [[ "$PRESET" == 4 ]] && defs=(-DRR_PRESET_D)
-        "$ROCM/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
+        "$CLANG" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
             -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/dec0" -I"$HERE" -DW_WIDE="${ww}u" -DW_WIDT="${wt}u" -DRR_LDBT=$(ldbt "$s") "${defs[@]}" ${D4R_RR_HIP_CFLAGS:-} \
             -o "$OUT/dec0.hsaco" "$HERE/rr_dec0.hip"
         echo "dec0: $OUT/dec0.hsaco (W_WIDE $ww, rr_dec0.hip, preset $PRESET)"
@@ -64,7 +67,7 @@ for s in "${STAGES[@]}"; do
     rolled=0; [[ " ${D4R_RR_HIP_ROLLED:-enc3 dec2} " == *" $s "* ]] && rolled=1
     # D4R_RR_HIP_SCHED: the four-wave stages built with scheduling fences (rr_swin.hip RR_SCHED)
     sched=0; [[ " ${D4R_RR_HIP_SCHED-enc1} " == *" $s "* ]] && sched=1
-    "$ROCM/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
+    "$CLANG" -x hip --offload-arch="$ARCH" --offload-device-only --no-gpu-bundle-output --rocm-path="$ROCM" -nogpuinc \
         -O3 -std=c++17 -ffp-contract=off -I"$MODEL/native-work/$s" -I"$HERE" -DW_WIDE="${ww}u" -DW_WIDT="${wt}u" -DRR_LDBT=$(ldbt "$s") -DRR_ROLLED=$rolled -DRR_SCHED=$sched ${D4R_RR_HIP_CFLAGS:-} \
         -o "$OUT/$s.hsaco" "$src"
     echo "$s: $OUT/$s.hsaco (W_WIDE $ww, $(basename "$src"))"

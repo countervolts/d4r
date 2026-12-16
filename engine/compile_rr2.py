@@ -160,6 +160,19 @@ SPLIT = os.environ.get('D4R_RR2_SPLIT', '0' if RELAXED >= 3 and 'enc0' in ONE_WA
 LLPC_SAT = os.environ.get('D4R_RR_LLPC_SAT', '1' if os.name == 'nt' else '0') == '1'
 
 
+def glsl(capped, args, spv):
+    """glslangValidator -V ARGS -o SPV; an RDNA 3 model also keeps the preprocessed source beside it
+    (SPV's stem + .preprocessed.comp), which compile_rr_dxil.py translates into the stage's D3D12 shader"""
+    subprocess.run(capped + ['glslangValidator', '-V', '--target-env', 'vulkan1.3', *args, '-o', str(spv)],
+                   check=True, stdout=subprocess.DEVNULL)
+    if GFX11:
+        # without the decoders' one-wave form (RR2_G11_1W: the same values and weights): AMD's D3D12 compiler crashes
+        # on dec0_0's (26.10.1, RX 7700 XT)
+        pre = subprocess.run(['glslangValidator', '-E', *[x for x in args if x != '-DRR2_G11_1W']], check=True,
+                             capture_output=True, text=True).stdout
+        Path(spv).with_name(Path(spv).stem + '.preprocessed.comp').write_text(pre, newline='\n')
+
+
 def widen(weights):
     """-DW_WIDE=<f16 element of the widened copy> after appending that copy to a native stage's weight file (RDNA3)"""
     if not GFX11:
@@ -231,10 +244,8 @@ def main():
             kind2 = '#define KIND 2' in (work / 'rr2_stage.h').read_text()   # a decoder's first kernel: also phase 5, its input
             for phase in [0] + ([1, 2, 3, 4] + ([5] if kind2 else []) if phased else []):
                 spv = out / (f'{stage}_m.spv' if phase == 0 else f'{stage}_p{phase}.spv')
-                subprocess.run(capped + ['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defs] +
-                               ([f'-DRR2_PHASE={phase}'] if phase else []) + [f'-I{work}', f'-I{HERE / "rr"}',
-                               str(HERE / 'rr' / ('rr2_w.comp' if RELAXED >= 3 and stage in ONE_WAVE else 'rr2_m.comp')), '-o', str(spv)],
-                               check=True, stdout=subprocess.DEVNULL)
+                glsl(capped, [*defs] + ([f'-DRR2_PHASE={phase}'] if phase else []) + [f'-I{work}', f'-I{HERE / "rr"}',
+                     str(HERE / 'rr' / ('rr2_w.comp' if RELAXED >= 3 and stage in ONE_WAVE else 'rr2_m.comp'))], spv)
                 if RELAXED < 2:   # (the relaxed stages leave their conversions to the driver)
                     subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(spv)],
                                    check=True, stdout=subprocess.DEVNULL)
@@ -287,9 +298,7 @@ def main():
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'gen_rr2_enc0.py'), str(find_module(a.ptx_dir, kernel)),
                                 str(generated), str(work / 'enc0_g.comp'), '--split', 'gather', *how[2:]],
                                check=True, stdout=subprocess.DEVNULL)
-                subprocess.run(capped + ['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defs, f'-I{work}',
-                                         f'-I{HERE / "rr"}', str(work / 'enc0_g.comp'), '-o', str(out / 'enc0g.spv')],
-                               check=True, stdout=subprocess.DEVNULL)
+                glsl(capped, [*defs, f'-I{work}', f'-I{HERE / "rr"}', str(work / 'enc0_g.comp')], out / 'enc0g.spv')
                 if not UNGUARDED:
                     subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / 'enc0g.spv')],
                                    check=True, stdout=subprocess.DEVNULL)
@@ -302,15 +311,12 @@ def main():
             subprocess.run([sys.executable, str(HERE / 'rr' / 'gen_rr2_enc0.py'), str(find_module(a.ptx_dir, kernel)),
                             str(generated), str(work / f'{stage}_m.comp'), *hybrid_args, *how],
                            check=True, stdout=subprocess.DEVNULL)
-            subprocess.run(capped + ['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defs, f'-I{work}',
-                                     f'-I{HERE / "rr"}', str(work / f'{stage}_m.comp'), '-o', str(out / f'{stage}.spv')],
-                           check=True, stdout=subprocess.DEVNULL)
+            glsl(capped, [*defs, f'-I{work}', f'-I{HERE / "rr"}', str(work / f'{stage}_m.comp')], out / f'{stage}.spv')
             if not UNGUARDED:
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
                                check=True, stdout=subprocess.DEVNULL)
         else:
-            subprocess.run(capped + ['glslangValidator', '-V', '--target-env', 'vulkan1.3', *GFX11_DEFS, str(generated), '-o',
-                                     str(out / f'{stage}.spv')], check=True, stdout=subprocess.DEVNULL)
+            glsl(capped, [*GFX11_DEFS, str(generated)], out / f'{stage}.spv')
             if exact:
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
                                check=True, stdout=subprocess.DEVNULL)

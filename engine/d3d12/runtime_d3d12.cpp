@@ -187,13 +187,18 @@ std::vector<Binding> layerSplitBindings(bool cbv = false) {
     const Binding tok{Bind::RwRaw};
     return {cbv ? N : rw(sizeof(KLayerParams)), {Bind::Raw}, tok, tok, tok, tok, tok};
 }
-std::vector<Binding> inputBindings(bool srvParams = false, bool cbvParams = false) {
-    return {cbvParams ? Binding{Bind::None} : (srvParams ? Binding{Bind::Raw} : rw(sizeof(InputParams))), T, TL, T, T, TL, rw(8)};
+// planes: the colour history as three images (d3d12_history_planes.bin): input binding 7 and output bindings 12 - 15
+std::vector<Binding> inputBindings(bool srvParams = false, bool cbvParams = false, bool planes = false) {
+    std::vector<Binding> b{cbvParams ? Binding{Bind::None} : (srvParams ? Binding{Bind::Raw} : rw(sizeof(InputParams))), T, TL, T, T, TL, rw(8)};
+    if (planes) b.push_back(TL);
+    return b;
 }
-std::vector<Binding> outputBindings(bool srvParamsHead = false, bool cbvParams = false) {
+std::vector<Binding> outputBindings(bool srvParamsHead = false, bool cbvParams = false, bool planes = false) {
     const Binding image{Bind::RwTexture};
-    return {cbvParams ? Binding{Bind::None} : (srvParamsHead ? Binding{Bind::Raw} : rw(sizeof(OutputParams))), T, TL, TL, T, T, image, image, image, image,
-            srvParamsHead ? Binding{Bind::Raw} : Binding{Bind::RwRaw}, {Bind::Structured, 16}};
+    std::vector<Binding> b{cbvParams ? Binding{Bind::None} : (srvParamsHead ? Binding{Bind::Raw} : rw(sizeof(OutputParams))), T, TL, TL, T, T, image, image, image, image,
+                           srvParamsHead ? Binding{Bind::Raw} : Binding{Bind::RwRaw}, {Bind::Structured, 16}};
+    if (planes) b.insert(b.end(), {TL, TL, image, image});
+    return b;
 }
 std::vector<Binding> exposure0Bindings() { return {rw(sizeof(ExposureParams)), T, rw(4)}; }
 std::vector<Binding> exposure1Bindings() { return {rw(sizeof(ExposureParams)), rw(4), rw(8), rw(4), rw(4), T}; }
@@ -236,9 +241,11 @@ struct Model::Impl {
     std::array<SplitLayer, KLayers> split;
     bool hasSplit = false;
     Pipeline input, output, outputRgb10, tok;
+    // a compact-head package's output stages for the 40 head values an external network writes (output_k*_h40)
+    Pipeline outputH40, outputRgb10H40;
     std::array<Pipeline, 2> exposure;
     Pipeline exposureOne;
-    bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false, compactHead = false;
+    bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false, compactHead = false, historyPlanes = false;
     bool dxilNetwork = true;
     unsigned linearLighting = 0;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
@@ -288,6 +295,12 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         m.hiresR16G16 = !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
         m.compactHead = !std::memcmp(marker.data(), "D4RCBV09", 8);
     }
+    if (fileExists(directory + "/d3d12_history_planes.bin")) {
+        const auto marker = readFile(directory + "/d3d12_history_planes.bin");
+        if (marker.size() != 8 || std::memcmp(marker.data(), "D4RH0001", 8))
+            throw std::runtime_error("unsupported history layout: " + directory + "/d3d12_history_planes.bin");
+        m.historyPlanes = true;
+    }
     const std::string packedPath = directory + "/weights_d3d12.bin";
     if (tiledWeights) {
         const auto packed = readFile(packedPath);
@@ -335,7 +348,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
             }
         }
     }
-    m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "input_k");
+    m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, "input_k");
     unsigned linear = 0;
     if (const char* v = std::getenv("D4R_ENGINE_K_LINEAR_LIGHTING")) linear = unsigned(std::strtoul(v, nullptr, 10));
     auto isLdrDir = [](const std::string& dir) {
@@ -351,10 +364,15 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     const std::string outName = m.linearLighting ? ("output_k" + linSuffix) : "output_k";
     const std::string outRgb10Name = (m.linearLighting && fileExists(directory + "/output_k_rgb10" + linSuffix + ".dxil"))
                                          ? ("output_k_rgb10" + linSuffix) : "output_k_rgb10";
-    m.output.create(device, shader(outName), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, outName.c_str());
+    m.output.create(device, shader(outName), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, outName.c_str());
     if (fileExists(directory + "/" + outRgb10Name + ".dxil"))
-        m.outputRgb10.create(device, shader(outRgb10Name), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, outRgb10Name.c_str());
-    if (fileExists(directory + "/tok_k.dxil")) m.tok.create(device, shader("tok_k"), outputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "tok_k");
+        m.outputRgb10.create(device, shader(outRgb10Name), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, outRgb10Name.c_str());
+    if (m.compactHead && fileExists(directory + "/" + outName + "_h40.dxil")) {
+        m.outputH40.create(device, shader(outName + "_h40"), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, (outName + "_h40").c_str());
+        if (fileExists(directory + "/" + outRgb10Name + "_h40.dxil"))
+            m.outputRgb10H40.create(device, shader(outRgb10Name + "_h40"), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, (outRgb10Name + "_h40").c_str());
+    }
+    if (fileExists(directory + "/tok_k.dxil")) m.tok.create(device, shader("tok_k"), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), false, m.cbvParams, "tok_k");
     if (fileExists(directory + "/exposure_k2.dxil")) {
         m.exposureOne.create(device, shader("exposure_k2"), exposure2Bindings(), false, false, "exposure_k2");
         m.hasExpOne = true;
@@ -405,6 +423,7 @@ bool Model::hasDirectOrigins() const { return impl->data.hasDirectOrigins; }
 unsigned Model::linearLighting() const { return impl->linearLighting; }
 bool Model::dxilNetwork() const { return impl->dxilNetwork; }
 bool Model::compactHead() const { return impl->compactHead; }
+bool Model::externalHead() const { return !impl->compactHead || bool(impl->outputH40); }
 void Model::recordUpload(ID3D12GraphicsCommandList* list) {
     auto& m = *impl;
     if (m.uploaded) throw std::runtime_error("model upload already recorded");
@@ -435,15 +454,25 @@ struct Engine::Impl {
     std::array<ComPtr<ID3D12Resource>, 2> main;
     std::array<ComPtr<ID3D12Resource>, 5> skip;
     ComPtr<ID3D12Resource> splitScratch;
-    struct History { ComPtr<ID3D12Resource> color, luma, feature; };
+    // color: RGBA16F, or with the model's history planes the Y, Co image (RG16F) beside cg and alpha (R16F)
+    struct History {
+        ComPtr<ID3D12Resource> color, luma, feature, cg, alpha;
+        std::vector<ID3D12Resource*> all() const {
+            std::vector<ID3D12Resource*> r{color.Get(), luma.Get(), feature.Get()};
+            if (cg) r.insert(r.end(), {cg.Get(), alpha.Get()});
+            return r;
+        }
+    };
+    DXGI_FORMAT colorFormat() const { return model.historyPlanes ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT; }
     std::array<History, 2> history;
     ComPtr<ID3D12Resource> final;           // the engine's own output, created on first use
     Heap heap;
     // Static descriptors: the layers' tables (plus an alternate parity table for dec0 tokOut), split layer tables, then history clear UAVs.
-    static constexpr UINT LayerSlots = 6, Dec0AltSlot = KLayers * LayerSlots, SplitSlots = 7, SplitBase = (KLayers + 1) * LayerSlots, ClearBase = SplitBase + KLayers * SplitSlots, ClearCount = 7, BindingBase = ClearBase + ClearCount;
+    static constexpr UINT LayerSlots = 6, Dec0AltSlot = KLayers * LayerSlots, SplitSlots = 7, SplitBase = (KLayers + 1) * LayerSlots, ClearBase = SplitBase + KLayers * SplitSlots, ClearCount = 11, BindingBase = ClearBase + ClearCount;
     // One block per distinct set of borrowed resources (the Vulkan runtime's cached descriptor sets): exposure
-    // passes 0 and 1, then input and output for each history parity.
-    static constexpr UINT BlockSlots = 72, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, OutputSlot = 40, ExposureOneSlot = 64, Blocks = 32;
+    // passes 0 and 1, then input and output for each history parity (OutputStride: bindings 0 - 15).
+    static constexpr UINT BlockSlots = 80, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, OutputSlot = 40, OutputStride = 16,
+                          ExposureOneSlot = 72, Blocks = 32;
     struct Bindings {
         FrameTextures textures{};
         FrameOutput output{};
@@ -465,6 +494,11 @@ struct Engine::Impl {
     bool exposureOn = false, initialized = false, frameSet = false, reset = false, rgb10 = false, borrowedOutput = false;
     bool trim = true;
     bool external = false, frontDone = false;
+    // the output stage for this engine's head: the external network's 40 values of a compact-head package
+    const Pipeline& outputStage(bool rgb10) const {
+        if (external && model.compactHead) return rgb10 ? model.outputRgb10H40 : model.outputH40;
+        return rgb10 ? model.outputRgb10 : model.output;
+    }
     ID3D12Resource* externalTokens = nullptr;   // the caller's (an external network's), in COMMON, never transitioned
     ID3D12Resource* externalHead = nullptr;
     unsigned previous = 0;
@@ -507,6 +541,15 @@ struct Engine::Impl {
         device->CreateUnorderedAccessView(resource, nullptr, &v, handle);
     }
     void writeBindings(Bindings& b);
+    void clearPlanes(ID3D12GraphicsCommandList* list) {   // both parities' cg and alpha planes, in UNORDERED_ACCESS
+        if (!model.historyPlanes) return;
+        const float zero[4] = {};
+        for (UINT i = 0; i < 4; ++i) {
+            const UINT c = ClearBase + 7 + i;
+            auto& h = history[i / 2];
+            list->ClearUnorderedAccessViewFloat(heap.gpuHandle(c), heap.cpuOnly(c), (i % 2 ? h.alpha : h.cg).Get(), zero, 0, nullptr);
+        }
+    }
     void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX, UINT z = 1) {
         list->SetComputeRootSignature(p.root.Get());
         list->SetPipelineState(p.state.Get());
@@ -576,29 +619,36 @@ void Engine::Impl::writeBindings(Bindings& b) {
         if (t.exposure.resource) textureView(base + ExposureOneSlot + 6, t.exposure.resource, textureFormat(t.exposure));
         else textureView(base + ExposureOneSlot + 6, t.color.resource, color);
     }
-    const auto in = inputBindings(model.srvParamsHead, model.cbvParams), ou = outputBindings(model.srvParamsHead, model.cbvParams);
+    const auto in = inputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes), ou = outputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes);
     for (unsigned i = 0; i < 2; ++i) {
-        const UINT si = base + InputSlot + i * 12, so = base + OutputSlot + i * 12;
+        const UINT si = base + InputSlot + i * 12, so = base + OutputSlot + i * OutputStride;
         auto& h = history[i]; auto& dest = history[1 - i];
         if (!model.cbvParams) bufferView(si + 0, params.Get(), in[0], InputOffset, sizeof(InputParams));
         textureView(si + 1, t.color.resource, color);
-        textureView(si + 2, h.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        textureView(si + 2, h.color.Get(), colorFormat());
         textureView(si + 3, t.motion.resource, motion);
         textureView(si + 4, t.depth.resource, depth);
         textureView(si + 5, h.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         bufferView(si + 6, external ? externalTokens : main[0].Get(), in[6]);
+        if (model.historyPlanes) textureView(si + 7, h.cg.Get(), DXGI_FORMAT_R16_FLOAT);
         if (!model.cbvParams) bufferView(so + 0, params.Get(), ou[0], OutputOffset, sizeof(OutputParams));
         textureView(so + 1, t.color.resource, color);
-        textureView(so + 2, h.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        textureView(so + 2, h.color.Get(), colorFormat());
         textureView(so + 3, h.luma.Get(), model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_FLOAT);
         textureView(so + 4, t.motion.resource, motion);
         textureView(so + 5, t.depth.resource, depth);
-        imageView(heap.cpuHandle(so + 6), dest.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        imageView(heap.cpuHandle(so + 6), dest.color.Get(), colorFormat());
         imageView(heap.cpuHandle(so + 7), dest.luma.Get(), model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_UINT);
         imageView(heap.cpuHandle(so + 8), dest.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         imageView(heap.cpuHandle(so + 9), out, outFormat);
         bufferView(so + 10, external ? externalHead : main[1].Get(), ou[10]);
         bufferView(so + 11, model.lut.Get(), ou[11]);
+        if (model.historyPlanes) {
+            textureView(so + 12, h.cg.Get(), DXGI_FORMAT_R16_FLOAT);
+            textureView(so + 13, h.alpha.Get(), DXGI_FORMAT_R16_FLOAT);
+            imageView(heap.cpuHandle(so + 14), dest.cg.Get(), DXGI_FORMAT_R16_FLOAT);
+            imageView(heap.cpuHandle(so + 15), dest.alpha.Get(), DXGI_FORMAT_R16_FLOAT);
+        }
     }
 }
 
@@ -610,8 +660,9 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
     validateKShape(shape);
     if (external) {
         if (!external->tokens || !external->head) throw std::runtime_error("an external network needs its tokens and head resources");
-        if (model.impl->compactHead)
-            throw std::runtime_error("D4RCBV09 compact-head output_k.dxil is incompatible with 40-channel external HIP networks");
+        if (model.impl->compactHead && !model.impl->outputH40)
+            throw std::runtime_error("D4RCBV09 compact-head output_k.dxil is incompatible with 40-channel external HIP networks "
+                                     "(the package has no output_k_h40.dxil: rebuild it with the current compile_k.py)");
         e.external = true; e.externalTokens = external->tokens; e.externalHead = external->head;
     } else if (!model.impl->dxilNetwork) {
         throw std::runtime_error("the K package's DXIL network was built for RDNA 4 only and would corrupt the frame on "
@@ -644,7 +695,11 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
         }
     }
     for (auto& h : e.history) {
-        h.color = texture(d, shape.outputWidth, shape.outputHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        h.color = texture(d, shape.outputWidth, shape.outputHeight, e.colorFormat());
+        if (e.model.historyPlanes) {
+            h.cg = texture(d, shape.outputWidth, shape.outputHeight, DXGI_FORMAT_R16_FLOAT);
+            h.alpha = texture(d, shape.outputWidth, shape.outputHeight, DXGI_FORMAT_R16_FLOAT);
+        }
         h.luma = texture(d, e.model.hiresR16G16 ? shape.outputWidth : shape.outputWidth * 2, shape.outputHeight * 2,
                          e.model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_TYPELESS);
         h.feature = texture(d, base.w, base.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -693,9 +748,14 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
     for (unsigned i = 0; i < 2; ++i) {
         auto& h = e.history[i];
         const UINT c = Impl::ClearBase + i * 3;
-        for (auto handle : {e.heap.cpuHandle(c), e.heap.cpuOnly(c)}) e.imageView(handle, h.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        for (auto handle : {e.heap.cpuHandle(c), e.heap.cpuOnly(c)}) e.imageView(handle, h.color.Get(), e.colorFormat());
         for (auto handle : {e.heap.cpuHandle(c + 1), e.heap.cpuOnly(c + 1)}) e.imageView(handle, h.luma.Get(), e.model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_UINT);
         for (auto handle : {e.heap.cpuHandle(c + 2), e.heap.cpuOnly(c + 2)}) e.imageView(handle, h.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (e.model.historyPlanes)   // the planes' clear views: ClearBase + 7 + 2 * parity, + 1
+            for (UINT k = 0; k < 2; ++k) {
+                const UINT pc = Impl::ClearBase + 7 + 2 * i + k;
+                for (auto handle : {e.heap.cpuHandle(pc), e.heap.cpuOnly(pc)}) e.imageView(handle, (k ? h.alpha : h.cg).Get(), DXGI_FORMAT_R16_FLOAT);
+            }
     }
 }
 Engine::~Engine() = default;
@@ -709,7 +769,7 @@ void Engine::recordInitialize(ID3D12GraphicsCommandList* list) {
     list->SetDescriptorHeaps(1, heaps);
     std::vector<D3D12_RESOURCE_BARRIER> toUav, toSrv;
     for (auto& h : e.history)
-        for (auto* r : {h.color.Get(), h.luma.Get(), h.feature.Get()}) {
+        for (auto* r : h.all()) {
             toUav.push_back(transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             toSrv.push_back(transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
         }
@@ -721,6 +781,7 @@ void Engine::recordInitialize(ID3D12GraphicsCommandList* list) {
         if (i % 3 == 1 && !e.model.hiresR16G16) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
         else list->ClearUnorderedAccessViewFloat(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zero, 0, nullptr);
     }
+    e.clearPlanes(list);
     list->ResourceBarrier(UINT(toSrv.size()), toSrv.data());
     if (e.model.hasExposure) {
         std::vector<D3D12_RESOURCE_BARRIER> toCopy{transition(e.exposureState.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)};
@@ -757,7 +818,7 @@ void Engine::setFrame(const FrameTextures& textures, const InputParams& input, c
     if (!e.captures.empty()) e.retire();
     if (finalOutput.resource) {
         const DXGI_FORMAT f = finalOutput.format != DXGI_FORMAT_UNKNOWN ? finalOutput.format : readFormat(finalOutput.resource->GetDesc().Format);
-        if (f == DXGI_FORMAT_R10G10B10A2_UNORM && !e.model.outputRgb10)
+        if (f == DXGI_FORMAT_R10G10B10A2_UNORM && !e.outputStage(true))
             throw std::runtime_error("RGB10A2 output needs the packaged output_k_rgb10 shader");
     }
     ExposureParams exposureParams{};
@@ -829,9 +890,9 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     std::vector<D3D12_RESOURCE_BARRIER> entry, exit;
     entry.push_back(transition(e.params.Get(), uav, D3D12_RESOURCE_STATE_COPY_DEST));
     if (e.exposureOn && e.model.hasExpOne) entry.push_back(transition(e.expParams.Get(), srv, D3D12_RESOURCE_STATE_COPY_DEST));
-    for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
+    for (auto* r : dest.all()) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
     if (!e.borrowedOutput) { entry.push_back(transition(e.final.Get(), srv, uav)); exit.push_back(transition(e.final.Get(), uav, srv)); }
-    if (e.reset) for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) entry.push_back(transition(r, srv, uav));
+    if (e.reset) for (auto* r : src.all()) entry.push_back(transition(r, srv, uav));
     list->ResourceBarrier(UINT(entry.size()), entry.data());
     // the frame's parameters live in the command list, so frames may be recorded while earlier ones are queued
     std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
@@ -865,9 +926,10 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             if (i % 3 == 1 && !e.model.hiresR16G16) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
             else list->ClearUnorderedAccessViewFloat(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zero, 0, nullptr);
         }
+        e.clearPlanes(list);
         std::vector<D3D12_RESOURCE_BARRIER> back;
-        for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) back.push_back(transition(r, uav, srv));
-        for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) {
+        for (auto* r : src.all()) back.push_back(transition(r, uav, srv));
+        for (auto* r : dest.all()) {
             D3D12_RESOURCE_BARRIER ub{}; ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub.UAV.pResource = r; back.push_back(ub);
         }
         list->ResourceBarrier(UINT(back.size()), back.data());
@@ -990,10 +1052,10 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     }
     if (e.model.tok.state) {
         const auto lb = e.shape.layers[0];
-        e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * 12, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
+        e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * Impl::OutputStride, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
                    e.model.cbvParams ? OutputOffset : UINT64_MAX);
     }
-    e.dispatch(list, e.rgb10 ? e.model.outputRgb10 : e.model.output, base + Impl::OutputSlot + e.previous * 12,
+    e.dispatch(list, e.outputStage(e.rgb10), base + Impl::OutputSlot + e.previous * Impl::OutputStride,
                (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
                e.model.cbvParams ? OutputOffset : UINT64_MAX);
     mark(4 + KLayers);
@@ -1040,9 +1102,9 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     std::vector<D3D12_RESOURCE_BARRIER> entry, exit;
     entry.push_back(transition(e.params.Get(), uav, D3D12_RESOURCE_STATE_COPY_DEST));
     if (e.exposureOn && e.model.hasExpOne) entry.push_back(transition(e.expParams.Get(), srv, D3D12_RESOURCE_STATE_COPY_DEST));
-    for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
+    for (auto* r : dest.all()) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
     if (!e.borrowedOutput) { entry.push_back(transition(e.final.Get(), srv, uav)); exit.push_back(transition(e.final.Get(), uav, srv)); }
-    if (e.reset) for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) entry.push_back(transition(r, srv, uav));
+    if (e.reset) for (auto* r : src.all()) entry.push_back(transition(r, srv, uav));
     list->ResourceBarrier(UINT(entry.size()), entry.data());
     std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
     const auto at = e.params->GetGPUVirtualAddress();
@@ -1071,9 +1133,10 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             if (i % 3 == 1 && !e.model.hiresR16G16) list->ClearUnorderedAccessViewUint(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zeroes, 0, nullptr);
             else list->ClearUnorderedAccessViewFloat(e.heap.gpuHandle(c), e.heap.cpuOnly(c), r, zero, 0, nullptr);
         }
+        e.clearPlanes(list);
         std::vector<D3D12_RESOURCE_BARRIER> back;
-        for (auto* r : {src.color.Get(), src.luma.Get(), src.feature.Get()}) back.push_back(transition(r, uav, srv));
-        for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) {
+        for (auto* r : src.all()) back.push_back(transition(r, uav, srv));
+        for (auto* r : dest.all()) {
             D3D12_RESOURCE_BARRIER ub{}; ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub.UAV.pResource = r; back.push_back(ub);
         }
         list->ResourceBarrier(UINT(back.size()), back.data());
@@ -1125,7 +1188,7 @@ void Engine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& pr
     list->SetDescriptorHeaps(1, heaps);
     const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     std::vector<D3D12_RESOURCE_BARRIER> entry, exit;
-    for (auto* r : {dest.color.Get(), dest.luma.Get(), dest.feature.Get()}) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
+    for (auto* r : dest.all()) { entry.push_back(transition(r, srv, uav)); exit.push_back(transition(r, uav, srv)); }
     if (!e.borrowedOutput) { entry.push_back(transition(e.final.Get(), srv, uav)); exit.push_back(transition(e.final.Get(), uav, srv)); }
     if (e.model.srvParamsHead) { entry.push_back(transition(e.params.Get(), uav, ParamsReadState)); exit.push_back(transition(e.params.Get(), ParamsReadState, uav)); }
     list->ResourceBarrier(UINT(entry.size()), entry.data());
@@ -1134,10 +1197,10 @@ void Engine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& pr
     uavBarrier(list, e.externalHead);
     if (e.model.tok.state) {
         const auto lb = e.shape.layers[0];
-        e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * 12, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
+        e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * Impl::OutputStride, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
                    e.model.cbvParams ? OutputOffset : UINT64_MAX);
     }
-    e.dispatch(list, e.rgb10 ? e.model.outputRgb10 : e.model.output, base + Impl::OutputSlot + e.previous * 12,
+    e.dispatch(list, e.outputStage(e.rgb10), base + Impl::OutputSlot + e.previous * Impl::OutputStride,
                (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
                e.model.cbvParams ? OutputOffset : UINT64_MAX);
     mark(1);
@@ -1189,6 +1252,9 @@ uint64_t Engine::headBytes() const { auto s = impl->shape.layers[0]; return uint
 uint64_t Engine::networkTokenBytes(const Shape& shape) { const auto s = shape.layers[0]; return uint64_t(s.w) * s.h * 16 * 2; }
 uint64_t Engine::networkHeadBytes(const Shape& shape) { const auto s = shape.layers[0]; return uint64_t(s.w) * s.h * 40 * 2; }
 std::array<ID3D12Resource*, 3> Engine::historyImages() const {
+    // the replay's history seeds and readbacks are RGBA16F colour images
+    if (impl->model.historyPlanes)
+        throw std::runtime_error("the history images need K stages built with K_HIST_PLANAR=0 (the package has d3d12_history_planes.bin)");
     auto& h = impl->history[impl->previous]; return {h.color.Get(), h.luma.Get(), h.feature.Get()};
 }
 #include "runtime_m_rdna3.inc"

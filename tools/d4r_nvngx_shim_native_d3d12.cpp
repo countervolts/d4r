@@ -375,11 +375,12 @@ d4r::dx::RModel* native_engine_rr(unsigned preset)
         // RDNA 3 (no FP8 matrices): presets D and E from the RDNA 3 packages engine\rr-d-gfx11 / rr-e-gfx11
         // (build_native_model.sh with D4R_RR_GFX11=1, then compile_rr_dxil.py: f16 WMMA, ZLUDA's gfx11 FP8 arithmetic
         // exactly, no FP8 instruction), as the Vulkan route takes them; D4R_ENGINE_MODEL_RR_D/E_GFX11_DIR override.
-        // Preset F has no RDNA 3 arithmetic on any route.
-        static const char* gfx11Variables[] = {"D4R_ENGINE_MODEL_RR_D_GFX11_DIR", "D4R_ENGINE_MODEL_RR_E_GFX11_DIR"};
-        static const wchar_t* gfx11Folders[] = {L"\\engine\\rr-d-gfx11", L"\\engine\\rr-e-gfx11"};
+        // Preset F likewise from engine\rr-f-gfx11 (compile_rr2.py with D4R_RR_GFX11=1, then compile_rr_dxil.py).
+        static const char* gfx11Variables[] = {"D4R_ENGINE_MODEL_RR_D_GFX11_DIR", "D4R_ENGINE_MODEL_RR_E_GFX11_DIR",
+                                              "D4R_ENGINE_MODEL_RR_F_GFX11_DIR"};
+        static const wchar_t* gfx11Folders[] = {L"\\engine\\rr-d-gfx11", L"\\engine\\rr-e-gfx11", L"\\engine\\rr-f-gfx11"};
         const bool fp8 = rdna4_installed() || env_string("D4R_ENGINE_M_BACKEND")=="fp8";
-        const bool gfx11 = !fp8 && i < 2 && amd_render_generation(g.device) == AmdGeneration::Rdna3 &&
+        const bool gfx11 = !fp8 && amd_render_generation(g.device) == AmdGeneration::Rdna3 &&
                            env_uint("D4R_D3D12_RR_GFX11", 1) != 0;
         const auto directory=gfx11 ? engine_model_directory(gfx11Variables[i],gfx11Folders[i]) : engine_model_directory(variables[i],folders[i]);
         if(GetFileAttributesA((directory+"/rr-d3d12.txt").c_str())==INVALID_FILE_ATTRIBUTES){
@@ -392,7 +393,7 @@ d4r::dx::RModel* native_engine_rr(unsigned preset)
                                   metadata.find("\narithmetic gfx11") != std::string::npos;
         if(!fp8 && !packageGfx11){
             logf("engine backend (D3D12 RR %c): needs an RDNA 4 GPU (FP8 WMMA)%s; not loaded",char('D'+i),
-                 i < 2 ? " or an RDNA 3 package (engine\\rr-d-gfx11, rr-e-gfx11)" : "");return;}
+                 " or an RDNA 3 package (engine\\rr-d-gfx11, rr-e-gfx11, rr-f-gfx11)");return;}
         if(fp8 && packageGfx11){
             logf("engine backend (D3D12 RR %c): %s is an RDNA 3 package; not loaded on this GPU",char('D'+i),directory.c_str());return;}
         try { auto model=std::make_unique<d4r::dx::RModel>(g.device,directory);
@@ -437,10 +438,11 @@ bool native_engine_rr_present(unsigned preset)
     const unsigned i = preset - 4;
     static const char* variables[] = {"D4R_ENGINE_MODEL_RR_D_DIR", "D4R_ENGINE_MODEL_RR_E_DIR", "D4R_ENGINE_MODEL_RR_F_DIR"};
     static const wchar_t* folders[] = {L"\\engine\\rr-d", L"\\engine\\rr-e", L"\\engine\\rr-f"};
-    static const char* gfx11Variables[] = {"D4R_ENGINE_MODEL_RR_D_GFX11_DIR", "D4R_ENGINE_MODEL_RR_E_GFX11_DIR"};
-    static const wchar_t* gfx11Folders[] = {L"\\engine\\rr-d-gfx11", L"\\engine\\rr-e-gfx11"};
+    static const char* gfx11Variables[] = {"D4R_ENGINE_MODEL_RR_D_GFX11_DIR", "D4R_ENGINE_MODEL_RR_E_GFX11_DIR",
+                                              "D4R_ENGINE_MODEL_RR_F_GFX11_DIR"};
+    static const wchar_t* gfx11Folders[] = {L"\\engine\\rr-d-gfx11", L"\\engine\\rr-e-gfx11", L"\\engine\\rr-f-gfx11"};
     const bool fp8 = rdna4_installed() || env_string("D4R_ENGINE_M_BACKEND") == "fp8";
-    const bool gfx11 = !fp8 && i < 2 && amd_render_generation(g.device) == AmdGeneration::Rdna3 &&
+    const bool gfx11 = !fp8 && amd_render_generation(g.device) == AmdGeneration::Rdna3 &&
                        env_uint("D4R_D3D12_RR_GFX11", 1) != 0;
     const auto directory = gfx11 ? engine_model_directory(gfx11Variables[i], gfx11Folders[i])
                                  : engine_model_directory(variables[i], folders[i]);
@@ -1354,12 +1356,20 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
 #ifdef D4R_ENGINE_D3DHIP
         // d3dhip for preset F: the network's fourteen stages as the package's HIP code objects (hip/rr2_*.hsaco,
         // engine/d3d12/hip_net_rr.h) between the engine's front and back, which run in the game's list split around
-        // them, as presets M and L do. D4R_DX_NET=dxil or D4R_RR_DX_NET=dxil keeps the DXIL network.
-        if (!feature.engineDx && model->preset() == 6 && !feature.engineMHipFailed && env_string("D4R_DX_NET") != "dxil" &&
+        // them, as presets M and L do. D4R_DX_NET=dxil or D4R_RR_DX_NET=dxil keeps the DXIL network. An RDNA 3 model
+        // (rr-f-gfx11) takes the code objects of its own folder: the RR_GFX11 stages translated to HIP
+        // (kernels/rr/build_vkhip_f.sh's gfx11 route, every network stage). Presets D and E on RDNA 3 likewise, from
+        // rr-d-gfx11 / rr-e-gfx11's hip/ (engine/rr/hip/build.sh: the Vulkan vkhip route's RDNA3 stages enc1 - dec0).
+        const bool presetF = model->preset() == 6;
+        if (!feature.engineDx && (presetF || model->gfx11()) && !feature.engineMHipFailed && env_string("D4R_DX_NET") != "dxil" &&
             env_string("D4R_RR_DX_NET") != "dxil")
         {
-            const std::string directory = engine_model_directory("D4R_ENGINE_MODEL_RR_F_DIR", L"\\engine\\rr-f");
-            if (GetFileAttributesA((directory + "/hip/rr2_dec0_0.hsaco").c_str()) != INVALID_FILE_ATTRIBUTES &&
+            const std::string directory =
+                presetF ? (model->gfx11() ? engine_model_directory("D4R_ENGINE_MODEL_RR_F_GFX11_DIR", L"\\engine\\rr-f-gfx11")
+                                          : engine_model_directory("D4R_ENGINE_MODEL_RR_F_DIR", L"\\engine\\rr-f"))
+                : model->preset() == 4 ? engine_model_directory("D4R_ENGINE_MODEL_RR_D_GFX11_DIR", L"\\engine\\rr-d-gfx11")
+                                       : engine_model_directory("D4R_ENGINE_MODEL_RR_E_GFX11_DIR", L"\\engine\\rr-e-gfx11");
+            if (GetFileAttributesA((directory + (presetF ? "/hip/rr2_dec0_0.hsaco" : "/hip/dec0.hsaco")).c_str()) != INVALID_FILE_ATTRIBUTES &&
                 engine_dx_split_ready() && (feature.splitFence != nullptr || create_native_split(feature)) &&
                 load_hip_net() && g_hipApi.rrCreate != nullptr)
             {
@@ -1369,7 +1379,7 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
                     state->denoiser = std::make_unique<d4r::dx::GameDenoiser>(*model, feature.outWidth, feature.outHeight,
                                                                               p.renderWidth, p.renderHeight, true);
                     char error[256] = {};
-                    state->hipRr = g_hipApi.rrCreate(g.device, directory.c_str(), 1, p.renderWidth, p.renderHeight,
+                    state->hipRr = g_hipApi.rrCreate(g.device, directory.c_str(), presetF ? 1 : 0, p.renderWidth, p.renderHeight,
                                                      feature.outWidth, feature.outHeight, state->denoiser->arena(),
                                                      state->denoiser->arenaBytes(), error, sizeof(error));
                     if (state->hipRr == nullptr)
@@ -1380,13 +1390,13 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
                     state->rrWidth = p.renderWidth;
                     state->rrHeight = p.renderHeight;
                     feature.engineDx = std::move(state);
-                    logf("engine backend (D3D12 RR F): feature %u runs in the game's command list (%ux%u -> %ux%u) with "
-                         "its network on the model's HIP layers (d3dhip)",
+                    logf("engine backend (D3D12 RR %c): feature %u runs in the game's command list (%ux%u -> %ux%u) with "
+                         "its network on the model's HIP layers (d3dhip)", char('D' + feature.preset - 4),
                          feature.handle.Id, p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight);
                 }
                 catch (const std::exception &error)
                 {
-                    logf("engine backend (D3D12 RR F, d3dhip): %s; using the DXIL network", error.what());
+                    logf("engine backend (D3D12 RR %c, d3dhip): %s; using the DXIL network", char('D' + feature.preset - 4), error.what());
                 }
             }
         }
@@ -1566,7 +1576,7 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         // set. A package or driver it cannot use falls through to d3dhip and then the DXIL network.
         const unsigned d3dacoK = env_uint("D4R_D3DACO_K", 0);
         const AmdGeneration gen = amd_render_generation(g.device);
-        if (feature.engineDx == nullptr && !feature.engineKAcoFailed && !model->compactHead() && d3dacoK != 0 &&
+        if (feature.engineDx == nullptr && !feature.engineKAcoFailed && model->externalHead() && d3dacoK != 0 &&
             (d3dacoK == 1 || env_uint("D4R_PREFER_ACCURACY", 0) == 0) &&
             (gen == AmdGeneration::Rdna3 || gen == AmdGeneration::Rdna4))
         {

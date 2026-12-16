@@ -73,8 +73,12 @@ layout(set = 0, binding = 6, std430) writeonly buffer Out { f16vec4 v[]; } outb;
 #ifndef HIST_PLANAR
 #define HIST_PLANAR 0
 #endif
-#if HIST_PLANAR && !defined(D4R_HLSL)
+#if HIST_PLANAR
+#ifdef D4R_HLSL
+D4R_SAMPLER(histCgTex, t7, s7)
+#else
 layout(set = 0, binding = 7) uniform sampler2D histCgTex;
+#endif
 vec3 historyAt(vec2 uv) { return vec3(textureLod(histTex, uv, 0.0).rg, textureLod(histCgTex, uv, 0.0).r); }
 #else
 vec3 historyAt(vec2 uv) { return textureLod(histTex, uv, 0.0).rgb; }

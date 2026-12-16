@@ -49,6 +49,9 @@ struct ExternalNetworkRr
     };
     Network *network = nullptr;
     Image front[3], back[3];
+    // Preset F, when the network runs decoder 0's second block (stage 15): its surfaces 176 (RGBA8 SNORM), 184 and 192
+    // (RGBA8) and 200 (RGBA16F) at the render size, which the back copies into the engine's images
+    Image fBack[4];
 };
 struct RFrameSettings
 {
@@ -66,6 +69,7 @@ class RModel
     RModel(const RModel &) = delete;
     RModel &operator=(const RModel &) = delete;
     uint32_t preset() const;
+    bool gfx11() const;   // an RDNA 3 model ("arithmetic gfx11": f16 WMMA, no FP8 instruction)
     void upload();
 
   private:

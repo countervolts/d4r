@@ -32,10 +32,10 @@ DLSSD_SHA256 = '4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80
 # model -> (preset, create flags, the dump the model is compiled from)
 FRAMES = {'k': (11, 0x4b), 'e': (5, 0xa), 'f': (6, 0xa), 'l': (12, 0x4b), 'm': (13, 0x4b)}
 RR_MODELS = ('rr-d', 'rr-e', 'rr-f')
-# RDNA3's Ray Reconstruction packages (D and E only: no FP8 matrices; build_native_model.py with D4R_RR_GFX11=1, then
-# compile_rr_dxil.py's gfx11 build). On an RDNA3 GPU they are built with rr-d / rr-e: the Vulkan route and the D3D12
-# engine load them there instead of the FP8 packages (docs/rr-d3d12-rdna3.md).
-RR_GFX11_MODELS = ('rr-d-gfx11', 'rr-e-gfx11')
+# RDNA3's Ray Reconstruction packages (no FP8 matrices: build_native_model.py, or compile_rr2.py for F, with
+# D4R_RR_GFX11=1, then compile_rr_dxil.py's gfx11 build). On an RDNA3 GPU they are built with rr-d / rr-e / rr-f: the
+# Vulkan route and the D3D12 engine load them there instead of the FP8 packages (docs/rr-d3d12-rdna3.md).
+RR_GFX11_MODELS = ('rr-d-gfx11', 'rr-e-gfx11', 'rr-f-gfx11')
 MODELS = RR_MODELS + RR_GFX11_MODELS + ('k', 'k-ldr', 'e', 'f', 'l', 'l-ldr', 'm', 'm-ldr')
 # what the native D3D12 engine runs (E and F, DLSS 3's CNN, run on the Vulkan engine only)
 DEFAULT_MODELS = RR_MODELS + ('k', 'k-ldr', 'm', 'm-ldr', 'l', 'l-ldr')
@@ -266,19 +266,20 @@ class Builder:
     def rr(self, name):
         """Ray Reconstruction model NAME from nvngx_dlssd.dll alone, with its D3D12 shaders"""
         dll, engine, out = self.runtime / 'nvngx_dlssd.dll', self.kit / 'engine', self.work / name
-        if name == 'rr-f':
-            self.python('ptx-rr.log', self.kit / 'kernels' / 'tools' / 'extract_dlss_ptx.py', dll, self.work / 'ptx-rr')
-            self.python('rr-f.log', engine / 'compile_rr2.py', '--dll', dll, out, '--ptx-dir', self.work / 'ptx-rr')
-        else:
-            gfx11 = name in RR_GFX11_MODELS
-            previous = os.environ.get('D4R_RR_GFX11')
-            os.environ['D4R_RR_GFX11'] = '1' if gfx11 else '0'
-            try:
+        gfx11 = name in RR_GFX11_MODELS
+        previous = os.environ.get('D4R_RR_GFX11')
+        os.environ['D4R_RR_GFX11'] = '1' if gfx11 else '0'
+        try:
+            if name.startswith('rr-f'):
+                if not (self.work / 'ptx-rr').is_dir():
+                    self.python('ptx-rr.log', self.kit / 'kernels' / 'tools' / 'extract_dlss_ptx.py', dll, self.work / 'ptx-rr')
+                self.python(f'{name}.log', engine / 'compile_rr2.py', '--dll', dll, out, '--ptx-dir', self.work / 'ptx-rr')
+            else:
                 self.python(f'{name}.log', engine / 'rr' / 'build_native_model.py', '--dll', dll,
                             name.removesuffix('-gfx11')[-1].upper(), out)
-            finally:
-                if previous is None: os.environ.pop('D4R_RR_GFX11', None)
-                else: os.environ['D4R_RR_GFX11'] = previous
+        finally:
+            if previous is None: os.environ.pop('D4R_RR_GFX11', None)
+            else: os.environ['D4R_RR_GFX11'] = previous
         self.python(f'{name}-d3d12.log', engine / 'compile_rr_dxil.py', out)
         # native-work holds the generated sources the shaders were built from; the runtime reads none of it
         self.place(name, out, ignore=('native-work',))
@@ -346,9 +347,9 @@ def main():
     if not (kit / 'bin' / 'spirv-opt.exe').is_file():
         fail(f'spirv-opt.exe is missing from {kit / "bin"} (an incomplete d4r folder; extract the release again)')
     os.environ['D4R_SPIRV_OPT'] = str(kit / 'bin' / 'spirv-opt.exe')
-    # an RDNA3 GPU: its own RR D / E packages beside the FP8 ones (which only an RDNA4 GPU loads)
+    # an RDNA3 GPU: its own RR D / E / F packages beside the FP8 ones (which only an RDNA4 GPU loads)
     if arch.startswith('gfx110'):
-        for name in ('rr-d', 'rr-e'):
+        for name in ('rr-d', 'rr-e', 'rr-f'):
             if name in models and f'{name}-gfx11' not in models:
                 models.insert(models.index(name) + 1, f'{name}-gfx11')
         rr_models = [m for m in models if m in RR_MODELS + RR_GFX11_MODELS]

@@ -27,23 +27,54 @@ if [[ "$ARCH" == gfx110[0-3] ]]; then
 t = os.path.getsize(sys.argv[1])
 print(next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if (n + 511) // 512 * 512 + 2 * n == t))" "$1"; }
     G11=(-mllvm -amdgpu-use-amdgpu-trackers=1)
+    # D4R_RRVK_GFX11_D3DHIP=1: every network stage for d3dhip on native Windows D3D12 (engine/d3d12/hip_net_rr.cpp), where
+    # they beat AMD's D3D12 compiler on the same stages' DXIL (RX 7700 XT, 26.10.1, harness, 2026-12-16: 19.70 -> 16.90 ms
+    # at 1280x720 -> 2560x1440, 43.45 -> 35.96 at 1080p -> 4K; the same quality-scene figures). The HIP runtime takes
+    # the deep stages' scratch, which vkhip refuses, so this set is for d3dhip only.
+    D3DHIP="${D4R_RRVK_GFX11_D3DHIP:-0}"
+    # d3dhip also takes the deep stages' phases (rr2_m.comp RR2_PHASE 1 - 4, and 5 for a decoder's first kernel:
+    # rr2_<stage>_p<k>.hsaco, the windows across from the parameters, RR2_GXW_PARAM), which hip_net_rr.cpp runs where a
+    # level has few windows, and per stage the flags that measured fastest there (RX 7700 XT, 26.10.1, ROCm 7.2's clang,
+    # harness, 1280x720 -> 2560x1440, 2026-12-16): without CU mode and with wave priority the stages that spill
+    # (dec3_0 0.56 -> 0.43 ms, dec3_1 0.53 -> 0.41, dec2_0 0.69 -> 0.64, enc2 0.70 -> 0.64), the max-ILP scheduler for
+    # dec4_0 (0.42 -> 0.40) and decoder 0's first kernel widened (RR_G11_WIDE, 1.86 -> 1.80); the network 12.37 -> 11.8 ms
+    if [[ "$D3DHIP" == 1 ]]; then
+        D4R_RRVK_GFX11_STAGES="enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1"
+        D4R_RR_G11_WIDE="${D4R_RR_G11_WIDE-dec0_0}"
+        while read -r key name _ _ _ _ _ _ _ _; do
+            [[ "$key" == phases ]] && D4R_RRVK_GFX11_STAGES+=" ${name}_p1 ${name}_p2 ${name}_p3 ${name}_p4"
+            [[ "$key" == phasesx ]] && D4R_RRVK_GFX11_STAGES+=" ${name}_p1 ${name}_p2 ${name}_p3 ${name}_p4 ${name}_p5"
+        done < "$MODEL/rr.txt"
+    fi
+    d3dhipFlags() {
+        [[ "$D3DHIP" == 1 ]] || return 0
+        case "${1%_p?}" in
+            enc2|enc3|enc5|dec3_0|dec3_1|dec2_0|dec2_1) echo "-mno-cumode -mllvm -amdgpu-set-wave-priority" ;;
+            dec4_0) echo "-mllvm -amdgpu-sched-strategy=max-ilp" ;;
+            dec0_1) echo "-DGLSL_IMAGE_TABLE_AT=2048" ;;
+        esac
+    }
     for STAGE in enc0 ${D4R_RRVK_GFX11_STAGES:-}; do
-        WIDE=(); case " ${D4R_RR_G11_WIDE-} " in *" $STAGE "*) WIDE=(-DRR_G11_WIDE) ;; esac
-        DEFS=(-DRR_EXACT_CONVERT -DRR_GFX11 -DRR_G11_FAST "${WIDE[@]}" -DW_WIDE="$(wide "$MODEL/weights-${STAGE}m.bin")u")
-        if [[ "$STAGE" == enc0 ]]; then
-            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/enc0" -I"$HERE/../../engine/rr" "$MODEL/native-work/enc0/enc0_m.comp" \
-                > "$TMP/enc0_m.preprocessed.comp"
-            python3 "$HERE/rr2_hybrid_prep.py" "$TMP/enc0_m.preprocessed.comp" "$TMP/enc0.comp"
-            python3 "$HERE/glsl2hip.py" --rolled=hd,br --include=glsl_hip_hybrid.h "$TMP/enc0.comp" rr2_enc0 "$TMP/rr2_enc0.hip"
+        BASE="$STAGE"; PHASE=()
+        if [[ "$STAGE" == *_p[1-5] ]]; then BASE="${STAGE%_p?}"; PHASE=(-DRR2_GXW_PARAM -DRR2_PHASE="${STAGE##*_p}"); fi
+        WIDE=(); [[ -z "${PHASE[*]}" ]] && case " ${D4R_RR_G11_WIDE-} " in *" $STAGE "*) WIDE=(-DRR_G11_WIDE) ;; esac
+        DEFS=(-DRR_EXACT_CONVERT -DRR_GFX11 -DRR_G11_FAST "${WIDE[@]}" "${PHASE[@]}" -DW_WIDE="$(wide "$MODEL/weights-${BASE}m.bin")u")
+        if [[ "$STAGE" == enc0 || "$STAGE" == dec0_1 ]]; then   # the hybrid stages (dec0_1: d3dhip only, its image table in
+            # its parameters at byte 2048, engine/d3d12/hip_net_rr.cpp F_TABLE_AT)
+            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$STAGE" -I"$HERE/../../engine/rr" "$MODEL/native-work/$STAGE/${STAGE}_m.comp" \
+                > "$TMP/${STAGE}_m.preprocessed.comp"
+            python3 "$HERE/rr2_hybrid_prep.py" "$TMP/${STAGE}_m.preprocessed.comp" "$TMP/$STAGE.comp"
+            python3 "$HERE/glsl2hip.py" --rolled=hd,br --include=glsl_hip_hybrid.h "$TMP/$STAGE.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
         else
-            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$STAGE" -I"$HERE/../../engine/rr" "$HERE/../../engine/rr/rr2_m.comp" \
+            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$BASE" -I"$HERE/../../engine/rr" "$HERE/../../engine/rr/rr2_m.comp" \
                 > "$TMP/$STAGE.comp"
             python3 "$HERE/glsl2hip.py" '--rolled=hd,br,ks>2' "$TMP/$STAGE.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
         fi
+        # shellcheck disable=SC2046
         "$ROCM/lib/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode -DGLSL_GFX11 \
-            -fno-hip-fp32-correctly-rounded-divide-sqrt ${D4R_RRVK_FLAGS:-} --rocm-path="$ROCM" ${LIB[@]+"${LIB[@]}"} -I"$HERE" "${G11[@]}" \
-            --no-gpu-bundle-output -o "$TMP/rr2_$STAGE.hsaco" "$TMP/rr2_$STAGE.hip"
-        "$ROCM/lib/llvm/bin/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
+            -fno-hip-fp32-correctly-rounded-divide-sqrt ${D4R_RRVK_FLAGS:-} $(d3dhipFlags "$STAGE") --rocm-path="$ROCM" \
+            ${LIB[@]+"${LIB[@]}"} -I"$HERE" "${G11[@]}" --no-gpu-bundle-output -o "$TMP/rr2_$STAGE.hsaco" "$TMP/rr2_$STAGE.hip"
+        [[ "$D3DHIP" == 1 ]] || "$ROCM/lib/llvm/bin/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
             { echo "rr2_$STAGE spills to scratch" >&2; exit 1; }
         cp "$TMP/rr2_$STAGE.hsaco" "$MODEL/hip/rr2_$STAGE.hsaco"
     done

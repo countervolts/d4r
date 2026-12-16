@@ -197,6 +197,13 @@ struct Pipeline
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
         pso.pRootSignature = root.Get();
         pso.CS = {dxil.data(), dxil.size()};
+        // D4R_TRACE_STAGES (as on the Vulkan routes): each shader before the driver compiles it, so that a driver
+        // crash names its shader
+        if (std::getenv("D4R_TRACE_STAGES"))
+        {
+            std::fprintf(stderr, "d4r engine: creating %s\n", path.c_str());
+            std::fflush(stderr);
+        }
         if (const HRESULT hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&state)); FAILED(hr))
         {
             char code[16];

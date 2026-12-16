@@ -78,7 +78,14 @@ D4R_SAMPLER(histTex, t2, s2)
 D4R_SAMPLER(hiresTex, t3, s3)
 D4R_SAMPLER(motionTex, t4, s4)
 D4R_SAMPLER(depthTex, t5, s5)
+// HIST_PLANAR (below): histOut is the R16G16 Y, Co image, Cg and alpha are R16 images on registers 12 to 15
 RWTexture2D<float4> histOut : register(u6);
+#if defined(HIST_PLANAR) && HIST_PLANAR
+D4R_SAMPLER(histCgTex, t12, s12)
+D4R_SAMPLER(histATex, t13, s13)
+RWTexture2D<float4> histCgOut : register(u14);
+RWTexture2D<float4> histAOut : register(u15);
+#endif
 #if D4R_HIRES_R16G16
 RWTexture2D<float2> hiresOut : register(u7);
 #else
@@ -757,7 +764,12 @@ void main()
 
         const vec2 qv = q * p.invOutValid;
         bool noHist = (p.flags & 1u) != 0u || qv.x < 0.0 || qv.x > 1.0 || qv.y < 0.0 || qv.y > 1.0;
+#if HIST_PLANAR
+        const vec2 huv = q * p.invOut;
+        const vec4 hist = vec4(textureLod(histTex, huv, 0.0).rg, textureLod(histCgTex, huv, 0.0).r, textureLod(histATex, huv, 0.0).r);
+#else
         const vec4 hist = textureLod(histTex, q * p.invOut, 0.0);
+#endif
         {
             precise const float chk = fma(sig, hist.b, fma(hist.r, hist.g, fma(Hq.x, Hq.y, Hq.z * Hq.w)));
             noHist = noHist || !(abs(chk) < uintBitsToFloat(0x7F800000u));
@@ -886,7 +898,12 @@ void main()
             if (chroma.x - chroma.y - 1e-5 < -lim) lim = chroma.y - chroma.x + 1e-5;
             if (-chroma.x - chroma.y - 1e-5 < -lim) lim = chroma.x + chroma.y + 1e-5;
             const float sc = lim <= Y ? 1.0 : Y / lim;
-            imageStore(histOut, pix, vec4(Y, chroma * sc, clamp(max(f344 / (f344 + 1.0), p.minAlpha), 0.0, 1.0)));
+            const vec4 hNew = vec4(Y, chroma * sc, clamp(max(f344 / (f344 + 1.0), p.minAlpha), 0.0, 1.0));
+#if HIST_PLANAR
+            imageStore(histOut, pix, vec4(hNew.xy, 0.0, 0.0)); imageStore(histCgOut, pix, vec4(hNew.z)); imageStore(histAOut, pix, vec4(hNew.w));
+#else
+            imageStore(histOut, pix, hNew);
+#endif
         }
         if (pix.x < p.outSize.x && pix.y < p.outSize.y)
         {

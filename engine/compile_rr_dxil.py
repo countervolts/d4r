@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -175,6 +176,22 @@ def build_de(model, output, lines, compiler, gfx11=False):
         if words:scratch.append(f'scratch {name} {words}')
         compile_dxil(hlsl, output, compiler, wave)
         print(f'RR {chr(64+preset)} {name}: HLSL',flush=True)
+    if gfx11 and (model/'enc0.generated.comp').is_file() and (model/'native-work'/'enc0').is_dir():
+        # encoder 0's translated feature gather alone (gen_enc0_m.py --gather-hip: each window's 1000 words to binding
+        # 23), for d3dhip's encoder 0 on HIP (engine/rr/hip/rr_enc0.hip): the runtime takes it when the file is there
+        work=model/'native-work'/'enc0'
+        gather=work/'enc0_gather.comp'
+        subprocess.run([sys.executable,str(HERE/'rr'/'gen_enc0_m.py'),str(model/'enc0.generated.comp'),str(gather),'--gather-hip'],
+                       check=True,stdout=subprocess.DEVNULL)
+        enc0=next(l.split() for l in lines if l.startswith('stage enc0 '))
+        defs=['-DRR_EXACT_CONVERT','-DRR_GFX11',f'-DW_WIDE={wide_offset(model/enc0[4])}u']+(['-DRR_PRESET_D'] if preset==4 else [])
+        exe=shutil.which('glslangValidator') or str(Path(os.environ.get('VULKAN_SDK','C:/VulkanSDK/1.4.341.1'))/'Bin/glslangValidator.exe')
+        source=subprocess.check_output([exe,'-E',*defs,'-I'+str(work),'-I'+str(HERE/'rr'),str(gather)],text=True)
+        hlsl=output/'enc0g.hlsl'
+        # param_groups: its records' window index needs the dispatch grid (D3D12 has no gl_NumWorkGroups)
+        hlsl.write_text(translate(source,0,speed=True,loop_zero_offset=PARAM_BYTES['enc0'],precise=True,param_groups=1,gfx11=True))
+        compile_dxil(hlsl, output, compiler, int(enc0[3]))
+        print(f'RR {chr(64+preset)} enc0g: HLSL (gfx11, the gather for encoder 0 on HIP)',flush=True)
     for p in (0,1):hlsl_build.build(HERE/'exposure_k.comp',output/f'exposure_rr{p}.dxil',[f'PASS={p}','MODE=2'],dxc=compiler)
     # gfx11: the runtime accepts the model's `arithmetic gfx11` only with this line (shaders built for it)
     (output/'rr-d3d12.txt').write_text('D4RRDX01\n'+('arithmetic gfx11\n' if gfx11 else '')+'\n'.join(scratch)+'\n',newline='\n')
@@ -480,6 +497,84 @@ def build_f(model, output, lines, compiler):
     print(f'RR F: {written} stages, {len(phases)} four-phase stages',flush=True)
 
 
+def build_f_gfx11(model, output, lines, compiler):
+    """An RDNA3 preset F model (compile_rr2.py with D4R_RR_GFX11=1): every stage's and phase's RR_GFX11 source as
+    compile_rr2.py preprocessed it (<shader>.preprocessed.comp) on f16 WMMA (rr_hlsl.translate gfx11), the f16 weights
+    from the widened copies as they are (no FP8 tiles), and the phases' input pass (phasesx P5). None of the gfx12
+    builder's FP8 rewrites apply."""
+    stages={};phases={}
+    for line in lines:
+        f=line.split()
+        if not f:continue
+        if f[0]=='stage':stages[f[1]]=f
+        elif f[0] in ('phases','phasesx'):phases[f[1]]=f
+    needed=copy_model(model,lines,True)
+    missing=[n for n in needed if not (model/n).is_file()]
+    if missing:raise ValueError('incomplete F model: missing '+', '.join(sorted(set(missing))))
+    if output!=model:
+        for name in needed:shutil.copy2(model/name, output/name)
+    def source_of(spv):
+        pre=model/(Path(spv).stem+'.preprocessed.comp')
+        if not pre.is_file():raise ValueError(f'{pre.name} is missing: rebuild the gfx11 F model with the current compile_rr2.py')
+        return pre.read_text()
+    scratch=['arithmetic gfx11'];exposure=[]
+    # the translated pixel stages (decoder 0's second kernel, the output passes): the gfx12 build's peepholes
+    # (rr2_pixel_opt, exact rules only) and DXC -O3 (D4R_F_G11_PIXEL_OPT=0: neither). RX 7700 XT, 2560x1440 output,
+    # 2026-12-16: 16.95 -> 16.51 ms at 1280x720, 9.49 -> 9.13 at 853x480, the same quality-scene figures. Not encoder 0's
+    # gather: its gfx11 translation breaks under them (quality-scene PSNR 23.3 -> 14.0)
+    from d3d12 import rr2_pixel_opt
+    pixel_opt=os.environ.get('D4R_F_G11_PIXEL_OPT','1')!='0'
+    pixel_stages=('dec0_1','post','down','pooled','downp')
+    for name,f in stages.items():
+        shader=f[2];wave=int(f[3]);weight=f[4];argfile=f[5]
+        args=(model/argfile).stat().st_size
+        info=phases.get(name)
+        # the phased stages' ABI appends the records' arena address (word 26) to the arguments: the rolled-loop guard
+        # reads the zero word after it
+        guard=args+4 if info else args
+        precise=name not in F_UNGUARDED
+        def emit(spv,scale):
+            src=source_of(spv)
+            groups=scale if ('gl_NumWorkGroups.x' in src or 'gl_NumWorkGroups.y' in src) else False
+            hlsl=output/(Path(spv).stem+'.hlsl')
+            translated=translate(src,0,speed=True,loop_zero_offset=guard,precise=precise,param_groups=groups,gfx11=True)
+            pixel=pixel_opt and name in pixel_stages
+            if pixel:translated=rr2_pixel_opt.optimize(translated,name,exact_only=True)
+            hlsl.write_text(translated)
+            compile_dxil(hlsl,output,compiler,wave,opt='-O3' if pixel else None)
+            return hlsl.read_text()
+        translated=emit(shader,1)
+        loads_zero=bool(re.search(rf'rrB0\.Load\({guard}u\)',translated))
+        if info:
+            pshaders=info[2:6]+(info[9:10] if info[0]=='phasesx' else [])
+            for k,pshader in enumerate(pshaders,1):
+                ptrans=emit(pshader,int(info[6]) if k==1 else int(info[7]) if k==3 else 1)
+                loads_zero=loads_zero or bool(re.search(rf'rrB0\.Load\({guard}u\)',ptrans))
+        if loads_zero:scratch.append(f'loopzero {name} {guard}')
+        if weight!='-':
+            file=Path(weight).stem+'-dx.bin'
+            shutil.copy2(model/weight,output/file)
+            scratch.append(f'weights {name} {file}')
+        words=int(re.search(r'#define RR_SPILL_WORDS (\d+)',translated)[1])
+        if words:scratch.append(f'scratch {name} {words}')
+        print(f'RR F {name}: HLSL (gfx11)' + (', phases' if info else ''),flush=True)
+    for p in (0,1):
+        hlsl=output/f'exposure_f{p}.hlsl'
+        hlsl.write_text(translate(exposure_f_source(model,p),0,speed=False,precise=True))
+        compile_dxil(hlsl,output,compiler,32)
+        exposure.append(f'exposure_f{p}.dxil')
+    hlsl=output/'exposure_f2.hlsl'
+    hlsl.write_text(exposure_one_pass(translate(exposure_f_source(model,2),0,speed=False,precise=True)))
+    compile_dxil(hlsl,output,compiler,32)
+    exposure.append('exposure_f2.dxil')
+    (output/'rr-d3d12.txt').write_text('D4RRDX01\n'+'\n'.join(scratch)+'\n',newline='\n')
+    (output/'rr-d3d12.json').write_text(json.dumps({'preset':6,'format':'D4RR0002','arithmetic':'gfx11 relaxed',
+        'builder':'compile_rr_dxil.py','shader_model':'6.6','stages':list(stages),
+        'phases':{k:{'shaders':v[2:6]+(v[9:10] if v[0]=='phasesx' else []),'heads':int(v[6]),'branches':int(v[7]),
+                     'words':int(v[8])} for k,v in phases.items()},'exposure':exposure},indent=2)+'\n')
+    print(f'RR F (gfx11): {len(stages)} stages, {len(phases)} phased stages',flush=True)
+
+
 def build(model, output=None, dxc=None, target='windows'):
     if target not in ('windows','vkd3d'):raise ValueError('D3D12 target must be windows or vkd3d')
     _TARGET_DEFINES[:]=['-DD4R_AGS_SCALAR_REGISTERS=1','-DD4R_VKD3D=1'] if target=='vkd3d' else []
@@ -489,8 +584,10 @@ def build(model, output=None, dxc=None, target='windows'):
     if not lines:raise ValueError('empty RR model')
     compiler=hlsl_build.dxc_path(dxc)
     if lines[0]=='D4RR0002':
-        if 'arithmetic gfx11' in lines:raise ValueError('requires a gfx12 RR F model')
-        build_f(model,output,lines,compiler)
+        if 'arithmetic gfx11' in lines:
+            if target=='vkd3d':raise ValueError('a gfx11 RR F model is for AMD\'s Windows driver (RADV runs its Vulkan shaders)')
+            build_f_gfx11(model,output,lines,compiler)
+        else:build_f(model,output,lines,compiler)
     elif lines[0]=='D4RR0001':
         gfx11='arithmetic gfx11' in lines
         if gfx11 and target=='vkd3d':raise ValueError('a gfx11 RR D/E model is for AMD\'s Windows driver (RADV runs its Vulkan shaders)')

@@ -56,3 +56,32 @@ loads them in 0.6 s.
 - No in-game check: no RR game is installed on the test machine.
 - gfx1100 / gfx1102 / gfx1103: built from the same sources, untested.
 - The release packages do not build rr-d-gfx11 / rr-e-gfx11 (packaging change left for review).
+
+## The network on HIP (d3dhip), 2026-12-16
+
+On RDNA3 the D3D12 engine hands Ray Reconstruction's network to HIP (engine/d3d12/hip_net_rr.cpp) when the package has
+the code objects, as presets K, M and L do. The kernels are the Linux vkhip route's: for D and E engine/rr/hip
+(`engine/rr/hip/build.sh MODEL MODEL/hip`, stages enc1 - dec0, and encoder 0 after the engine's gather pass,
+enc0g.dxil, which compile_rr_dxil.py builds); for F the model's own stages translated to HIP
+(`D4R_RRVK_GFX11_D3DHIP=1 kernels/rr/build_vkhip_f.sh MODEL`: every stage including decoder 0's second block, the deep
+stages' phases, per-stage compiler flags). AMD's D3D12 compiler is the gap the docs above describe; LLVM closes part of
+it. `D4R_RR_DX_NET=dxil` keeps the DXIL network, `D4R_HIP_RR_ENC0=0` / `D4R_HIP_RR_DEC0B=0` keep those stages on the
+engine, `D4R_HIP_RR_STAGE_TIMES=FILE` (with `D4R_D3DHIP_SYNC=cpu`) writes per-stage times. The release builder cannot
+make hip/ yet (no HIP compiler in the kit).
+
+RX 7700 XT, AMD 26.10.1, harness, ROCm 7.2's clang, 2560x1440 output unless noted (ms):
+
+| | DXIL | HIP network |
+|---|---:|---:|
+| D, 1280x720 | 30.8 | 16.7 |
+| D, 1920x1080 -> 3840x2160 | 66.9 | 35.9 |
+| E, 1280x720 | 30.7 | 16.6 |
+| F, 1485x835 (Balanced) | 26.5 | 20.6 |
+| F, 1280x720 (Performance) | 19.8 | 15.6 |
+| F, 853x480 (Ultra Performance) | 10.0 | 8.3 |
+| F, 1920x1080 -> 3840x2160 | 43.5 | 33.5 |
+
+The same quality-scene figures as the DXIL network (D 20.4 / 24.2 dB, E 13.1 / 9.0, F 23.3 / 22.6), 38 - 48 dB between the
+two. Linux (RADV) runs F at about 14 / 10 / 5 ms in the same three modes: what is left is the translated stages' code
+under LLVM against ACO (F Performance: the network 13.6 ms of 15.6; the deep stages' phase 1 spills under LLVM at every
+loop rolling, so phases pay only on level 5), and the output passes on AMD's D3D12 compiler (about 1.4 ms).
