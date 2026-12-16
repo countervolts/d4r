@@ -27,6 +27,7 @@
 #include <d3d12.h>
 #include <setupapi.h>
 #include <devguid.h>
+#include <vulkan/vulkan.h>
 #include <cwchar>
 #include <algorithm>
 #include <atomic>
@@ -1390,6 +1391,537 @@ EXPORT NgxResult NVSDK_NGX_D3D12_ReleaseFeature(NgxHandle* handle)
         return r;
     }
     NEXT(T, "NVSDK_NGX_D3D12_ReleaseFeature", handle);
+}
+
+// ---------------------------------------------------------------------------------------------- Vulkan NGX host
+// The D3D12 side above hosts nvngx_dlssg.dll's D3D12 feature through NGX's D3D12 exports. This is the same core
+// layer for Vulkan: feature 11 is routed to nvngx_dlssg.dll's NVSDK_NGX_VULKAN_* (the snippet's *_Init_Ext2 takes an
+// NVSDK_NGX_Parameter* init map, confirmed from its disassembly; the public host API still takes a FeatureCommonInfo
+// and passes it to the next core), other features go to the next core's Vulkan exports. The parameter maps and
+// FgHandle wrappers are shared with the D3D12 side, so handles cannot clash.
+static bool g_fgInitedVk = false;
+static VkInstance g_vkInstance = VK_NULL_HANDLE;
+static VkPhysicalDevice g_vkPd = VK_NULL_HANDLE;
+static VkDevice g_vkDevice = VK_NULL_HANDLE;
+static PFN_vkGetInstanceProcAddr g_vkGipa = nullptr;
+static PFN_vkGetDeviceProcAddr g_vkGdpa = nullptr;
+static uint64_t g_evalsVk = 0;
+
+using FnVkInitExt2 = NgxResult (*)(unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
+                                   PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, unsigned, const void*);
+using FnVkInitExt = NgxResult (*)(unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
+                                  unsigned, const void*);
+using FnVkPopDevice = NgxResult (*)(VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstanceProcAddr,
+                                    PFN_vkGetDeviceProcAddr, void*);
+using FnVkCreate = NgxResult (*)(VkCommandBuffer, unsigned, void*, NgxHandle**);
+using FnVkCreate1 = NgxResult (*)(VkDevice, VkCommandBuffer, unsigned, void*, NgxHandle**);
+using FnVkEval = NgxResult (*)(VkCommandBuffer, const NgxHandle*, void*, void*);
+using FnVkRelease = NgxResult (*)(NgxHandle*);
+using FnVkShutdown1 = NgxResult (*)(VkDevice);
+using FnVkShutdown = NgxResult (*)();
+using FnVkScratch = NgxResult (*)(unsigned, const void*, size_t*);
+using FnVkGetReq = NgxResult (*)(VkInstance, VkPhysicalDevice, const void*, void*);
+using FnVkPopParams = NgxResult (*)(void*);
+using FnVkParamList = NgxResult (*)(void**);
+using FnVkParamOne = NgxResult (*)(void*);
+using FnVkInitPublic = NgxResult (*)(unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
+                                     PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, const void*, unsigned);
+
+static void initFgVk(unsigned long long appId, const wchar_t* dataPath, VkInstance instance, VkPhysicalDevice pd,
+                     VkDevice device, PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa, unsigned sdkVersion)
+{
+    if (!g_fg || g_fgInitedVk) return;
+    g_vkInstance = instance;
+    g_vkPd = pd;
+    g_vkDevice = device;
+    g_vkGipa = gipa;
+    g_vkGdpa = gdpa;
+    Param p;
+    p.vtbl = kParamVtbl;
+    pm::setU(&p, "Minimum.Logging.Level", g_logLevel);
+    pm::setPtr(&p, "Log.Callback", reinterpret_cast<void*>(&snippetLog));
+    pm::setU(&p, "Disable.Other.Logging.Sinks", 0);
+    if (g_arch) pm::setU(&p, "Context.GPU.ArchID", g_arch);
+    NgxResult r = kFail;
+    if (auto f = fn<FnVkInitExt2>(g_fg, "NVSDK_NGX_VULKAN_Init_Ext2")) {
+        r = f(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion, &p);
+    } else if (auto f = fn<FnVkInitExt>(g_fg, "NVSDK_NGX_VULKAN_Init_Ext")) {
+        r = f(appId, dataPath, instance, pd, device, sdkVersion, &p);
+    } else {
+        logf("nvngx_dlssg.dll has no NVSDK_NGX_VULKAN_Init_Ext2/Init_Ext");
+        return;
+    }
+    g_fgInitedVk = !failed(r);
+    logf("dlssg Vulkan Init(app %llu, instance %p, pd %p, device %p, sdk 0x%x) -> 0x%08X", appId, (void*)instance,
+         (void*)pd, (void*)device, sdkVersion, r);
+    if (g_fgInitedVk) {
+        if (auto pop = fn<FnVkPopDevice>(g_fg, "NVSDK_NGX_VULKAN_PopulateDeviceParameters_Impl")) {
+            NgxResult r2 = pop(instance, pd, device, gipa, gdpa, &p);
+            logf("dlssg Vulkan PopulateDeviceParameters_Impl -> 0x%08X", r2);
+        }
+    }
+}
+
+static void shutdownFgVk(VkDevice device)
+{
+    if (!g_fgInitedVk) return;
+    NgxResult r = kFail;
+    if (auto s1 = fn<FnVkShutdown1>(g_fg, "NVSDK_NGX_VULKAN_Shutdown1"))
+        r = s1(device ? device : g_vkDevice);
+    else if (auto s0 = fn<FnVkShutdown>(g_fg, "NVSDK_NGX_VULKAN_Shutdown"))
+        r = s0();
+    g_fgInitedVk = false;
+    logf("dlssg Vulkan shutdown -> 0x%08X", r);
+}
+
+static void addFgCapsVk(void* params)
+{
+    if (!params || !g_fg) return;
+    const int avail = (g_fgInitedVk || g_fgEnabled) ? 1 : 0;
+    ms::setI(params, "FrameGeneration.Available", avail);
+    ms::setI(params, "FrameGeneration.NeedsUpdatedDriver", 0);
+    ms::setI(params, "FrameGeneration.FeatureInitResult", avail);
+    ms::setU(params, "FrameGeneration.MinDriverVersionMajor", 0);
+    ms::setU(params, "FrameGeneration.MinDriverVersionMinor", 0);
+    ms::setI(params, "FrameInterpolation.Available", avail);
+    ms::setI(params, "FrameInterpolation.NeedsUpdatedDriver", 0);
+    ms::setI(params, "FrameInterpolation.FeatureInitResult", avail);
+    ms::setU(params, "FrameInterpolation.MinDriverVersionMajor", 0);
+    ms::setU(params, "FrameInterpolation.MinDriverVersionMinor", 0);
+    if (!g_fgInitedVk) {
+        if (avail) {
+            unsigned published = g_mfcOverride ? g_mfcOverride : 5u;
+            ms::setU(params, "DLSSG.MultiFrameCountMax", published);
+        }
+        return;
+    }
+    auto pop = fn<FnVkPopParams>(g_fg, "NVSDK_NGX_VULKAN_PopulateParameters_Impl");
+    NgxResult r = pop ? pop(params) : kFail;
+    unsigned mfc = 0, model = 0;
+    ms::getU(params, "DLSSG.MultiFrameCountMax", &mfc);
+    ms::getU(params, "DLSSG.ModelVersion", &model);
+    unsigned published = 0;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        if (!failed(r)) g_mfcSeen = std::max(g_mfcSeen, mfc);
+        published = g_mfcOverride ? g_mfcOverride : std::max(g_mfcSeen, mfc);
+    }
+    if (published && published != mfc) ms::setU(params, "DLSSG.MultiFrameCountMax", published);
+    static unsigned lastReported = ~0u, lastPublished = ~0u;
+    if (mfc != lastReported || published != lastPublished || failed(r)) {
+        lastReported = mfc;
+        lastPublished = published;
+        logf("capabilities(vulkan): dlssg PopulateParameters_Impl -> 0x%08X, MultiFrameCountMax %u (published %u), "
+             "ModelVersion %u", r, mfc, published, model);
+    }
+}
+
+static NgxResult ownParamsVk(void** params, bool caps)
+{
+    if (!params) return 0xBAD00005u;
+    auto* p = new Param;
+    p->vtbl = kParamVtbl;
+    *params = p;
+    if (caps) addFgCapsVk(p);
+    return kOk;
+}
+
+static void fgCreateFixupsVk(void* params)
+{
+    if (!params) return;
+    unsigned gw = 0, gh = 0;
+    if ((failed(ms::getU(params, "DLSSG.Width", &gw)) || !gw) && !failed(ms::getU(params, "Width", &gw)) && gw)
+        ms::setU(params, "DLSSG.Width", gw);
+    if ((failed(ms::getU(params, "DLSSG.Height", &gh)) || !gh) && !failed(ms::getU(params, "Height", &gh)) && gh)
+        ms::setU(params, "DLSSG.Height", gh);
+    if (g_lite) {
+        ms::setU(params, "DLSSG.LiteCandidateBlendingEnabled", 1);
+        ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 0);
+        logf("CreateFeature(Vulkan FG): Lite=1: DLSSG.LiteCandidateBlendingEnabled = 1, "
+             "UserInterfaceRecompositionEnabled = 0");
+    }
+}
+
+static PFN_vkGetDeviceProcAddr getVkGdpa(VkInstance instance, PFN_vkGetInstanceProcAddr& gipa)
+{
+    HMODULE vk = GetModuleHandleW(L"vulkan-1.dll");
+    if (!vk) vk = LoadLibraryW(L"vulkan-1.dll");
+    if (!vk) return nullptr;
+    gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(vk, "vkGetInstanceProcAddr"));
+    return (gipa && instance) ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(instance, "vkGetDeviceProcAddr"))
+                              : nullptr;
+}
+
+// A Vulkan game launched without the nvxrt layer still loads this DLL (OptiScaler and Streamline are present),
+// but every VK_NVX device function is null and native DLSS-G CreateFeature returns BAD00002.  Detect that once,
+// explain the launcher requirement, skip the doomed native call, and throttle the otherwise huge retry log.
+static const NgxResult kBadNvx = 0xBAD00002u;
+static std::mutex g_nvxLogLock;
+static ULONGLONG g_nvxLastLog = 0;
+static unsigned long long g_nvxFails = 0, g_nvxSuppressed = 0;
+static bool g_nvxBannerLogged = false;
+static const char* const kNvxDeviceFunctions[] = {
+    "vkCreateCuModuleNVX", "vkCreateCuFunctionNVX", "vkDestroyCuModuleNVX", "vkDestroyCuFunctionNVX",
+    "vkCmdCuLaunchKernelNVX", "vkGetImageViewHandleNVX", "vkGetImageViewHandle64NVX", "vkGetImageViewAddressNVX"
+};
+
+static int missingNvxFunctions(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, char* names, size_t namesSize)
+{
+    if (!device || !gdpa)
+        return -1;
+    if (names && namesSize)
+        names[0] = 0;
+    int missing = 0;
+    for (const char* name : kNvxDeviceFunctions) {
+        if (gdpa(device, name) != nullptr)
+            continue;
+        ++missing;
+        if (names && namesSize) {
+            size_t used = strlen(names);
+            if (used + (used ? 2 : 0) + strlen(name) + 1 < namesSize) {
+                if (used)
+                    strncat(names, ", ", namesSize - used - 1);
+                strncat(names, name, namesSize - strlen(names) - 1);
+            }
+        }
+    }
+    return missing;
+}
+
+static bool nvxMissingShortCircuit(const char* call, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, unsigned w,
+                                   unsigned h)
+{
+    char names[512];
+    const int missing = missingNvxFunctions(device, gdpa, names, sizeof(names));
+    if (missing <= 0)
+        return false;
+
+    std::lock_guard<std::mutex> lock(g_nvxLogLock);
+    ++g_nvxFails;
+    const ULONGLONG now = GetTickCount64();
+    if (!g_nvxBannerLogged) {
+        g_nvxBannerLogged = true;
+        g_nvxLastLog = now;
+        logf("%s(Vulkan FG %ux%u) -> dlssg 0xBAD00002 refused by d4r host", call, w, h);
+        logf("D4R ROOT CAUSE: VkLayer_nvxrt.dll is NOT loaded - %d/8 VK_NVX device functions are missing (%s).",
+             missing, names);
+        logf("D4R 根因：VkLayer_nvxrt.dll 未加载（8 个 NVX 函数缺失）。直接双击 bg3.exe 不会带上 Vulkan 层，"
+             "DLSS-G 必然创建失败。");
+        logf("D4R 修复：关闭游戏，双击 d4r-vk\\launch_P.bat（或 launch_E.bat）启动；不要直接启动 bg3.exe。");
+        logf("D4R FIX: close the game and start it via d4r-vk\\launch_P.bat or launch_E.bat "
+             "(or run_vulkan_game_isolated.ps1 -Config P). Starting bg3.exe directly cannot load the layer.");
+        logf("D4R 说明：NVX 缺失期间跳过原生 CreateFeature；后续重复 BAD00002 失败最多每 10 秒输出一行摘要。");
+        return true;
+    }
+    if (now - g_nvxLastLog >= 10000) {
+        const unsigned long long suppressed = g_nvxSuppressed;
+        g_nvxSuppressed = 0;
+        g_nvxLastLog = now;
+        logf("D4R THROTTLE: VkLayer_nvxrt.dll is still missing; %llu CreateFeature request%s refused, %llu "
+             "suppressed since the last report. Use d4r-vk\\launch_P.bat or launch_E.bat, not bg3.exe.",
+             g_nvxFails, g_nvxFails == 1 ? "" : "s", suppressed);
+        return true;
+    }
+    ++g_nvxSuppressed;
+    return true;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_Init_Ext2(unsigned long long appId, const wchar_t* dataPath, VkInstance instance,
+                                            VkPhysicalDevice pd, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
+                                            PFN_vkGetDeviceProcAddr gdpa, unsigned sdkVersion, const void* featureInfo)
+{
+    using T = FnVkInitExt2;
+    load();
+    NgxResult r = kOk;
+    if (!g_standalone) {
+        if (auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_Init_Ext2"))
+            r = f(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion, featureInfo);
+        else {
+            logf("NVSDK_NGX_VULKAN_Init_Ext2: missing in the next core");
+            r = kFail;
+        }
+    }
+    logf("VULKAN_Init_Ext2(app %llu) -> next 0x%08X", appId, r);
+    if (!failed(r)) initFgVk(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion);
+    return r;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_Init_Ext(unsigned long long appId, const wchar_t* dataPath, VkInstance instance,
+                                           VkPhysicalDevice pd, VkDevice device, unsigned sdkVersion,
+                                           const void* featureInfo)
+{
+    using T = FnVkInitExt;
+    load();
+    NgxResult r = kOk;
+    if (!g_standalone) {
+        if (auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_Init_Ext"))
+            r = f(appId, dataPath, instance, pd, device, sdkVersion, featureInfo);
+        else {
+            logf("NVSDK_NGX_VULKAN_Init_Ext: missing in the next core");
+            r = kFail;
+        }
+    }
+    logf("VULKAN_Init_Ext(app %llu) -> next 0x%08X", appId, r);
+    if (!failed(r)) {
+        PFN_vkGetInstanceProcAddr gipa = nullptr;
+        PFN_vkGetDeviceProcAddr gdpa = getVkGdpa(instance, gipa);
+        initFgVk(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion);
+    }
+    return r;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_Init(unsigned long long appId, const wchar_t* dataPath, VkInstance instance,
+                                       VkPhysicalDevice pd, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
+                                       PFN_vkGetDeviceProcAddr gdpa, const void* featureInfo, unsigned sdkVersion)
+{
+    load();
+    NgxResult r = kOk;
+    if (!g_standalone) {
+        if (auto f = fn<FnVkInitPublic>(g_next, "NVSDK_NGX_VULKAN_Init"))
+            r = f(appId, dataPath, instance, pd, device, gipa, gdpa, featureInfo, sdkVersion);
+        else {
+            logf("NVSDK_NGX_VULKAN_Init: missing in the next core");
+            r = kFail;
+        }
+    }
+    logf("VULKAN_Init(app %llu) -> next 0x%08X", appId, r);
+    if (!failed(r)) initFgVk(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion);
+    return r;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_PopulateDeviceParameters_Impl(VkInstance instance, VkPhysicalDevice pd,
+                                                                VkDevice device, PFN_vkGetInstanceProcAddr gipa,
+                                                                PFN_vkGetDeviceProcAddr gdpa, void* params)
+{
+    load();
+    if (g_fg)
+        if (auto f = fn<FnVkPopDevice>(g_fg, "NVSDK_NGX_VULKAN_PopulateDeviceParameters_Impl"))
+            return f(instance, pd, device, gipa, gdpa, params);
+    return kFail;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_PopulateParameters_Impl(void* params)
+{
+    using T = FnVkPopParams;
+    load();
+    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_PopulateParameters_Impl");
+    NgxResult r = f ? f(params) : kOk;
+    addFgCapsVk(params);
+    return r;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_GetParameters(void** params)
+{
+    using T = FnVkParamList;
+    load();
+    if (g_standalone) return ownParamsVk(params, true);
+    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_GetParameters");
+    NgxResult r = f ? f(params) : kFail;
+    if (!failed(r) && params) addFgCapsVk(*params);
+    return r;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_AllocateParameters(void** params)
+{
+    using T = FnVkParamList;
+    load();
+    if (g_standalone) return ownParamsVk(params, false);
+    NEXT(T, "NVSDK_NGX_VULKAN_AllocateParameters", params);
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_GetCapabilityParameters(void** params)
+{
+    using T = FnVkParamList;
+    load();
+    if (g_standalone) return ownParamsVk(params, true);
+    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_GetCapabilityParameters");
+    NgxResult r = f ? f(params) : kFail;
+    if (!failed(r) && params) addFgCapsVk(*params);
+    return r;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_DestroyParameters(void* params)
+{
+    using T = FnVkParamOne;
+    load();
+    if (g_standalone) {
+        delete static_cast<Param*>(params);
+        return kOk;
+    }
+    NEXT(T, "NVSDK_NGX_VULKAN_DestroyParameters", params);
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_GetScratchBufferSize(unsigned int feature, const void* params, size_t* size)
+{
+    using T = FnVkScratch;
+    load();
+    if (feature == kFeatureFG && g_fg) {
+        if (!g_fgInitedVk) return kNotInit;
+        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_GetScratchBufferSize");
+        return f ? f(feature, params, size) : kFail;
+    }
+    if (g_standalone) return (feature == kFeatureFG && g_fg) ? kNotInit : kNotFound;
+    NEXT(T, "NVSDK_NGX_VULKAN_GetScratchBufferSize", feature, params, size);
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_GetFeatureRequirements(VkInstance instance, VkPhysicalDevice pd,
+                                                         const void* discovery, void* requirement)
+{
+    using T = FnVkGetReq;
+    load();
+    unsigned feature = discovery ? reinterpret_cast<const unsigned int*>(discovery)[1] : 0;
+    if (feature == kFeatureFG && g_fg) {
+        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_GetFeatureRequirements");
+        NgxResult r = f ? f(instance, pd, discovery, requirement) : kFail;
+        struct Req { int supported; unsigned minArch; char os[255]; };
+        auto* q = static_cast<Req*>(requirement);
+        if (q && failed(r)) {
+            q->supported = 0;
+            q->minArch = 0x190;
+            strcpy(q->os, "10.0.0");
+            logf("GetFeatureRequirements(Vulkan FG): dlssg 0x%08X -> answered supported", r);
+            r = kOk;
+        } else if (q) {
+            logf("GetFeatureRequirements(Vulkan FG): dlssg 0x%08X supported %d minArch 0x%x os %s", r, q->supported,
+                 q->minArch, q->os);
+        }
+        return r;
+    }
+    NEXT(T, "NVSDK_NGX_VULKAN_GetFeatureRequirements", instance, pd, discovery, requirement);
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer cmd, unsigned int feature, void* params,
+                                                NgxHandle** handle)
+{
+    using T = FnVkCreate;
+    load();
+    if (feature == kFeatureFG && g_fg) {
+        if (!g_fgInitedVk) {
+            logf("CreateFeature(Vulkan FG) before dlssg Vulkan init");
+            return kNotInit;
+        }
+        unsigned w = 0, hh = 0;
+        if (params) {
+            ms::getU(params, "DLSSG.Width", &w);
+            ms::getU(params, "DLSSG.Height", &hh);
+        }
+        if (nvxMissingShortCircuit("CreateFeature", g_vkDevice, g_vkGdpa, w, hh))
+            return kBadNvx;
+        fgCreateFixupsVk(params);
+        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_CreateFeature");
+        NgxHandle* inner = nullptr;
+        NgxResult r = f ? f(cmd, feature, params, &inner) : kFail;
+        if (!failed(r) && inner && handle) {
+            auto* h = new FgHandle{{0}, inner};
+            std::lock_guard<std::mutex> l(g_lock);
+            h->pub.Id = g_nextId++;
+            g_handles[&h->pub] = h;
+            *handle = &h->pub;
+        }
+        logf("CreateFeature(Vulkan FG %ux%u) -> dlssg 0x%08X, handle id %u (inner id %u)", w, hh, r,
+             (handle && *handle) ? (*handle)->Id : 0, inner ? inner->Id : 0);
+        return r;
+    }
+    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_CreateFeature");
+    return f ? f(cmd, feature, params, handle) : kFail;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_CreateFeature1(VkDevice device, VkCommandBuffer cmd, unsigned int feature,
+                                                 void* params, NgxHandle** handle)
+{
+    using T = FnVkCreate1;
+    load();
+    if (feature == kFeatureFG && g_fg) {
+        if (!g_fgInitedVk) {
+            logf("CreateFeature1(Vulkan FG) before dlssg Vulkan init");
+            return kNotInit;
+        }
+        unsigned w = 0, hh = 0;
+        if (params) {
+            ms::getU(params, "DLSSG.Width", &w);
+            ms::getU(params, "DLSSG.Height", &hh);
+        }
+        if (nvxMissingShortCircuit("CreateFeature1", device ? device : g_vkDevice, g_vkGdpa, w, hh))
+            return kBadNvx;
+        fgCreateFixupsVk(params);
+        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_CreateFeature1");
+        NgxHandle* inner = nullptr;
+        NgxResult r = kFail;
+        if (f)
+            r = f(device, cmd, feature, params, &inner);
+        else if (auto f0 = fn<FnVkCreate>(g_fg, "NVSDK_NGX_VULKAN_CreateFeature"))
+            r = f0(cmd, feature, params, &inner);
+        if (!failed(r) && inner && handle) {
+            auto* h = new FgHandle{{0}, inner};
+            std::lock_guard<std::mutex> l(g_lock);
+            h->pub.Id = g_nextId++;
+            g_handles[&h->pub] = h;
+            *handle = &h->pub;
+        }
+        logf("CreateFeature1(Vulkan FG %ux%u) -> dlssg 0x%08X, handle id %u (inner id %u)", w, hh, r,
+             (handle && *handle) ? (*handle)->Id : 0, inner ? inner->Id : 0);
+        return r;
+    }
+    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_CreateFeature1");
+    return f ? f(device, cmd, feature, params, handle) : kFail;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmd, const NgxHandle* handle, void* params,
+                                                  void* cb)
+{
+    using T = FnVkEval;
+    load();
+    if (FgHandle* h = fgHandle(handle)) {
+        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_EvaluateFeature");
+        uint64_t n = ++g_evalsVk;
+        unsigned mfc = 0, idx = 0;
+        if (params) {
+            ms::getU(params, "DLSSG.MultiFrameCount", &mfc);
+            ms::getU(params, "DLSSG.MultiFrameIndex", &idx);
+        }
+        NgxResult r = f ? f(cmd, h->inner, params, cb) : kFail;
+        if (failed(r) || n <= 3 || (n % 10000) == 0)
+            logf("Evaluate(Vulkan FG) #%llu (%u/%u) -> 0x%08X", (unsigned long long)n, idx, mfc, r);
+        return r;
+    }
+    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_EvaluateFeature");
+    return f ? f(cmd, handle, params, cb) : kFail;
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_ReleaseFeature(NgxHandle* handle)
+{
+    using T = FnVkRelease;
+    load();
+    if (FgHandle* h = fgHandle(handle)) {
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_handles.erase(handle);
+        }
+        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_ReleaseFeature");
+        NgxResult r = f ? f(h->inner) : kFail;
+        logf("ReleaseFeature(Vulkan FG id %u) -> dlssg 0x%08X", h->pub.Id, r);
+        delete h;
+        return r;
+    }
+    NEXT(T, "NVSDK_NGX_VULKAN_ReleaseFeature", handle);
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_Shutdown()
+{
+    using T = FnVkShutdown;
+    load();
+    shutdownFgVk(nullptr);
+    if (g_standalone) return kOk;
+    NEXT(T, "NVSDK_NGX_VULKAN_Shutdown");
+}
+
+EXPORT NgxResult NVSDK_NGX_VULKAN_Shutdown1(VkDevice device)
+{
+    using T = FnVkShutdown1;
+    load();
+    shutdownFgVk(device);
+    if (g_standalone) return kOk;
+    NEXT(T, "NVSDK_NGX_VULKAN_Shutdown1", device);
 }
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }
