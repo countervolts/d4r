@@ -1566,7 +1566,7 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         // set. A package or driver it cannot use falls through to d3dhip and then the DXIL network.
         const unsigned d3dacoK = env_uint("D4R_D3DACO_K", 0);
         const AmdGeneration gen = amd_render_generation(g.device);
-        if (feature.engineDx == nullptr && !feature.engineKAcoFailed && d3dacoK != 0 &&
+        if (feature.engineDx == nullptr && !feature.engineKAcoFailed && !model->compactHead() && d3dacoK != 0 &&
             (d3dacoK == 1 || env_uint("D4R_PREFER_ACCURACY", 0) == 0) &&
             (gen == AmdGeneration::Rdna3 || gen == AmdGeneration::Rdna4))
         {

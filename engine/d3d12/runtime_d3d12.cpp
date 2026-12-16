@@ -238,7 +238,7 @@ struct Model::Impl {
     Pipeline input, output, outputRgb10, tok;
     std::array<Pipeline, 2> exposure;
     Pipeline exposureOne;
-    bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false;
+    bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false, compactHead = false;
     bool dxilNetwork = true;
     unsigned linearLighting = 0;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
@@ -286,6 +286,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         m.dec0TokOut = !std::memcmp(marker.data(), "D4RCBV06", 8) || !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
         m.rawLayerTokens = !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
         m.hiresR16G16 = !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
+        m.compactHead = !std::memcmp(marker.data(), "D4RCBV09", 8);
     }
     const std::string packedPath = directory + "/weights_d3d12.bin";
     if (tiledWeights) {
@@ -403,6 +404,7 @@ bool Model::hasRgb10Output() const { return bool(impl->outputRgb10); }
 bool Model::hasDirectOrigins() const { return impl->data.hasDirectOrigins; }
 unsigned Model::linearLighting() const { return impl->linearLighting; }
 bool Model::dxilNetwork() const { return impl->dxilNetwork; }
+bool Model::compactHead() const { return impl->compactHead; }
 void Model::recordUpload(ID3D12GraphicsCommandList* list) {
     auto& m = *impl;
     if (m.uploaded) throw std::runtime_error("model upload already recorded");
@@ -608,6 +610,8 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
     validateKShape(shape);
     if (external) {
         if (!external->tokens || !external->head) throw std::runtime_error("an external network needs its tokens and head resources");
+        if (model.impl->compactHead)
+            throw std::runtime_error("D4RCBV09 compact-head output_k.dxil is incompatible with 40-channel external HIP networks");
         e.external = true; e.externalTokens = external->tokens; e.externalHead = external->head;
     } else if (!model.impl->dxilNetwork) {
         throw std::runtime_error("the K package's DXIL network was built for RDNA 4 only and would corrupt the frame on "

@@ -46,11 +46,11 @@ $SlFiles = [ordered]@{
     'sl.reflex.dll' = '443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122'
     'sl.pcl.dll' = '5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770'
 }
-# AMD's FSR Ray Regeneration denoiser (FidelityFX SDK 2.3.0, AMD's signed binary, the one d4r is tested with): the FSR RR
-# choice for Ray Reconstruction ([RayReconstruction] Backend, or the patched OptiScaler's menu while the game runs)
-$FsrRrUrl = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/60f4ea81909200d8542eca14dccb2628b763a9a3/Kits/FidelityFX/signedbin/amd_fidelityfx_denoiser_dx12.dll'
-$FsrRrSha256 = '48f1e5888ba6a0a3d59a98b9751e37c392b0f7b8c223d0082d5c1f40642879d3'
-$FsrRrLicense = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.3.0/Kits/FidelityFX/docs/license.md'
+# AMD's FSR Ray Regeneration denoiser (FidelityFX SDK 2.4.0, AMD's signed binary 1.2.1.4555): the FSR RR
+# choice for Ray Reconstruction ([RayReconstruction] Backend, or OptiScaler's d4r plugin tab while the game runs)
+$FsrRrUrl = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_denoiser_dx12.dll'
+$FsrRrSha256 = '4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c'
+$FsrRrLicense = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md'
 # OptiPatcher (MIT, github.com/optiscaler/OptiPatcher): an OptiScaler ASI plugin that makes supported games hand
 # OptiScaler their DLSS inputs on AMD without spoofing. Spider-Man 2 on its FFX inputs smears trails (#73); with it the
 # game sends DLSS's own inputs. In games it does not support it does nothing.
@@ -406,11 +406,11 @@ function Install-FsrRr {
         $listed = Native { & (Get-Python) $builder --list-models $Runtime 2>$null }
         if ($LASTEXITCODE -eq 0 -and "$listed".Trim() -eq 'none') { return }
     }
-    $cached = Join-Path $Cache 'amd\amd_fidelityfx_denoiser_dx12-1.2.0.2740.dll'
+    $cached = Join-Path $Cache 'amd\amd_fidelityfx_denoiser_dx12-1.2.1.4555.dll'
     if (-not (Valid $cached $FsrRrSha256)) {
         Write-Host "FSR Ray Regeneration: AMD's denoiser lets Ray Reconstruction use FSR RR instead of DLSS RR (switchable in"
-        Write-Host "  OptiScaler's menu). AMD's FidelityFX SDK 2.3.0 binary, under AMD's license: $FsrRrLicense"
-        if (-not (Ask 'Download it now (~14 MiB, once)?' $true)) {
+        Write-Host "  OptiScaler's menu). AMD's FidelityFX SDK 2.4.0 binary, under AMD's license: $FsrRrLicense"
+        if (-not (Ask 'Download it now (~9 MiB, once)?' $true)) {
             Write-Host 'FSR Ray Regeneration: not downloaded (-NoFsrRr skips this question).'; return
         }
         $file = Join-Path $Tmp 'fsr-rr.dll'

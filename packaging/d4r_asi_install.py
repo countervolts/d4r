@@ -18,8 +18,8 @@ import time
 from pathlib import Path
 
 # (section, key, value, always): "always" settings are the route to d4r and follow the plugin when it moves; the rest
-# are defaults, written only when the key is missing.
-DEFAULTS = [
+# are defaults, written only when the key is missing (or "auto" for OptiScaler v10's provider selectors).
+DEFAULTS_LEGACY = [
     ('Upscalers', 'Dx12Upscaler', 'dlss', False),
     ('DLSS', 'Enabled', 'true', False),
     ('Spoofing', 'Dxgi', 'true', False),
@@ -31,6 +31,25 @@ DEFAULTS = [
     ('Plugins', 'Path', None, True),
     ('Libraries', 'NvngxPath', None, True),
 ]
+
+# OptiScaler v10 with OptiPluginApi v3 RegisterProvider: d4r.asi registers itself as the "d4r" DLSS SR, DLSS RR,
+# and DLSS-G provider without replacing OptiScaler's NvngxPath or shipping a custom OptiScaler.ini.
+DEFAULTS_V10 = [
+    ('Upscalers', 'Dx12Upscaler', 'd4r', False),
+    ('Upscalers', 'RRUpscaler', 'd4r', False),
+    ('Plugins', 'LoadAsiPlugins', 'true', True),
+    ('Plugins', 'Path', None, True),
+]
+
+
+def is_optiscaler_v10(text: str) -> bool:
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith((';', '#')):
+            continue
+        if '=' in line and line.split('=', 1)[0].strip().lower() == 'rrupscaler':
+            return True
+    return False
 
 
 def fail(message):
@@ -68,8 +87,10 @@ def merge(text: str, plugin: Path, asi: Path) -> str:
     text = text[len(bom):]
     newline = '\r\n' if '\r\n' in text else '\n'
     lines = text.splitlines(keepends=True)
+    v10 = is_optiscaler_v10(text)
+    defaults = DEFAULTS_V10 if v10 else DEFAULTS_LEGACY
     values = {('Plugins', 'Path'): windows_path(plugin), ('Libraries', 'NvngxPath'): windows_path(asi)}
-    for section, key, value, always in DEFAULTS:
+    for section, key, value, always in defaults:
         value = values.get((section, key), value)
         starts = [i for i, l in enumerate(lines) if l.strip().lower() == f'[{section.lower()}]']
         if len(starts) > 1:
@@ -91,7 +112,15 @@ def merge(text: str, plugin: Path, asi: Path) -> str:
                     fail(f'OptiScaler.ini sets {key} twice in [{section}]; remove one')
                 match = i
         if match is not None:
-            if always and lines[match].split('=', 1)[1].strip() != value:
+            current_val = lines[match].split('=', 1)[1].strip()
+            # In v10 mode, keep Plugins.Path=auto when d4r.asi is already in the default OptiScaler\plugins folder,
+            # and promote auto Dx12Upscaler/RRUpscaler to d4r without overriding an explicit user choice.
+            if v10 and (section, key) == ('Plugins', 'Path') and current_val.lower() == 'auto' and \
+                    plugin.name.lower() == 'plugins' and plugin.parent.name.lower() == 'optiscaler':
+                continue
+            should_update = (always and current_val != value) or \
+                            (v10 and section == 'Upscalers' and current_val.lower() == 'auto')
+            if should_update:
                 ending = '\r\n' if lines[match].endswith('\r\n') else '\n' if lines[match].endswith('\n') else ''
                 lines[match] = f'{key}={value}{ending}'
         else:
