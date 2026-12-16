@@ -124,7 +124,8 @@ void r2WriteTable(ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE first, UINT 
 struct R2Stage
 {
     Pipeline pipeline;
-    std::array<Pipeline, 4> phases; // RR2_PHASE 1 - 4; null when the model has none
+    std::array<Pipeline, 5> phases; // RR2_PHASE 1 - 4; null when the model has none. [4]: a decoder's first kernel's
+                                    // input pass ("phasesx", RDNA 3 models), run once per window before the others
     uint32_t heads = 0, branches = 0, recordWords = 0;
     std::vector<Binding> layout;
     std::vector<uint8_t> args; // the captured argument block (+ the translator's loop-zero word)
@@ -160,6 +161,9 @@ struct R2Model
     Pipeline exposureOne;
     Pipeline post1x, down1x;
     bool particles = false, gather = false;
+    // "arithmetic gfx11" (an RDNA 3 model: compile_rr2.py with D4R_RR_GFX11=1, f16 WMMA, engine/rr/rr_gfx11.glsl);
+    // rr-d3d12.txt's own arithmetic line says its shaders were translated for it
+    bool gfx11 = false, dxGfx11 = false;
     uint32_t preset = 0;
 
     static std::vector<std::string> list(const std::string &s)
@@ -184,6 +188,13 @@ struct R2Model
             f >> key >> name;
             if (key.empty())
                 continue;
+            if (key == "arithmetic")
+            {
+                if (name != "gfx11")
+                    throw std::runtime_error("invalid RR D3D12 arithmetic " + name);
+                dxGfx11 = true;
+                continue;
+            }
             const unsigned at = find(name);
             if (at >= R2Stages)
                 throw std::runtime_error("invalid RR D3D12 manifest stage: " + line);
@@ -233,19 +244,32 @@ struct R2Model
             if (key == "preset")
                 f >> preset;
             else if (key == "arithmetic")
-                throw std::runtime_error("D3D12 RR currently requires gfx12 arithmetic");
-            else if (key == "phases")
             {
-                std::string name, files[4];
+                std::string kind;
+                f >> kind;
+                if (kind != "gfx11" || !dxGfx11)
+                    throw std::runtime_error(kind == "gfx11" ? "the RR F model's gfx11 shaders are missing: rebuild it with compile_rr_dxil.py"
+                                                             : "unknown RR arithmetic " + kind);
+                gfx11 = true;
+            }
+            // "phases STAGE P1 P2 P3 P4 HEADS BRANCHES WORDS"; "phasesx ... WORDS P5" for a decoder's first kernel, whose
+            // phase 5 computes the block's input once per window for the others (runtime_rr2.inc)
+            else if (key == "phases" || key == "phasesx")
+            {
+                std::string name, files[5];
                 uint32_t heads = 0, branches = 0, words = 0;
                 f >> name >> files[0] >> files[1] >> files[2] >> files[3] >> heads >> branches >> words;
+                if (key == "phasesx")
+                    f >> files[4];
                 const unsigned at = find(name);
                 if (!f || at >= R2Network || !seen[at] || !heads || !branches || !words)
                     throw std::runtime_error("invalid RR phases line: " + line);
-                std::string path[4];
+                std::string path[5];
                 bool all = true;
-                for (int k = 0; k < 4; ++k)
+                for (int k = 0; k < 5; ++k)
                 {
+                    if (files[k].empty())
+                        continue;
                     auto p = std::filesystem::path(files[k]);
                     p.replace_extension(".dxil");
                     path[k] = directory + "/" + p.string();
@@ -254,8 +278,9 @@ struct R2Model
                 if (!all)
                     continue; // a model packaged without the phase shaders runs the stage's own shader
                 auto &st = stages[at];
-                for (int k = 0; k < 4; ++k)
-                    st.phases[k].create(device, path[k], st.layout);
+                for (int k = 0; k < 5; ++k)
+                    if (!path[k].empty())
+                        st.phases[k].create(device, path[k], st.layout);
                 st.heads = heads;
                 st.branches = branches;
                 st.recordWords = words;
@@ -903,7 +928,11 @@ struct R2Engine
                        uint32_t(tail)};
         const uint64_t gatherTail = placed >= rows ? 0 : (rows - placed) * rowBytes;
         const char *splitEnv = std::getenv("D4R_RR2_SPLIT_WINDOWS");
-        const uint32_t splitWindows = splitEnv ? uint32_t(std::strtoul(splitEnv, nullptr, 10)) : 48u;
+        // RDNA 3 (gfx11 models): the deep stages' single shaders spill where their phases do not, so every stage with
+        // phases runs them (RX 7700 XT, 26.10.1, harness, 2026-12-16: 1280x720 -> 2560x1440 20.55 ms with 48 windows,
+        // 20.28 with 160 as runtime_rr2.inc, 19.79 always; 1080p -> 4K 45.18, 44.24, 43.56). The phases' DXIL rounds
+        // a little differently from the single shaders' (44.8 dB apart, the same quality-scene figures).
+        const uint32_t splitWindows = splitEnv ? uint32_t(std::strtoul(splitEnv, nullptr, 10)) : model.gfx11 ? UINT32_MAX : 48u;
         uint64_t recordBytes = 0;
         recordsAt = (arenaBytes + 255) & ~uint64_t(255);
         for (unsigned stage = 0; stage < R2Network; ++stage)
@@ -1434,6 +1463,8 @@ struct R2Engine
             if (split[stage])
             {
                 const uint32_t parts[4] = {st.heads, 1, st.branches, 1};
+                if (st.phases[4]) // a decoder's first kernel: its input, once per window
+                    dispatch(list, st.phases[4], b.network[stage][cur], gx, gy);
                 for (int k = 0; k < 4; ++k)
                     dispatch(list, st.phases[k], b.network[stage][cur], gx * parts[k], gy);
             }
@@ -1529,8 +1560,16 @@ struct R2Engine
         ID3D12DescriptorHeap *heaps[] = {heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
         uploadParameters(list, nullptr, false);
-        // up to decoder 0's second block, which belongs to the back: it reads the network's output
+        // up to decoder 0's second block, which belongs to the back: it reads the network's output. A network that runs
+        // that block too (RDNA3 d3dhip, hip/rr2_dec0_1.hsaco) gets it here and hands its four surfaces back (fBack)
         dispatchStages(list, 0, R2Dec0B, nullptr, false);
+        if (external->network->runs(R2Dec0B))
+        {
+            const uint32_t shift = r2Shift(R2Dec0B, frame);
+            const int l = R2Level[R2Dec0B];
+            external->network->stage(R2Dec0B, blocks[R2Dec0B].data(), blocks[R2Dec0B].size(), (lw(l) + (shift & 0xffffu) + 7) / 8,
+                                     (lh(l) + (shift >> 16) + 7) / 8, shift);
+        }
         for (auto &[r, state] : now)
             if (state != rest.at(r))
                 barriers.push_back(transition(r, state, rest.at(r)));
@@ -1552,7 +1591,26 @@ struct R2Engine
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarrier.UAV = {arena.Get()};
         list->ResourceBarrier(1, &uavBarrier);
-        dispatchStages(list, R2Dec0B, R2Network, nullptr, false);
+        if (external->network->runs(R2Dec0B))
+        {
+            // decoder 0's second block ran on the network: its surfaces 176, 184, 192 and 200 from the shared buffers
+            ID3D12Resource *targets[4] = {rec.Get(), ka.Get(), kb.Get(), kc.Get()};
+            for (int k = 0; k < 4; ++k)
+            {
+                const auto &source = external->fBack[k];
+                use(targets[k], D3D12_RESOURCE_STATE_COPY_DEST);
+                barriers.push_back(transition(source.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                flush(list);
+                D3D12_TEXTURE_COPY_LOCATION origin{source.resource, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                origin.PlacedFootprint = {0, {source.format, source.width, source.height, 1, source.rowPitch}};
+                D3D12_TEXTURE_COPY_LOCATION destination{targets[k], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                list->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+                barriers.push_back(transition(source.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON));
+            }
+            flush(list);
+        }
+        else
+            dispatchStages(list, R2Dec0B, R2Network, nullptr, false);
         dispatchOutput(list, nullptr, false);
         completeRecording(list);
         frontDone = false;

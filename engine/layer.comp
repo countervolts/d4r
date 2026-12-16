@@ -614,7 +614,14 @@ void main()
             WINV OUTV
             for (uint nt = 0u; nt < 3u; ++nt) STORE_T_TOKEN(HO_ TILE[nt],mt*16u,nt*16u,SHD);
             if (inside) {
-#if D4R_TOKEN_RAW_U4
+#if defined(D4R_HLSL) && D4R_COMPACT_HEAD
+                // D3D12's compact head (output_k.comp D4R_COMPACT_HEAD, as layer_k_t.hlsl's): per sub-block only the
+                // channel pair 0, 1 and channel 9, 8 bytes, so a token is 32 bytes instead of 80. This lane's two
+                // sub-blocks are channels hf*20 .. hf*20+19, two halves per LDS word: words 0, 4, 5 and 9 of them.
+                const uint tw = TT.b + (tok * SHD + hf * 20u) / 2u;
+                out0_b.Store4(dst * 32u + hf * 16u, uint4(matrixShared[tw], matrixShared[tw + 4u] >> 16u,
+                                                          matrixShared[tw + 5u], matrixShared[tw + 9u] >> 16u));
+#elif D4R_TOKEN_RAW_U4
                 const uint cb = hf * 20u;
                 out0_b.Store4((dst * 40u + cb) * 2u, d4rLdsReadU4(TT.b + (tok * SHD + cb) / 2u));
                 out0_b.Store4((dst * 40u + cb + 8u) * 2u, d4rLdsReadU4(TT.b + (tok * SHD + cb + 8u) / 2u));

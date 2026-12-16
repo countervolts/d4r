@@ -119,7 +119,8 @@ build_hip() {
         if [[ "$ACCURACY" == 0 && -f "$HERE/windows-flags.txt" ]]; then
             local line
             for tag in "$ARCH" "${ARCH%??}"; do
-                line="$(awk -v t="$tag" -v n="$name" '$1 == t && $2 == n { sub(/^[^ ]+ +[^ ]+ */, ""); print; exit }' \
+                # by the kernel's name, so that a variant (dec0's _h32) takes its kernel's line
+                line="$(awk -v t="$tag" -v n="$(basename "$src" .hip)" '$1 == t && $2 == n { sub(/^[^ ]+ +[^ ]+ */, ""); print; exit }' \
                     "$HERE/windows-flags.txt" | tr -d '\r')"
                 if [[ -n "$line" ]]; then flags="$line"; break; fi
             done

@@ -321,7 +321,10 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
     # Transposed W^T x X^T layer kernel for gfx1200/D3D12: keeps Q, S, P, O, M, H, GA in registers
     # without intermediate LDS round-trips for the layers where reduced LDS increases CU occupancy.
     use_r16g16 = not vkd3d and not fast_approx
-    use_compact_head = transposed and not k_exact and not fast_approx and os.environ.get('K_COMPACT_HEAD', '1') != '0'
+    # The portable (RDNA3) layers' dec0 writes the same compact head (layer.comp D4R_COMPACT_HEAD). RX 7700 XT, 26.10.1,
+    # harness, DXIL network, 2026-12-16: 2.055 -> 2.009 ms at 1706x960 -> 2560x1440, 3.875 -> 3.805 at 1080p -> 4K;
+    # the same frames. External networks keep the 40-value head through the _h40 output stages.
+    use_compact_head = not vkd3d and not k_exact and not fast_approx and os.environ.get('K_COMPACT_HEAD', '1') != '0'
     use_wmma_split = not vkd3d and gfx12 and not k_exact and os.environ.get('K_WMMA_SPLIT', '1') != '0'
     transposed_schedule = {}
     if transposed:
@@ -370,6 +373,7 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
         extra += rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
                              f'-DPREFETCH_K={e["C"] // 16}', f'-DPREFETCH_N={e["C"] // 16}']
         extra += ['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' and not vkd3d else []
+        extra += ['-DD4R_COMPACT_HEAD=1'] if name == 'dec0' and use_compact_head else []
         extra += ['-DD4R_TOKEN_RAW_U4=1', '-DD4R_LLPC_LOADS=1'] if not vkd3d else []
         extra += ['-DD4R_AGS_ELEMENTWISE_ADD=1'] if vkd3d else []
         extra += layer_ov
@@ -390,35 +394,42 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
                                 str(HERE / 'd3d12' / 'layer_k_t_split.hlsl'), '-Fo', str(output / f'{name}_s{p}.dxil')], check=True)
     out_approx = ['-DK_AMD_HIRES_BILINEAR=1'] if fast_approx else []
     hires_def = ['-DD4R_HIRES_R16G16=1'] if use_r16g16 else []
-    win_out_opt = (['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=0',
-                    '-DK_OUT_FLAT1D=1', '-DK_OUT_ROW4_FETCH=1', '-DK_OUT_FAST_LIN=1'] +
-                   (['-DD4R_COMPACT_HEAD=1'] if use_compact_head else []) +
+    win_out_base = ['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=0',
+                    '-DK_OUT_FLAT1D=1', '-DK_OUT_ROW4_FETCH=1', '-DK_OUT_FAST_LIN=1']
+    win_out_opt = (win_out_base + (['-DD4R_COMPACT_HEAD=1'] if use_compact_head else []) +
                    (['-DK_OUT_2X1=1'] if (use_r16g16 and use_compact_head and os.environ.get('K_OUT_2X1', '1') != '0') else []))
-    for name in ('input_k', 'output_k'):
-        output_schedule = ((reconstruction + out_approx + hires_def + (win_out_opt
-                                               if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']))
-                           if name == 'output_k' else (['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else [])))
+    # The colour history as three images, as the Vulkan stages' (compile_k.py's HIST_PLANAR below): the D3D12 runtime
+    # follows its own marker, d3d12_history_planes.bin (a package's history_planes.bin predates the D3D12 stages' planes)
+    hist = ['-DHIST_PLANAR=1'] if os.environ.get('K_HIST_PLANAR', '1') != '0' else []
+    if hist:
+        (output / 'd3d12_history_planes.bin').write_bytes(b'D4RH0001')
+    else:
+        (output / 'd3d12_history_planes.bin').unlink(missing_ok=True)
+    hlsl_build.build(HERE / 'input_k.comp', output / 'input_k.dxil',
+                     hist + ldr_define + ['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else []) +
+                     os.environ.get('K_DEFS_INPUT_K', '').split(), wave=64, profile='cs_6_6')
+
+    def output_stages(opt, tag=''):
         # Four lanes share each token's input feature reduction. On RADV and
         # RDNA4 Windows D3D12, wave64 SM6.6 cuts input-stage latency cleanly.
-        hlsl_build.build(HERE / (name + '.comp'), output / (name + '.dxil'),
-                         (out_ldr_define if name == 'output_k' else ldr_define) + output_schedule +
-                         os.environ.get('K_DEFS_' + name.upper(), '').split(),
-                         wave=64 if vkd3d or name in ('input_k', 'output_k') else 32,
-                         profile='cs_6_6' if name == 'input_k' else stage_profile)
-    hlsl_build.build(HERE / 'output_k.comp', output / 'output_k_rgb10.dxil', ['-DOUTPUT_RGB10=1'] + out_ldr_define +
-                     reconstruction + out_approx + hires_def + (win_out_opt
-                                       if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']),
-                     wave=64, profile=stage_profile)
-    # [DLSS] LinearLighting (half = 0.5, full = 1.0): HDR only; LDR models keep reference output_k to avoid
-    # Reinhard-inverse clipping/distortion on display-referred inputs.
-    if not k_exact and not ldr:
-        out_base_defs = (out_ldr_define + reconstruction + out_approx + hires_def +
-                         (win_out_opt if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']))
-        for blend, suffix in (('0.5', '_lin50'), ('1.0', '_lin100')):
-            hlsl_build.build(HERE / 'output_k.comp', output / f'output_k{suffix}.dxil',
-                             [f'-DLIN_BLEND={blend}'] + out_base_defs, wave=64, profile=stage_profile)
-            hlsl_build.build(HERE / 'output_k.comp', output / f'output_k_rgb10{suffix}.dxil',
-                             ['-DOUTPUT_RGB10=1', f'-DLIN_BLEND={blend}'] + out_base_defs, wave=64, profile=stage_profile)
+        base = hist + out_ldr_define + reconstruction + out_approx + hires_def + (opt if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1'])
+        hlsl_build.build(HERE / 'output_k.comp', output / f'output_k{tag}.dxil',
+                         base + os.environ.get('K_DEFS_OUTPUT_K', '').split(), wave=64, profile=stage_profile)
+        hlsl_build.build(HERE / 'output_k.comp', output / f'output_k_rgb10{tag}.dxil', ['-DOUTPUT_RGB10=1'] + base,
+                         wave=64, profile=stage_profile)
+        # [DLSS] LinearLighting (half = 0.5, full = 1.0): HDR only; LDR models keep reference output_k to avoid
+        # Reinhard-inverse clipping/distortion on display-referred inputs.
+        if not k_exact and not ldr:
+            for blend, suffix in (('0.5', '_lin50'), ('1.0', '_lin100')):
+                hlsl_build.build(HERE / 'output_k.comp', output / f'output_k{suffix}{tag}.dxil',
+                                 [f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
+                hlsl_build.build(HERE / 'output_k.comp', output / f'output_k_rgb10{suffix}{tag}.dxil',
+                                 ['-DOUTPUT_RGB10=1', f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
+    output_stages(win_out_opt)
+    # The compact head is the DXIL dec0's: an external network (d3dhip, d3daco: the HIP layers) writes all 40 values,
+    # which these read (runtime_d3d12.cpp takes them for an engine with an external network)
+    if use_compact_head:
+        output_stages(win_out_base, '_h40')
     for stage in '01':
         hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_k{stage}.dxil', ['-DPASS=' + stage, '-DD4R_NATIVE_HALF=1'],
                          wave=64 if vkd3d else 32)

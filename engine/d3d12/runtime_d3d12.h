@@ -80,6 +80,7 @@ public:
     // that marker) and this GPU is not RDNA 4. Only an external network (d3dhip) may then run with this model.
     bool dxilNetwork() const;
     bool compactHead() const;
+    bool externalHead() const;   // an external network's 40-value head can run with it (always, or output_k*_h40)
     // The package's DXIL files that are missing ("" when complete).
     static std::string missingShaders(const std::string& directory);
 private:

@@ -184,15 +184,26 @@ const uint HEAD = W_WQK1 - W_WQK0, BRANCH = W_WD1 - W_WD0;
 #if RR2_PHASE == 5 && KIND != 2
 #error rr2_m.comp: RR2_PHASE 5 (the input pass) is for KIND 2
 #endif
-// phases 1 and 3: workgroup x = part * windows + window (part: the head, the MLP branch)
+// phases 1 and 3: workgroup x = part * windows + window (part: the head, the MLP branch). RR2_GXW_PARAM: the windows
+// across from the level's width and shift in the parameters instead of gl_NumWorkGroups (the HIP forms,
+// kernels/rr/glsl2hip.py: vkhip's kernel ABI has no hidden arguments); the same grid the runtimes dispatch
+#ifdef RR2_GXW_PARAM
+#define RR2_GRIDX ((PRM(0) + (PRM(20) & 0xffffu) + 7u) >> 3u)
+#else
+#define RR2_GRIDX gl_NumWorkGroups.x
+#endif
 #if RR2_PHASE == 1 || RR2_PHASE == 3
 #define RR2_PARTS (RR2_PHASE == 1 ? uint(NH) : uint(NB))
+#ifdef RR2_GXW_PARAM
+#define RR2_GXW RR2_GRIDX
+#else
 #define RR2_GXW (gl_NumWorkGroups.x / RR2_PARTS)
+#endif
 #define RR2_PART (gl_WorkGroupID.x / RR2_GXW)
 #undef RR2_WGX
 #define RR2_WGX (gl_WorkGroupID.x % RR2_GXW)
 #else
-#define RR2_GXW gl_NumWorkGroups.x
+#define RR2_GXW RR2_GRIDX
 #endif
 // the window's record (32-bit words): Ob of every head, Nb, r, Hb of every branch (FP8 tiles of 64 words, r per lane);
 // argument 104 holds the records' byte address in the arena (the runtime's, engine/runtime_rr2.inc)

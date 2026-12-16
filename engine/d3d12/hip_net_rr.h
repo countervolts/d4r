@@ -1,7 +1,12 @@
 // d3dhip for Ray Reconstruction: the model's native HIP rr/rr2 kernels as the network between the D3D12 engine's
 // stages (d3d12/runtime_rr_d3d12.h's ExternalNetworkRr). Presets D and E (ten stages, MODEL/hip/rr_<stage>.hsaco with
 // weights-<stage>m.bin, the same code objects the Vulkan vkhip route records) and preset F (fourteen
-// MODEL/hip/rr2_<stage>.hsaco, the Vulkan vkhip F route).
+// MODEL/hip/rr2_<stage>.hsaco, the Vulkan vkhip F route). An RDNA3 (gfx11) D / E model takes engine/rr/hip's stages
+// instead (MODEL/hip/<stage>.hsaco, engine/rr/hip/build.sh: the Vulkan vkhip route's RDNA3 Swin stages and decoder 0),
+// launched with the engine's own parameter blocks and a descriptor table of the same images; with the model's gather
+// pass (enc0g.dxil) also encoder 0 (hip/enc0.hsaco), which reads the gather's window records from the arena (the
+// engine appends their offset and size to encoder 0's block) and writes encoder 0's three surfaces itself, so the
+// front stages none in. D4R_HIP_RR_ENC0=0 keeps encoder 0 on the engine.
 //
 // The network's tensors live in HIP memory: the plane arena the engine also writes is one D3D12 buffer imported as an
 // opaque NT handle, everything else is hipMalloc'd. Presets D and E also exchange three skip images with the engine
@@ -12,8 +17,8 @@
 //
 // Synchronization is the d3dhip way (d3d12/hip_net_d3d12.h): the caller submits the engine's front and waits on a
 // D3D12 fence on the CPU, calls run() (the stages on a private HIP stream, then hipStreamSynchronize), then records
-// the engine's back. Preset F can instead order the two queues on the GPU through a shared D3D12 fence (useFence(),
-// launchAfter()), as preset K's HipNetworkDx does.
+// the engine's back. Or the two queues are ordered on the GPU through a shared D3D12 fence (useFence(), launchAfter()),
+// as preset K's HipNetworkDx does.
 //
 // Preset F launches its stages as one HIP graph per frame parity: encoder 0 first (when the package has its code
 // object, hip/rr2_enc0.hsaco, the code object the Vulkan vkhip route runs after encoder 0's gather pass; the engine's

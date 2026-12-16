@@ -150,7 +150,7 @@ try
     const char *netMode = std::getenv("D4R_RR_DX_NET");
     const bool dxilForced = netMode && !std::strcmp(netMode, "dxil");
     const bool hipModel =
-        std::filesystem::exists(argv[1] + std::string("/hip/rr_enc1.hsaco")) ||
+        std::filesystem::exists(argv[1] + std::string("/hip/rr_enc1.hsaco")) || std::filesystem::exists(argv[1] + std::string("/hip/enc1.hsaco")) ||
         std::filesystem::exists(argv[1] + std::string("/hip/rr2_enc1.hsaco"));
     std::unique_ptr<d4r::dx::ExternalNetworkRr> externalNetwork;
     std::unique_ptr<d4r::dx::REngine> enginePtr;

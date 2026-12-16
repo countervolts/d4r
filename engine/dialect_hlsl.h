@@ -104,7 +104,7 @@ D4R_TYPE(ivec2, int2) D4R_TYPE(ivec3, int3) D4R_TYPE(ivec4, int4)
 D4R_TYPE(uvec2, uint2) D4R_TYPE(uvec3, uint3) D4R_TYPE(uvec4, uint4)
 D4R_TYPE(bvec2, bool2) D4R_TYPE(bvec3, bool3) D4R_TYPE(bvec4, bool4)
 D4R_TYPE(f16vec2, float16_t2) D4R_TYPE(f16vec3, float16_t3) D4R_TYPE(f16vec4, float16_t4)
-D4R_TYPE(u16vec2, uint16_t2) D4R_TYPE(u16vec4, uint16_t4)
+D4R_TYPE(u16vec2, uint16_t2) D4R_TYPE(u16vec4, uint16_t4) D4R_TYPE(i16vec2, int16_t2)
 #define vec2(...) D4R_CTOR(float2, __VA_ARGS__)
 #define vec3(...) D4R_CTOR(float3, __VA_ARGS__)
 #define vec4(...) D4R_CTOR(float4, __VA_ARGS__)
@@ -171,6 +171,7 @@ D4R_H(float16_t3, float3, int3, uint3) D4R_H(float16_t4, float4, int4, uint4)
 #define f16vec4(...) D4R_HV(float16_t4, __VA_ARGS__)
 #define u16vec2(...) D4R_CTOR(uint16_t2, __VA_ARGS__)
 #define u16vec4(...) D4R_CTOR(uint16_t4, __VA_ARGS__)
+#define i16vec2(...) D4R_CTOR(int16_t2, __VA_ARGS__)
 
 // ---------------------------------------------------------------- built-in functions
 #define fma mad
@@ -202,6 +203,9 @@ float2 unpackHalf2x16(uint v) { return float2(f16tof32(v), f16tof32(v >> 16)); }
 uint packFloat2x16(float16_t2 v) { const uint16_t2 b = asuint16(v); return uint(b.x) | (uint(b.y) << 16); }
 float16_t2 unpackFloat2x16(uint v) { return asfloat16(uint16_t2(uint16_t(v & 0xffffu), uint16_t(v >> 16))); }
 uint16_t2 unpack16(uint v) { return uint16_t2(uint16_t(v & 0xffffu), uint16_t(v >> 16)); }
+// GLSL's pack32 of two 16-bit integers (engine/rr/rr_gfx11.glsl's branch-free FP8 conversions)
+uint pack32(uint16_t2 v) { return uint(v.x) | (uint(v.y) << 16); }
+uint pack32(int16_t2 v) { return pack32(asuint16(v)); }
 // Packed operations the RDNA 3 software-FP8 M/L stages use (m_hlsl_build.py)
 #define dotPacked4x8EXT(a, b) dot4add_i8packed((a), (b), 0)
 #define swizzleInvocationsMaskedAMD(v, mask) WaveReadLaneAt((v), (WaveGetLaneIndex() & (mask).x) | (mask).y)

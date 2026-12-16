@@ -28,10 +28,16 @@ struct GlslArgs { uint64_t param, weights, arena; };
 // (Kernel::table) hands the kernel in the dispatch id's low dword (s2). The high dword is the program counter's, as
 // LLPC forms it (s_getpc_b64; s_sext_i32_i16 of the high half).
 __device__ uint64_t glslDispatchId() __asm("llvm.amdgcn.dispatch.id");
+#ifdef GLSL_IMAGE_TABLE_AT
+// d3dhip (engine/d3d12/hip_net_rr.cpp): HIP sets no dispatch id, so the table's address is the parameter block's 64-bit
+// word at byte GLSL_IMAGE_TABLE_AT, which the network writes past the block
+#define glslImageTable() (*(const __attribute__((address_space(1))) uint64_t*)(args.param + (GLSL_IMAGE_TABLE_AT)))
+#else
 GD uint64_t glslImageTable() {
     const uint32_t hi = uint32_t(int32_t(int16_t(uint16_t(__builtin_amdgcn_s_getpc() >> 32))));
     return (uint64_t(hi) << 32) | uint32_t(glslDispatchId());
 }
+#endif
 #endif
 template <class T> GD T* glslGlobal(uint64_t a) { return (T*)(__attribute__((address_space(1))) T*)a; }
 
@@ -108,6 +114,7 @@ struct glslB2 { bool x, y; };
 GD u16vec2 float16BitsToUint16(f16vec2 h) { return __builtin_bit_cast(u16vec2, h); }
 GD f16vec2 uint16BitsToFloat16(u16vec2 b) { return __builtin_bit_cast(f16vec2, b); }
 GD u16vec2 min(u16vec2 a, u16vec2 b) { return __builtin_elementwise_min(a, b); }
+GD u16vec2 max(u16vec2 a, u16vec2 b) { return __builtin_elementwise_max(a, b); }
 GD glslB2 lessThan(u16vec2 a, u16vec2 b) { return {a.x < b.x, a.y < b.y}; }
 GD u16vec2 mix(u16vec2 a, u16vec2 b, glslB2 m) { return u16vec2{m.x ? b.x : a.x, m.y ? b.y : a.y}; }
 
@@ -192,9 +199,9 @@ enum : int { gl_ScopeSubgroup = 3, gl_MatrixUseA = 0, gl_MatrixUseB = 1, gl_Matr
 // gfx11 (RDNA3, GLSL_GFX11: the RR_GFX11 stages): RADV's layouts, which are the instruction's: an A operand lane l holds
 // row l & 15, a B operand column l & 15, element i = k i (16 binary16 per lane, both half-waves alike); an accumulator
 // lane holds column l & 15, element i = row 2i + (l >> 4) (8 per lane, also for binary16 accumulators)
-constexpr int glslElems(int U) { return U == 2 ? 8 : 16; }
+__host__ __device__ constexpr int glslElems(int U) { return U == 2 ? 8 : 16; }
 #else
-constexpr int glslElems(int) { return 8; }
+__host__ __device__ constexpr int glslElems(int) { return 8; }
 #endif
 template <class T, int S, int M, int N, int U> struct coopmat {
     T v[glslElems(U)];
@@ -204,7 +211,7 @@ template <class T, int S, int M, int N, int U> struct coopmat {
     template <class T2> GD explicit coopmat(const coopmat<T2, S, M, N, U>& o) { for (int i = 0; i < glslElems(U); ++i) v[i] = T(o.v[i]); }
     GD T& operator[](int i) { return v[i]; }
     GD const T& operator[](int i) const { return v[i]; }
-    static constexpr int length() { return glslElems(U); }
+    __host__ __device__ static constexpr int length() { return glslElems(U); }
 };
 template <int S, int M, int N, int U> struct coopmat<floate4m3_t, S, M, N, U> {
     uint w[2] = {0, 0};

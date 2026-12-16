@@ -52,6 +52,8 @@ bool rrPresent(const FrameTexture &t)
     return t.resource != nullptr;
 }
 #include "../rr_frame_parameters.h"
+// gen_enc0_m.py --gather-hip: a window record of encoder 0's gather pass (the noise grid, then the two feature planes)
+constexpr uint32_t RGatherWords = 1000;
 struct Slot
 {
     ID3D12Resource *resource = nullptr;
@@ -102,6 +104,12 @@ struct RModel::Impl
     std::vector<Binding> exp0B{US(sizeof(ExposureParams)), T, US(4)},
         exp1B{US(sizeof(ExposureParams)), US(4), US(8), UT, UT};
     std::array<Pipeline, 2> exposure;
+    // RDNA3 (gfx11) D / E: encoder 0's feature gather alone (enc0g.dxil, compile_rr_dxil.py; gen_enc0_m.py --gather-hip),
+    // for an external network that runs the rest of encoder 0 (d3dhip: engine/rr/hip/rr_enc0.hip). Encoder 0's
+    // bindings, then the one after them: the window records (RGatherWords each, row-major windows)
+    Pipeline gather;
+    std::vector<Binding> gatherLayout;
+    UINT gatherBinding = 0;
     std::mutex setup;
     void execute(const std::function<void(ID3D12GraphicsCommandList *)> &commands);
 };
@@ -263,10 +271,27 @@ RModel::RModel(ID3D12Device *device, const std::string &directory) : impl(std::m
     }
     if (stage != RStages || (m.preset != 4 && m.preset != 5) || m.enc0Template.empty() || m.hkpnTemplate.empty())
         throw std::runtime_error("incomplete RR model");
+    if (m.gfx11 && std::filesystem::exists(directory + "/enc0g.dxil"))
+    {
+        // the records' binding follows encoder 0's last (gen_enc0_m.py --gather-hip: 23 for preset D)
+        m.gatherBinding = UINT(3 + m.textures[REnc0].size() + m.surfaces[REnc0].size());
+        m.gatherLayout = m.layouts[REnc0];
+        if (m.gatherLayout.size() <= m.gatherBinding)
+            m.gatherLayout.resize(m.gatherBinding + 1);
+        if (m.gatherLayout[m.gatherBinding].kind != Kind::None)
+            throw std::runtime_error("encoder 0's binding " + std::to_string(m.gatherBinding) +
+                                     " is taken: the gather pass cannot write its records there");
+        m.gatherLayout[m.gatherBinding] = UR;
+        m.gather.create(device, directory + "/enc0g.dxil", m.gatherLayout);
+    }
     m.exposure[0].create(device, directory + "/exposure_rr0.dxil", m.exp0B);
     m.exposure[1].create(device, directory + "/exposure_rr1.dxil", m.exp1B);
 }
 RModel::~RModel() = default;
+bool RModel::gfx11() const
+{
+    return impl->gfx11 || (impl->f && impl->f->gfx11);
+}
 uint32_t RModel::preset() const
 {
     return impl->preset;
@@ -371,8 +396,11 @@ struct REngine::Impl
         uint64_t value = 0;
         bool pending = false, inFlight = false;
         std::array<std::array<UINT, 2>, RStages> stages{};
+        std::array<UINT, 2> gather{};
         UINT exp0 = 0, exp1 = 0;
     };
+    // the gather pass's records (model.gather, a shared arena only): after the stages' regions in the arena
+    uint64_t gatherAt = 0, gatherBytes = 0;
     std::vector<Bindings> bindings;
     size_t current = 0, recorded = SIZE_MAX;
     std::map<UINT, std::vector<Slot>> tables;
@@ -488,7 +516,19 @@ REngine::REngine(RModel &model, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t 
         return;
     }
     // the arena is the external network's too (d3dhip): then it must be shareable, so it starts and rests in COMMON
-    e.arena = shareArena ? sharedArena(e.device, e.arenaOffset(RArenaUnits)) : e.buf(e.arenaOffset(RArenaUnits));
+    if (shareArena && e.model.gather)
+    {
+        uint32_t windows = 0;
+        for (uint32_t frame = 0; frame < 2; ++frame)
+        {
+            const uint32_t shift = rShift(REnc0, frame);
+            windows = std::max(windows, ((e.lw(0) + (shift & 65535u) + 7) / 8) * ((e.lh(0) + (shift >> 16) + 7) / 8));
+        }
+        e.gatherAt = (e.arenaOffset(RArenaUnits) + 255) & ~uint64_t(255);
+        e.gatherBytes = uint64_t(windows) * RGatherWords * 4;
+    }
+    e.arena = shareArena ? sharedArena(e.device, e.gatherBytes ? e.gatherAt + e.gatherBytes : e.arenaOffset(RArenaUnits))
+                         : e.buf(e.arenaOffset(RArenaUnits));
     if (shareArena)
         e.rest[e.arena.Get()] = D3D12_RESOURCE_STATE_COMMON;
     e.expP = e.buf(sizeof(ExposureParams));
@@ -828,16 +868,32 @@ void REngine::recordFront(ID3D12GraphicsCommandList *list)
     ID3D12DescriptorHeap *heaps[] = {e.heap.Get()};
     list->SetDescriptorHeaps(1, heaps);
     e.uploadParameters(list);
+    // the network's encoder 0 (an RDNA3 model with the gather pass, engine/rr/hip/rr_enc0.hip): the front runs only the
+    // gather, and the network writes encoder 0's surfaces itself
+    const bool networkEnc0 = e.gatherBytes && e.external->network->runs(REnc0);
     {
         const uint32_t shift = rShift(REnc0, e.frame);
         const int l = RLevel[REnc0];
-        e.dispatch(list, e.model.stages[REnc0], b.stages[REnc0][e.frame & 1],
-                   (e.lw(l) + (shift & 65535u) + 7) / 8, (e.lh(l) + (shift >> 16) + 7) / 8);
+        const uint32_t gx = (e.lw(l) + (shift & 65535u) + 7) / 8, gy = (e.lh(l) + (shift >> 16) + 7) / 8;
+        if (networkEnc0)
+        {
+            e.dispatch(list, e.model.gather, b.gather[e.frame & 1], gx, gy);
+            // the block, then the records' place in the arena (offset, bytes: two 64-bit words, hip_net_rr.cpp)
+            std::vector<uint8_t> block(e.blocks[REnc0]);
+            const uint64_t place[2] = {e.gatherAt, e.gatherBytes};
+            block.insert(block.end(), reinterpret_cast<const uint8_t *>(place), reinterpret_cast<const uint8_t *>(place + 2));
+            e.external->network->stage(REnc0, block.data(), block.size(), gx, gy, shift);
+        }
+        else
+            e.dispatch(list, e.model.stages[REnc0], b.stages[REnc0][e.frame & 1], gx, gy);
     }
     // encoder 0's surfaces 128, 112 and 120 at level 0 into the network's shared buffers
-    e.copyToShared(list, e.s128[0].Get(), e.external->front[0]);
-    e.copyToShared(list, e.s112[0].Get(), e.external->front[1]);
-    e.copyToShared(list, e.s120[0].Get(), e.external->front[2]);
+    if (!networkEnc0)
+    {
+        e.copyToShared(list, e.s128[0].Get(), e.external->front[0]);
+        e.copyToShared(list, e.s112[0].Get(), e.external->front[1]);
+        e.copyToShared(list, e.s120[0].Get(), e.external->front[2]);
+    }
     // the network's ten stages, with the engine's windows and grids
     for (unsigned stage = REnc1; stage <= RDec0; ++stage)
     {
@@ -1034,7 +1090,7 @@ void REngine::Impl::write(UINT first, const std::vector<Binding> &kinds, const s
             D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
             v.Format = DXGI_FORMAT_R32_TYPELESS;
             v.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            v.Buffer = {0, UINT(s.resource->GetDesc().Width / 4), 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
+            v.Buffer = {s.offset / 4, UINT((s.resource->GetDesc().Width - s.offset) / 4), 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
             device->CreateUnorderedAccessView(s.resource, nullptr, &v, h);
         }
     }
@@ -1192,6 +1248,14 @@ void REngine::Impl::bind(Bindings &b, UINT first)
             b.stages[stage][par] = first;
             write(first, model.layouts[stage], slots);
             first += UINT(slots.size());
+            if (stage == REnc0 && gatherBytes)
+            {
+                slots.resize(model.gatherLayout.size());
+                slots[model.gatherBinding] = Slot{arena.Get(), gatherAt};
+                b.gather[par] = first;
+                write(first, model.gatherLayout, slots);
+                first += UINT(slots.size());
+            }
         }
     b.exp0 = first;
     write(first, model.exp0B, {own(expP), Slot{b.images.color.resource, 0, b.images.color.format, true}, own(expSums)});
