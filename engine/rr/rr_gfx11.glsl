@@ -146,6 +146,26 @@ uint g11_row(uint r) { return (r >> 1u) | ((r & 1u) << 3u); }
 // in the bits, saturated at 448 (infinities and NaN too, as g11_code), the bias change; e4m3 subnormals (|x| < 2^-6):
 // |x| + 2 rounds |x| to a multiple of 2^-9 (nearest even) and the fma gives that times 2^-8 exactly; the sign kept.
 // Equal for all 65536 inputs (checked on the CPU).
+#if defined(RR_RELAXED) && !defined(RR_G11_RELAX_OFF)
+// RR_RELAXED (ultra-fast build): the operand is the value itself clamped to +-448 and scaled by 2^-8, not rounded to an
+// FP8 step first (more precise than the reference, ~40 dB from it). Codes made from it round half up (g11_w2c).
+uint g11_wid2(f16vec2 v)
+{
+    const f16vec2 c = clamp(v, f16vec2(-448.0hf), f16vec2(448.0hf));
+    return packFloat2x16(c * f16vec2(0.00390625hf));
+}
+#define G11_RELAX 1
+// relaxed softmax numerators of two scores held scaled by 2^-16 in f32: the cubic exponent (enc1_ref.softmax_cubic) in
+// packed binary16 arithmetic instead of the table, unnormalised (values in [2^-14, 256])
+f16vec2 g11_cubic2(float s0, float s1)
+{
+    f16vec2 m = f16vec2(s0 * 1125.990234375, s1 * 1125.990234375);   // 65536 * 0.017181396484375
+    m = clamp(m, f16vec2(-0.55615234375hf), f16vec2(0.55615234375hf));
+    const f16vec2 t = fma(m, -m, f16vec2(0.92724609375hf));
+    const f16vec2 u = fma(m, t, f16vec2(1.375hf));
+    return unpackFloat2x16((packFloat2x16(u) << 5u) & 0x7fe07fe0u);
+}
+#else
 uint g11_wid2(f16vec2 v)
 {
     // clamp to 448 (also infinities and NaN), then round to e4m3 by adding and removing C = 2^(max(E, -6) + 7): the sum's
@@ -161,10 +181,16 @@ uint g11_wid2(f16vec2 v)
     precise f16vec2 w = sm - cp;
     return (hv & 0x80008000u) | packFloat2x16(w);
 }
+#endif
 // two codes from one g11_wid2 word (a widened value is its code at bits 7..14 with the sign at 15, never bit 14 set):
 // g11_code(v.x) | g11_code(v.y) << 8
 // a g11_wid2 word with each half's code at its high byte: the magnitude up one bit (bit 14 is 0), the sign kept
+#ifdef G11_RELAX
+// relaxed: the operand need not be on an FP8 step; round its code half up (bits below the code's byte + half a step)
+uint g11_w2c(uint w) { return (w & 0x80008000u) | ((((w << 1u) & 0x7fff7fffu) + 0x00800080u) & 0x7fff7fffu); }
+#else
 uint g11_w2c(uint w) { return (w & 0x80008000u) | ((w << 1u) & 0x7fff7fffu); }
+#endif
 // four codes from two such words (bytes 1 and 3 of each: one byte permute)
 uint g11_c4(uint a, uint b) { return ((a >> 8u) & 0xffu) | ((a >> 16u) & 0xff00u) | ((b << 8u) & 0xff0000u) | (b & 0xff000000u); }
 uint g11_code2(f16vec2 v)

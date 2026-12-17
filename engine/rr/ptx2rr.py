@@ -369,12 +369,36 @@ uint g11_h2e4m3(uint h)
 }
 #define G11_HAVE_H2E4M3
 uint g11_relu(uint h) { return (h & 0x8000u) != 0u && (h & 0x7fffu) <= 0x7c00u ? 0u : h; }
+#if defined(RR_G11_FAST) && defined(RR2_G11_CODE2)
+// RR2_G11_CODE2 (preset F's RDNA3 build): both halves at once on binary16 pairs, rr_gfx11.glsl's g11_wid2 / g11_code2
+// under other names (clamp to 448, round by adding and removing 2^(max(E, -6) + 7) * 2^-8, the code from the bits).
+// Equal to the branch-free g11_h2e4m3 above for all 65536 values in either half (checked on the CPU).
+uint g11x_code2(uint hv)
+{
+    const uint m = hv & 0x7fff7fffu;
+    const uint mc = pack32(min(unpack16(m), u16vec2(uint16_t(0x5f00u))));
+    const uint e = pack32(max(unpack16(mc & 0x7c007c00u), u16vec2(uint16_t(0x2400u))));
+    const f16vec2 cp = unpackFloat2x16(e - 0x04000400u);
+    precise f16vec2 sm = fma(unpackFloat2x16(mc), f16vec2(0.00390625hf), cp);
+    precise f16vec2 w = sm - cp;
+    const uint wv = (hv & 0x80008000u) | packFloat2x16(w);
+    const uint t = (wv & 0x80008000u) | ((wv << 1u) & 0x7fff7fffu);
+    return ((t >> 8u) & 0xffu) | ((t >> 16u) & 0xff00u);
+}
+uint f16x2_to_e4m3x2(f16vec2 h, bool relu)
+{
+    uint x = HU(h.x), y = HU(h.y);
+    if (relu) { x = g11_relu(x); y = g11_relu(y); }
+    return g11x_code2(x | (y << 16u));
+}
+#else
 uint f16x2_to_e4m3x2(f16vec2 h, bool relu)
 {
     uint x = HU(h.x), y = HU(h.y);
     if (relu) { x = g11_relu(x); y = g11_relu(y); }
     return g11_h2e4m3(x) | (g11_h2e4m3(y) << 8);
 }
+#endif
 #elif defined(SOFTWARE_E4M3)
 uint f16x2_to_e4m3x2(f16vec2 h, bool relu) { return h2e4m3(float(h.x), relu) | (h2e4m3(float(h.y), relu) << 8); }
 #else

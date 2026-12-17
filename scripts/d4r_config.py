@@ -113,6 +113,14 @@ def main(argv):
         if rr_backend.lower() not in ("dlss", "fsr"):
             fail(f"[RayReconstruction] Backend {rr_backend!r}: use dlss or fsr")
         env["D4R_RR_BACKEND"] = rr_backend.lower()
+    # Speed: exact (default; NVIDIA's arithmetic), fast (preset F on RDNA3 from engine/rr-f-gfx11-fast: this GPU's
+    # own rounding); ultra and fastest = fast (old names)
+    rr_speed = get("RayReconstruction", "Speed")
+    if rr_speed is not None and rr_speed.lower() not in ("auto", "default"):
+        speed = {"ultra": "fast", "fastest": "fast"}.get(rr_speed.lower(), rr_speed.lower())
+        if speed not in ("exact", "fast"):
+            fail(f"[RayReconstruction] Speed {rr_speed!r}: use exact or fast")
+        env["D4R_RR_SPEED"] = speed
     # FSR denoiser tuning: FsrStabilityBias (auto = AMD's default, or a number >= 0) and FsrDetail (the share,
     # 0-1, of the colour that goes around the denoiser; 0 = off).
     fsr_stability = get("RayReconstruction", "FsrStabilityBias")

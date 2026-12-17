@@ -390,6 +390,17 @@ void load_portable_config()
     else if (!rrBackend.empty() && rrBackend != "auto")
         g_portable.notes.push_back("d4r.ini: [RayReconstruction] Backend must be dlss or fsr, not '" + rrBackend +
                                    "'; using dlss");
+    // Speed (preset F on RDNA3): exact (the default: NVIDIA's arithmetic, bit-identical to the CUDA path), fast
+    // (engine\rr-f-gfx11-fast: the same network with this GPU's own rounding and operand layouts); ultra and fastest
+    // are old names for fast. engine/rr/README.md "Ultra". A missing folder falls back to exact.
+    std::string rrSpeed = ascii_lower(ini_value(ini, "rayreconstruction", "Speed"));
+    if (rrSpeed == "ultra" || rrSpeed == "fastest")
+        rrSpeed = "fast";
+    if (rrSpeed == "exact" || rrSpeed == "fast")
+        portable_set("D4R_RR_SPEED", rrSpeed);
+    else if (!rrSpeed.empty() && rrSpeed != "auto" && rrSpeed != "default")
+        g_portable.notes.push_back("d4r.ini: [RayReconstruction] Speed must be exact or fast, not '" + rrSpeed +
+                                   "'; using exact");
     // FSR denoiser tuning (d4r_fsr_rr_backend.inl): FsrStabilityBias = auto (AMD's default) or a number;
     // FsrDetail = the share (0-1) of the colour kept out of the denoiser, 0 = off.
     const std::string fsrStability = ini_value(ini, "rayreconstruction", "FsrStabilityBias");
@@ -508,7 +519,7 @@ void load_portable_config()
         bool on = false;
         if (enabled.empty() || enabled == "auto")
         {
-            for (const wchar_t* model : {L"k", L"k-ldr", L"m", L"m-ldr", L"l", L"l-ldr", L"rr-d", L"rr-e", L"rr-f", L"rr-d-gfx11", L"rr-e-gfx11", L"rr-f-gfx11"})
+            for (const wchar_t* model : {L"k", L"k-ldr", L"m", L"m-ldr", L"l", L"l-ldr", L"rr-d", L"rr-e", L"rr-f", L"rr-d-gfx11", L"rr-e-gfx11", L"rr-f-gfx11", L"rr-f-gfx11-fast"})
             {
                 const DWORD attributes = GetFileAttributesW((dir + L"\\engine\\" + model).c_str());
                 if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))

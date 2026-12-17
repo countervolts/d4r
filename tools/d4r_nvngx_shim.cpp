@@ -1712,7 +1712,7 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
     // the preset the engine's model slot runs (rr_engine_slot: F for every hint but D and E when F is installed)
     if (rayReconstruction && nativeVulkan)
     {
-        static const uint32_t slotPresets[6] = {4, 5, 6, 1, 2, 3}; // g_rrPreset
+        static const uint32_t slotPresets[7] = {4, 5, 6, 1, 2, 3, 6}; // g_rrPreset
         feature->preset = slotPresets[rr_engine_slot(feature->preset)];
     }
     if (nativeD3d12)
@@ -3240,8 +3240,9 @@ void plugin_draw_tab(void*)
     {
         static const char* names[] = {"DLSS RR", "FSR RR"};
         static const char* codes[] = {"dlss", "fsr"};
-        int32_t current = rr_backend() == RrBackend::Fsr ? 1 : 0;
-        if (api.Combo("Denoiser", &current, names, 2, nullptr) && current != (rr_backend() == RrBackend::Fsr ? 1 : 0))
+        const auto rrNow = [] { return rr_backend() == RrBackend::Fsr ? 1 : 0; };
+        int32_t current = rrNow();
+        if (api.Combo("Denoiser", &current, names, 2, nullptr) && current >= 0 && current < 2 && current != rrNow())
         {
             g_rrFellBack = false;
             plugin_set_env("D4R_RR_BACKEND", codes[current]);
@@ -3255,6 +3256,33 @@ void plugin_draw_tab(void*)
                             "DLSS RR: d4r native D3D12 RR (D/E/F) or NVIDIA denoiser.\n"
                             "FSR RR: AMD FSR Ray Regeneration, then DLSS Super Resolution.\n"
                             "Applies at once; Save INI keeps it ([Plugin.d4r] Denoiser).");
+
+        // Speed ([RayReconstruction] Speed, D4R_RR_SPEED): preset F on RDNA3 only; the shim falls back to the next
+        // slower model when a folder is missing.
+        if (rrNow() == 0)
+        {
+            static const char* speedNames[] = {"Exact", "Fast"};
+            static const char* speedCodes[] = {"exact", "fast"};
+            const auto speedNow = [] {
+                const std::string v = env_string("D4R_RR_SPEED");
+                return (v == "fast" || v == "fastest" || v == "ultra") ? 1 : 0;
+            };
+            int32_t speed = speedNow();
+            if (api.Combo("Speed", &speed, speedNames, 2, nullptr) && speed >= 0 && speed < 2 && speed != speedNow())
+            {
+                plugin_set_env("D4R_RR_SPEED", speedCodes[speed]);
+                if (OPTI_API_HAS(&api, SetString))
+                    api.SetString(g_optiPlugin, "Speed", speedCodes[speed]);
+                plugin_log(OptiLog_Info, std::string("Ray Reconstruction speed: ") + speedCodes[speed]);
+                plugin_reinit();
+            }
+            if (OPTI_API_HAS(&api, ItemTooltip))
+                api.ItemTooltip("DLSS RR preset F on RDNA3.\n\n"
+                                "Exact: NVIDIA's arithmetic, bit-identical.\n"
+                                "Fast: the same network with this GPU's rounding, about 30% faster, near-identical.\n"
+                                "Fast needs its model from install.sh; otherwise Exact.\n"
+                                "Save INI keeps it ([Plugin.d4r] Speed).");
+        }
 
         static const char* rrNames[] = {"Auto (Game / d4r.ini)", "Preset D", "Preset E", "Preset F (DLSS 4.5)"};
         static const char* rrCodes[] = {"auto", "D", "E", "F"};
@@ -3369,8 +3397,22 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
         char saved[32] = {};
         if (api->GetString(plugin, "Denoiser", saved, sizeof(saved), "auto"))
         {
-            if (_stricmp(saved, "dlss") == 0 || _stricmp(saved, "fsr") == 0)
+            // dlss-ultra: the old single-menu name for DLSS RR at Speed = fast
+            if (_stricmp(saved, "dlss") == 0 || _stricmp(saved, "fsr") == 0 || _stricmp(saved, "dlss-ultra") == 0)
                 plugin_set_env("D4R_RR_BACKEND", _stricmp(saved, "fsr") == 0 ? "fsr" : "dlss");
+            if (_stricmp(saved, "dlss-ultra") == 0)
+                plugin_set_env("D4R_RR_SPEED", "fast");
+        }
+        if (api->GetString(plugin, "Speed", saved, sizeof(saved), "auto"))
+        {
+            if (_stricmp(saved, "exact") == 0 || _stricmp(saved, "fast") == 0 || _stricmp(saved, "fastest") == 0)
+            {
+                for (char* c = saved; *c; ++c)
+                    *c = (char)tolower((unsigned char)*c);
+                if (strcmp(saved, "fastest") == 0)
+                    strcpy(saved, "fast");
+                plugin_set_env("D4R_RR_SPEED", saved);
+            }
         }
         if (api->GetString(plugin, "Model", saved, sizeof(saved), "auto"))
         {

@@ -872,3 +872,93 @@ SIMD (8 KiB of shared memory per window) cost little. It needs all 256 registers
 f32 spilled 62; x recomputed from EX and the skip input, and the attention sums as binary16 pairs, spill none.
 dec0_0 1637 -> 1582 us at Performance; frame (3 interleaved runs) Balanced 17.19 -> 17.08 ms, Performance
 12.58 -> 12.56, Ultra Performance 6.19 -> 6.15. Larger decoders (C >= 64) do not fit one wave's registers.
+
+## Ultra: the opt-in fast preset F for RDNA3 (2026-12-16)
+
+`[RayReconstruction] Speed = fast` (old name: `ultra`) runs preset F on RDNA3 from `engine/rr-f-gfx11-fast`, which install.sh builds
+beside the exact `rr-f-gfx11` (`D4R_RR_GFX11=1 D4R_RR_ULTRA=1 engine/compile_rr2.py`). It is not bit-exact. The exact
+model stays the default, and its shaders are unchanged: the ultra build takes `rr2_m.comp` and `rr2_g1.glsl` from
+`engine/rr/ultra/`, and every other change is behind a define that only that build sets. The exact gfx11 and
+RDNA4 models build byte-identical to HEAD (every `.spv` and weight file). When the folder is missing the shim logs
+it and uses the exact model; RDNA4 already runs its own arithmetic (`D4R_RR_RELAXED=3`) and has no separate folder.
+
+Speed has two levels: **exact** (default) and **fast** (this build, slot 6 in the shim). A third level, **fastest**
+(`engine/rr-f-gfx11-fastest`: a trimmed low-resolution network, two of four attention heads on level 2 and level 1's
+MLPs at 192 of 256 units, with weights refitted on the user's machine by a replay-rig calibration), existed on
+2026-12-16 and was dropped on 2026-12-17: Alan Wake 2 1280x720 -> 1440p on an RX 7700 XT ran it at 8.32 ms against
+fast's 8.77 and exact's 12.75, but it was 41.7 dB from NVIDIA's output against fast's 46.0, and it cost every install
+a few minutes, about 14 GB of temporary disk and the replay rig (its refitted weights are NVIDIA-derived, so they
+cannot ship). `Speed = fastest` and `D4RSpeed = fastest` are still accepted and mean fast; install.sh deletes a
+leftover `rr-f-gfx11-fastest` folder. The `D4R_RR2_HEADS` / `D4R_RR2_MLPK` pack options it used remain in
+`rr2_pack.py`, unused by any build. An earlier 12-16 build also cut level 0 and used binary16 QK on level 1 (7.45 ms);
+in Alan Wake 2 it was visibly softer and shimmered on thin edges (4.9% of edge pixels off by more than 16/255 from
+NVIDIA's output, against 0.21% for fast), so the lesson stands: judge a cut by edge metrics, not by a glance.
+`D4R_RR_SPEED` is read at every feature creation, so it can be switched while the game runs. OptiScaler's Denoiser
+menu (patch 0008) keeps two choices, DLSS RR and FSR RR, and shows a Speed combo (Exact / Fast) under DLSS
+RR (`[DLSSD] D4RSpeed`); d4r's plugin tab does the same (`[Plugin.d4r] Speed`). The old `D4RDenoiser = dlss-ultra`
+and `[Plugin.d4r] Denoiser = dlss-ultra` still load as DLSS RR at fast.
+The first switch to fast loads and compiles that model on its own thread, as the exact one does at startup.
+
+What the profile builds (`compile_rr2.py` `ULTRA`):
+
+- Rank-16 queries / keys at level 0 (enc0, dec0_0, dec0_1; `D4R_RR2_QK16`): a head's scores are q . q^T with
+  q = x . Wqk, and those Wqk keep 98.9-99.7% of their energy in 16 dimensions, so `rr2_pack.py` stores x . U S (the
+  SVD's first 16 columns, in the head's first channel tile) and `RR2_QK16` skips the other tile's projection, store,
+  load and half of the score product. B 12.93 -> 12.38 ms (Q -3.6%, P -3.8%, UP -3.0%); 34.74 dB vs exact at frame 16
+  (34.81 before). Rank 16 at level 1 (27.8 dB), rank 8 (27.2 dB), MLP pruning (22-26 dB) and dropping a head
+  (18-27 dB) were rejected: only these projections have slack.
+- Unscaled weights (`RR2_WU`, `widen_weights.py --unscaled`): the position copy holds the weights times 2^8 instead
+  of 2^-8 (|w| <= 7.5 outside dec0_1's translated head), so weight products carry no scale and their accumulators
+  lose the 2^-16 / 2^16 multiplies; biases come from the plain float32 copy. Q 15.69 -> 15.31 ms, same dB.
+- Value and out-projection folded at C = 32 (enc0, dec0_0, dec0_1; `D4R_RR2_VO`, `RR2_VO`): `rr2_pack.py` stores
+  Wv[:, inter(32)] . Wo per head in Wv's place (exact in the binary16 position copy through an `OUT.h.f16pos.npz`
+  sidecar, FP8-rounded in the image), so P . V' adds straight into the attention sum: no out-projection, no
+  re-encoding of O. Wo's input k is V's slot k, which holds Wv's natural column inter(k): without that permutation
+  the fold gives 15 dB. Q 15.28 -> 14.71 ms, same dB.
+- Query / key and value weights at 2^0 (`RR2_QVS`, with WU): their accumulators come out times 2^-8, the K/V array's
+  scale, and are stored without a multiply or the +-448 clamp. ~0.5%, +0.05 dB.
+- `D4R_RR_RELAXED=2` on gfx11: f32 accumulators across the 32-deep steps, plain conversions.
+- `rr_gfx11.glsl` `G11_RELAX`: operands are the values clamped to +-448 and scaled by 2^-8, not first rounded to an
+  FP8 step; codes written to shared memory round half up from that.
+- `ultra/rr2_m.comp`: softmax numerators from the cubic in packed binary16 (`g11_cubic2`, no table load per
+  score), the probabilities enter P.V unnormalised, and 1/sum is applied to the output columns.
+- The translated gather and output passes without their exactness guards (`D4R_RR2_UNGUARDED=1`).
+- The operand layouts of the 2026-12-14 RDNA3 round (exact in themselves, so far only in this profile): weight position
+  copy (`RR2_WPOS`), wide K/V in every stage, XT hoisted in enc0/dec0_1, A operands by lane shuffle, dec0_0 on four waves.
+
+RX 7700 XT, RADV, 2560x1440 output, `d4r-rr` replay of 6 synthetic frames, frames 3-6, 3 interleaved rounds (ms):
+
+| mode | exact (shipped) | ultra (first build) | ultra (+ QK16, WU, VO, QVS) | |
+|---|---|---|---|---|
+| Quality (1707x960) | 21.40 | 16.36 | 14.73 | -31.2% |
+| Balanced (1485x835) | 17.18 | 12.91 | 11.61 | -32.4% |
+| Performance (1280x720) | 12.59 | 9.63 | 8.79 | -30.2% |
+| Ultra Performance (853x480) | 6.17 | 4.79 | 4.38 | -29.0% |
+
+About three quarters of that comes from the layouts and one quarter from the relaxed arithmetic (Balanced, same
+layouts: exact 13.91, ultra 12.80).
+
+Image (D3D12 harness motion scene through the shim, preset F, RGB PSNR with peak 1). Frame 1 / 16 / 48 against the
+exact model and against NVIDIA's kernels through ZLUDA:
+
+| mode | ultra vs exact | ultra vs ZLUDA | exact vs ZLUDA |
+|---|---|---|---|
+| Quality | 36.8 / 34.8 / 34.1 dB | 36.8 / 34.8 / 34.1 | 98.9 / 35.1 / 34.4 |
+| Balanced | 36.7 / 34.7 / - | 36.7 / 34.7 / - | |
+| Performance | 36.5 / 34.4 / - | 36.5 / 34.3 / - | |
+| Ultra Performance | 36.1 / 33.6 / 32.8 | 36.1 / 33.6 / 32.8 | 97.6 / 33.8 / 33.1 |
+
+The ultra image settles as far from the exact one as the exact one is from NVIDIA's kernels (the recurrent history
+amplifies any one-ulp difference the same way). No NaN or black pixels; mean frame-to-frame change is 3-4% lower than
+the exact model's (no added flicker). Not yet checked in a game or on other RDNA3 GPUs. Presets D and E have no ultra
+build, and the Windows D3D12 path (`compile_rr_dxil.py`) does not build it yet.
+
+Measured and not kept: relaxed rounding alone (-3%), the softmax change alone (<1%), unguarded translation alone
+(~1%). Timing-only probes (outputs wrong, replay rig only): half the matrix instructions with the same operands
+-14% (Balanced 13.6 -> 11.7 ms), constant weight operands -12%, so the network is bound by matrix rate and operand
+traffic, not by the elementwise code. A simulation of int8 products (weights per output channel, activations per
+32-channel step) stays at 33.9-37.1 dB from exact, 0.3-1.3 dB below ultra: but int8 is no faster
+than f16 on the matrix units here (`v_wmma_i32_16x16x16_iu8`: 8.17 vs 7.91 ms for the same 71 M products in a
+microbenchmark, ~73 TOPS each; the doubled int8 rate is RDNA4's), so int8 would only save operand bytes and the FP8
+widening, against new quantisation work: not pursued.
+

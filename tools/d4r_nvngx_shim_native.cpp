@@ -1213,15 +1213,17 @@ bool engine_evaluate_e(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
 std::unique_ptr<vkhip::RRStages> create_engine_rr_vkhip(const std::string& directory, d4r::REngine& engine,
                                                                int slot);
 
-static const uint32_t g_rrPreset[6] = {4, 5, 6, 1, 2, 3};
+static const uint32_t g_rrPreset[7] = {4, 5, 6, 1, 2, 3, 6};
 
 std::string rr_model_directory(int slot)
 {
-    static const char* const variables[6] = {"D4R_ENGINE_MODEL_RR_D_DIR", "D4R_ENGINE_MODEL_RR_E_DIR",
+    static const char* const variables[7] = {"D4R_ENGINE_MODEL_RR_D_DIR", "D4R_ENGINE_MODEL_RR_E_DIR",
                                              "D4R_ENGINE_MODEL_RR_F_DIR", "D4R_ENGINE_MODEL_RR_A_DIR",
-                                             "D4R_ENGINE_MODEL_RR_B_DIR", "D4R_ENGINE_MODEL_RR_C_DIR"};
-    static const wchar_t* const folders[6] = {L"\\engine\\rr-d", L"\\engine\\rr-e", L"\\engine\\rr-f",
-                                              L"\\engine\\rr-a", L"\\engine\\rr-b", L"\\engine\\rr-c"};
+                                             "D4R_ENGINE_MODEL_RR_B_DIR", "D4R_ENGINE_MODEL_RR_C_DIR",
+                                             "D4R_ENGINE_MODEL_RR_F_FAST_DIR"};
+    static const wchar_t* const folders[7] = {L"\\engine\\rr-d", L"\\engine\\rr-e", L"\\engine\\rr-f",
+                                              L"\\engine\\rr-a", L"\\engine\\rr-b", L"\\engine\\rr-c",
+                                              L"\\engine\\rr-f-gfx11-fast"};
     std::string directory = env_string(variables[slot]);
     if (directory.empty())
     {
@@ -1306,7 +1308,27 @@ int rr_engine_slot(uint32_t preset)
         GetFileAttributesA((rr_model_directory(5) + "\\rr.txt").c_str()) != INVALID_FILE_ATTRIBUTES};
     if (preset >= 1 && preset <= 3 && haveCnn[preset - 1])
         return int(preset) + 2;
-    return preset == 5 ? 1 : (haveF && preset != 4) ? 2 : 0;
+    const int slot = preset == 5 ? 1 : (haveF && preset != 4) ? 2 : 0;
+    // [RayReconstruction] Speed (D4R_RR_SPEED, read at every feature creation so OptiScaler's menu can switch it while
+    // the game runs): fast = preset F's RDNA3 model built with D4R_RR_ULTRA=1 (the same network, this GPU's rounding),
+    // a model slot of its own. The old values ultra and fastest are fast. Fast without its folder runs exact. RDNA4's
+    // own model already runs that GPU's arithmetic, so it has no fast model.
+    const std::string speed = env_string("D4R_RR_SPEED");
+    const bool fast = speed == "fast" || speed == "fastest" || speed == "ultra";
+    if (slot == 2 && fast)
+    {
+        static const bool haveFast =
+            GetFileAttributesA((rr_model_directory(6) + "\\rr.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (!g_vk.float8 && haveFast)
+            return 6;
+        static std::once_flag noted;
+        std::call_once(noted, [] {
+            logf("engine backend (Ray Reconstruction F): Speed = fast %s; using the exact model",
+                 g_vk.float8 ? "is for RDNA3 (this GPU has FP8 matrices)"
+                             : "needs engine\\rr-f-gfx11-fast (run install.sh again)");
+        });
+    }
+    return slot;
 }
 
 // Starts loading the Ray Reconstruction model `feature` runs on (once per preset) and returns its slot. Called at
@@ -1821,7 +1843,7 @@ bool engine_rr_vkhip_capable(int slot)
     std::string gfx, reason; uint32_t mach = 0; bool binaries = false; float period = 0;
     // preset F on RDNA3 (kernels/rr/build_vkhip_f.sh --gfx11): the stages it ships beat RADV's, so on by default
     const bool adapter = vkhip_adapter(true, true, mach, binaries, gfx, period, reason);
-    const bool gfx11F = slot == 2 && (mach == vkhip::gfx11Mach(110000) || mach == vkhip::gfx11Mach(110001) ||
+    const bool gfx11F = (slot == 2 || slot == 6) && (mach == vkhip::gfx11Mach(110000) || mach == vkhip::gfx11Mach(110001) ||
                                       mach == vkhip::gfx11Mach(110002) || mach == vkhip::gfx11Mach(110003));
     if (!adapter ||
         (!binaries && mach != vkhip::gfx12Mach(120000) && mach != vkhip::gfx12Mach(120001) && !gfx11F)) {
@@ -1829,7 +1851,7 @@ bool engine_rr_vkhip_capable(int slot)
              reason.empty() ? "requires RDNA4" : reason.c_str());
         return false;
     }
-    if (slot == 2 && requested == 2 && !binaries && !gfx11F) return false; // F on RDNA4 under RADV: opt-in
+    if ((slot == 2 || slot == 6) && requested == 2 && !binaries && !gfx11F) return false; // F on RDNA4 under RADV: opt-in
     return true;
 }
 
@@ -1842,15 +1864,16 @@ std::unique_ptr<vkhip::RRStages> create_engine_rr_vkhip(const std::string& direc
     files.pipelineBinary = binaries;   // AMD's own Vulkan driver injects through VK_KHR_pipeline_binary
     std::map<std::string, std::vector<uint8_t>> weights;
     const std::string only = env_string("D4R_VKHIP_RR_STAGES");
-    const char* set = slot >= 3 ? "A - C" : slot == 2 ? "F" : "D/E";
+    const bool presetF = slot == 2 || slot == 6;
+    const char* set = presetF ? "F" : slot >= 3 ? "A - C" : "D/E";
     // presets A - C: the parameter blocks point at the model's weights
-    if (slot >= 3)
+    if (slot >= 3 && slot <= 5)
         for (const char* stage : {"enc0", "enc1", "enc2", "enc3", "enc4", "dec4", "dec3", "dec2", "dec1", "dec0", "pdl"}) {
             if (!only.empty() && ("," + only + ",").find("," + std::string(stage) + ",") == std::string::npos) continue;
             const std::string name = std::string("rr3_") + stage;
             if (!vkhip_load(widen(directory + "/hip/" + name + ".hsaco"), files.code[name])) files.code.erase(name);
         }
-    else if (slot == 2)   // preset F: rr2 blocks, the model's weights rearranged for the kernels
+    else if (presetF)   // preset F: rr2 blocks, the model's weights rearranged for the kernels
         for (const char* stage : {"enc0", "enc1", "enc2", "enc3", "enc4", "enc5", "dec4_0", "dec4_1", "dec3_0", "dec3_1",
                                   "dec2_0", "dec2_1", "dec1_0", "dec1_1", "dec0_0", "dec0_1"}) {
             if (!only.empty() && ("," + only + ",").find("," + std::string(stage) + ",") == std::string::npos) continue;
@@ -1883,7 +1906,7 @@ std::unique_ptr<vkhip::RRStages> create_engine_rr_vkhip(const std::string& direc
     }
     engine.setStageRecorder(stages.get());
     logf("experimental vkhip (RR %s) ready on %s: %u native %s", set, gfx.c_str(), stages->stageCount(),
-         slot == 2 ? "blocks" : "stages");
+         presetF ? "blocks" : "stages");
     return stages;
 }
 
