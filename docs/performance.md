@@ -4,6 +4,24 @@ For isolated official NVIDIA timings, see [Blackwell preset comparisons](nvidia-
 
 Unless stated otherwise, the frame rates and kernel timings on this page were measured on an RX 7700 XT (gfx1101). Native FP8 changes both arithmetic and cost, so the gfx11 results cannot be projected to RDNA4; the RDNA4 Super Resolution measurement is in [RDNA4](#rdna4). The Ray Reconstruction measurements and Cyberpunk verification use an RX 9070 XT (gfx1201); the RR timings are synthetic harness measurements, not RDNA4 game-FPS benchmarks.
 
+## Windows, native D3D12
+
+RDNA3, DLSS 4 (K), 2560x1440 output.
+
+| Mode | Input | FPS | K GPU mean | K GPU median |
+|---|---|---:|---:|---:|
+| Quality | 1712x960 | 98.2 | 2.221 ms | 2.111 ms |
+| Balanced | 1512x848 | 105.4 | 2.224 ms | 2.223 ms |
+| Performance | 1280x720 | 114.0 | 2.201 ms | 2.208 ms |
+| Ultra Performance | 856x480 | 125.6 | 2.120 ms | 2.124 ms |
+
+Presets M and L at their intended modes, RX 7700 XT, network on the native HIP layers (d3dhip). GPU median per upscale from the D3D12 harness (`scripts/hillclimb/perf/bench.py`, 3 interleaved rounds):
+
+| Preset | Mode | Input | 2560x1440 output | Input (4K) | 3840x2160 output |
+|---|---|---|---:|---|---:|
+| M | Performance | 1280x720 | 5.25 ms | 1920x1080 | 11.57 ms |
+| L | Ultra Performance | 854x480 | 4.33 ms | 1280x720 | 9.64 ms |
+
 ## Method
 
 - **Hardware and settings:** Radeon RX 7700 XT (RDNA3, 54 CUs), Ryzen 9 5900XT, Linux 6.18. SILENT HILL Townfall at 2560×1440 output.
