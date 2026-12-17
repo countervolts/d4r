@@ -85,3 +85,103 @@ The same quality-scene figures as the DXIL network (D 20.4 / 24.2 dB, E 13.1 / 9
 two. Linux (RADV) runs F at about 14 / 10 / 5 ms in the same three modes: what is left is the translated stages' code
 under LLVM against ACO (F Performance: the network 13.6 ms of 15.6; the deep stages' phase 1 spills under LLVM at every
 loop rolling, so phases pay only on level 5), and the output passes on AMD's D3D12 compiler (about 1.4 ms).
+
+## Speed = fast on D3D12 (2026-12-17)
+
+The shim's D3D12 route reads `[RayReconstruction] Speed` (`D4R_RR_SPEED`; `ultra` and `fastest` are `fast`) at every
+feature creation: on an RDNA3 GPU, preset F with Speed = fast loads `engine\rr-f-gfx11-fast`
+(`D4R_ENGINE_MODEL_RR_F_FAST_GFX11_DIR`) into a model slot of its own. Without that folder it logs once and runs the
+exact `rr-f-gfx11`. A feature whose model changes while it lives (the Speed switch without OptiScaler's reinit) has
+its engine rebuilt and its history restarted. The d3dhip network takes code objects from the fast folder only, never
+the exact one's.
+
+`D4R_RR_GFX11=1 D4R_RR_ULTRA=1 compile_rr2.py` and `compile_rr_dxil.py` convert every stage with no shader changes,
+but AMD's D3D12 compiler (amdxc64.dll, driver 32.0.32029.2010, RX 7700
+XT) crashes with an access violation while creating the pipelines of the decoders' first kernels (dec4_0 - dec0_0,
+`_m` and phases). Encoders, second kernels, decoder 0's second kernel and the output passes load. The crash does not
+depend on DXC's optimisation level (-Od to -O3). In dec4_0 it needs the skip-merge loop (x = EX + skip * s3, then
+XT's codes) to run two or more iterations in the fast build: one iteration, or the kernel cut off before that loop,
+loads, and so does the exact build's same loop. Removing single features of the fast profile is not
+possible: XA_SHUFFLE needs WIDE_KVS, RR2_WU needs WIDE_KVS, RR2_VO needs RR2_WU. Rewriting the helpers on that path
+(the packed int16 widening g11_sc4 / g11_sc4p, the packed f16 g11_wid2, g11_code's rounding, the exact build's
+e4pair decode) and DXC's -Gis, -Gfp and shader models 6.7 / 6.8 all still crash.
+
+So the D3D12 fast model takes those five stages from the exact model: `packaging/build_engine_models.py` builds
+rr-f-gfx11 first, then rr-f-gfx11-fast, and copies rr-f-gfx11's `dec?_0_*.dxil` and `weights-dec?_0m-dx.bin` over the
+fast ones (`Builder.exact_decoders`; it checks that the stages' rr-d3d12.txt lines are equal, and skips the fast
+model when there is no exact one). Their arena layouts and arguments are the same in both models. Only D3D12 files
+are swapped: the SPIR-V and Vulkan weights stay fast.
+
+Measured (RX 7700 XT, driver 32.0.32029.2010, D3D12 harness through the shim, motion scene, DXIL network; 4 interleaved
+runs each of 140 frames, 40 untimed, 2 ms apart, the median of the per-run medians; whole evaluate, ms):
+
+| | exact | fast | GPU time |
+|---|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 42.10 | 30.34 | -27.9% |
+| 1280x720 -> 2560x1440 | 28.67 | 21.84 | -23.8% |
+| 2560x1440 -> 3840x2160 | 84.69 | 63.60 | -24.9% |
+
+Quality against exact, the same 12 frames at 1706x960 -> 2560x1440: PSNR 35.8 - 38.2 dB (median 37.0), luminance
+Sobel-edge PSNR median 37.5 dB, edge correlation 0.982 - 0.998, no nonfinite values (Linux fast: 33 - 38 dB). With
+the fast folder missing Speed = fast runs exact (logged); exact's package and output are unchanged.
+
+Not checked: a game (none with RR installed here), OptiScaler's live Speed switch, other RDNA3 GPUs and drivers, and
+d3dhip (the release cannot build hip/; the fast folder has none, so it runs the DXIL network).
+
+### Speed = fast on HIP (d3dhip)
+
+The fast model's stages translate to HIP as the exact model's do: `D4R_RRVK_GFX11_D3DHIP=1 D4R_RR_ULTRA=1
+kernels/rr/build_vkhip_f.sh MODEL` takes each stage's defines, include path and source from
+`native-work/<stage>/defs.json` (compile_rr2.py writes it; engine/rr/ultra first), and glsl_hip.h has the binary16
+pair stores the fast stages use. On HIP the decoders' first kernels are the fast ones: AMD's D3D12 compiler never sees
+them. The HIP network reads the plain `weights-*m.bin` (fast), the DXIL network the `-dx.bin` copies, so the builder's
+package (exact DXIL decoders and `-dx` weights) plus the fast hip/ runs fully fast on d3dhip and falls back to the
+mixed DXIL network (`D4R_RR_DX_NET=dxil` gives exactly that package's DXIL images). Taking the exact model's decoder
+code objects instead breaks the image (8 dB): they would read the fast weights.
+
+Same harness and method as above, four packages interleaved, 2560x1440 output (ms):
+
+| render | exact DXIL | exact HIP | fast DXIL | fast HIP | Linux fast |
+|---|---:|---:|---:|---:|---:|
+| 1706x960 (Quality) | 42.14 | 27.36 | 31.06 | 18.38 | 14.7 |
+| 1485x835 (Balanced) | 34.54 | 20.97 | 27.83 | 14.14 | 11.6 |
+| 1280x720 (Performance) | 28.48 | 15.80 | 21.84 | 10.73 | 8.7 |
+| 853x480 (Ultra Performance) | 15.24 | 8.25 | 11.32 | 5.94 | 4.3 |
+
+Fast HIP against exact DXIL: median PSNR 37.05 dB (min 35.75), edge PSNR 37.47 dB; against fast DXIL 38.7 dB. The
+exact model's code objects are unchanged by the glsl_hip.h additions (same .text and .rodata in all 46; HIP builds
+differ only in metadata from build to build). The script finds clang in bin/ too (the Windows HIP SDK's layout;
+D4R_ROCM_DIR as a short path, `cygpath -m -s`).
+
+The fast model's own compiler flags (build_vkhip_f.sh, D4R_RR_ULTRA=1; a sweep of CU mode, wave priority, the max-ILP
+and memory-clause schedulers and loop rolling, the stages timed one by one with D4R_HIP_RR_STAGE_TIMES): enc4 and dec4_1
+without CU mode (0.62 -> 0.37, 0.58 -> 0.35 ms), enc3 max-ILP, dec4_0 memory-clause. The images are bit-identical;
+Quality 18.32 -> 17.88 ms, Performance 10.71 -> 10.66 (interleaved, as above). Occupancy targets (RR2_WAVES 2 - 6) and
+the other flags change nothing measurable in the large stages.
+
+Where Quality's 17.9 ms go (D4R_PROFILE=1, GPU): the engine's front (exposure, input, encoder 0's gather) 1.03 ms, the
+HIP network with its hand-off 15.5 ms (the stages sum to 15.3: enc0 2.34, dec0_0 2.04, dec0_1 2.04, enc1 1.47,
+dec1_0 1.32, dec1_1 1.10, the rest 5.0), the output passes 1.40 ms. Performance: the network 8.9 of 10.7 ms. So
+moving the network into the game's command list (d3daco) would save at most the hand-off, about 0.2 ms; the gap to
+Linux (Quality 14.7 ms for everything) is LLVM's code for the level 0 and 1 stages against RADV's ACO, and the DXIL
+front and back passes.
+
+### The Windows builder makes hip/
+
+`packaging/build_engine_models.py` builds rr-f-gfx11's and rr-f-gfx11-fast's hip/ on an RDNA3 GPU with
+`build_rr_hip.py` (the kit's Python port of build_vkhip_f.sh's d3dhip route: the same commands, the same code objects,
+the 46 of each model compared by .text and .rodata; its stages compile in parallel, about 7 s a model). The compiler:
+the release's own (`tools/models/hip`, staged by `scripts/stage_engine_kit.sh` from `D4R_HIP_COMPILER`, a ROCm folder,
+with `D4R_HIP_COMPILER_LICENSES`; 178 MB, 62 MB compressed), else `D4R_ROCM_DIR`, `HIP_PATH` or the newest
+`Program Files\AMD\ROCm\<version>`. Without one, or when the build fails, the model keeps the DXIL network.
+
+The compile needs no Visual Studio: `-D__HIPCC_RTC__ -nostdlibinc -nostdinc++ -include hip_freestanding.h`
+(kernels/rr/hip_freestanding.h adds the warp functions hipRTC's header mode leaves out) gives the same code objects as
+the full headers, with the HIP SDK's clang and with the trimmed copy. The trimmed copy needs `bin/.hipVersion`: without
+it clang takes the folder for HIP 3.5 and leaves out its HIP wrapper headers.
+
+ROCm 10.1's clang (TheRock's rocm-sdk-core wheel) compiles the same stages to different code with the same images,
+about 1% slower (Quality 17.91 -> 18.15 ms, Performance 10.65 -> 10.76; the flags above were measured with 7.2's).
+
+Licensing of a bundled compiler is the release's to settle: the HIP SDK for Windows carries no license files for clang,
+the HIP headers or the device libraries; the wheel ships some (amd_comgr, hipcc).

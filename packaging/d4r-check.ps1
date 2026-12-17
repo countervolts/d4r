@@ -118,6 +118,8 @@ $rdna2Only = $script:gpuArchs.Count -gt 0 -and -not ($script:gpuArchs | Where-Ob
 # The engine's models, which install.cmd builds
 $engine = Join-Path $D4r 'engine'
 $models = @('rr-d', 'rr-e', 'rr-f', 'k', 'k-ldr', 'm', 'm-ldr', 'l', 'l-ldr')
+# RDNA3: [RayReconstruction] Speed = fast's model (other GPUs have none; without it Speed = fast runs exact)
+if ($script:gpuArchs | Where-Object { $_ -like 'gfx110*' }) { $models += 'rr-f-gfx11-fast' }
 $have = @($models | Where-Object { Test-Path -LiteralPath (Join-Path $engine $_) })
 if ($rdna2Only) { Ok 'engine models: none needed (RDNA2 runs DLSS through ZLUDA and the native kernels)' }
 elseif ($have.Count -eq $models.Count) { Ok "engine models: $($have -join ', ')" }

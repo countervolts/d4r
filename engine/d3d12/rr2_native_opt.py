@@ -1587,6 +1587,68 @@ def repack_double_k_weights(blob: bytes, descs: list[tuple[str, int, str, int, i
     return arr.tobytes()
 
 
+_E4M3_LUT = None
+
+
+def _get_e4m3_lut():
+    global _E4M3_LUT
+    if _E4M3_LUT is None:
+        import numpy as np
+        t = np.zeros(256, dtype=np.float32)
+        for b in range(256):
+            s = -1.0 if (b & 128) else 1.0
+            e = (b >> 3) & 15
+            m = b & 7
+            if e == 15 and m == 7:
+                t[b] = np.nan
+            elif e == 0:
+                t[b] = s * (m / 8.0) * (2.0 ** -6)
+            else:
+                t[b] = s * (1.0 + m / 8.0) * (2.0 ** (e - 7))
+        _E4M3_LUT = t
+    return _E4M3_LUT
+
+
+def _quantize_e4m3_nearest(x):
+    """Quantize a float32 array to nearest finite E4M3FN byte values."""
+    import numpy as np
+    lut = _get_e4m3_lut()
+    finite_pos = lut[:127]
+    ax = np.abs(x)
+    idx = np.argmin(np.abs(ax[..., None] - finite_pos[None, :]), axis=-1).astype(np.uint8)
+    sign = np.where(x < 0, np.uint8(128), np.uint8(0))
+    return (idx | sign).astype(np.uint8)
+
+
+def fold_vo_c32_weights(blob: bytes, descs: list[tuple[str, int, str, int, int]]) -> bytes:
+    """Fold C=32 attention V*O weight projections into ``W_WO* = W_WO* @ W_WV*^T`` (E4M3).
+
+    Runs on pre-Double-K weights before ``repack_double_k_weights`` when ``attention_vo_c32``
+    replaces ``X @ W_V`` + ``rrQuantMatrix(v)`` with direct ``XT^T`` staging in shared memory.
+    """
+    import numpy as np
+    by_name = {name: (off, role, k, n) for name, off, role, k, n in descs}
+    pairs = []
+    for h in range(16):
+        wv = by_name.get(f'W_WV{h}')
+        wo = by_name.get(f'W_WO{h}')
+        if wv and wo and wv[1:] == ('B', 32, 32) and wo[1:] == ('A', 32, 32):
+            pairs.append((wv[0], wo[0]))
+    if not pairs:
+        return blob
+    lut = _get_e4m3_lut()
+    arr = np.frombuffer(blob, dtype=np.uint8).copy()
+    for wv_off, wo_off in pairs:
+        wv_b = arr[wv_off:wv_off + 1024].reshape(2, 2, 16, 16)
+        wo_b = arr[wo_off:wo_off + 1024].reshape(2, 2, 16, 16)
+        wv = lut[wv_b].transpose(0, 2, 1, 3).reshape(32, 32)
+        wo = lut[wo_b].transpose(0, 2, 1, 3).reshape(32, 32)
+        wvo = wo @ wv.T
+        q = _quantize_e4m3_nearest(wvo).reshape(2, 16, 2, 16).transpose(0, 2, 1, 3).reshape(-1)
+        arr[wo_off:wo_off + 1024] = q
+    return arr.tobytes()
+
+
 def _dk_addr(a0: str, a1: str) -> str | None:
     m0 = re.fullmatch(r'\((.+?)\)\s*\+\s*0u' + _DK_LANE_TAIL, a0.strip())
     m1 = re.fullmatch(r'\((.+?)\)\s*\+\s*0u' + _DK_LANE_TAIL, a1.strip())
@@ -1835,6 +1897,75 @@ def attn_wo_hoist(source: str, stage: str = '') -> tuple[str, int]:
     if stage not in _ATTN_WO_HOIST_STAGES:
         return source, 0
     return _PAT_ATTN_WO.subn(lambda m: f'{{\n        {m.group(2)}\n        {m.group(1)}\n        {m.group(3)}\n        }}', source)
+
+
+_VO_C32_STAGES = frozenset(('enc0', 'dec0_0', 'dec0_0_m', 'dec0_1'))
+
+
+def attention_vo_c32(source: str, stage: str = '') -> tuple[str, int]:
+    """Rewrite C=32 attention (enc0/dec0_0/dec0_1) to transpose XT once instead of per-head V=X@W_v.
+
+    Must be paired with ``fold_vo_c32_weights`` and runs after ``double_k_load4``. Non-exact (kept out of F_EXACT=1)."""
+    if stage not in _VO_C32_STAGES or '[unroll] for (uint j = 0u; j < 2u; ++ j)' not in source:
+        return source, 0
+    i0 = source.find('[unroll] for (uint j = 0u; j < 2u; ++ j)')
+    i1 = source.find('barrier();', i0) if i0 >= 0 else -1
+    m_hd = re.search(r'(\s*\[loop\] for \(uint hd = 0u;)', source)
+    if i0 < 0 or i1 < 0 or not m_hd or m_hd.start() > i0:
+        return source, 0
+    blk = source[i0:i1]
+    m_xt = re.search(r'uint2\((XT|SM)\[\(n \* 160u \+ 4u \* kt\)', blk)
+    m_vs = re.search(r'\{\s*(KVS|SM)\[\(\(?(\d+)u \+ (?:\()?c \* 288u \+ 4u \* n\)', blk)
+    m_wv = re.search(r'RRByte rrW\d+_\[1\], rrW\d+_\[1\]; \[unroll\] for \(uint kt = 0u; kt < \(32 / 16\); kt \+= 2u\) \{[^}]+\(kt \+ \(c\)\) \* 512u[^}]+\}\s*', blk)
+    if not (m_xt and m_vs and m_wv) or ', v = rrFloat(float(float16_t(0.0)))' not in blk:
+        return source, 0
+    xt_arr, kvs_arr, v_base = m_xt.group(1), m_vs.group(1), int(m_vs.group(2))
+    xt_t_code = (
+        f'    {{ const uint vl_ = WaveGetLaneIndex(), vhl_ = vl_ >> 4u, vch_ = vl_ & 15u;\n'
+        f'      [unroll] for (uint vm_ = 0u; vm_ < 2u; ++ vm_) {{\n'
+        f'          const uint vw_ = 4u * vm_ + (vch_ >> 2u), vsh_ = (vch_ & 3u) * 8u;\n'
+        f'          const uint bt_ = 16u * wv + 8u * vhl_;\n'
+        f'          uint vp0_ = 0u, vp1_ = 0u;\n'
+        f'          [unroll] for (uint vk_ = 0u; vk_ < 4u; ++ vk_) {{\n'
+        f'              vp0_ |= (({xt_arr}[(bt_ + vk_) * 10u + vw_] >> vsh_) & 255u) << (vk_ * 8u);\n'
+        f'              vp1_ |= (({xt_arr}[(bt_ + 4u + vk_) * 10u + vw_] >> vsh_) & 255u) << (vk_ * 8u);\n'
+        f'          }}\n'
+        f'          const uint dst_ = ({v_base}u + vm_ * 288u + 4u * wv) + vch_ * 18u + 2u * vhl_;\n'
+        f'          {kvs_arr}[dst_] = vp0_;\n'
+        f'          {kvs_arr}[dst_ + 1u] = vp1_;\n'
+        f'      }} }}\n'
+    )
+    blk2 = blk.replace(', v = rrFloat(float(float16_t(0.0)))', '', 1)
+    blk2 = re.sub(
+        r'RRByte rrW\d+_\[1\], rrW\d+_\[1\]; \[unroll\] for \(uint kt = 0u; kt < \(32 / 16\); kt \+= 2u\) \{[^}]+\(kt \+ \(c\)\) \* 512u[^}]+\}\s*',
+        '', blk2, count=1,
+    )
+    lines_out = []
+    for ln in blk2.splitlines():
+        s = ln.strip()
+        if 'rr_byte_xb0' in s and 'rr_byte_wv0' in s:
+            mxb = re.search(r'(rr_byte_xb0_\d+)\s*=\s*\(RRByte\)0,\s*(rr_byte_xb1_\d+)\s*=\s*\(RRByte\)0', s)
+            if mxb:
+                lines_out.append(f'                RRByte {mxb.group(1)} = (RRByte)0, {mxb.group(2)} = (RRByte)0;')
+            continue
+        if any(k in s for k in ('rr_byte_xa', 'rr_byte_wv', 'rr_byte_va', '{ (v) = rrMma')):
+            if 'RRByte' in s and 'rr_byte_ka' in s:
+                mka = re.search(r'RRByte\s+(rr_byte_ka_\d+)\s*=\s*\(RRByte\)0', s)
+                if mka:
+                    lines_out.append(f'            RRByte {mka.group(1)} = (RRByte)0;')
+                continue
+            if 'rr_byte_wk0' in s and 'rr_byte_xa0' in s:
+                mwk = re.search(r'(rr_byte_wk0_\d+)\s*=\s*\(RRByte\)0,\s*(rr_byte_wk1_\d+)\s*=\s*\(RRByte\)0', s)
+                if mwk:
+                    lines_out.append(f'                RRByte {mwk.group(1)} = (RRByte)0, {mwk.group(2)} = (RRByte)0;')
+                continue
+            continue
+        if f'{v_base}u +' in s and f'{kvs_arr}[' in s:
+            continue
+        lines_out.append(ln)
+    blk2 = '\n'.join(lines_out) + '\n        '
+    out = source[:m_hd.start()] + '\n' + xt_t_code + source[m_hd.start():i0] + blk2 + source[i1:]
+    return out, 1
 
 
 _PAT_RES_DECODE8 = re.compile(

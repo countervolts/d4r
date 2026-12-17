@@ -13,6 +13,7 @@ divergent pixel work never uses the driver's unsafe AGS conversion lowering.
 """
 
 import math
+import os
 import re
 import struct
 
@@ -1867,7 +1868,7 @@ def optimize(source, stage, exact_only=False, fast_approx=False):
     source = _pair_accessors(source)
     source = _ga16_pairs(source)
     source = _ga32_direct_pairs(source)
-    if stage != 'post':
+    if stage not in ('post', 'dec0_1'):
         source = _quad_32_loads(source)
     source = _store_pairs(source)
     source = _fast_div_and_m24(source)
@@ -1898,6 +1899,13 @@ def optimize(source, stage, exact_only=False, fast_approx=False):
             source = _post_exp16_and_sec_bilinear(source, stage)
             if stage in ('enc0g', 'dec0_1'):
                 source = source.replace('#define D4R_RNE16_EXTERNAL 1', '#define D4R_NATIVE_HALF 1', 1)
+        elif stage == 'post' and os.environ.get('D4R_F_STRICT_POST') != '1':
+            source = _post_exp16_and_sec_bilinear(source, stage)
+        else:
+            source = _post_still_wave_fastpath(source, stage)
+        # (measured on RDNA4 only: the exact builds, RDNA3's among them, keep their shaders)
+        source = _enc0g_t144_center_depth(source, stage)
+        source = _enc0_downsample_2wave(source, stage)
     return source
 
 
@@ -2043,3 +2051,204 @@ def post_1x_cache(source):
             return source, False
         t = t.replace(old, new, 1)
     return t, True
+
+
+_POST_BICUBIC_BLOCK = re.compile(
+    r'(?P<indent>[ \t]+)(?P<invx>f\d+) = uintBitsToFloat\(PARAM32\(160u\)\);\n'
+    r'(?P=indent)(?P<invy>f\d+) = uintBitsToFloat\(PARAM32\(164u\)\);\n'
+    r'(?:(?P=indent)[^\n]+\n){4}'
+    r'(?P=indent)(?P<bx>f\d+) = f\d+ \+ uintBitsToFloat\(0x3F000000u\);\n'
+    r'(?P=indent)(?P<by>f\d+) = f\d+ \+ uintBitsToFloat\(0x3F000000u\);\n'
+    r'(?P<mid>(?:(?P=indent)[^\n]+\n){4})'
+    r'(?P<rx_tail>'
+    r'(?P=indent)r\d+ = uint\(clamp\(trunc\(f\d+\), 0\.0, 4294967040\.0\)\);\n'
+    r'(?P=indent)(?P<rx>r\d+) = uint\(min\(r\d+, 512u\)\);\n'
+    r'(?P=indent)rd\d+ = uint64_t\(uint64_t\(r\d+ \* 16u\)\);\n'
+    r'(?P=indent)rd\d+ = uint64_t\((?:uint64_t\()?0u(?:l)?\)?\);\n'
+    r'(?P=indent)rd\d+ = uint64_t\(uint64_t\(uint\(rd\d+\) \+ uint\(rd\d+\)\)\);\n'
+    r'(?P=indent)f\d+ = uintBitsToFloat\(GW32\([^\n]+\n'
+    r'(?P=indent)f\d+ = uintBitsToFloat\(GW32\([^\n]+\n'
+    r'(?P=indent)f\d+ = uintBitsToFloat\(GW32\([^\n]+\n'
+    r'(?P=indent)f\d+ = uintBitsToFloat\(GW32\([^\n]+\n'
+    r'(?P=indent)f\d+ = min\(max\(f\d+, 0\.0\), 1\.0\);\n'
+    r'(?P=indent)f\d+ = fma\(f\d+, uintBitsToFloat\(0x44000000u\), uintBitsToFloat\(0x3F000000u\)\);\n'
+    r'(?P=indent)r\d+ = uint\(clamp\(trunc\(f\d+\), 0\.0, 4294967040\.0\)\);\n'
+    r'(?P=indent)(?P<ry>r\d+) = uint\(min\(r\d+, 512u\)\);\n'
+    r'(?:(?P=indent)[^\n]+\n){30,100}?'
+    r'(?P=indent)f\d+ = rcp_a\(f\d+\);\n'
+    r'(?P=indent)(?P<o2>f\d+) = f\d+ \* f\d+;\n'
+    r'(?P=indent)(?P<o1>f\d+) = f\d+ \* f\d+;\n'
+    r'(?P=indent)(?P<o0>f\d+) = f\d+ \* f\d+;\n)'
+)
+
+
+def _post_still_wave_fastpath(source, stage):
+    """Wave-uniform integer-phase fastpath for Catmull-Rom blocks in post (inf dB, -282..-301 us @ 4K)."""
+    if stage != 'post' or 'WaveActiveAllTrue(' in source:
+        return source
+    matches = list(_POST_BICUBIC_BLOCK.finditer(source))
+    if len(matches) != 8:
+        return source
+    out = source
+    for m in reversed(matches):
+        ind = m.group('indent')
+        rx_tail = m.group('rx_tail')
+        ry_line = f"{ind}{m.group('ry')} = uint(min("
+        ry_pos = rx_tail.find(ry_line)
+        if ry_pos < 0:
+            return source
+        ry_end = rx_tail.index('\n', ry_pos) + 1
+        head_lines = rx_tail[:ry_end]
+        gw1_m = re.search(
+            rf'({re.escape(ind)}rd\d+ = uint64_t\(uint64_t\(r\d+ \* 16u\)\);\n'
+            rf'{re.escape(ind)}rd\d+ = uint64_t\((?:uint64_t\()?0u(?:l)?\)?\);\n'
+            rf'{re.escape(ind)}rd\d+ = uint64_t\(uint64_t\(uint\(rd\d+\) \+ uint\(rd\d+\)\)\);\n'
+            rf'(?:{re.escape(ind)}f\d+ = uintBitsToFloat\(GW32\([^\n]+\n){{4}})',
+            head_lines,
+        )
+        if not gw1_m:
+            return source
+        head_no_gw1 = head_lines[:gw1_m.start()] + head_lines[gw1_m.end():]
+        else_body = gw1_m.group(1) + rx_tail[ry_end:]
+        else_indented = '\n'.join(('    ' + line if line else line) for line in else_body.splitlines()) + '\n'
+        fast_block = (
+            f"{ind}if (WaveActiveAllTrue(({m.group('rx')} | {m.group('ry')}) == 0u)) {{\n"
+            f"{ind}    const vec4 rrStill_ = textureLod(T48, vec2({m.group('invx')} * {m.group('bx')}, "
+            f"{m.group('invy')} * {m.group('by')}), 0.0);\n"
+            f"{ind}    {m.group('o0')} = rrStill_[0];\n"
+            f"{ind}    {m.group('o1')} = rrStill_[1];\n"
+            f"{ind}    {m.group('o2')} = rrStill_[2];\n"
+            f"{ind}}} else {{\n"
+            f"{else_indented}"
+            f"{ind}}}\n"
+        )
+        out = out[:m.start('rx_tail')] + head_no_gw1 + fast_block + out[m.end():]
+    return out
+
+
+_ENC0G_FETCH_RE = re.compile(
+    r'\{\s*vec4 t_\s*=\s*fetch0\((T144|T552),\s*ivec2\(int\((\w+)\),\s*int\((\w+)\)\)\);\s*\n'
+    r'\s*(\w+)\s*=\s*t_\[0\];\s*\n'
+    r'\s*(\w+)\s*=\s*t_\[1\];\s*\n'
+    r'\s*(\w+)\s*=\s*t_\[2\];\s*\n'
+    r'\s*(\w+)\s*=\s*t_\[3\];\s*\n\s*\}'
+)
+
+
+def _enc0g_t144_center_depth(source, stage):
+    """Deduplicate identical T144 fetches and reuse center T552 depth across branch (inf dB, -19 us @ 4K)."""
+    if stage != 'enc0g' or 'rr_t552_c_' in source:
+        return source
+    all_fetches = list(_ENC0G_FETCH_RE.finditer(source))
+    t144 = [m for m in all_fetches if m.group(1) == 'T144']
+    t552 = [m for m in all_fetches if m.group(1) == 'T552']
+    if len(t144) != 6 or len(t552) != 29:
+        return source
+    c144 = (t144[0].group(2), t144[0].group(3))
+    if any((m.group(2), m.group(3)) != c144 for m in t144[1:]):
+        return source
+    # Verify center T552 pattern: index 0 shares center coords with one branch; 9 & 18 share the other;
+    # indices 27 & 28 re-fetch the selected branch's center coords.
+    if (t552[9].group(2), t552[9].group(3)) != (t552[18].group(2), t552[18].group(3)):
+        return source
+    if (t552[27].group(2), t552[27].group(3)) != (t552[28].group(2), t552[28].group(3)):
+        return source
+    anchor = '    rs3 = (PARAM8(1028u) & 0xffffu);'
+    if source.count(anchor) != 1:
+        return source
+    r0, r1, r2, r3 = t144[0].group(4), t144[0].group(5), t144[0].group(6), t144[0].group(7)
+    edits = []
+    for m in t144[1:]:
+        v0, v1, v2, v3 = m.group(4), m.group(5), m.group(6), m.group(7)
+        edits.append((m.start(), m.end(), f'{v0} = {r0}; {v1} = {r1}; {v2} = {r2}; {v3} = {r3};'))
+    for idx in (0, 9, 18):
+        m = t552[idx]
+        edits.append((m.end(), m.end(), f'\n        rr_t552_c_ = {m.group(4)};'))
+    for idx in (27, 28):
+        m = t552[idx]
+        edits.append((m.start(), m.end(), f'{m.group(4)} = rr_t552_c_;'))
+    # Safety check: no overlapping edit ranges
+    edits.sort(key=lambda e: (e[0], e[1]))
+    for i in range(len(edits) - 1):
+        if edits[i][1] > edits[i + 1][0]:
+            return source
+    out = _apply(source, edits)
+    return out.replace(anchor, '    float rr_t552_c_ = 0.0;\n' + anchor, 1)
+
+
+_ENC0_DW_HEADER_RE = re.compile(
+    r'(?P<hdr>'
+    r'(?P<ind>[ \t]+)rs25 = \(PARAM16\(80u\) \);\n'
+    r'(?:(?P=ind)[^\n]+\n){10,20}?)'
+    r'[ \t]+\{\n'
+    r'[ \t]+const uint l_ = gl_SubgroupInvocationID'
+)
+
+
+def _enc0_downsample_2wave(source, stage):
+    """Run enc0's 64-pixel downsample stage across Waves 0 and 1 via XT (inf dB, -55..-70 us @ 4K)."""
+    if stage != 'enc0' or 'gl_SubgroupID < 2u' in source:
+        return source
+    old_valid = 'const bool rr2_valid = gl_SubgroupID < 1u && (gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x) < rr2_gx;'
+    if source.count(old_valid) != 1:
+        return source
+    hm = _ENC0_DW_HEADER_RE.search(source)
+    if not hm:
+        return source
+    hdr = hm.group('hdr')
+    ind = hm.group('ind')
+    i_prep = hm.start('hdr')
+    p32_m = re.search(rf'\n{re.escape(ind)}r\d+ = PARAM32\(0u\);\n', source[i_prep:])
+    if not p32_m:
+        return source
+    i_w0 = i_prep + p32_m.start() + 1
+    prep_blk = source[i_prep:i_w0]
+    pix_m = re.search(r'(?m)^\s*(r\d+)\s*=\s*uint\(\s*\(gl_LocalInvocationIndex % 32u\)\);', prep_blk)
+    if not pix_m:
+        return source
+    pix_var = pix_m.group(1)
+    # Match the duplicate Wave-0 second-half block cleanly (`tmp = gl_LocalInvocationIndex % 32u; tmp2 = tmp + 32u;`)
+    w1_m = re.search(
+        rf'\n{re.escape(ind)}(r\d+) = uint\( \(gl_LocalInvocationIndex % 32u\)\);\n'
+        rf'{re.escape(ind)}r\d+ = \1 \+ 32u;',
+        source[i_w0:],
+    )
+    if not w1_m:
+        return source
+    i_w1 = i_w0 + w1_m.start() + 1
+    end_marker = f'\n{ind}}}\n}}'
+    i_end = source.find(end_marker, i_w1)
+    if i_end < 0:
+        return source
+    # Verify expected saved/upsample downsample registers before rewriting
+    for sym in ('rs18', 'rs19', 'rs20', 'rs21', 'r471', 'r472', 'rs138', 'rs139', 'rs140', 'rs253', 'rs254', 'rs255'):
+        if sym not in prep_blk:
+            return source
+    hdr_w1 = '\n'.join(('    ' + line if line else line) for line in hdr.splitlines()) + '\n'
+    wave_split = (
+        f'{ind}if (gl_SubgroupID == 0u) {{\n'
+        f'{prep_blk}'
+        f'{ind}    const uint rr2_x = gl_SubgroupInvocationID * 4u;\n'
+        f'{ind}    XT[rr2_x + 0u] = uint(float16BitsToUint16(rs20)) | (uint(float16BitsToUint16(rs21)) << 16u);\n'
+        f'{ind}    XT[rr2_x + 1u] = r472;\n'
+        f'{ind}    XT[rr2_x + 2u] = uint(float16BitsToUint16(rs253)) | (uint(float16BitsToUint16(rs254)) << 16u);\n'
+        f'{ind}    XT[rr2_x + 3u] = uint(float16BitsToUint16(rs255));\n'
+        f'{ind}}}\n'
+        f'{ind}barrier();\n'
+        f'{ind}if (gl_SubgroupID < 2u) {{\n'
+        f'{ind}    if (gl_SubgroupID == 1u) {{\n'
+        f'{hdr_w1}'
+        f'{ind}        {pix_var} = uint(gl_SubgroupInvocationID) + 32u;\n'
+        f'{ind}        const uint rr2_x = gl_SubgroupInvocationID * 4u;\n'
+        f'{ind}        const uint rr2_u0 = XT[rr2_x + 0u];\n'
+        f'{ind}        rs18 = uint16BitsToFloat16(uint16_t(rr2_u0 & 0xffffu));\n'
+        f'{ind}        rs19 = uint16BitsToFloat16(uint16_t(rr2_u0 >> 16u));\n'
+        f'{ind}        r471 = XT[rr2_x + 1u];\n'
+        f'{ind}        const uint rr2_u2 = XT[rr2_x + 2u];\n'
+        f'{ind}        rs138 = uint16BitsToFloat16(uint16_t(rr2_u2 & 0xffffu));\n'
+        f'{ind}        rs139 = uint16BitsToFloat16(uint16_t(rr2_u2 >> 16u));\n'
+        f'{ind}        rs140 = uint16BitsToFloat16(uint16_t(XT[rr2_x + 3u] & 0xffffu));\n'
+        f'{ind}    }}\n'
+    )
+    out = source[:i_prep] + wave_split + source[i_w0:i_w1] + f'{ind}}}' + source[i_end:]
+    return out.replace(old_valid, 'const bool rr2_valid = (gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x) < rr2_gx;', 1)

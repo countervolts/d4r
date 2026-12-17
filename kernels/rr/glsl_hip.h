@@ -235,6 +235,11 @@ template <int S, int U> GD void glslSetPair(coopmat<floate4m3_t, S, 16, 16, U>& 
 GD void glslSetPair(floate4m3_t* d, uint i, const fe4m3vec2& t) { d[i] = t.x; d[i + 1] = t.y; }
 // any other pair of words (the gfx11 stages' widened FP8 codes)
 template <class T> GD void glslSetPair(T* d, uint i, uvec2 t) { d[i] = t.x; d[i + 1] = t.y; }
+// and binary16 pairs (the fast model's stages, compile_rr2.py D4R_RR_ULTRA=1: g11_cubic2's widened values)
+template <class T> GD void glslSetPair(T* d, uint i, f16vec2 t) { d[i] = t.x; d[i + 1] = t.y; }
+template <int S, int U> GD void glslSetPair(coopmat<float16_t, S, 16, 16, U>& d, uint i, f16vec2 t) {
+    d[i] = t.x; d[i + 1] = t.y;
+}
 #ifdef GLSL_GFX11
 template <class T, int S, int U, class P>
 GD void coopMatLoad(coopmat<T, S, 16, 16, U>& dst, const P* src, uint offset, uint stride, int layout) {

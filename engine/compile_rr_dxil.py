@@ -290,15 +290,15 @@ def build_f(model, output, lines, compiler):
     f_exact = _f_exact()
     f_exact_unopt = os.environ.get('F_EXACT_UNOPT') == '1'
     fast_approx = os.environ.get('D4R_F_FAST_APPROX') == '1'
-    safe_quant_none = os.environ.get('D4R_F_SAFE_QUANT_NONE') == '1'
+    strict_clamp = os.environ.get('D4R_F_STRICT_CLAMP') == '1'
+    safe_quant_none = os.environ.get('D4R_F_SAFE_QUANT_NONE') == '1' or (not f_exact and not strict_clamp)
     unclamped_fp8 = os.environ.get('D4R_F_UNCLAMPED_FP8') == '1'
-    if (fast_approx or safe_quant_none or unclamped_fp8) and f_exact:
+    if (fast_approx or os.environ.get('D4R_F_SAFE_QUANT_NONE') == '1' or unclamped_fp8) and f_exact:
         raise ValueError('D4R_F_FAST_APPROX / D4R_F_SAFE_QUANT_NONE / D4R_F_UNCLAMPED_FP8 cannot be combined with F_EXACT=1')
     softmax_mode = os.environ.get('D4R_F_SOFTMAX_MODE', 'lut')
-    # Under opt-in D4R_F_SAFE_QUANT_NONE=1 or D4R_F_FAST_APPROX=1, RR_QUANT_NONE=1 removes per-element
-    # FP8 clamp(-448, 448) across the 16 downstream network stages while keeping enc0g clamped
-    # (RR_QUANT_CLAMPONLY=1). Verified 100% inf dB on all finite/HDR inputs (65504) and 0 non-finite
-    # outputs on rr_naninf_2f (-271 P / -353 B / -416 Q us). Default builds keep full clamping everywhere.
+    # Unless F_EXACT=1 or D4R_F_STRICT_CLAMP=1, RR_QUANT_NONE=1 removes per-element FP8 clamp(-448, 448)
+    # across the 16 downstream network stages while keeping enc0g clamped (RR_QUANT_CLAMPONLY=1).
+    # Verified 100% inf dB on finite/HDR inputs and 0 non-finite outputs on STRESS_EDGE.
     approx_unclamped_stages = frozenset(('enc0', 'enc1', 'enc2', 'enc3', 'enc4', 'enc5',
                                          'dec4_0', 'dec4_1', 'dec3_0', 'dec3_1', 'dec2_0', 'dec2_1',
                                          'dec1_0', 'dec1_1', 'dec0_0', 'dec0_1'))
@@ -414,6 +414,10 @@ def build_f(model, output, lines, compiler):
                 if n_dk > 0 and all(pn > 0 for _, pn in p_dks):
                     translated, _ = rr2_native_opt.mlp_w2_hoist(t_dk, name)
                     translated, _ = rr2_native_opt.attn_wo_hoist(translated, name)
+                    if not f_exact and os.environ.get('D4R_F_NO_VO') != '1':
+                        translated, n_vo = rr2_native_opt.attention_vo_c32(translated, name)
+                        if n_vo:
+                            blob = rr2_native_opt.fold_vo_c32_weights(blob, dk_descs)
                     phase_items = [(ph, pt_dk) for (ph, _), (pt_dk, _) in zip(phase_items, p_dks)]
                     use_dk = True
         if name == 'enc0' and use_dk and enc0_embed_offsets is not None:
@@ -489,6 +493,7 @@ def build_f(model, output, lines, compiler):
     (output/'rr-d3d12.txt').write_text('D4RRDX01\n'+'\n'.join(scratch)+'\n',newline='\n')
     arith = ('gfx12 exact' if f_exact else
              'gfx12 fast_approx' if fast_approx else
+             'gfx12 safe_quant_none vo_sec1' if (safe_quant_none and os.environ.get('D4R_F_NO_VO') != '1') else
              'gfx12 safe_quant_none' if safe_quant_none else
              'gfx12 relaxed')
     (output/'rr-d3d12.json').write_text(json.dumps({'preset':6,'format':'D4RR0002','arithmetic':arith,

@@ -285,6 +285,9 @@ def main():
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
                             str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL)
             defs = ['-DRR_EXACT_CONVERT'] + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
+            source = (HERE / 'rr' / 'rr2_w.comp') if RELAXED >= 3 and stage in ONE_WAVE else (RRSRC / 'rr2_m.comp')
+            # the stage's compile, for kernels/rr/build_vkhip_f.sh (its HIP translation of this model's stages)
+            (work / 'defs.json').write_text(json.dumps({'defs': defs, 'include': RRINC, 'source': str(source)}))
             phased = stage in PHASED and not (RELAXED >= 3 and stage in ONE_WAVE)
             kind2 = '#define KIND 2' in (work / 'rr2_stage.h').read_text()   # a decoder's first kernel: also phase 5, its input
             for phase in [0] + ([1, 2, 3, 4] + ([5] if kind2 else []) if phased else []):
@@ -334,6 +337,8 @@ def main():
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
                             str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL)
             defs = ['-DRR_EXACT_CONVERT'] + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
+            (work / 'defs.json').write_text(json.dumps({'defs': defs, 'include': RRINC,
+                                                        'source': str(work / f'{stage}_m.comp')}))
             # encoder 0 in two passes (gen_rr2_enc0.py --split): its gather as the stage enc0g, whose records' place
             # (three ranges) is six words appended to the argument block
             split = stage == 'enc0' and SPLIT and GROUP == 1
