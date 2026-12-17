@@ -68,6 +68,28 @@ if [[ "$PLATFORM" == windows ]]; then
   mkdir -p "$KIT/engine/d3d12"
   copy engine "$KIT/engine" '*.h'
   copy engine/d3d12 "$KIT/engine/d3d12" '*.py' '*.hlsl' '*.hlsli' '*.h' '*.comp'
+  # RDNA3's Ray Reconstruction F networks as HIP code objects (packaging/build_rr_hip.py, which the builder runs when a
+  # HIP compiler is at hand: the AMD HIP SDK, or the one below)
+  cp "$ROOT/packaging/build_rr_hip.py" "$KIT/build_rr_hip.py"
+  cp "$ROOT/kernels/rr/glsl_hip.h" "$ROOT/kernels/rr/glsl_hip_hybrid.h" "$ROOT/kernels/rr/hip_freestanding.h" "$KIT/kernels/rr/"
+  # D4R_HIP_COMPILER (optional): a ROCm folder (the AMD HIP SDK, or TheRock's rocm-sdk-core) whose compiler the release
+  # carries in tools/models/hip: only what a device-only compile without a C++ library needs (clang++, lld, clang's
+  # headers, HIP's headers, the device libraries; about 180 MB). D4R_HIP_COMPILER_LICENSES: a folder of its license
+  # texts, copied to licenses/hip-*
+  if [[ -n "${D4R_HIP_COMPILER:-}" ]]; then
+    [[ -d "${D4R_HIP_COMPILER_LICENSES:-}" ]] || { echo "D4R_HIP_COMPILER needs D4R_HIP_COMPILER_LICENSES (its license texts)" >&2; exit 2; }
+    HC="$D4R_HIP_COMPILER"; LB="$HC/lib/llvm/bin"; [[ -f "$LB/clang++.exe" ]] || LB="$HC/bin"
+    RES="$(ls -d "$LB"/../lib/clang/*/include | tail -1)"; BC="$HC/lib/llvm/amdgcn/bitcode"; [[ -d "$BC" ]] || BC="$HC/amdgcn/bitcode"
+    [[ -f "$LB/clang++.exe" && -f "$LB/lld.exe" && -d "$RES" && -d "$HC/include/hip" && -d "$BC" && -f "$HC/bin/.hipVersion" ]] ||
+      { echo "D4R_HIP_COMPILER: $HC is not a ROCm folder with clang++, lld, headers and device libraries" >&2; exit 2; }
+    H="$KIT/hip"; V="$(basename "$(dirname "$RES")")"
+    mkdir -p "$H/bin" "$H/lib/clang/$V" "$H/include" "$H/amdgcn"
+    cp "$LB/clang++.exe" "$LB/lld.exe" "$HC/bin/.hipVersion" "$H/bin/"   # (.hipVersion: clang's HIP version check)
+    cp -r "$RES" "$H/lib/clang/$V/"
+    cp -r "$HC/include/hip" "$H/include/"
+    cp -r "$BC" "$H/amdgcn/"
+    for f in "$D4R_HIP_COMPILER_LICENSES"/*; do cp "$f" "$D4R/licenses/hip-$(basename "$f")"; done
+  fi
   cp "$HARNESS" "$KIT/bin/vulkan_dlss_harness.exe"
   cp "$GL/bin/glslangValidator.exe" "$KIT/bin/glslangValidator.exe"
   # the newest runtime (by its MSVC version): newer runtimes serve programs built with older toolsets

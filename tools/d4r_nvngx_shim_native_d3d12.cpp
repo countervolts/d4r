@@ -365,9 +365,70 @@ d4r::dx::MModel* native_engine_m(bool ldr, bool presetL)
     return g_engineDx.modelM[presetL][ldr].get();
 }
 
+// [RayReconstruction] Speed = fast (D4R_RR_SPEED; ultra and fastest are its old names), read at every feature creation
+// so OptiScaler's menu can switch it: preset F's RDNA 3 model built with D4R_RR_ULTRA=1 (compile_rr2.py, then
+// compile_rr_dxil.py: the same network in this GPU's own arithmetic, not bit-exact), engine\rr-f-gfx11-fast
+// (D4R_ENGINE_MODEL_RR_F_FAST_GFX11_DIR), model slot 3. Without its package (logged once) F runs the exact model.
+
+static std::string native_engine_rr_fast_directory()
+{
+    return engine_model_directory("D4R_ENGINE_MODEL_RR_F_FAST_GFX11_DIR", L"\\engine\\rr-f-gfx11-fast");
+}
+
+static bool native_engine_rr_fast_package(const std::string& directory)
+{
+    std::string metadata;
+    return GetFileAttributesA((directory + "/rr-d3d12.txt").c_str()) != INVALID_FILE_ATTRIBUTES &&
+           read_whole_file(widen(directory + "\\rr.txt"), metadata) &&
+           metadata.find("\narithmetic gfx11") != std::string::npos;
+}
+
+static bool native_engine_rr_fast_selected()
+{
+    const std::string speed = env_string("D4R_RR_SPEED");
+    if (speed != "fast" && speed != "ultra" && speed != "fastest")
+        return false;
+    // RDNA 4's own model already runs that GPU's arithmetic: no fast model there
+    if (rdna4_installed() || env_string("D4R_ENGINE_M_BACKEND") == "fp8" ||
+        amd_render_generation(g.device) != AmdGeneration::Rdna3 || env_uint("D4R_D3D12_RR_GFX11", 1) == 0)
+        return false;
+    // checked once: this runs at every evaluate
+    static const bool haveFast = native_engine_rr_fast_package(native_engine_rr_fast_directory());
+    if (haveFast)
+        return true;
+    static std::once_flag noted;
+    std::call_once(noted, [] {
+        logf("engine backend (D3D12 RR F): Speed = fast needs %s (an RDNA 3 fast package); using the exact model",
+             native_engine_rr_fast_directory().c_str());
+    });
+    return false;
+}
+
+static d4r::dx::RModel* native_engine_rr_fast()
+{
+    std::call_once(g_engineDx.rrOnce[3], [] {
+        const std::string directory = native_engine_rr_fast_directory();
+        try
+        {
+            auto model = std::make_unique<d4r::dx::RModel>(g.device, directory);
+            if (model->preset() != 6)
+                throw std::runtime_error("RR model preset mismatch");
+            g_engineDx.rrModel[3] = std::move(model);
+            logf("engine backend (D3D12 RR F): loaded %s (Speed = fast)", directory.c_str());
+        }
+        catch (const std::exception& e)
+        {
+            logf("engine backend (D3D12 RR F, Speed = fast): %s; using the exact model", e.what());
+        }
+    });
+    return g_engineDx.rrModel[3].get();
+}
+
 d4r::dx::RModel* native_engine_rr(unsigned preset)
 {
     if(preset<4 || preset>6) return nullptr;
+    if(preset==6 && native_engine_rr_fast_selected())
+        if(auto* fast=native_engine_rr_fast()) return fast;
     const unsigned i=preset-4;
     std::call_once(g_engineDx.rrOnce[i],[i,preset]{
         static const char* variables[] = {"D4R_ENGINE_MODEL_RR_D_DIR", "D4R_ENGINE_MODEL_RR_E_DIR", "D4R_ENGINE_MODEL_RR_F_DIR"};
@@ -435,6 +496,8 @@ bool native_engine_m_present(bool ldr, bool presetL)
 bool native_engine_rr_present(unsigned preset)
 {
     if (preset < 4 || preset > 6) return false;
+    if (preset == 6 && native_engine_rr_fast_selected())
+        return true;
     const unsigned i = preset - 4;
     static const char* variables[] = {"D4R_ENGINE_MODEL_RR_D_DIR", "D4R_ENGINE_MODEL_RR_E_DIR", "D4R_ENGINE_MODEL_RR_F_DIR"};
     static const wchar_t* folders[] = {L"\\engine\\rr-d", L"\\engine\\rr-e", L"\\engine\\rr-f"};
@@ -1343,6 +1406,15 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         release_engine_dx(feature);
         s.reset = true;
     }
+    // Speed switched while the feature lives (OptiScaler's menu reinitialises features, but a game may keep its
+    // handle): the engine is rebuilt on the other model and its history restarts
+    if (feature.engineDx && feature.engineDx->denoiser && feature.engineDx->rrModel != model)
+    {
+        logf("engine backend (D3D12 RR): feature %u changes model at frame %u; the engine is rebuilt and its history "
+             "restarts", feature.handle.Id, frame);
+        release_engine_dx(feature);
+        s.reset = true;
+    }
 #ifdef D4R_ENGINE_D3DHIP
     // a failed split leaves this frame's engine external: the next frame is created with the DXIL network instead
     if (feature.engineMHipFailed && feature.engineDx && feature.engineDx->hipRr)
@@ -1364,8 +1436,10 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         if (!feature.engineDx && (presetF || model->gfx11()) && !feature.engineMHipFailed && env_string("D4R_DX_NET") != "dxil" &&
             env_string("D4R_RR_DX_NET") != "dxil")
         {
+            // the fast model (Speed = fast) takes only its own folder's code objects: the exact ones' weights differ
             const std::string directory =
-                presetF ? (model->gfx11() ? engine_model_directory("D4R_ENGINE_MODEL_RR_F_GFX11_DIR", L"\\engine\\rr-f-gfx11")
+                model == g_engineDx.rrModel[3].get() ? native_engine_rr_fast_directory()
+                : presetF ? (model->gfx11() ? engine_model_directory("D4R_ENGINE_MODEL_RR_F_GFX11_DIR", L"\\engine\\rr-f-gfx11")
                                           : engine_model_directory("D4R_ENGINE_MODEL_RR_F_DIR", L"\\engine\\rr-f"))
                 : model->preset() == 4 ? engine_model_directory("D4R_ENGINE_MODEL_RR_D_GFX11_DIR", L"\\engine\\rr-d-gfx11")
                                        : engine_model_directory("D4R_ENGINE_MODEL_RR_E_GFX11_DIR", L"\\engine\\rr-e-gfx11");
@@ -1387,6 +1461,7 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
                     engine_dx_hip_fence(*state);
                     state->denoiser->setExternalNetwork(
                         static_cast<const d4r::dx::ExternalNetworkRr *>(g_hipApi.rrExternal(state->hipRr)));
+                    state->rrModel = model;
                     state->rrWidth = p.renderWidth;
                     state->rrHeight = p.renderHeight;
                     feature.engineDx = std::move(state);
@@ -1406,6 +1481,7 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
             auto state = std::make_unique<EngineDxFeature>();
             state->denoiser = std::make_unique<d4r::dx::GameDenoiser>(*model, feature.outWidth, feature.outHeight,
                                                                       p.renderWidth, p.renderHeight);
+            state->rrModel = model;
             state->rrWidth = p.renderWidth;
             state->rrHeight = p.renderHeight;
             feature.engineDx = std::move(state);

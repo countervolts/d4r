@@ -1667,6 +1667,7 @@ struct EngineDxFeature
     std::mutex mutex;
     std::unique_ptr<d4r::dx::GameUpscaler> upscaler;
     std::unique_ptr<d4r::dx::GameDenoiser> denoiser;
+    const d4r::dx::RModel *rrModel = nullptr; // the model `denoiser` was built from (Speed can switch it)
     uint32_t rrWidth = 0, rrHeight = 0;
     std::unique_ptr<d4r::dx::GameUpscalerM> upscalerM; // preset M (instead of upscaler)
     // presets M and L on GPUs without FP8 WMMA (engine/d3d12/runtime_m_rdna3.h); the jitter of a recording becomes the
@@ -2566,8 +2567,8 @@ struct EngineBackendDx
     std::unique_ptr<d4r::dx::Model> model, modelLdr;
     std::once_flag mOnce[2][2];
     std::unique_ptr<d4r::dx::MModel> modelM[2][2]; // presets M and L: [L][ldr] (engine\m, engine\m-ldr, engine\l, engine\l-ldr)
-    std::once_flag rrOnce[3];
-    std::unique_ptr<d4r::dx::RModel> rrModel[3];
+    std::once_flag rrOnce[4];
+    std::unique_ptr<d4r::dx::RModel> rrModel[4]; // D, E, F; [3]: F's RDNA 3 fast model (engine\rr-f-gfx11-fast)
     std::unique_ptr<d4r::dx::rdna3::MModel> modelMRdna3[2][2]; // the same packages' rdna3/ shaders, when the FP8 WMMA ones do not load
     bool hooks = false;
     std::mutex retiredMutex;

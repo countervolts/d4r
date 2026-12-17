@@ -35,7 +35,14 @@ RR_MODELS = ('rr-d', 'rr-e', 'rr-f')
 # RDNA3's Ray Reconstruction packages (no FP8 matrices: build_native_model.py, or compile_rr2.py for F, with
 # D4R_RR_GFX11=1, then compile_rr_dxil.py's gfx11 build). On an RDNA3 GPU they are built with rr-d / rr-e / rr-f: the
 # Vulkan route and the D3D12 engine load them there instead of the FP8 packages (docs/rr-d3d12-rdna3.md).
-RR_GFX11_MODELS = ('rr-d-gfx11', 'rr-e-gfx11', 'rr-f-gfx11')
+RR_GFX11_MODELS = ('rr-d-gfx11', 'rr-e-gfx11', 'rr-f-gfx11', 'rr-f-gfx11-fast')
+# [RayReconstruction] Speed = fast: F's RDNA3 model in this GPU's own arithmetic (compile_rr2.py D4R_RR_ULTRA=1, not
+# bit-exact), built after rr-f-gfx11 on an RDNA3 GPU
+RR_FAST_MODELS = ('rr-f-gfx11-fast',)
+# the fast model's stages whose D3D12 kernels come from rr-f-gfx11 (Builder.exact_decoders)
+EXACT_DECODERS = ('dec4_0', 'dec3_0', 'dec2_0', 'dec1_0', 'dec0_0')
+# the RDNA3 models that get their network as HIP code objects too (Builder.hip_network)
+RR_HIP_MODELS = ('rr-f-gfx11', 'rr-f-gfx11-fast')
 MODELS = RR_MODELS + RR_GFX11_MODELS + ('k', 'k-ldr', 'e', 'f', 'l', 'l-ldr', 'm', 'm-ldr')
 # what the native D3D12 engine runs (E and F, DLSS 3's CNN, run on the Vulkan engine only)
 DEFAULT_MODELS = RR_MODELS + ('k', 'k-ldr', 'm', 'm-ldr', 'l', 'l-ldr')
@@ -46,7 +53,10 @@ RDNA2_MODELS = ()
 
 
 def gpu_models(arch):
-    """the models the native D3D12 engine can run on GPU target ARCH (every model when ARCH is unknown)"""
+    """the models the native D3D12 engine can run on GPU target ARCH (every model when ARCH is unknown); RDNA3 also
+    its own RR packages, so install.ps1 caches and validates them with the rest"""
+    if arch.startswith('gfx110'):
+        return RR_MODELS + RR_GFX11_MODELS + DEFAULT_MODELS[len(RR_MODELS):]
     return RDNA2_MODELS if arch.startswith('gfx103') else DEFAULT_MODELS
 
 
@@ -155,7 +165,7 @@ class Builder:
         """the progress line for the step that writes LOG: a bar of the models built and the step in words"""
         step = Path(log).with_suffix('').as_posix()
         model, _, part = step.partition('/')
-        for suffix, words in (('-d3d12', 'D3D12 shaders'), ('-manifest', 'checking'), ('-extract', 'reading weights'),
+        for suffix, words in (('-d3d12', 'D3D12 shaders'), ('-hip', 'HIP network'), ('-manifest', 'checking'), ('-extract', 'reading weights'),
                               ('-lut', 'tables')):
             if step.endswith(suffix):
                 model, part = step.removesuffix(suffix), words
@@ -267,8 +277,9 @@ class Builder:
         """Ray Reconstruction model NAME from nvngx_dlssd.dll alone, with its D3D12 shaders"""
         dll, engine, out = self.runtime / 'nvngx_dlssd.dll', self.kit / 'engine', self.work / name
         gfx11 = name in RR_GFX11_MODELS
-        previous = os.environ.get('D4R_RR_GFX11')
+        previous = os.environ.get('D4R_RR_GFX11'), os.environ.get('D4R_RR_ULTRA')
         os.environ['D4R_RR_GFX11'] = '1' if gfx11 else '0'
+        os.environ['D4R_RR_ULTRA'] = '1' if name in RR_FAST_MODELS else '0'
         try:
             if name.startswith('rr-f'):
                 if not (self.work / 'ptx-rr').is_dir():
@@ -278,11 +289,52 @@ class Builder:
                 self.python(f'{name}.log', engine / 'rr' / 'build_native_model.py', '--dll', dll,
                             name.removesuffix('-gfx11')[-1].upper(), out)
         finally:
-            if previous is None: os.environ.pop('D4R_RR_GFX11', None)
-            else: os.environ['D4R_RR_GFX11'] = previous
+            for variable, value in zip(('D4R_RR_GFX11', 'D4R_RR_ULTRA'), previous):
+                if value is None: os.environ.pop(variable, None)
+                else: os.environ[variable] = value
         self.python(f'{name}-d3d12.log', engine / 'compile_rr_dxil.py', out)
+        if name in RR_FAST_MODELS and not self.exact_decoders(out):
+            print(f'  {name}: skipped (no rr-f-gfx11 to take its decoders from); Speed = fast runs exact')
+            return
+        if name in RR_HIP_MODELS:
+            self.hip_network(name, out)
         # native-work holds the generated sources the shaders were built from; the runtime reads none of it
         self.place(name, out, ignore=('native-work',))
+        if name in RR_FAST_MODELS:   # the trimmed model of 2026-12-16 was dropped: Speed = fastest is fast
+            shutil.rmtree(self.runtime / 'engine' / 'rr-f-gfx11-fastest', ignore_errors=True)
+
+    def hip_network(self, name, out):
+        """OUT/hip: preset F's network for d3dhip (build_rr_hip.py; docs/rr-d3d12-rdna3.md: Quality at 1440p 42 -> 27 ms
+        exact, 31 -> 18 fast on an RX 7700 XT), when a HIP compiler is at hand (the release's tools/models/hip, or the AMD
+        HIP SDK). Without one, or when it fails, the model keeps the DXIL network."""
+        tool = self.kit / 'build_rr_hip.py'
+        if not self.arch.startswith('gfx110') or not tool.is_file():
+            return
+        if subprocess.run([sys.executable, str(tool), '--find-rocm'], capture_output=True).returncode:
+            print(f'  {name}: no HIP compiler; the DXIL network (slower)')
+            return
+        if not self.run(f'{name}-hip.log', sys.executable, tool, out, '--arch', self.arch,
+                        *(['--fast'] if name in RR_FAST_MODELS else []), check=False):
+            shutil.rmtree(out / 'hip', ignore_errors=True)
+            print(f'  {name}: the HIP network failed (log {self.work / f"{name}-hip.log"}); the DXIL network (slower)')
+
+    def exact_decoders(self, out):
+        """the fast model's D3D12 decoders' first kernels from rr-f-gfx11: AMD's D3D12 compiler (driver 32.0.32029,
+        RX 7700 XT) crashes creating the fast ones' pipelines, docs/rr-d3d12-rdna3.md. Only their DXIL and D3D12
+        weights; the Vulkan route's SPIR-V stays fast. The stages' arena layouts and arguments are the same in both
+        models (checked here: their rr-d3d12.txt lines). False when there is no exact model to take them from."""
+        exact = next((d for d in (self.work / 'rr-f-gfx11', self.runtime / 'engine' / 'rr-f-gfx11')
+                      if (d / 'rr-d3d12.txt').is_file()), None)
+        if exact is None:
+            return False
+        lines = lambda d: sorted(l for l in (d / 'rr-d3d12.txt').read_text().splitlines()
+                                 if len(l.split()) > 1 and l.split()[1] in EXACT_DECODERS)
+        if lines(exact) != lines(out):
+            fail(f'{exact} and {out}: the decoders\' D3D12 metadata differ; their kernels cannot be swapped')
+        for stage in EXACT_DECODERS:
+            for source in [*exact.glob(f'{stage}_*.dxil'), exact / f'weights-{stage}m-dx.bin']:
+                shutil.copy2(source, out / source.name)
+        return True
 
 
 def main():
@@ -320,7 +372,7 @@ def main():
     except ImportError:
         fail('numpy is missing (install.ps1 sets up a Python with numpy)')
     rr_models = [m for m in models if m in RR_MODELS + RR_GFX11_MODELS]
-    sr_models = [m for m in models if m not in RR_MODELS]
+    sr_models = [m for m in models if m not in RR_MODELS + RR_GFX11_MODELS]
     if rr_models:
         dlssd = runtime / 'nvngx_dlssd.dll'
         if not dlssd.is_file() or sha256(dlssd) != DLSSD_SHA256:
@@ -352,6 +404,8 @@ def main():
         for name in ('rr-d', 'rr-e', 'rr-f'):
             if name in models and f'{name}-gfx11' not in models:
                 models.insert(models.index(name) + 1, f'{name}-gfx11')
+        if 'rr-f-gfx11' in models and 'rr-f-gfx11-fast' not in models:
+            models.insert(models.index('rr-f-gfx11') + 1, 'rr-f-gfx11-fast')
         rr_models = [m for m in models if m in RR_MODELS + RR_GFX11_MODELS]
 
     root = Path(os.environ.get('D4R_MODEL_LOG_DIR') or Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir()))
@@ -359,6 +413,7 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='build.', dir=root))
     b = Builder(runtime, kit, work, a.timeout)
+    b.arch = arch
     b.total = len(models)
     engine = kit / 'engine'
     try:

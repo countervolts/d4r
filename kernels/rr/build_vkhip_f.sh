@@ -6,6 +6,8 @@ ROCM="${D4R_ROCM_DIR:-/opt/rocm}"
 ARCH="${D4R_GPU_ARCH:-gfx1201}"
 [[ "$(head -1 "$MODEL/rr.txt")" == D4RR0002 ]] || { echo 'preset F model required' >&2; exit 2; }
 [[ -f "$MODEL/native-work/dec0_0/rr2_stage.h" ]] || { echo 'rebuild the F model with compile_rr2.py to retain native-work' >&2; exit 2; }
+# the compiler: lib/llvm/bin on Linux (and in the rocm-sdk wheels), bin/ in the Windows HIP SDK
+LLVMBIN="$ROCM/lib/llvm/bin"; [[ -e "$LLVMBIN/clang++" || -e "$LLVMBIN/clang++.exe" ]] || LLVMBIN="$ROCM/bin"
 LIB=(); [[ -d "$ROCM/lib/llvm/amdgcn/bitcode" ]] && LIB+=(--rocm-device-lib-path="$ROCM/lib/llvm/amdgcn/bitcode")
 case "$(uname -s)" in MSYS*|MINGW*|CYGWIN*) LIB+=(-Xclang -fno-cuda-host-device-constexpr) ;; esac
 # RDNA3 (the model D4R_RR_GFX11=1 builds, rr-f-gfx11: f16 matrices, rr_gfx11.glsl): the model's own stage shaders
@@ -48,6 +50,18 @@ print(next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if 
     fi
     d3dhipFlags() {
         [[ "$D3DHIP" == 1 ]] || return 0
+        # D4R_RRVK_STAGE_FLAGS: the flags for every stage instead of these (flag sweeps)
+        [[ -n "${D4R_RRVK_STAGE_FLAGS+x}" ]] && { echo "$D4R_RRVK_STAGE_FLAGS"; return 0; }
+        # the fast model's own (its stages' whole kernels; RX 7700 XT, ROCm 7.2's clang, harness 1706x960 -> 2560x1440,
+        # 2026-12-17, ms): enc4 0.62 -> 0.37 and dec4_1 0.58 -> 0.35 without CU mode, enc3 0.51 -> 0.46 with the max-ILP
+        # scheduler, dec4_0 0.62 -> 0.59 with the memory-clause one; the other stages measured no better than below
+        if [[ "${D4R_RR_ULTRA:-0}" == 1 ]]; then
+            case "$1" in
+                enc4|dec4_1) echo "-mno-cumode"; return 0 ;;
+                enc3) echo "-mllvm -amdgpu-sched-strategy=max-ilp"; return 0 ;;
+                dec4_0) echo "-mllvm -amdgpu-sched-strategy=max-memory-clause"; return 0 ;;
+            esac
+        fi
         case "${1%_p?}" in
             enc2|enc3|enc5|dec3_0|dec3_1|dec2_0|dec2_1) echo "-mno-cumode -mllvm -amdgpu-set-wave-priority" ;;
             dec4_0) echo "-mllvm -amdgpu-sched-strategy=max-ilp" ;;
@@ -55,26 +69,37 @@ print(next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if 
         esac
     }
     for STAGE in enc0 ${D4R_RRVK_GFX11_STAGES:-}; do
+        # D4R_RRVK_ONLY: just these stages (space-separated; flag sweeps)
+        [[ -n "${D4R_RRVK_ONLY:-}" && " $D4R_RRVK_ONLY " != *" $STAGE "* ]] && continue
         BASE="$STAGE"; PHASE=()
         if [[ "$STAGE" == *_p[1-5] ]]; then BASE="${STAGE%_p?}"; PHASE=(-DRR2_GXW_PARAM -DRR2_PHASE="${STAGE##*_p}"); fi
         WIDE=(); [[ -z "${PHASE[*]}" ]] && case " ${D4R_RR_G11_WIDE-} " in *" $STAGE "*) WIDE=(-DRR_G11_WIDE) ;; esac
-        DEFS=(-DRR_EXACT_CONVERT -DRR_GFX11 -DRR_G11_FAST "${WIDE[@]}" "${PHASE[@]}" -DW_WIDE="$(wide "$MODEL/weights-${BASE}m.bin")u")
+        INC=(-I"$HERE/../../engine/rr"); SRC="$HERE/../../engine/rr/rr2_m.comp"
+        if [[ "${D4R_RR_ULTRA:-0}" != 1 ]]; then
+            DEFS=(-DRR_EXACT_CONVERT -DRR_GFX11 -DRR_G11_FAST "${WIDE[@]}" "${PHASE[@]}" -DW_WIDE="$(wide "$MODEL/weights-${BASE}m.bin")u")
+        else
+            # the fast model (compile_rr2.py D4R_RR_ULTRA=1): the stage's own compile as compile_rr2.py recorded it
+            # (native-work/<stage>/defs.json: its defines, engine/rr/ultra first on the include path, its source)
+            mapfile -t J < <(python3 -c "import json,sys
+d = json.load(open(sys.argv[1]))
+print(' '.join(d['defs'])); print(' '.join(d['include'])); print(d['source'])" "$MODEL/native-work/$BASE/defs.json" | tr -d '\r')
+            read -r -a DEFS <<< "${J[0]}"; DEFS+=("${PHASE[@]}"); read -r -a INC <<< "${J[1]}"; SRC="${J[2]}"
+        fi
         if [[ "$STAGE" == enc0 || "$STAGE" == dec0_1 ]]; then   # the hybrid stages (dec0_1: d3dhip only, its image table in
             # its parameters at byte 2048, engine/d3d12/hip_net_rr.cpp F_TABLE_AT)
-            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$STAGE" -I"$HERE/../../engine/rr" "$MODEL/native-work/$STAGE/${STAGE}_m.comp" \
+            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$STAGE" "${INC[@]}" "$MODEL/native-work/$STAGE/${STAGE}_m.comp" \
                 > "$TMP/${STAGE}_m.preprocessed.comp"
             python3 "$HERE/rr2_hybrid_prep.py" "$TMP/${STAGE}_m.preprocessed.comp" "$TMP/$STAGE.comp"
             python3 "$HERE/glsl2hip.py" --rolled=hd,br --include=glsl_hip_hybrid.h "$TMP/$STAGE.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
         else
-            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$BASE" -I"$HERE/../../engine/rr" "$HERE/../../engine/rr/rr2_m.comp" \
-                > "$TMP/$STAGE.comp"
-            python3 "$HERE/glsl2hip.py" '--rolled=hd,br,ks>2' "$TMP/$STAGE.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
+            "$GLSLANG" -E "${DEFS[@]}" -I"$MODEL/native-work/$BASE" "${INC[@]}" "$SRC" > "$TMP/$STAGE.comp"
+            python3 "$HERE/glsl2hip.py" "--rolled=${D4R_RRVK_ROLLED:-hd,br,ks>2}" "$TMP/$STAGE.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
         fi
         # shellcheck disable=SC2046
-        "$ROCM/lib/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode -DGLSL_GFX11 \
+        "$LLVMBIN/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode -DGLSL_GFX11 \
             -fno-hip-fp32-correctly-rounded-divide-sqrt ${D4R_RRVK_FLAGS:-} $(d3dhipFlags "$STAGE") --rocm-path="$ROCM" \
             ${LIB[@]+"${LIB[@]}"} -I"$HERE" "${G11[@]}" --no-gpu-bundle-output -o "$TMP/rr2_$STAGE.hsaco" "$TMP/rr2_$STAGE.hip"
-        [[ "$D3DHIP" == 1 ]] || "$ROCM/lib/llvm/bin/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
+        [[ "$D3DHIP" == 1 ]] || "$LLVMBIN/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
             { echo "rr2_$STAGE spills to scratch" >&2; exit 1; }
         cp "$TMP/rr2_$STAGE.hsaco" "$MODEL/hip/rr2_$STAGE.hsaco"
     done
@@ -115,11 +140,11 @@ for STAGE in enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 
         FLAGS=(); [[ "$WAVES" != 0 ]] && FLAGS+=(-DRR2_WAVES="$WAVES"); [[ -n "$SCHED" ]] && FLAGS+=(-mllvm -amdgpu-sched-strategy="$SCHED")
         python3 "$HERE/glsl2hip.py" --sat --rolled="$ROLLED" ${RECORD:+--record=$RECORD} --v-layout="$MODEL/native-work/$STAGE/rr2_stage.h" \
             "$MODEL/${STAGE}_m.preprocessed.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
-        "$ROCM/lib/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode \
+        "$LLVMBIN/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode \
             -fno-hip-fp32-correctly-rounded-divide-sqrt ${D4R_RRVK_FLAGS:-} --rocm-path="$ROCM" ${LIB[@]+"${LIB[@]}"} -I"$HERE" "${FLAGS[@]}" \
             --no-gpu-bundle-output -o "$TMP/rr2_$STAGE.hsaco" "$TMP/rr2_$STAGE.hip"
         # no scratch: the Windows pipeline-binary path refuses kernels with private memory
-        "$ROCM/lib/llvm/bin/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
+        "$LLVMBIN/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
             { echo "rr2_$STAGE spills to scratch" >&2; exit 1; }
         cp "$TMP/rr2_$STAGE.hsaco" "$MODEL/hip/rr2_$STAGE.hsaco"
         continue
@@ -129,7 +154,7 @@ for STAGE in enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 
     HS="${D4R_RRVK_HS:-$HS}"
     # WGP mode (a workgroup's waves over both compute units' SIMDs) for the native level 4 and 5 blocks: latency-bound windows
     MODE=-mcumode; [[ "$STAGE" == enc4 || "$STAGE" == enc5 || "$STAGE" == dec4_* ]] && MODE=-mno-cumode
-    "$ROCM/lib/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 $MODE ${D4R_RRVK_FLAGS:-} --rocm-path="$ROCM" ${LIB[@]+"${LIB[@]}"} \
+    "$LLVMBIN/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 $MODE ${D4R_RRVK_FLAGS:-} --rocm-path="$ROCM" ${LIB[@]+"${LIB[@]}"} \
         -I"$MODEL/native-work/$STAGE" -DRRVK_NATIVE -DRRVK_HS="$HS" -DRRVK_SAT_MODE -DRRVK_NAME="rr2_$STAGE" \
         --no-gpu-bundle-output -o "$TMP/rr2_$STAGE.hsaco" "$HERE/rr2_vkhip.hip"
     cp "$TMP/rr2_$STAGE.hsaco" "$MODEL/hip/rr2_$STAGE.hsaco"
@@ -150,10 +175,10 @@ case "$(uname -s)" in MSYS*|MINGW*|CYGWIN*)
             python3 "$HERE/rr2_hybrid_prep.py" "$TMP/${STAGE}_m.preprocessed.comp" "$TMP/$STAGE.comp"
             python3 "$HERE/glsl2hip.py" --sat --rolled=hd,br --include=glsl_hip_hybrid.h \
                 --v-layout="$MODEL/native-work/$STAGE/rr2_stage.h" "$TMP/$STAGE.comp" "rr2_$STAGE" "$TMP/rr2_$STAGE.hip"
-            "$ROCM/lib/llvm/bin/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode \
+            "$LLVMBIN/clang++" -x hip --offload-arch="$ARCH" --offload-device-only -O3 -mcumode \
                 -fno-hip-fp32-correctly-rounded-divide-sqrt ${D4R_RRVK_FLAGS:-} --rocm-path="$ROCM" ${LIB[@]+"${LIB[@]}"} -I"$HERE" \
                 -DRR2_WAVES="$WAVES" --no-gpu-bundle-output -o "$TMP/rr2_$STAGE.hsaco" "$TMP/rr2_$STAGE.hip"
-            "$ROCM/lib/llvm/bin/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
+            "$LLVMBIN/llvm-readelf" --notes "$TMP/rr2_$STAGE.hsaco" | grep -q '\.private_segment_fixed_size: *0$' ||
                 { echo "rr2_$STAGE spills to scratch" >&2; exit 1; }
             cp "$TMP/rr2_$STAGE.hsaco" "$MODEL/hip/rr2_$STAGE.hsaco"
         done

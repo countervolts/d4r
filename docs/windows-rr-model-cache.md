@@ -180,3 +180,14 @@ Validation on the real locally built preset D model:
 
 Evidence: `build/rr-cache-validation.json`. These checks establish cache behavior,
 not RR quality, game support, or a performance improvement in inference.
+
+## Speed = fast (rr-f-gfx11-fast)
+
+The D3D12 shim loads preset F's fast RDNA3 model from `engine\rr-f-gfx11-fast` when `[RayReconstruction] Speed =
+fast` (`D4R_ENGINE_MODEL_RR_F_FAST_GFX11_DIR` overrides). It falls back to `rr-f-gfx11` when the folder is missing.
+The Windows builder makes it on RDNA3 after rr-f-gfx11, with the decoders' first kernels taken from rr-f-gfx11
+(AMD's D3D12 compiler crashes on the fast ones: docs/rr-d3d12-rdna3.md, "Speed = fast on D3D12"); install.ps1 caches
+and validates it with the other RDNA3 packages. Both rr-f-gfx11 and rr-f-gfx11-fast also get hip/ (the network as HIP
+code objects, much faster) when a HIP compiler is available: the release's tools/models/hip or the AMD HIP SDK
+(docs/rr-d3d12-rdna3.md, "The Windows builder makes hip/"). A fast folder converted with `compile_rr_dxil.py` alone, without that
+swap, crashes the game at feature creation on that driver; one without D3D12 shaders (no `rr-d3d12.txt`) is ignored.
