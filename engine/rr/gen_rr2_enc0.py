@@ -25,6 +25,7 @@ MSH / RSH, and the translated tail forms y = r + MLP * s2 and computes the kerne
 The translated parts hold code derived from the user's DLL: the output is model data, do not commit it.
 """
 import re
+import os
 import sys
 from pathlib import Path
 
@@ -286,7 +287,9 @@ def main():
         load_row[load[-1]] = ro
     load.append('        }')
     # the native block's source, without its #version line (this shader has its own)
-    block = (Path(__file__).resolve().parent / ('rr2_w.comp' if one_wave else 'rr2_m.comp')).read_text().split('\n', 1)[1]
+    # D4R_RR2_BLOCK_DIR: where rr2_m.comp comes from (compile_rr2.py's ultra build: engine/rr/ultra)
+    here = Path(__file__).resolve().parent
+    block = ((here / 'rr2_w.comp') if one_wave else (Path(os.environ.get('D4R_RR2_BLOCK_DIR') or here) / 'rr2_m.comp')).read_text().split('\n', 1)[1]
     if split == 'block':   # the second pass: the block on the gather pass's record, then the tail on wave 0
         recomputed, saved, record, where = split_layout(xf_word, pre, tail, f16vars)
         restore = ['            ' + (f'{v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u]));' if v in f16vars

@@ -5,7 +5,7 @@
 # usage: bash d4r/tools/build-engine-models.sh [--rr-only | --sr-only] [--exact] [D4R_FOLDER]
 #        bash d4r/tools/build-engine-models.sh --find-proton      prints the Proton it would use (or nothing)
 #        bash d4r/tools/build-engine-models.sh --list-sr-models   prints the Super Resolution models it builds here
-#   Ray Reconstruction  engine/rr-d, rr-e, rr-f   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
+#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-gfx11-fast)   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
 #   Super Resolution    engine/e, f, k, k-ldr, l, l-ldr, m, m-ldr
 #                       NVIDIA's DLSS keeps these weights packed in nvngx_dlss.dll; they are read where NGX unpacks
 #                       them: the bundled D3D12 test app renders one frame per model through this d4r folder under
@@ -184,9 +184,13 @@ if (( DO_RR )); then
   for arithmetic in fp8 gfx11; do   # F as well: RDNA3 has no FP8 matrices and takes rr-f-gfx11 (like rr-d-gfx11)
     name=rr-f; gfx11=0
     if [[ "$arithmetic" == gfx11 ]]; then name+=-gfx11; gfx11=1; fi
-    run "$name.log" env D4R_RR_GFX11="$gfx11" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
+    run "$name.log" env D4R_RR_GFX11="$gfx11" D4R_RR_ULTRA=0 python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
     place "$name" "$WORK/$name" $(model_files "$WORK/$name") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
   done
+  # [RayReconstruction] Speed = fast: F's RDNA3 model in this GPU's own arithmetic (compile_rr2.py D4R_RR_ULTRA=1, not bit-exact)
+  run rr-f-gfx11-fast.log env D4R_RR_GFX11=1 D4R_RR_ULTRA=1 python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx11-fast" --ptx-dir "$WORK/ptx-f"
+  place rr-f-gfx11-fast "$WORK/rr-f-gfx11-fast" $(model_files "$WORK/rr-f-gfx11-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
+  rm -rf -- "$RUNTIME/engine/rr-f-gfx11-fastest"   # the trimmed model of 2026-12-16 was dropped: Speed = fastest is fast
 fi
 
 if (( DO_SR )); then

@@ -30,7 +30,7 @@ esac
 [[ -f "$HARNESS" ]] || { echo "missing $HARNESS (scripts/build_d3d12_dlss_harness.sh, build_vulkan_dlss_harness.sh)" >&2; exit 2; }
 KIT="$D4R/tools/models"
 rm -rf "$KIT"
-mkdir -p "$KIT/bin" "$KIT/engine/rr" "$KIT/engine/sr" "$KIT/engine/cnn_sr" "$KIT/kernels/tools" "$KIT/kernels/rr" "$KIT/vulkan" "$D4R/licenses"
+mkdir -p "$KIT/bin" "$KIT/engine/rr" "$KIT/engine/rr/ultra" "$KIT/engine/sr" "$KIT/engine/cnn_sr" "$KIT/kernels/tools" "$KIT/kernels/rr" "$KIT/vulkan" "$D4R/licenses"
 copy() {   # copy SRC_DIR DST_DIR PATTERN...: never tests
   local src=$1 dst=$2 pat f
   shift 2
@@ -44,6 +44,7 @@ copy() {   # copy SRC_DIR DST_DIR PATTERN...: never tests
 }
 copy engine "$KIT/engine" '*.py' '*.comp' '*.glsl'
 copy engine/rr "$KIT/engine/rr" '*.py' '*.comp' '*.glsl' '*.txt' '*.npy' '*.sh'
+copy engine/rr/ultra "$KIT/engine/rr/ultra" '*.comp' '*.glsl'   # [RayReconstruction] Speed = fast
 copy engine/cnn_sr "$KIT/engine/cnn_sr" '*.glsl'
 copy engine/sr "$KIT/engine/sr" '*.comp' '*.glsl'
 copy kernels/tools "$KIT/kernels/tools" '*.py'

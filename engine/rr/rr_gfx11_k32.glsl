@@ -15,8 +15,8 @@ layout(set = 0, binding = 1, std430) readonly buffer W128 { uvec4 w[]; } w128;
     l_ = unpackFloat2x16(u1_.z); (dst)[6] = l_.x; (dst)[7] = l_.y; l_ = unpackFloat2x16(u1_.w); (dst)[14] = l_.x; (dst)[15] = l_.y; }
 #define LDB(dst, base, n, kt, nt) { B8 t_; coopMatLoad(t_, w16.w, W_WIDE + (base) + 256u * ((kt) * ((n) / 16u) + (nt)), 16u, RM); G11_PERM(dst, t_) }
 #define RND(m) [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (m)[i_] = rnd16((m)[i_]);
-#if defined(RR_MIX) || defined(RR_RELAXED)
-#error RR_GFX11 builds the exact arithmetic only
+#if defined(RR_MIX)
+#error RR_GFX11 has no RR_MIX build
 #endif
 #define RAC ACC
 #define RV(x) float(x)

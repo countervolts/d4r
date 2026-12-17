@@ -8,7 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "scripts" / "d4r_config.py"
 RR_VARIABLES = ("D4R_RR_ENABLE", "D4R_RR_PRESET", "D4R_RR_BACKEND", "D4R_FSR_RR_DLL", "D4R_FSR_RR_STABILITY_BIAS",
-                "D4R_FSR_RR_DETAIL")
+                "D4R_FSR_RR_DETAIL", "D4R_RR_SPEED")
 
 
 def run_config(text, **overrides):
@@ -126,6 +126,29 @@ class RayReconstructionBackendTests(unittest.TestCase):
         code, decided = run_config("[RayReconstruction]\nFsrStabilityBias = 0\n", D4R_FSR_RR_STABILITY_BIAS="1")
         self.assertEqual(code, 0)
         self.assertNotIn("D4R_FSR_RR_STABILITY_BIAS", decided)
+
+class RayReconstructionSpeedTests(unittest.TestCase):
+    """[RayReconstruction] Speed picks the exact or fast model; exact stays the default."""
+
+    def test_default_is_exact(self):
+        code, decided = run_config("[RayReconstruction]\nEnable = true\n")
+        self.assertEqual(code, 0)
+        self.assertNotIn("D4R_RR_SPEED", decided)   # the shim's default: the exact model
+
+    def test_speeds_are_exported(self):
+        for value, want in (("exact", "exact"), ("fast", "fast"), ("Fastest", "fast"), ("ultra", "fast")):
+            with self.subTest(value=value):
+                code, decided = run_config(f"[RayReconstruction]\nSpeed = {value}\nModel = F\n")
+                self.assertEqual(code, 0)
+                self.assertEqual(decided["D4R_RR_SPEED"], want)
+                self.assertEqual(decided["D4R_RR_PRESET"], "6")
+
+    def test_unknown_speed_is_rejected(self):
+        for value in ("faster", "turbo", "1"):
+            with self.subTest(value=value):
+                code, decided = run_config(f"[RayReconstruction]\nSpeed = {value}\n")
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("D4R_RR_SPEED", decided)
 
 
 if __name__ == "__main__":

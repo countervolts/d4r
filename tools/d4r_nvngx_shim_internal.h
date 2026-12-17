@@ -2517,19 +2517,19 @@ struct EngineBackendE
 // Ray Reconstruction models (engine/compile_rr.py; preset F: engine/compile_rr2.py; presets A - C, the CNN of
 // nvngx_dlssd.dll 310.3: engine/compile_rr_cnn.py): one per preset, engine\rr-d, rr-e, rr-f, rr-a, rr-b and rr-c next
 // to this DLL, or D4R_ENGINE_MODEL_RR_D_DIR / _E_DIR / _F_DIR / _A_DIR / _B_DIR / _C_DIR. Slots: 0 D, 1 E, 2 F, 3 A,
-// 4 B, 5 C.
+// 4 B, 5 C, 6 F at [RayReconstruction] Speed = fast (engine\rr-f-gfx11-fast, RDNA3).
 struct EngineBackendR
 {
     // The model's pipelines take minutes to compile on a cold shader cache, so each preset's model loads on a thread
     // of its own; until it is ready the CUDA backend serves the frames. state: 0 not started, 1 loading, 2 ready,
     // 3 failed.
-    std::once_flag once[6];
-    std::atomic<int> state[6] = {};
-    std::unique_ptr<d4r::RModel> models[6];
+    std::once_flag once[7];
+    std::atomic<int> state[7] = {};
+    std::unique_ptr<d4r::RModel> models[7];
 };
 inline EngineBackendR g_engineR;
 bool engine_rr_vkhip_capable(int slot);
-inline const char g_rrLetter[6] = {'D', 'E', 'F', 'A', 'B', 'C'};
+inline const char g_rrLetter[7] = {'D', 'E', 'F', 'A', 'B', 'C', 'F'};
 // NGX's K configuration against what a K model package supports (either engine's Model): the refusal, or null.
 // NVSDK_NGX_DLSS_Feature_Flags: IsHDR 1, MVLowRes 2, MVJittered 4, DepthInverted 8, AutoExposure 0x40.
 template <class KModel>
