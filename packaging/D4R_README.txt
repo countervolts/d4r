@@ -65,13 +65,14 @@ that archive's d4r/README.txt: setup runs automatically when the ASI loads.
 @installer    never executed. Downloads are temporary. Run it again to check the files; differing existing
 @installer    DLLs are backed up before replacement.
 @installer    Verified copies are kept in ~/.cache/d4r/nvidia, so installing d4r in the next game needs no
-@installer    download. install.sh then asks whether to set up d4r's own DLSS engine (recommended: faster,
-@installer    lower latency). That builds the engine's models in d4r/engine from the DLLs: Ray Reconstruction
+@installer    download. install.sh then sets up d4r's own DLSS engine on every GPU (faster, lower latency;
+@installer    --no-engine skips it). That builds the engine's models in d4r/engine from the DLLs: Ray Reconstruction
 @installer    D, E and F straight from nvngx_dlssd.dll, and Super Resolution K, M and L (with their LDR
 @installer    variants) by rendering one test frame per model through d4r under a Proton found in Steam
 @installer    (GE-Proton11-3 first, or set D4R_PROTON=/path/to/proton-folder). It takes a minute or two once;
-@installer    the models are kept in ~/.cache/d4r/engine-models for the next game. bash install.sh --help lists
-@installer    options for scripted installs.
+@installer    the models are kept in ~/.cache/d4r/engine-models for the next game. A model that fails to build
+@installer    is skipped with a note (d4r runs it on its normal path; bash install.sh --engine-only tries again).
+@installer    bash install.sh --help lists options for scripted installs.
 @installer    On RDNA3 and RDNA4 install.sh also sets up NVIDIA's DLSS Frame Generation: it downloads DLSS-G
 @installer    310.9.16 from NVIDIA's Streamline SDK (~263 MiB once, verified, kept in ~/.cache/d4r/nvidia) and
 @installer    translates its kernels on this machine (a minute or two once; they are NVIDIA's code and cannot be
@@ -257,12 +258,17 @@ If something goes wrong
 
 Uninstall
 ---------
-Close the game and run bash uninstall.sh in the game folder. It lists what it will remove and asks first
-(--dry-run only lists it). It removes only d4r's files: dxgi.dll, OptiScaler.ini, OptiScaler.log, the
-OptiScaler folder, d3d12.dll, d3d12core.dll, D4R_README.txt, install.sh, uninstall.sh and the d4r folder;
-a dxgi.dll or d3d12.dll that is not d4r's is kept. It then asks whether to delete the shared cache in
-~/.cache/d4r (install.sh's copies of the NVIDIA DLLs, the engine models and the compiled kernels; other
-games with d4r reuse it; --purge-cache deletes it without asking). Clear the launch options afterwards.
+Close the game and run bash uninstall.sh in the game folder. It asks which uninstall you want:
+- Partial: d4r in this game only. The shared cache stays (~/.cache/d4r: install.sh's copies of the NVIDIA
+  DLLs and the engine models; ~/.cache/nvxrt*: the DLSS-G kernels), so other games with d4r keep working
+  and installing again needs no downloads.
+- Full: the same, plus that shared cache. Other games with d4r then need install.sh again.
+It lists everything before it removes anything and asks first (--dry-run only lists it; --partial or --full
+answer the question). d4r/package-files.sha256 lists every file of the release with its SHA-256, and
+install.sh adds the files it puts beside the game (OptiPatcher, Streamline's DLLs) to
+d4r/installed-files.sha256: uninstall.sh removes those files only while they still match, and lists any that
+changed instead. dxgi.dll, OptiScaler.ini and the OptiScaler folder go with d4r's OptiScaler; a dxgi.dll or
+d3d12.dll that is not d4r's is kept. Clear any launch options from older releases afterwards.
 
 
 Licenses

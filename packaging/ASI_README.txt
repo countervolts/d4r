@@ -68,10 +68,14 @@ active. HookOriginalNvngxOnly=true keeps the internal NVIDIA core load separate.
 CUDA/GPU initialization stays lazy until NGX Init. Installation and loader tests
 do not prove successful rendering in a game; native Vulkan remains experimental.
 
-Uninstall: close the game and run bash uninstall.sh (--dry-run lists the changes first).
+Uninstall: close the game and run bash uninstall.sh, or uninstall.cmd on Windows (--dry-run / -DryRun
+lists the changes first). It asks for a partial uninstall (this game only) or a full one (also the shared
+cache of NVIDIA's DLLs, engine models and DLSS-G kernels that other games with d4r reuse).
 It restores the game's own d3d12.dll from its .d4r-backup (or removes setup's D3D12 files if
 none existed before), sets OptiScaler.ini's [Libraries] NvngxPath back to auto where it points
-at this d4r.asi (keeping a backup), and removes only d4r.asi and this d4r folder. Your
+at this d4r.asi or d4r's DLSS-G host (keeping a backup), and removes only d4r.asi, this d4r folder
+and the files the release and its installer added (listed with their SHA-256 in d4r/, removed only
+while unchanged). Your
 OptiScaler loader, its other settings and other plugins stay.
 
 d4r is GPL-3.0-only. Third-party notices and provenance are in d4r/licenses/ and

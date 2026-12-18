@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # Removes d4r from a game: beside the proxy release's d4r/ or inside the ASI's d4r/ (like install.sh).
-# Only files d4r installed are removed; a game's own DLLs that d4r's ASI setup replaced are restored from their
-# .d4r-backup copies. The shared cache (~/.cache/d4r) is kept unless asked: other games with d4r reuse it.
+# Asks for one of two kinds of uninstall:
+#   partial  d4r in this game only. The shared cache stays (~/.cache/d4r: NVIDIA's DLLs, the engine models; and the
+#            DLSS-G kernel caches), so other games with d4r keep working and installing again is quick.
+#   full     the same, plus the shared cache and the DLSS-G kernel caches. Other games with d4r then need
+#            install.sh again for Frame Generation (their d4r.ini points at those kernels).
+# What is d4r's: d4r/ as a whole; beside it, the files listed with their SHA-256 in d4r/package-files.sha256 (the
+# release zip) and d4r/installed-files.sha256 (what install.sh added), each removed only while it still has that
+# content. Releases without those lists, and files that changed (OptiScaler rewrites its INI), are recognised by
+# their content as before. A game's own DLLs that d4r's ASI setup replaced come back from their .d4r-backup copies.
 # The whole script is read before anything is deleted (it may delete itself).
 {
 set -euo pipefail
@@ -10,18 +17,21 @@ fail() { printf 'uninstall.sh: %s\n' "$*" >&2; exit 1; }
 usage() {
   printf '%s\n' 'Usage: bash uninstall.sh [options] [extracted-release-directory]' \
     'Default directory: the one containing this script, regardless of your working directory.' \
-    'Close the game first. Run it from a terminal and it asks before removing anything.' \
-    '  --yes          remove without asking (also the behaviour without a terminal); keeps the cache' \
-    '  --purge-cache  also delete the shared cache: NVIDIA DLLs, engine models and compiled kernels' \
-    '                 (~/.cache/d4r, or D4R_CACHE_DIR), which other games with d4r reuse' \
+    'Close the game first. Run it from a terminal and it asks which uninstall you want and confirms first.' \
+    '  --partial      d4r in this game only; keep the shared cache for other games (the default with --yes)' \
+    '  --full         also delete the shared cache (~/.cache/d4r, or D4R_CACHE_DIR: NVIDIA DLLs, engine models)' \
+    '                 and the DLSS-G kernel caches (~/.cache/nvxrt, ~/.cache/nvxrt-gfx11)' \
+    '  --purge-cache  same as --full' \
+    '  --yes          do not ask (also the behaviour without a terminal)' \
     '  --dry-run      only list what would be removed'
 }
-YES=0 PURGE=ask DRY=0
+YES=0 KIND=ask DRY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     -y|--yes) YES=1; shift ;;
-    --purge-cache) PURGE=1; shift ;;
+    --partial) KIND=partial; shift ;;
+    --full|--purge-cache) KIND=full; shift ;;
     --dry-run) DRY=1; shift ;;
     -*) usage >&2; exit 2 ;;
     *) break ;;
@@ -54,7 +64,12 @@ sha() { sha256sum -- "$1" | cut -d' ' -f1; }
 
 # The plan: paths to remove, files to restore (backup -> destination), INIs whose d4r route is reset, and notes.
 REMOVE=() RESTORE_FROM=() RESTORE_TO=() INIS=() NOTES=()
-remove() { [[ -e "$1" || -L "$1" ]] && REMOVE+=("$1"); return 0; }
+declare -A PLANNED=()
+remove() {
+  [[ -e "$1" || -L "$1" ]] || return 0
+  [[ -z "${PLANNED[$1]:-}" ]] || return 0
+  PLANNED[$1]=1; REMOVE+=("$1")
+}
 note() { NOTES+=("$*"); }
 
 if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; then
@@ -79,7 +94,7 @@ if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; t
         else remove "$backup"; fi
       done < <(ls -1tr -- "$dst".d4r-backup* 2>/dev/null)
       if [[ -n "$original" ]]; then
-        RESTORE_FROM+=("$original"); RESTORE_TO+=("$dst")
+        RESTORE_FROM+=("$original"); RESTORE_TO+=("$dst"); PLANNED[$dst]=1
       elif [[ "$name" == d4r12core.dll ]] || has "$dst" d4r12core; then
         remove "$dst"
       elif [[ -f "$dst" ]]; then
@@ -89,8 +104,9 @@ if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; t
   else
     note "the game folder with d4r12core.dll was not found near $PLUGIN_DIR: setup never completed, nothing to restore"
   fi
-  # OptiScaler.ini routes NvngxPath to d4r.asi: back to auto, where it still points at this plugin. The INI can be
-  # beside the game, beside the loader, or in a Proton prefix (GE-Proton's system32/umu).
+  # OptiScaler.ini routes NvngxPath to d4r.asi, or with Frame Generation to d4r's DLSS-G host in d4r/fg/dlssg: back
+  # to auto, where it still points at this plugin. The INI can be beside the game, beside the loader, or in a Proton
+  # prefix (GE-Proton's system32/umu).
   PLUGIN_WIN=''
   [[ ! -f "$RUNTIME/installation-plugin.txt" ]] || PLUGIN_WIN=$(tr -d '\r\n' < "$RUNTIME/installation-plugin.txt")
   candidates=("$PLUGIN_DIR/OptiScaler.ini" "$(dirname -- "$PLUGIN_DIR")/OptiScaler.ini")
@@ -103,8 +119,9 @@ if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; t
     [[ -f "$f" ]] || continue
     key=$(realpath -- "$f"); [[ -z "${seen[$key]:-}" ]] || continue; seen[$key]=1
     value=$(sed -n 's/^[[:space:]]*NvngxPath[[:space:]]*=[[:space:]]*//Ip' "$f" | tr -d '\r' | tail -n 1)
-    if [[ -n "$PLUGIN_WIN" && "${value,,}" == "${PLUGIN_WIN,,}" ]] ||
-       [[ -z "$PLUGIN_WIN" && "${value,,}" == *d4r.asi && ( "$f" != */compatdata/* ) ]]; then
+    lower=${value,,}; lower=${lower//\//\\}
+    if [[ -n "$PLUGIN_WIN" && ( "$lower" == "${PLUGIN_WIN,,}" || "$lower" == *'\d4r\fg\dlssg\'* ) ]] ||
+       [[ -z "$PLUGIN_WIN" && ( "$lower" == *d4r.asi || "$lower" == *'\d4r\fg\dlssg\'* ) && ( "$f" != */compatdata/* ) ]]; then
       INIS+=("$f")
     fi
   done
@@ -124,45 +141,117 @@ else
   if (( ours )); then
     remove "$GAME/dxgi.dll"; remove "$GAME/OptiScaler.ini"; remove "$GAME/OptiScaler.log"; remove "$GAME/OptiScaler"
     remove "$GAME/d4r_boot.dll"
+    for f in "$GAME"/OptiScaler.ini.d4r-features-backup-*; do remove "$f"; done
   elif [[ -f "$GAME/dxgi.dll" ]]; then
     note "kept $GAME/dxgi.dll, OptiScaler.ini and OptiScaler/: that dxgi.dll is not OptiScaler"
   fi
+  vkd3d=0
   for name in d3d12.dll d3d12core.dll; do
-    if has "$GAME/$name" vkd3d; then remove "$GAME/$name"
+    if has "$GAME/$name" vkd3d; then remove "$GAME/$name"; vkd3d=1
     elif [[ -f "$GAME/$name" ]]; then note "kept $GAME/$name: it is not d4r's vkd3d-proton"; fi
   done
+  # d4r's vkd3d-proton writes its shader cache beside the game
+  if (( vkd3d )); then for f in "$GAME"/vkd3d-proton.cache*; do remove "$f"; done; fi
   for name in amd_fidelityfx_dx12.dll amd_fidelityfx_upscaler_dx12.dll; do
     [[ ! -f "$GAME/$name" ]] ||
       note "kept $GAME/$name (older d4r releases put it there, but games ship it too; verify the game's files in Steam if FSR breaks)"
   done
   remove "$GAME/D4R_README.txt"; remove "$GAME/install.sh"
   remove "$RUNTIME"
-  [[ "$(realpath -- "${BASH_SOURCE[0]}")" != "$GAME/uninstall.sh" ]] || remove "$GAME/uninstall.sh"
 fi
+
+# --- the file lists: the release's files and what install.sh added, each removed while it still matches ---------
+# A line is "SHA256  PATH", PATH relative to the release folder (the one holding d4r/) or absolute. A path listed more than once (installs
+# of different versions) is d4r's if it matches any of its hashes.
+declare -A SUMS=()
+LISTED=()
+for list in "$RUNTIME/package-files.sha256" "$RUNTIME/installed-files.sha256"; do
+  [[ -f "$list" ]] || continue
+  while IFS= read -r line; do
+    sum=${line%%  *} path=${line#*  }
+    [[ "$sum" =~ ^[0-9a-f]{64}$ && -n "$path" && "$path" != "$line" ]] || continue
+    [[ "$path" == /* ]] || path="$(dirname -- "$RUNTIME")/$path"
+    case "$path" in "$RUNTIME"|"$RUNTIME"/*) continue ;; esac   # d4r/ goes as a whole
+    case "$(basename -- "$path")" in *.d4r-backup*) continue ;; esac   # the game's originals: restored above
+    [[ -n "${SUMS[$path]:-}" ]] || LISTED+=("$path")
+    SUMS[$path]+=" $sum"
+  done < "$list"
+done
+planned_dir() {   # planned_dir PATH: PATH or a folder above it is already being removed
+  local d=$1
+  while [[ "$d" != / && "$d" != . ]]; do [[ -z "${PLANNED[$d]:-}" ]] || return 0; d=$(dirname -- "$d"); done
+  return 1
+}
+CHANGED=()
+for path in "${LISTED[@]}"; do
+  ! planned_dir "$path" || continue
+  [[ -f "$path" || -L "$path" ]] || continue
+  if [[ " ${SUMS[$path]} " == *" $(sha "$path") "* ]]; then remove "$path"; else CHANGED+=("$path"); fi
+done
+(( ${#CHANGED[@]} == 0 )) ||
+  note "kept, changed since d4r installed them (delete them yourself if they are not yours):$(printf '\n    %s' "${CHANGED[@]}")"
+BASE=$(dirname -- "$RUNTIME")
+[[ "$(realpath -- "${BASH_SOURCE[0]}")" != "$BASE/uninstall.sh" ]] || remove "$BASE/uninstall.sh"
+# the folders those files leave empty (OptiScaler/plugins, OptiScaler/streamline), never the game's own
+DIRS=()
+for path in "${LISTED[@]}"; do
+  d=$(dirname -- "$path")
+  while [[ "$d" != "$BASE" && "$d" != "$GAME" && "$d" != / && "$d" == "$BASE"/* ]]; do DIRS+=("$d"); d=$(dirname -- "$d"); done
+done
+
+# --- the shared caches (full uninstall) --------------------------------------------------------------------------
+CACHES=()
+for d in "$CACHE" "$HOME/.cache/nvxrt" "$HOME/.cache/nvxrt-gfx11"; do [[ -d "$d" ]] && CACHES+=("$d"); done
+kc=$(sed -n '/^\[FrameGeneration\]/,/^\[/s/^[[:space:]]*KernelCache[[:space:]]*=[[:space:]]*//p' "$RUNTIME/d4r.ini" | tr -d '\r' | tail -n 1)
+[[ "$kc" != /* || ! -d "$kc" || " ${CACHES[*]} " == *" $kc "* ]] || CACHES+=("$kc")
 
 if [[ $MODE == asi ]]; then echo "d4r (ASI plugin in $PLUGIN_DIR${GAME:+, game folder $GAME}):"
 else echo "d4r (in $GAME):"; fi
+if [[ "$KIND" == ask ]]; then
+  KIND=partial
+  if interactive && (( ${#CACHES[@]} )); then
+    size=$(du -shc -- "${CACHES[@]}" 2>/dev/null | tail -n 1 | cut -f1)
+    echo
+    echo 'Which uninstall?'
+    echo '  1) Partial: d4r in this game only. Keeps the shared cache, so other games with d4r keep working and'
+    echo "     installing again is quick (no downloads, no model builds)."
+    echo "  2) Full: d4r in this game and the shared cache (${size:-?}):"
+    printf '       %s\n' "${CACHES[@]}"
+    echo '     Other games with d4r then need install.sh again for Frame Generation.'
+    while true; do
+      read -r -p 'Choose 1 or 2 [1] ' answer || { echo; answer=''; }
+      case "${answer//[[:space:]]/}" in
+        ''|1|p|P|partial) KIND=partial; break ;;
+        2|f|F|full) KIND=full; break ;;
+        *) echo '  Please answer 1 or 2 (or press Enter for partial).' ;;
+      esac
+    done
+  fi
+fi
+[[ "$KIND" == full ]] || CACHES=()
+echo
 (( ${#REMOVE[@]} )) && { echo 'Remove:'; printf '  %s\n' "${REMOVE[@]}"; }
 for i in "${!RESTORE_TO[@]}"; do printf 'Restore the game'"'"'s own %s\n  from %s\n' "${RESTORE_TO[$i]}" "${RESTORE_FROM[$i]}"; done
 (( ${#INIS[@]} )) && { echo 'Set [Libraries] NvngxPath=auto (a backup is kept beside it) in:'; printf '  %s\n' "${INIS[@]}"; }
+(( ${#CACHES[@]} )) && { echo 'Remove the shared cache:'; printf '  %s\n' "${CACHES[@]}"; }
 (( ${#NOTES[@]} )) && printf 'Note: %s\n' "${NOTES[@]}"
-if [[ "$PURGE" == ask ]]; then
-  PURGE=0
-  if [[ -d "$CACHE" ]] && interactive; then
-    size=$(du -sh -- "$CACHE" 2>/dev/null | cut -f1)
-    ask "Also delete the shared cache $CACHE (${size:-?}: NVIDIA DLLs, engine models, kernels; other games with d4r reuse it)?" n && PURGE=1
-  fi
-fi
-(( PURGE == 0 )) || [[ ! -d "$CACHE" ]] || echo "Remove the shared cache: $CACHE"
 if (( DRY )); then echo 'Dry run: nothing changed.'; exit 0; fi
-ask 'Uninstall d4r now?' y || { echo 'Nothing changed.'; exit 0; }
+ask "Uninstall d4r now ($KIND)?" y || { echo 'Nothing changed.'; exit 0; }
 
-for i in "${!INIS[@]}"; do
-  f=${INIS[$i]}
+ini_reset() {   # ini_reset FILE SECTION KEY: KEY=auto in [SECTION], keeping the file's line endings
+  awk -v s="[$2]" -v k="$3" '
+    { line = $0; cr = (sub(/\r$/, "", line) ? "\r" : "") }
+    line ~ /^[[:space:]]*\[/ { t = line; gsub(/[[:space:]]/, "", t); in_s = (tolower(t) == tolower(s)) }
+    in_s && tolower(line) ~ "^[[:space:]]*" tolower(k) "[[:space:]]*=" { print k "=auto" cr; next }
+    { print }' "$1" > "$1.d4r-tmp" && mv -f -- "$1.d4r-tmp" "$1"
+}
+for f in "${INIS[@]}"; do
   cp -p -- "$f" "$f.d4r-uninstall-backup"
-  cr=''; grep -q $'\r$' "$f" && cr=$'\r'   # keep the file's own line endings
-  sed -i -E "s/^([[:space:]]*NvngxPath[[:space:]]*=).*\$/\\1auto$cr/I" "$f"
-  echo "Reset NvngxPath: $f"
+  dlssg=0; grep -qi '^[[:space:]]*NvngxPath[[:space:]]*=.*d4r.fg.dlssg' "$f" && dlssg=1
+  ini_reset "$f" Libraries NvngxPath
+  # Frame Generation as install.sh set it (OptiScaler's DLSS-G output through d4r's host): back to OptiScaler's own
+  (( dlssg == 0 )) || for k in Enabled FGInput FGOutput; do ini_reset "$f" FrameGen "$k"; done
+  echo "Reset d4r's route: $f"
 done
 for i in "${!RESTORE_TO[@]}"; do
   mv -f -- "${RESTORE_FROM[$i]}" "${RESTORE_TO[$i]}"
@@ -172,7 +261,11 @@ for p in "${REMOVE[@]}"; do
   rm -rf -- "$p"
 done
 (( ${#REMOVE[@]} == 0 )) || echo "Removed ${#REMOVE[@]} d4r item(s)."
-if (( PURGE )) && [[ -d "$CACHE" ]]; then rm -rf -- "$CACHE"; echo "Removed the shared cache: $CACHE"; fi
+# deepest first
+while IFS= read -r d; do
+  [[ -z "$d" ]] || rmdir -- "$d" 2>/dev/null || true
+done < <((( ${#DIRS[@]} )) && printf '%s\n' "${DIRS[@]}" | awk '{ print length($0) "\t" $0 }' | sort -rn | cut -f2- | uniq)
+for d in "${CACHES[@]}"; do rm -rf -- "$d"; echo "Removed the shared cache: $d"; done
 echo
 echo 'd4r is uninstalled. If you added PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 (or D4R_ variables) to the'
 echo 'game'"'"'s Steam launch options for an older release, remove them. If the game shipped its own dxgi.dll or d3d12.dll, use'

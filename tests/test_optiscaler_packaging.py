@@ -170,7 +170,7 @@ class OptiScalerConfigTests(unittest.TestCase):
                                   for line in installer.splitlines()) + '\n'
             (repo / 'install.sh').write_text(installer, newline='\n')
             shutil.copy2(ROOT / 'uninstall.sh', repo / 'uninstall.sh')
-            for extra in ('install.ps1', 'install.cmd'):
+            for extra in ('install.ps1', 'install.cmd', 'uninstall.ps1', 'uninstall.cmd'):
                 shutil.copy2(ROOT / extra, repo / extra)
             (repo / 'packaging').mkdir(exist_ok=True)
             shutil.copy2(ROOT / 'packaging/d4r_asi_install.py', repo / 'packaging/d4r_asi_install.py')
@@ -227,6 +227,10 @@ class OptiScalerConfigTests(unittest.TestCase):
                             self.assertNotIn('d4r/d4r_nvapi64.dll', archive.namelist())
                             self.assertNotIn('d4r/fakenvapi.dll', archive.namelist())
                             self.assertIn('uninstall.sh', archive.namelist())
+                            listed = dict(reversed(line.split('  ', 1)) for line in
+                                          archive.read('d4r/package-files.sha256').decode().splitlines())
+                            self.assertEqual(set(listed), set(archive.namelist()) - {'d4r/package-files.sha256'})
+                            self.assertEqual(listed['uninstall.sh'], hashlib.sha256(archive.read('uninstall.sh')).hexdigest())
                             self.assertIn('d4r_boot.dll', archive.namelist())
                             sys.path.insert(0, str(ROOT / 'scripts'))
                             from pe_add_import import import_names
@@ -249,13 +253,13 @@ class OptiScalerConfigTests(unittest.TestCase):
                             self.assertNotIn('d4r_boot.dll', archive.namelist())
                             self.assertEqual(archive.read('d4r.asi'), archive.read('d4r/nvngx.dll'))
                             self.assertIn('d4r/d4r_asi_install.py', archive.namelist())
-                            for installer in ('install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh'):
+                            for installer in ('install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh', 'uninstall.ps1', 'uninstall.cmd'):
                                 self.assertIn(installer, archive.namelist())
                             if bundled != 'installer':
                                 self.assertFalse(any(n.endswith('.py') and n not in ('d4r/d4r-features.py', 'd4r/d4r_asi_install.py')
                                                      for n in archive.namelist()))
                             self.assertIn(b'ASI add-on', archive.read('d4r/README.txt'))
-                            self.assertEqual({n.split('/')[0] for n in archive.namelist()}, {'d4r.asi', 'd4r', 'install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh'})
+                            self.assertEqual({n.split('/')[0] for n in archive.namelist()}, {'d4r.asi', 'd4r', 'install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh', 'uninstall.ps1', 'uninstall.cmd'})
                             self.assertIn('d4r/d3d12.dll', archive.namelist())
                             self.assertIn('d4r/d4r12core.dll', archive.namelist())
                             self.assertNotIn('d4r/d3d12core.dll', archive.namelist())

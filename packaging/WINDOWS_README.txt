@@ -103,10 +103,17 @@ If something goes wrong
 
 Uninstall
 ---------
-Delete dxgi.dll, OptiScaler.ini, OptiScaler.log (if present), install.cmd, install.ps1, D4R_README.txt,
-the OptiScaler folder and the d4r folder from the game folder. %LOCALAPPDATA%\d4r (NVIDIA's DLLs, the
-engine models and the model builder's Python) and %LOCALAPPDATA%\zluda (compiled kernels) can be deleted
-too.
+Close the game and double-click uninstall.cmd in the game folder. It asks which uninstall you want:
+- Partial: d4r in this game only. %LOCALAPPDATA%\d4r (NVIDIA's DLLs, the engine models, the model
+  builder's Python and the DLSS-G kernels) stays, so other games with d4r keep working and installing
+  again needs no downloads.
+- Full: the same, plus %LOCALAPPDATA%\d4r. Other games with d4r then need install.cmd again.
+It lists everything before it removes anything and asks first (uninstall.cmd -DryRun only lists it;
+-Partial or -Full answer the question). d4r\package-files.sha256 lists every file of the release with its
+SHA-256, and install.cmd adds the files it puts beside the game to d4r\installed-files.sha256: those are
+removed only while they still match; any that changed are listed and kept. dxgi.dll, OptiScaler.ini and the
+OptiScaler folder go with d4r's OptiScaler. %LOCALAPPDATA%\zluda (ZLUDA's compiled kernels) is ZLUDA's own
+cache and can be deleted by hand.
 
 
 Licenses

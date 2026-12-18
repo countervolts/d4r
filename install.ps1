@@ -154,6 +154,29 @@ $Nvidia = Join-Path $Cache 'nvidia'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("d4r-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $Tmp, $Nvidia | Out-Null
 
+# Files this run adds beside the game (outside d4r\: OptiPatcher, the Streamline DLLs for OptiScaler's DLSS-G output,
+# the ASI's D3D12 pair) are logged with their SHA-256 in d4r\installed-files.sha256, as the release's own files are in
+# d4r\package-files.sha256. uninstall.cmd removes a logged file only while it still has that content.
+$InstalledLog = Join-Path $Runtime 'installed-files.sha256'
+function List-GameFiles {
+    $inside = $Runtime.TrimEnd('\') + '\'
+    @(Get-ChildItem -LiteralPath $Game -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.FullName.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { $_.FullName })
+}
+$FilesBefore = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+foreach ($f in (List-GameFiles)) { [void]$FilesBefore.Add($f) }
+function Record-NewFiles {
+    $inside = (Split-Path -Parent $Runtime).TrimEnd('\') + '\'   # the release folder, the one holding d4r\
+    $lines = @(foreach ($f in (List-GameFiles)) {
+        if ($FilesBefore.Contains($f)) { continue }
+        $path = $(if ($f.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase)) { $f.Substring($inside.Length) } else { $f })
+        "$(Sha256 $f)  $($path.Replace('\', '/'))"
+    })
+    if ($lines.Count) { [IO.File]::AppendAllLines($InstalledLog, [string[]]$lines, (New-Object Text.UTF8Encoding $false)) }
+}
+$EngineFailed = $null
+
 # Replace DST with SRC through a staged copy beside it; a differing previous file is kept as a backup.
 function Place([string]$Source, [string]$Destination) {
     New-Item -ItemType Directory -Force -Path (Split-Path $Destination) | Out-Null
@@ -328,7 +351,10 @@ function Install-Engine {
             if ($LASTEXITCODE -ne 0) { $failed += 'Super Resolution' }
         }
         if ($failed) {
-            Fail "the engine models for $($failed -join '/') were not built (reason above). d4r runs those on its normal path; fix the cause and run the installer again."
+            # not fatal: the rest of the install goes on, and d4r runs what has no engine model on its normal path
+            $script:EngineFailed = $failed -join '/'
+            Write-Host "The engine models for $script:EngineFailed were not built (reason above); d4r runs those on its normal path." -ForegroundColor Yellow
+            return
         }
         Remove-Item -Recurse -Force -LiteralPath "$shared.tmp" -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force -Path "$shared.tmp" | Out-Null
@@ -478,6 +504,11 @@ try {
     Install-OptiPatcher
     Install-FrameGeneration
     Write-Host 'Done.'
+    if ($EngineFailed) {
+        Write-Host "Note: the engine models for $EngineFailed were not built (reason above). d4r runs those on its normal path." -ForegroundColor Yellow
+        Write-Host 'Fix the cause and run: install.cmd -EngineOnly' -ForegroundColor Yellow
+    }
 } finally {
+    try { Record-NewFiles } catch { Write-Host "Could not update $InstalledLog ($($_.Exception.Message)); uninstall.cmd still finds d4r's files by name." }
     Remove-Item -Recurse -Force -LiteralPath $Tmp -ErrorAction SilentlyContinue
 }

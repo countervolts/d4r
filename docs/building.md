@@ -147,7 +147,7 @@ are the same as the normal release; `ExperimentalVkHip` is true by default.
 
 Set `D4R_INSTALL_MODE=asi` to build `d4r-<version>-asi.zip` for an existing
 game-local OptiScaler installation. Its top-level entries are `d4r.asi`, `d4r/`,
-`install.sh`, `install.ps1`, `install.cmd` and `uninstall.sh`, ready to extract into the
+`install.sh`, `install.ps1`, `install.cmd`, `uninstall.sh`, `uninstall.ps1` and `uninstall.cmd`, ready to extract into the
 configured plugin folder. It omits OptiScaler's DLL/INI and does not require
 `D4R_OPTISCALER`. Running the installer once downloads NVIDIA's DLLs, builds the models,
 and calls `d4r/d4r_asi_install.py` (`packaging/d4r_asi_install.py`), which copies the
@@ -172,7 +172,7 @@ The NVIDIA files are not covered by d4r's license; redistributing them is up to 
 
 ### The native Windows release
 
-`scripts/package_release_windows.sh` (Git Bash on Windows, with the tools of [windows-tools.md](windows-tools.md)) builds `d4r-<version>-windows.zip`, the counterpart of the installer variant for games on native Windows: the shim with its D3D12 engine, the CUDA bridge, NVAPI, ZLUDA, OptiScaler, the native kernels for the ZLUDA path (both packagers build them with `scripts/stage_native_kernels.sh`), `install.cmd`/`install.ps1` and the engine-model builder (`d4r/tools`, with glslang, dxc and the Visual C++ runtime glslang needs). Nothing of NVIDIA's except the texture kernels, as in the Linux release. `install.cmd` downloads the pinned DLLs and builds the engine's models on the user's machine (`packaging/build_engine_models.py`), with the user's Python or a private, pinned Python 3.14 with numpy.
+`scripts/package_release_windows.sh` (Git Bash on Windows, with the tools of [windows-tools.md](windows-tools.md)) builds `d4r-<version>-windows.zip`, the counterpart of the installer variant for games on native Windows: the shim with its D3D12 engine, the CUDA bridge, NVAPI, ZLUDA, OptiScaler, the native kernels for the ZLUDA path (both packagers build them with `scripts/stage_native_kernels.sh`), `install.cmd`/`install.ps1`, `uninstall.cmd`/`uninstall.ps1` and the engine-model builder (`d4r/tools`, with glslang, dxc and the Visual C++ runtime glslang needs). Nothing of NVIDIA's except the texture kernels, as in the Linux release. `install.cmd` downloads the pinned DLLs and builds the engine's models on the user's machine (`packaging/build_engine_models.py`), with the user's Python or a private, pinned Python 3.14 with numpy.
 
 ```sh
 D4R_ZLUDA_DIR=C:/path/to/zluda/target/release \
