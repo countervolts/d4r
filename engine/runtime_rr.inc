@@ -301,21 +301,27 @@ struct REngine::Impl {
     };
     // what a stage's texture or surface at an argument offset is (the capture's wiring, engine/rr/README.md), for
     // frame parity `par`; null view: NGX leaves it unbound
-    struct Resource { VkImageView view = VK_NULL_HANDLE; bool linear = false; bool game = false; };
+    struct Resource { VkImageView view = VK_NULL_HANDLE; bool linear = false; bool game = false; VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL; };
     Resource resolve(unsigned stage, bool surface, uint32_t offset, uint32_t par, const RFrameImages& in, VkImageView output) const {
         const int l = RLevel[stage];
-        auto T = [](const Tex& t, bool lin = false) { return Resource{t.view, lin, false}; };
-        auto G = [](VkImageView v, bool lin = false) { return Resource{v, lin, true}; };
+        auto T = [](const Tex& t, bool lin = false) { return Resource{t.view, lin, false, VK_IMAGE_LAYOUT_GENERAL}; };
+        auto G = [](VkImageView v, bool lin, VkImageLayout layout) { return Resource{v, lin, true, layout}; };
         if (stage == REnc0) {
             if (!surface) switch (offset) {
-                case 160: return G(in.color, true);   case 168: return G(in.motion);   case 184: return G(in.normals);
-                case 192: return G(in.roughness);     case 200: return T(e[0]);        case 208: return T(e[1]);
-                case 224: return T(q[par ^ 1], true); case 232: return G(in.diffuseAlbedo); case 240: return G(in.specularAlbedo);
+                case 160: return G(in.color, true, in.colorLayout);
+                case 168: return G(in.motion, false, in.motionLayout);
+                case 184: return G(in.normals, false, in.normalsLayout);
+                case 192: return G(in.roughness, false, in.roughnessLayout);
+                case 200: return T(e[0]); case 208: return T(e[1]);
+                case 224: return T(q[par ^ 1], true);
+                case 232: return G(in.diffuseAlbedo, false, in.diffuseAlbedoLayout);
+                case 240: return G(in.specularAlbedo, false, in.specularAlbedoLayout);
                 // the optional inputs (capDX, 2026-10-12): unbound without them, like NGX
-                case 248: return in.specularHitDistance ? G(in.specularHitDistance) : Resource{};
-                case 296: return in.disocclusionMask ? G(in.disocclusionMask) : Resource{};
-                case 264: return in.subsurfaceGuide ? G(in.subsurfaceGuide) : Resource{};   // capDXsss
-                case 488: return T(r[par ^ 1], true); case 496: return T(h[par ^ 1], true); case 512: return G(in.depth);
+                case 248: return in.specularHitDistance ? G(in.specularHitDistance, false, in.specularHitDistanceLayout) : Resource{};
+                case 296: return in.disocclusionMask ? G(in.disocclusionMask, false, in.disocclusionMaskLayout) : Resource{};
+                case 264: return in.subsurfaceGuide ? G(in.subsurfaceGuide, false, in.subsurfaceGuideLayout) : Resource{};   // capDXsss
+                case 488: return T(r[par ^ 1], true); case 496: return T(h[par ^ 1], true);
+                case 512: return G(in.depth, false, in.depthLayout);
             } else switch (offset) {
                 case 112: return T(s112[0]); case 120: return T(s120[0]); case 128: return T(s128[0]); case 304: return T(q[par]);
             }
@@ -333,11 +339,15 @@ struct REngine::Impl {
             if (surface && offset == 144 && stage == RDec0) return T(r[par]);
         } else {
             if (!surface) switch (offset) {
-                case 176: return G(in.color, true); case 192: return G(in.depth); case 200: return T(e[0]); case 208: return T(e[1]);
-                case 216: return T(h[par ^ 1], true); case 280: return G(in.diffuseAlbedo); case 288: return G(in.specularAlbedo);
+                case 176: return G(in.color, true, in.colorLayout);
+                case 192: return G(in.depth, false, in.depthLayout);
+                case 200: return T(e[0]); case 208: return T(e[1]);
+                case 216: return T(h[par ^ 1], true);
+                case 280: return G(in.diffuseAlbedo, false, in.diffuseAlbedoLayout);
+                case 288: return G(in.specularAlbedo, false, in.specularAlbedoLayout);
                 case 296: return T(q[par]); case 448: return T(d112[0]);
                 // DLSSD.ColorBeforeParticles and its history (capDXparticles, 2026-10-12)
-                case 416: return in.colorBeforeParticles ? G(in.colorBeforeParticles) : Resource{};
+                case 416: return in.colorBeforeParticles ? G(in.colorBeforeParticles, false, in.colorBeforeParticlesLayout) : Resource{};
                 case 392: return in.colorBeforeParticles ? T(pb[par ^ 1], true) : Resource{};
             } else switch (offset) {
                 case 224: return T(h[par]); case 240: return Resource{output, false, false};
@@ -674,7 +684,7 @@ void REngine::setFrame(const RFrameImages& images, const RFrameSettings& setting
                 for (uint32_t offset : e.model.textures[stage]) {
                     const auto res = e.resolve(stage, false, offset, par, images, output);
                     bindImage(d.handle, set, binding++, res.view ? res.view : e.zero.view, res.linear ? e.linear : e.nearest,
-                              res.game ? images.layout : VK_IMAGE_LAYOUT_GENERAL);
+                              res.layout);
                 }
                 for (const auto& [offset, format] : e.model.surfaces[stage]) {
                     const auto res = e.resolve(stage, true, offset, par, images, output);
@@ -685,7 +695,7 @@ void REngine::setFrame(const RFrameImages& images, const RFrameSettings& setting
         }
         b.exposure = descriptorSet(d.handle, b.pool, e.model.exposure[0].descriptors);
         bindBuffer(d.handle, b.exposure, 0, e.expP);
-        bindImage(d.handle, b.exposure, 1, images.color, e.nearest, images.layout);
+        bindImage(d.handle, b.exposure, 1, images.color, e.nearest, images.colorLayout);
         bindBuffer(d.handle, b.exposure, 2, e.expSums);
         e.bindings.push_back(b);
         found = e.bindings.end() - 1;

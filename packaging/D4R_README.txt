@@ -24,8 +24,10 @@ What you need
   RDNA2 (RX 6000 series, Steam Deck, RDNA2 integrated GPUs; gfx1030–gfx1036) has no WMMA instructions:
   this build gives it native DLSS 4 (K) layers that do the matrix products in software, bit-identical
   to the WMMA kernels when run on RDNA3. Use K or E there; L runs fully translated (slow), M on d4r's
-  engine (its v_dot2 stages; on the Steam Deck about 15.4 ms at 800p, K about 11.6 ms). Of RDNA2, only
-  the Steam Deck has been tested.
+  engine (its v_dot2 stages; on the Steam Deck about 15.4 ms at 800p, K about 11.6 ms). Ray
+  Reconstruction preset F runs on d4r's engine from rr-f-gfx10 with the exact gfx11 arithmetic
+  emulated on v_dot2 (synthetic replay validated on an RX 6600 XT; not yet a full game capture; see
+  docs/rdna2-rr-preset-f.md in the source repository). Of RDNA2, only the Steam Deck has been tested.
 - Linux with the amdgpu kernel driver (/dev/kfd). ROCm itself is not needed: the zip includes the
   ROCm 7.2.4 runtime in d4r/rocm. RocmDir in d4r/d4r.ini selects another ROCm installation instead.
 - Proton, selected for the game in Steam. Most versions work; tested: GE-Proton11-3. GE-Proton also
@@ -130,8 +132,9 @@ Settings
   inference engine: the work is recorded into the game's own frame instead of going through CUDA
   emulation, which is faster. Enabled = auto (the default) uses it whenever its models are in d4r/engine;
   true / false force it on / off. It needs Mesa RADV with VK_KHR_cooperative_matrix (on RDNA2, which
-  lacks it, K, M, E and F run on the engine without it) and the models in d4r/engine: k (K), k-ldr (K in games without HDR), m and m-ldr (M), l and l-ldr (L),
-  rr-d, rr-e and rr-f (Ray Reconstruction). Games and settings it does not cover (other models,
+  lacks it, K, M, E and F run on the engine without it; RDNA2 Ray Reconstruction uses rr-f-gfx10) and the
+  models in d4r/engine: k (K), k-ldr (K in games without HDR), m and m-ldr (M), l and l-ldr (L),
+  rr-d, rr-e, rr-f and their -gfx11/-gfx10 RDNA variants (Ray Reconstruction). Games and settings it does not cover (other models,
   display-resolution motion vectors with L) keep using the normal path,
   and d4r/d4r_nvngx.log says which one ran and why. Tested in a few games so far.
 @installer   install.sh builds the models from your NVIDIA DLLs (d4r/tools/build-engine-models.sh). They hold

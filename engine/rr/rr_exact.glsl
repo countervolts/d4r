@@ -5,6 +5,13 @@
 // RADV folds a register-only float(float16_t(x)) back to x, so every binary16 rounding whose result is used again goes
 // through a conversion with an opaque zero (RR_ZERO16, set in main from something the compiler cannot evaluate, e.g.
 // gl_NumWorkGroups.z - 1) OR-ed into its bits: one instruction more than the plain conversion.
+#ifdef RR_GFX10
+#include "rr_gfx10.glsl"
+#else
+#ifndef RR_E
+#define RR_E(x, i) ((x)[i])
+#endif
+#endif
 uint16_t RR_ZERO16;
 #if defined(RR_RELAXED)
 // Relaxed rounding (build_native_model.sh with D4R_RR_RELAXED=1): the accumulators stay f32 between 32-deep steps and
@@ -44,7 +51,7 @@ int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 #define FINITE2(v) vec2(FINITE((v).x), FINITE((v).y))
 #endif
 
-#ifdef RR_GFX11
+#if defined(RR_GFX11)
 #include "rr_gfx11.glsl"
 #define F8 uint
 uint q8h(float16_t x) { return g11_code(x); }
@@ -54,7 +61,7 @@ float16_t e4h(uint c) { return g11_e4h(c); }
 // q8(act(h)) from the packed table (enc1_pack.act_table; the weight buffer's W8U view at W_ACT)
 #define ACTQ(h) uint(w8u.w[W_ACT + bh(h)])
 // an accumulator's activation codes (accumulator layout)
-#define ACTQ8C(dst, h) { (dst) = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (dst)[i_ >> 2] |= ACTQ(float16_t((h)[i_])) << (8u * uint(i_ & 3)); }
+#define ACTQ8C(dst, h) { (dst) = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (dst)[i_ >> 2] |= ACTQ(float16_t(RR_E(h, i_))) << (8u * uint(i_ & 3)); }
 #else
 #define F8 floate4m3_t
 float16_t e4h(floate4m3_t v) { return float16_t(v); }
@@ -200,7 +207,7 @@ float16_t cubic_e(float16_t x)
 }
 // FP8 operands from a shared byte image (word offset and stride): an A row-major, a B column-major; and an accumulator
 // quantized and stored as the transposed A row-major / as a B column-major (the same bytes)
-#ifdef RR_GFX11
+#if defined(RR_GFX11)
 #define LDS8A(m, ARR, off, stride) LD8A(m, ARR, off, stride)
 #define LDS8B(m, ARR, off, stride) LD8B(m, ARR, off, stride)
 #define Q8STA(src, ARR, off, stride) { F8V c_; G11_CODES(c_, src) G11_ST(c_, ARR, off, stride) }

@@ -962,3 +962,18 @@ than f16 on the matrix units here (`v_wmma_i32_16x16x16_iu8`: 8.17 vs 7.91 ms fo
 microbenchmark, ~73 TOPS each; the doubled int8 rate is RDNA4's), so int8 would only save operand bytes and the FP8
 widening, against new quantisation work: not pursued.
 
+
+### RDNA2 preset F: software cooperative matrices on `v_dot2c_f32_f16` (2026-12-15)
+
+Preset F now builds for RDNA2 (`D4R_RR_GFX10=1` → `rr-f-gfx10`, `arithmetic gfx10`). `rr_gfx10.glsl` replaces the
+f16 cooperative-matrix types with packed operands and emulates each 16x16x16 product using `SPV_VALVE_mixed_float_dot_product`
+(instruction 6916, `v_dot2c_f32_f16`). The A layout (`row = (lane & 7) | ((lane & 16) >> 1)`) and DPP8 broadcast
+`swizzleInvocationsMaskedAMD(v, uvec3(0x18, i, 0))` let RADV/ACO fuse every dot2 into `v_dot2c_f32_f16_dpp` (the
+row-share-style mask lowers to a separate `v_permlane16_b32` on gfx10 and is ~2x slower). The arithmetic reuses the
+gfx11 widening/code helpers and K32 roundings, so the output is the same exact reference (verified `enc1` token output
+bit-exact over all 1024 tokens / 65536 bytes against `rr2_ref.py` on an RX 6600 XT). Each shader emits no
+`CooperativeMatrixKHR`/`Float8EXT` capability. Measurements: synthetic replay 320x180 → 640x360 ~3.5–3.9 ms,
+640x360 → 1280x720 ~9.5 ms network+output on RX 6600 XT; exact arithmetic only. See
+[`docs/rdna2-rr-preset-f.md`](../../docs/rdna2-rr-preset-f.md) for the full design, hardware findings (`gfx1032` has
+neither cooperative matrices nor float8; FP8/f16-acc dot instructions abort ACO; dp4a rejected for exact products),
+validation and remaining optimizations.

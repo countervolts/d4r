@@ -208,6 +208,8 @@ Network = auto
 ; sizes keep the engine's Vulkan network. (D4R_ENGINE_VKHIP)
 ExperimentalVkHip = true
 ; Ray Reconstruction's network stages on native HIP code objects inside the engine's command list (RDNA4 only).
+; On RDNA2, RR preset F runs from engine/rr-f-gfx10 (software cooperative matrices on v_dot2_f32_f16); build it
+; with D4R_RR_GFX10=1 engine/compile_rr2.py, or let install.sh build rr-f-gfx10 automatically (docs/rdna2-rr-preset-f.md).
 ; auto = presets A - C and D - E use them (8x and 8% faster than their Vulkan shaders), and preset F does on AMD's
 ; Windows driver (17% faster, byte-identical) but stays on its Vulkan path under RADV (within 1% there); true or
 ; false forces every preset. Needs the model's hip/

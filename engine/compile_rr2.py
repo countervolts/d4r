@@ -51,12 +51,29 @@ FUSE_DEFS = ['-DRR_FUSE'] if os.environ.get('D4R_RR_FUSE') == '1' else []
 # as for the presets D and E), each weight file carries a widened copy (engine/rr/widen_weights.py) and rr.txt says
 # "arithmetic gfx11". Exact arithmetic by default; D4R_RR_ULTRA=1 (below) builds the relaxed one. RR_G11_FAST: the conversions without
 # branches and without NaN codes (engine/rr/rr_gfx11.glsl), the same codes for every finite value.
-GFX11 = os.environ.get('D4R_RR_GFX11') == '1'
+# D4R_RR_GFX10=1: RDNA2 (gfx10): no f16 cooperative matrices at all; engine/rr/rr_gfx10.glsl emulates them with
+# v_dot2c_f32_f16. It reuses the gfx11 FP8 widening/conversion arithmetic and widened weight files.
+GFX10 = os.environ.get('D4R_RR_GFX10') == '1'
+# D4R_RR_GFX10_RELAXED=1: opt-in approximate gfx10 build for speed (never the default): drops the binary16
+# rounding between the 32-deep steps of a product chain (f32 accumulators through the chain; outputs still rounded
+# once), about the same quality trade-off as the RDNA3/RDNA4 relaxed builds. =2 additionally leaves the remaining
+# conversion guards and midpoint refinements to the driver (RR_RELAXED=2, as the RDNA3/RDNA4 relaxed builds).
+# Exact arithmetic stays the default.
+G10_RELAX_LEVEL = (int(os.environ.get('D4R_RR_GFX10_RELAXED', '0') or '0')
+                   if GFX10 and os.environ.get('D4R_RR_GFX10_RELAXED', '0') in ('1', '2') else 0)
+G10_RELAXED = G10_RELAX_LEVEL >= 1
+# Experimental opt-in approximate gfx10 DP4A product (rr_gfx10.glsl RR_G10_DP4A); never a default.
+G10_DP4A = GFX10 and os.environ.get('D4R_RR_GFX10_DP4A') == '1'
+# Opt-in RDNA2 int8 DP4A DPPS rewrite (engine/rr/rr_gfx10.glsl G10Q8M, rr2_pack.py q8_tiles); never a default.
+# D4R_RR_GFX10_INT8_STAGES selects the stages that use it (space-separated names or "all").
+G10_INT8 = GFX10 and os.environ.get('D4R_RR_GFX10_INT8') == '1'
+G10_INT8_STAGES = (set(os.environ.get('D4R_RR_GFX10_INT8_STAGES', 'dec1_1 dec2_1').split()) if G10_INT8 else set())
+GFX11 = os.environ.get('D4R_RR_GFX11') == '1' or GFX10
 # D4R_RR_ULTRA=1 (with D4R_RR_GFX11=1): the ultra-fast RDNA3 model ([RayReconstruction] Speed = ultra, engine\rr-f-gfx11-fast):
 # this GPU's own arithmetic (D4R_RR_RELAXED=2 with the relaxed FP8 helpers of rr_gfx11.glsl, G11_RELAX), the translated
 # parts without their guards, and the operand layouts below (weight position copy, wide K/V, hoisted and shuffled
 # operands). Not bit-exact: engine/rr/README.md "Ultra". Each default below is the profile's; the env still overrides.
-ULTRA = GFX11 and os.environ.get('D4R_RR_ULTRA') == '1'
+ULTRA = GFX11 and not GFX10 and os.environ.get('D4R_RR_ULTRA') == '1'
 _U_KVS = 'enc0 enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'
 _U_XS = 'enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0'
 # the ultra build's rr2_m.comp and rr2_g1.glsl (the RDNA3 operand layouts of 2026-12-14 and the relaxed attention) live in
@@ -75,7 +92,11 @@ QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if ULTRA else set()
 if ULTRA:
     os.environ.setdefault('D4R_RR2_VO', 'enc0 dec0_0 dec0_1')
 VO = set(os.environ.get('D4R_RR2_VO', '').split()) if ULTRA else set()
-GFX11_DEFS = ['-DRR_GFX11', '-DRR_G11_FAST'] + (['-DRR2_G11_CODE2'] if os.environ.get('D4R_RR2_G11_CODE2', '0') == '1' else []) if GFX11 else []
+GFX11_DEFS = (['-DRR_GFX11', '-DRR_G11_FAST'] +
+              (['-DRR2_G11_CODE2'] if os.environ.get('D4R_RR2_G11_CODE2', '0') == '1' else []) +
+              (['-DRR_GFX10'] if GFX10 else []) +
+              (['-DRR_G10_RELAXED'] if G10_RELAXED else [])) if GFX11 else []
+ARITH = 'gfx10' if GFX10 else ('gfx11' if GFX11 else None)
 # the stages whose shared operand arrays hold widened binary16 instead of FP8 codes (rr2_m.comp RR_G11_WIDE: the same
 # values; faster where the stage's occupancy does not drop). None by default: on an RX 7700 XT at 2560x1440 output
 # (2026-12-13) dropping it from enc0, enc4, dec4_0 and dec4_1 (the earlier list, from an RX 7900 XTX at 1280x720 ->
@@ -83,46 +104,79 @@ GFX11_DEFS = ['-DRR_GFX11', '-DRR_G11_FAST'] + (['-DRR2_G11_CODE2'] if os.enviro
 # Quality (dec4_0's shared arrays halve); with the runtime's RDNA3 split at 160 windows the frame went Quality 25.63 ->
 # 24.82 ms, Balanced 20.15 -> 19.65, Performance 14.99 -> 14.61, Ultra Performance 7.32 -> 7.18. Without it RADV's
 # enc0 also beats the HIP one (kernels/rr/build_vkhip_f.sh, 5.30 ms). D4R_RR_G11_WIDE overrides (space-separated)
-GFX11_WIDE = set(os.environ.get('D4R_RR_G11_WIDE', '').split())
+GFX11_WIDE = set() if GFX10 else set(os.environ.get('D4R_RR_G11_WIDE', '').split())
 
 
 # the stages that build their B operands through the FP8 codes (RR_G11_CODES) instead of straight from the binary16
 # values (rr_gfx11.glsl G11_DIRECT); D4R_RR_G11_CODES overrides the list (space-separated)
-GFX11_CODES = set(os.environ.get('D4R_RR_G11_CODES', '').split())
+GFX11_CODES = set() if GFX10 else set(os.environ.get('D4R_RR_G11_CODES', '').split())
 # the stages that convert into FP8 one value at a time (RR_G11_CODE1) instead of two (g11_code2): faster there
-GFX11_CODE1 = set(os.environ.get('D4R_RR_G11_CODE1', 'dec4_0').split())
+GFX11_CODE1 = set() if GFX10 else set(os.environ.get('D4R_RR_G11_CODE1', 'dec4_0').split())
 # the stages whose XT alone holds widened binary16 (rr2_m.comp RR_G11_WIDE_XT): only dec0_0 gains (RX 7700 XT, 2026-12-13,
 # 1706x960 -> 2560x1440: 3.77 -> 3.59 ms; Balanced -0.11, Performance and Ultra Performance flat); every other stage
 # with its own XT was slower (its occupancy drops). Since the shared arrays hold their codes in the P order
 # (rr_gfx11.glsl g11_toP, 2026-12-14), widening from them is cheap enough that dec0_0 gains nothing either: none by
 # default (RX 7700 XT, 1440p output, 3 interleaved runs: Balanced 17.24 -> 17.16 ms, Performance 12.68 -> 12.62,
 # Ultra Performance 6.20 -> 6.17; the same images). D4R_RR_G11_WIDE_XT overrides (space-separated)
-GFX11_WIDE_XT = set(os.environ.get('D4R_RR_G11_WIDE_XT', '').split())
-GFX11_WIDE_KVS = set(os.environ.get('D4R_RR_G11_WIDE_KVS', _U_KVS if ULTRA else '').split())
+# RDNA2 defaults from the RX 6600 XT profile (640x360 -> 1280x720, 2026-12-16): XT pre-widened on enc2, dec2_1 and
+# dec0_0; KVS pre-widened on the attention-heavy stages (enc0, dec0_0, dec4_0/1, dec3_0/1). Bigger C stages lose more
+# from the extra LDS traffic/space than the removed widening saves (dec1_0/1 and enc2 KVS were slower).
+GFX11_WIDE_XT = (set(os.environ.get('D4R_RR_G10_WIDE_XT', 'dec0_0 enc2 dec2_1').split()) if GFX10 else
+                 set(os.environ.get('D4R_RR_G11_WIDE_XT', '').split()))
+# stages whose KVS alone holds widened binary16 (rr2_m.comp RR_G11_WIDE_KVS; KIND 1 and 5 unused there)
+GFX11_WIDE_KVS = (set(os.environ.get('D4R_RR_G10_WIDE_KVS', 'enc0 dec0_0 dec4_0 dec4_1 dec3_0 dec3_1').split()) if GFX10 else
+                  set(os.environ.get('D4R_RR_G11_WIDE_KVS', _U_KVS if ULTRA else '').split()))
 GFX11_XT_HOIST = set(os.environ.get('D4R_RR_G11_XT_HOIST', 'enc0 dec0_1' if ULTRA else '').split())
 GFX11_XA_SHUFFLE = set(os.environ.get('D4R_RR_G11_XA_SHUFFLE', _U_XS if ULTRA else '').split())
 # the decoders' first kernels on one wave per window (rr2_m.comp RR2_G11_1W, engine/rr/rr2_g1.glsl: the same values,
 # each FP8 operand widened once instead of on each of four waves): dec0_0 (C = 32) fits in 256 registers without
 # spilling; RX 7700 XT, 1440p output, 3 interleaved runs: Balanced 17.19 -> 17.08 ms, Performance 12.58 -> 12.56,
 # Ultra Performance 6.19 -> 6.15. D4R_RR_G11_1W overrides (space-separated)
-GFX11_1W = set(os.environ.get('D4R_RR_G11_1W', '' if ULTRA else 'dec0_0').split())
+GFX11_1W = set() if GFX10 else set(os.environ.get('D4R_RR_G11_1W', '' if ULTRA else 'dec0_0').split())
+# RDNA2 exact-build improvements (RX 6600 XT, 2026-12-16), all bit-identical to the reference on both phased and
+# single-window runs (zero spills and higher occupancy on the attention/MLP-heavy stages):
+#   RR_G10_P1LOOP: the non-unrolled kt loop of phase 1's attention (and the non-phased stages' attention loop);
+#     phased enc3/4/5 and dec3_0/1 256 -> 128 VGPR (4 -> 8 waves/SIMD), dec4_0/1 256 -> 160 (4 -> 6), dec1_1 256 -> 160;
+#     _m spills dec3_0 31 -> 0, enc3 5 -> 0, dec4_0 105 -> 21, dec4_1 68 -> 22, enc4 74 -> 28, enc5 69 -> 22.
+#     Alone: 360->1080 total 8.014 -> 7.757 ms, 540->1080 15.234 -> 14.741 ms.
+#   RR_G10_P1PVLOOP: the non-unrolled PV c loop of phase 1 (smaller code; dec4_1 p1 28 -> 26 us at 360, 53 -> 49.5 at 540).
+#   RR_G10_WSTORE: store the widened accumulator straight into the WIDE_KVS/XT shared layout (no codes round-trip;
+#     dec0_0 932 -> 908 us at 360, 1962 -> 1919 at 540; smaller gains elsewhere).
+#   RR_G10_MERGE_LOOP: non-unrolled merge ks loop on the CM stages enc1..enc4 (enc4_p4 104624 -> 32232 bytes, etc.;
+#     enc1 782 -> 754 us at 360, 1608 -> 1544 at 540).
+#   RR_G10_PACK: pack the persistent AT/ML/rv state into binary16 pairs between K steps (exact same arithmetic/rounding;
+#     helps only where it raises occupancy: enc2 256 -> 160 VGPR, dec1_0 256 -> 160, dec2_1 256 -> 160). D4R_RR_G10_PACK
+#     overrides the stage list (space-separated names or "all"; empty disables). The relaxed build also packs enc1
+#     (its longer f32 live ranges otherwise jump 160 -> 256 VGPR).
+G10_MERGE_LOOP = {'enc1', 'enc2', 'enc3', 'enc4'}
+G10_PACK = (set(os.environ.get('D4R_RR_G10_PACK',
+                              'enc1 enc2 dec1_0 dec2_1' if G10_RELAXED else 'enc2 dec1_0 dec2_1').split())
+            if GFX10 else set())
 
 
+# Arithmetic-neutral gfx10 codegen wins (P1LOOP/P1PVLOOP/WSTORE/MERGE_LOOP) are safe for exact and relaxed builds;
+# PACK is enabled for both with the per-mode stage list above.
 def gfx11_defs(stage):
+    int8_on = G10_INT8 and ('all' in G10_INT8_STAGES or stage in G10_INT8_STAGES)
     return GFX11_DEFS + (['-DRR_G11_WIDE'] if GFX11 and stage in GFX11_WIDE else []) + \
         (['-DRR2_G11_1W'] if GFX11 and stage in GFX11_1W else []) + \
         (['-DRR_G11_CODES'] if GFX11 and stage in GFX11_CODES else []) + \
         (['-DRR_G11_CODE1'] if GFX11 and stage in GFX11_CODE1 else []) + \
-        (['-DRR_G11_WIDE_XT'] if GFX11 and stage in GFX11_WIDE_XT else []) + \
-        (['-DRR_G11_WIDE_KVS'] if GFX11 and stage in GFX11_WIDE_KVS else []) + \
+        (['-DRR_G11_WIDE_XT'] if GFX11 and stage in GFX11_WIDE_XT and not int8_on else []) + \
+        (['-DRR_G11_WIDE_KVS'] if GFX11 and stage in GFX11_WIDE_KVS and not int8_on else []) + \
         (['-DRR_G11_XT_HOIST'] if GFX11 and stage in GFX11_XT_HOIST else []) + \
         (['-DRR_G11_XA_SHUFFLE'] if GFX11 and stage in GFX11_XA_SHUFFLE else []) + \
         (['-DRR_G11_QKV_ROLLED'] if GFX11 and os.environ.get('D4R_RR_G11_QKV_ROLLED') == '1' else []) + \
         ([f'-DRR_G11_KPAD={os.environ["D4R_RR_G11_KPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_KPAD') else []) + \
         ([f'-DRR_G11_VPAD={os.environ["D4R_RR_G11_VPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_VPAD') else []) + \
         (['-DRR2_QK16'] if ULTRA and stage in QK16 else []) + \
-        (['-DRR2_VO'] if ULTRA and stage in VO else [])
-# gfx11 builds are exact (level 0) unless D4R_RR_RELAXED or the ultra profile (level 2) say otherwise
+        (['-DRR2_VO'] if ULTRA and stage in VO else []) + \
+        (['-DRR_G10_P1LOOP', '-DRR_G10_P1PVLOOP', '-DRR_G10_WSTORE'] if GFX10 else []) + \
+        (['-DRR_G10_MERGE_LOOP'] if GFX10 and stage in G10_MERGE_LOOP else []) + \
+        (['-DRR_RELAXED=2'] if G10_RELAX_LEVEL >= 2 else []) + \
+        (['-DRR_G10_DP4A'] if G10_DP4A else []) + \
+        (['-DRR_G10_INT8'] if int8_on else []) + \
+        (['-DRR_G10_PACK'] if GFX10 and not int8_on and ('all' in G10_PACK or stage in G10_PACK) else [])
 RELAXED = int(os.environ.get('D4R_RR_RELAXED', ('2' if ULTRA else '0') if GFX11 else '3') or 0)
 # the stages that have a one-wave shader for level 3 (engine/rr/rr2_w.comp: byte-identical to rr2_m.comp there, faster)
 ONE_WAVE = {'dec0_0'} if (sys.platform == 'win32' and os.environ.get('D4R_RR2_ONE_WAVE_ENC0') != '1') else {'dec0_0', 'enc0'}
@@ -218,10 +272,14 @@ WU = ULTRA and WPOS and os.environ.get('D4R_RR2_WU', '1') != '0'
 
 
 def widen(weights, header):
-    """-DW_WIDE=<f16 element of the widened copy> after appending that copy to a native stage's weight file (RDNA3);
+    """-DW_WIDE=<f16 element of the widened copy> after appending that copy to a native stage's weight file (RDNA3/RDNA2);
     with WPOS also the position copy (-DW_WPOS, -DRR2_WPOS)"""
     if not GFX11:
         return []
+    if GFX10:
+        offset = subprocess.run([sys.executable, str(HERE / 'rr' / 'widen_weights.py'), '--gfx10-header', str(header),
+                                 str(weights)], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+        return [f'-DW_WIDE={offset}u']
     offsets = subprocess.run([sys.executable, str(HERE / 'rr' / 'widen_weights.py')] + (['--pos', str(header)] if WPOS else []) + (['--unscaled'] if WU else []) +
                              [str(weights)], check=True, stdout=subprocess.PIPE, text=True).stdout.split()
     return [f'-DW_WIDE={offsets[0]}u'] + ([f'-DW_WPOS={offsets[1]}u', f'-DW_FSC={offsets[2]}u', '-DRR2_WPOS'] if WPOS else []) + (['-DRR2_WU'] if WU else [])
@@ -263,7 +321,7 @@ def main():
     # each compiler job in a memory-capped scope where systemd provides one (D4R_NO_SCOPE=1: none)
     if os.environ.get('D4R_NO_SCOPE') == '1' or not shutil.which(capped[0]) or             subprocess.run(capped[:4] + ['true'], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL).returncode:
         capped = []
-    lines = ['D4RR0002', 'preset 6'] + (['arithmetic gfx11'] if GFX11 else [])
+    lines = ['D4RR0002', 'preset 6'] + ([f'arithmetic {ARITH}'] if ARITH else [])
     pcap = Capture(a.particles) if a.particles else None
     for stage in STAGES + (['downp'] if pcap or a.dll else []):
         kernel = KERNEL[stage]
@@ -284,7 +342,7 @@ def main():
             weights = f'weights-{stage}m.bin'
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
                             str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL)
-            defs = ['-DRR_EXACT_CONVERT'] + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
+            defs = ([] if G10_RELAX_LEVEL >= 2 else ['-DRR_EXACT_CONVERT']) + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
             source = (HERE / 'rr' / 'rr2_w.comp') if RELAXED >= 3 and stage in ONE_WAVE else (RRSRC / 'rr2_m.comp')
             # the stage's compile, for kernels/rr/build_vkhip_f.sh (its HIP translation of this model's stages)
             (work / 'defs.json').write_text(json.dumps({'defs': defs, 'include': RRINC, 'source': str(source)}))
@@ -294,7 +352,7 @@ def main():
                 spv = out / (f'{stage}_m.spv' if phase == 0 else f'{stage}_p{phase}.spv')
                 glsl(capped, [*defs] + ([f'-DRR2_PHASE={phase}'] if phase else []) + [f'-I{work}', *RRINC,
                      str((HERE / 'rr' / 'rr2_w.comp') if RELAXED >= 3 and stage in ONE_WAVE else (RRSRC / 'rr2_m.comp'))], spv)
-                if RELAXED < 2:   # (the relaxed stages leave their conversions to the driver)
+                if RELAXED < 2 and G10_RELAX_LEVEL < 2:   # (the relaxed stages leave their conversions to the driver)
                     subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(spv)],
                                    check=True, stdout=subprocess.DEVNULL)
             if launch is None:
@@ -336,7 +394,7 @@ def main():
             weights = f'weights-{stage}m.bin'
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
                             str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL)
-            defs = ['-DRR_EXACT_CONVERT'] + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
+            defs = ([] if G10_RELAX_LEVEL >= 2 else ['-DRR_EXACT_CONVERT']) + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
             (work / 'defs.json').write_text(json.dumps({'defs': defs, 'include': RRINC,
                                                         'source': str(work / f'{stage}_m.comp')}))
             # encoder 0 in two passes (gen_rr2_enc0.py --split): its gather as the stage enc0g, whose records' place
@@ -349,7 +407,7 @@ def main():
                                 str(generated), str(work / 'enc0_g.comp'), '--split', 'gather', *how[2:]],
                                check=True, stdout=subprocess.DEVNULL)
                 glsl(capped, [*defs, f'-I{work}', *RRINC, str(work / 'enc0_g.comp')], out / 'enc0g.spv')
-                if not UNGUARDED:
+                if not UNGUARDED and G10_RELAX_LEVEL < 2:
                     subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / 'enc0g.spv')],
                                    check=True, stdout=subprocess.DEVNULL)
                 record = int((work / 'enc0_g.record').read_text())
@@ -362,7 +420,7 @@ def main():
                             str(generated), str(work / f'{stage}_m.comp'), *hybrid_args, *how],
                            check=True, stdout=subprocess.DEVNULL)
             glsl(capped, [*defs, f'-I{work}', *RRINC, str(work / f'{stage}_m.comp')], out / f'{stage}.spv')
-            if not UNGUARDED:
+            if not UNGUARDED and G10_RELAX_LEVEL < 2:
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
                                check=True, stdout=subprocess.DEVNULL)
         else:
@@ -385,7 +443,7 @@ def main():
                     subprocess.run(capped + ['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defs, '-DRR_LLPC_SAT',
                                              f'-I{work}', *RRINC, str(work / f'{stage}_m.comp'), '-o', str(src)],
                                    check=True, stdout=subprocess.DEVNULL)
-                    if not UNGUARDED:
+                    if not UNGUARDED and G10_RELAX_LEVEL < 2:
                         subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(src)],
                                        check=True, stdout=subprocess.DEVNULL)
                 subprocess.run([opt, '-O', str(src), '-o', str(out / f'{stage}_llpc.spv')],

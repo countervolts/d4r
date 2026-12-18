@@ -17,6 +17,49 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from enc1_ref import inter  # noqa: E402
 from enc1_pack import a_tiles, b_tiles, cubic_table, act_table  # noqa: E402
 from rr2_ref import STAGES, EXPAND, dll_weights  # noqa: E402
+from rrmath import e4m3  # noqa: E402
+
+
+def q8_tiles(a, kind):
+    """RDNA2 int8 DP4A copy of an A/B weight tensor a (K x N FP8 codes in slot order).
+    Each 16x16 tile is 80 uint32 words: 64 int8 words (16 rows x 4 words, four consecutive k per word)
+    followed by 16 float32 per-column full-K scales (duplicated in every k tile). Layout A: [mt][kt];
+    layout B: [kt][nt]."""
+    k, n = a.shape
+    if k % 16 or n % 16:
+        raise SystemExit(f'q8_tiles: tensor shape {a.shape} is not 16-tile aligned')
+    v = e4m3(a).astype(np.float32)
+    scale = np.max(np.abs(v), axis=0) / np.float32(127.0)
+    inv = np.where(scale > 0, np.float32(1.0) / scale, np.float32(0.0)).astype(np.float32)
+    q = np.clip(np.rint(v * inv[None, :]), -127, 127).astype(np.int8)
+    kt_n, nt_n = k // 16, n // 16
+    out = np.zeros((kt_n, nt_n, 80), np.uint32)
+    # vectorised packing: q (K, N) -> per k tile [kt][N][4 words]
+    qk = q.reshape(kt_n, 16, n).transpose(0, 2, 1)  # [kt][n][16 k]
+    qw = qk.reshape(kt_n, n, 4, 4).astype(np.uint8)  # [kt][n][word][4 bytes]
+    words = (qw[..., 0].astype(np.uint32) | (qw[..., 1].astype(np.uint32) << 8) |
+             (qw[..., 2].astype(np.uint32) << 16) | (qw[..., 3].astype(np.uint32) << 24))
+    # words [kt][n][4]
+    if kind == 'A':
+        # tiles [mt][kt], tile rows are n within nt; data row r -> words[kt][nt*16+r]
+        for mt in range(nt_n):
+            for kt in range(kt_n):
+                tile = out[kt, mt]
+                tile[:64] = words[kt, mt * 16:(mt + 1) * 16].reshape(-1)
+                tile[64:] = scale[mt * 16:(mt + 1) * 16].view(np.uint32)
+    else:
+        # tiles [kt][nt], data rows are n within nt
+        for kt in range(kt_n):
+            for nt in range(nt_n):
+                tile = out[kt, nt]
+                tile[:64] = words[kt, nt * 16:(nt + 1) * 16].reshape(-1)
+                tile[64:] = scale[nt * 16:(nt + 1) * 16].view(np.uint32)
+    # A layout order [mt][kt]; B layout order [kt][nt]
+    if kind == 'A':
+        arr = out.transpose(1, 0, 2).reshape(-1)
+    else:
+        arr = out.reshape(-1)
+    return arr.astype('<u4').tobytes()
 
 
 def main():
@@ -156,10 +199,23 @@ def main():
         f[name] = (kd, a)
         if kd == 'H' and name.startswith('bias'):
             t = np.asarray(a, np.float32).reshape(4, 16, 4, 16).transpose(0, 2, 3, 1)   # [kt][qt][query][key]
+            if os.environ.get('D4R_RR_GFX10') == '1':
+                # gfx10's both-scaled K32 arithmetic enters the accumulator at 2^-16 (rr_gfx11_k32.glsl): store the
+                # copy pre-scaled (a power of two, exact) and skip the multiply on every element load
+                t = (t * np.float32(2.0 ** -16)).astype(np.float32)
             f[name + '_f'] = ('F', t)
         elif kd == 'H':
             f[name + '_f'] = ('F', np.asarray(a, np.float32))
     e = f
+    int8_stages = set(os.environ.get('D4R_RR_GFX10_INT8_STAGES', 'dec1_1 dec2_1').split())
+    if os.environ.get('D4R_RR_GFX10_INT8') == '1' and ('all' in int8_stages or stage in int8_stages):
+        q = {}
+        for name, (kd, a) in e.items():
+            if kd in ('A', 'B') and name != 'wh':
+                q['q_' + name] = ('Q', q8_tiles(a, kd))
+        q['qz'] = ('F', np.zeros(1, np.float32))
+        e = dict(e)
+        e.update(q)
     blob, defines = bytearray(), []
     for name, (kd, a) in e.items():
         while len(blob) % 256:
@@ -175,9 +231,15 @@ def main():
             blob += np.ascontiguousarray(a, np.uint16).tobytes()
         elif kd == 'F':
             blob += np.ascontiguousarray(a, np.float32).tobytes()
+        elif kd == 'Q':
+            blob += a
         else:
             blob += np.ascontiguousarray(a, np.float16).tobytes()
-        defines.append(f'#define W_{name.upper()} {off}u   // {kd} {a.shape}')
+        if kd == 'Q':
+            # word offset into the weight buffer for the int8 weight loader (rr_gfx11_k32.glsl LDA8/LDB8)
+            defines.append(f'#define W_{name.upper()} {off // 4}u   // Q {len(a)}')
+        else:
+            defines.append(f'#define W_{name.upper()} {off}u   // {kd} {a.shape}')
     shape = [f'#define KIND {kind}', f'#define C {C}', f'#define NH {NH}', f'#define NB {NB}', f'#define CM {CM}',
              f'#define CL {CL}', f'#define GUIDE {guide}']
     side = out_h + '.f16pos.npz'

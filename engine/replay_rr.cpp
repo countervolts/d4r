@@ -151,9 +151,23 @@ int main(int argc, char** argv) try {
     };
     if (!hasExtension(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME))
         f8.shaderFloat8 = f8.shaderFloat8CooperativeMatrix = VK_FALSE;
+    // VK_VALVE_shader_mixed_float_dot_product: the gfx10 RR (and RDNA2 K/M/L) stages use SPV_VALVE_mixed_float_dot_product
+    // (capability 6912). Enable the extension and its f16*f16+f32 feature where the driver has it.
+    VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE mdp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
+    bool mixedDot = false;
+    if (hasExtension(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME) && !testFlag("D4R_RR_TEST_NO_COOPMAT")) {
+        VkPhysicalDeviceFeatures2 mq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mdp};
+        vkGetPhysicalDeviceFeatures2(c.physical, &mq);
+        mixedDot = mdp.shaderMixedFloatDotProductFloat16AccFloat32 == VK_TRUE;
+        if (mixedDot) {
+            mdp.shaderMixedFloatDotProductFloat16AccFloat16 = mdp.shaderMixedFloatDotProductBFloat16Acc =
+                mdp.shaderMixedFloatDotProductFloat8AccFloat32 = VK_FALSE;
+        }
+    }
     std::vector<const char*> extensions;
     if (cm.cooperativeMatrix) extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (f8.shaderFloat8) extensions.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+    if (mixedDot) extensions.push_back(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
     if (std::getenv("D4R_TMP_ISA_DIR") && hasExtension("VK_AMD_shader_info")) extensions.push_back("VK_AMD_shader_info");   // TEMP
     uint32_t families = 8; VkQueueFamilyProperties qf[8]; vkGetPhysicalDeviceQueueFamilyProperties(c.physical, &families, qf);
     uint32_t family = 0;
@@ -172,6 +186,10 @@ int main(int argc, char** argv) try {
     f8.pNext = robust2 && hasExtension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) ? &rb2 : nullptr;
     if (robust2 && hasExtension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && !f8.shaderFloat8) {
         if (cm.cooperativeMatrix) cm.pNext = &rb2; else v13.pNext = &rb2;
+    }
+    if (mixedDot) {
+        mdp.pNext = v11.pNext;
+        v11.pNext = &mdp;
     }
     if (hasExtension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) && !testFlag("D4R_RR_TEST_NO_DESCRIPTOR_BUFFER")) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &db};
