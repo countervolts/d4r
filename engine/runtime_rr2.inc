@@ -62,6 +62,7 @@ struct R2Model {
     bool particles = false;       // the model has R2DownP
     bool gather = false;          // the model has R2Gather
     bool gfx11 = false;           // "arithmetic gfx11" (RDNA3: f16 matrices, engine/rr/rr_gfx11.glsl)
+    bool gfx10 = false;           // "arithmetic gfx10" (RDNA2: software CM on v_dot2_f32_f16, engine/rr/rr_gfx10.glsl)
     // AMD's own Windows driver (LLPC) crashes on preset F's encoder 0 and decoder 0 kernel 1 shaders (the translated
     // code around the native block: a null read in the driver's compiler) and compiles the network's FP8
     // cooperative-matrix stages slowly. compile_rr2.py writes <shader>_llpc.spv, the same shaders with SPIRV-Tools'
@@ -117,7 +118,7 @@ struct R2Model {
         while (std::getline(lines, line)) {
             std::istringstream f(line);
             std::string key; f >> key;
-            if (key == "arithmetic") { std::string kind; f >> kind; gfx11 = kind == "gfx11"; continue; }
+            if (key == "arithmetic") { std::string kind; f >> kind; gfx11 = kind == "gfx11"; gfx10 = kind == "gfx10"; continue; }
             // "phases STAGE P1 P2 P3 P4 HEADS BRANCHES WORDS" (after the stage's own line); "phasesx ... WORDS P5" for a
             // decoder's first kernel, whose phase 5 computes the block's input once per window for the others (a line
             // older runtimes skip: they run the stage's own shader)
@@ -318,22 +319,27 @@ struct R2Engine {
     }
     uint32_t lw(int level) const { return w0 >> level; }
     uint32_t lh(int level) const { return h0 >> level; }
-    struct Resource { VkImageView view = VK_NULL_HANDLE; bool linear = false; bool game = false; };
+    struct Resource { VkImageView view = VK_NULL_HANDLE; bool linear = false; bool game = false; VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL; };
     // what a stage's texture or surface at an argument offset is, for frame parity `par` (the capture's wiring;
     // filter modes are NGX's texture objects'); null view: NGX leaves it unbound
     Resource resolve(unsigned stage, bool surface, uint32_t offset, uint32_t par, const RFrameImages& in, VkImageView output) const {
-        auto T = [](const Tex& t, bool lin = false) { return Resource{t.view, lin, false}; };
-        auto G = [](VkImageView v, bool lin = false) { return Resource{v, lin, true}; };
+        auto T = [](const Tex& t, bool lin = false) { return Resource{t.view, lin, false, VK_IMAGE_LAYOUT_GENERAL}; };
+        auto G = [](VkImageView v, bool lin, VkImageLayout layout) { return Resource{v, lin, true, layout}; };
         if (stage == R2Enc0) {
             if (!surface) switch (offset) {
-                case 144: return G(in.color, true);    case 160: return G(in.diffuseAlbedo); case 176: return G(in.specularAlbedo);
-                case 192: return G(in.motion);         case 224: return G(in.normals);       case 240: return G(in.roughness);
-                case 264: return T(feat[par ^ 1], true); case 528: return T(rec, true);      case 536: return T(half, true);
-                case 544: return T(quarter, true);     case 552: return G(in.depth);
+                case 144: return G(in.color, true, in.colorLayout);
+                case 160: return G(in.diffuseAlbedo, false, in.diffuseAlbedoLayout);
+                case 176: return G(in.specularAlbedo, false, in.specularAlbedoLayout);
+                case 192: return G(in.motion, false, in.motionLayout);
+                case 224: return G(in.normals, false, in.normalsLayout);
+                case 240: return G(in.roughness, false, in.roughnessLayout);
+                case 264: return T(feat[par ^ 1], true); case 528: return T(rec, true); case 536: return T(half, true);
+                case 544: return T(quarter, true);
+                case 552: return G(in.depth, false, in.depthLayout);
                 // the optional inputs (harness captures capFX*, 2026-10-13): unbound without them, like NGX
-                case 272: return in.specularHitDistance ? G(in.specularHitDistance) : Resource{};
-                case 336: return in.disocclusionMask ? G(in.disocclusionMask) : Resource{};
-                case 288: return in.subsurfaceGuide ? G(in.subsurfaceGuide) : Resource{};
+                case 272: return in.specularHitDistance ? G(in.specularHitDistance, false, in.specularHitDistanceLayout) : Resource{};
+                case 336: return in.disocclusionMask ? G(in.disocclusionMask, false, in.disocclusionMaskLayout) : Resource{};
+                case 288: return in.subsurfaceGuide ? G(in.subsurfaceGuide, false, in.subsurfaceGuideLayout) : Resource{};
             } else switch (offset) {
                 case 368: return T(feat[par]); case 376: return T(mv[0]); case 384: return T(mv[1]);
             }
@@ -344,7 +350,8 @@ struct R2Engine {
         } else if (stage == R2Post) {
             if (!surface) switch (offset) {
                 case 24: return T(ka); case 32: return T(kb, true); case 40: return T(kc); case 48: return T(hist[par ^ 1], true);
-                case 56: return T(feat[par]); case 64: return T(mv[0]); case 72: return T(mv[1], true); case 80: return G(in.color, true);
+                case 56: return T(feat[par]); case 64: return T(mv[0]); case 72: return T(mv[1], true);
+                case 80: return G(in.color, true, in.colorLayout);
             } else switch (offset) {
                 case 96: return T(hist[par]); case 120: return T(half);
             }
@@ -355,9 +362,9 @@ struct R2Engine {
             // the game's colour, which this variant reads at the render rectangle (arguments 88 - 100) where it
             // composites the particle layer. NGX binds it (a CUDA-path replay of a harness frame with
             // ColorBeforeParticles, 2026-10-14); left null, the kernel's output is NaN (Cyberpunk 2077 showed black)
-            if (!surface && offset == 80) return G(in.color);
+            if (!surface && offset == 80) return G(in.color, false, in.colorLayout);
             if (surface && offset == 264) return T(pb[par]);
-            if (!surface && offset == 208) return in.colorBeforeParticles ? G(in.colorBeforeParticles) : Resource{};
+            if (!surface && offset == 208) return in.colorBeforeParticles ? G(in.colorBeforeParticles, false, in.colorBeforeParticlesLayout) : Resource{};
             if (!surface && offset == 256) return T(pb[par ^ 1], true);
         } else if (stage == R2Pooled) {
             return surface ? T(quarter) : T(half);
@@ -450,7 +457,7 @@ struct R2Engine {
         // at level 4), their phases do not, so splitting pays well past the compute units: 160 runs level 4 in phases at
         // every render size and level 3 at 853x480 (RX 7700 XT, 2560x1440 output, 2026-12-13: Quality 25.51 -> 25.20 ms,
         // Balanced 20.04 -> 19.92, Performance 14.87 -> 14.71, Ultra Performance 7.34 -> 7.23; byte-identical)
-        const uint32_t splitWindows = splitEnv ? static_cast<uint32_t>(std::strtoul(splitEnv, nullptr, 10)) : model.gfx11 ? 160u : 48u;
+        const uint32_t splitWindows = splitEnv ? static_cast<uint32_t>(std::strtoul(splitEnv, nullptr, 10)) : (model.gfx11 || model.gfx10) ? 160u : 48u;
         uint64_t recordBytes = 0;
         recordsAt = (arenaBytes + 255) & ~uint64_t(255);
         for (unsigned stage = 0; stage < R2Network; ++stage) {
@@ -624,7 +631,7 @@ struct R2Engine {
         for (uint32_t offset : st.textures) {
             const auto res = resolve(stage, false, offset, par, b.images, output);
             bindImage(d.handle, set, binding++, res.view ? res.view : zero.view, res.linear ? linear : nearest,
-                      res.game ? b.images.layout : VK_IMAGE_LAYOUT_GENERAL);
+                      res.layout);
         }
         for (const auto& [offset, format] : st.surfaces) {
             const auto res = resolve(stage, true, offset, par, b.images, output);
@@ -750,7 +757,7 @@ struct R2Engine {
                 for (uint32_t par = 0; par < 2; ++par) {
                     VkDescriptorSet set = b.exposureOne[par] = descriptorSet(d.handle, b.pool, model.exposureOne.descriptors);
                     bindRange(d.handle, set, 0, paramAll, expAt);
-                    bindImage(d.handle, set, 1, images.color, nearest, images.layout);
+                    bindImage(d.handle, set, 1, images.color, nearest, images.colorLayout);
                     bindBuffer(d.handle, set, 2, sums);
                     bindBuffer(d.handle, set, 3, values);
                     bindImage(d.handle, set, 4, e[par ^ 1].view, nearest);
@@ -759,7 +766,7 @@ struct R2Engine {
             else {
                 b.exposure0 = descriptorSet(d.handle, b.pool, model.exposure[0].descriptors);
                 bindRange(d.handle, b.exposure0, 0, paramAll, expAt);
-                bindImage(d.handle, b.exposure0, 1, images.color, nearest, images.layout);
+                bindImage(d.handle, b.exposure0, 1, images.color, nearest, images.colorLayout);
                 bindBuffer(d.handle, b.exposure0, 2, sums);
                 for (uint32_t par = 0; par < 2; ++par) {
                     VkDescriptorSet set = b.exposure1[par] = descriptorSet(d.handle, b.pool, model.exposure[1].descriptors);

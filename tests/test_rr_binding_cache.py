@@ -66,6 +66,17 @@ int main() {
     for (uint8_t mask = 0; mask < 16; ++mask) assert(!optional.useCopies(views, mask));
     views[11] = 9;
     assert(optional.useCopies(views, 0));
+
+    // The same views in a different descriptor layout need a separate cached combination.
+    Cache layouts;
+    views.fill(0);
+    views[0] = 7;
+    views[2] = 8;
+    assert(!layouts.useCopies(views, 0, 0));
+    assert(!layouts.useCopies(views, 0, 0));
+    assert(!layouts.useCopies(views, 0, 1u << 0));   // SR0 on colour: new descriptor set, budget used
+    assert(!layouts.useCopies(views, 0, 0));
+    assert(!layouts.useCopies(views, 0, 1u << 0));
 }
 '''
         with tempfile.TemporaryDirectory() as temp:

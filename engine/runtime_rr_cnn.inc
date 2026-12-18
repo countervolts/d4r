@@ -170,27 +170,37 @@ struct R3Engine {
         info.buffer = buffer.handle;
         return vkGetBufferDeviceAddress(d.handle, &info);
     }
-    struct Resource { VkImageView view = VK_NULL_HANDLE; bool linear = false; bool game = false; };
+    struct Resource { VkImageView view = VK_NULL_HANDLE; bool linear = false; bool game = false; VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL; };
     // what the input (k = 0) or output (k = 1) kernel's texture or surface at an argument offset is, for frame parity
     // `par`; null view: NGX leaves it unbound. Presets D and E's encoder 0 and output wiring (runtime_rr.inc) at the
     // CNN kernels' offsets; filter modes are NGX's texture objects'
     Resource resolve(int k, bool surface, uint32_t offset, uint32_t par, const RFrameImages& in, VkImageView output) const {
-        auto T = [](const Tex& t, bool lin = false) { return Resource{t.view, lin, false}; };
-        auto G = [](VkImageView v, bool lin = false) { return Resource{v, lin, true}; };
+        auto T = [](const Tex& t, bool lin = false) { return Resource{t.view, lin, false, VK_IMAGE_LAYOUT_GENERAL}; };
+        auto G = [](VkImageView v, bool lin, VkImageLayout layout) { return Resource{v, lin, true, layout}; };
         if (k == 0) {
             if (!surface) switch (offset) {
-                case 16: return G(in.color, true);   case 24: return G(in.motion);       case 40: return G(in.normals);
-                case 48: return G(in.roughness);     case 56: return T(e[0]);             case 64: return T(e[1]);
-                case 80: return T(state[par ^ 1], true); case 88: return G(in.diffuseAlbedo); case 96: return G(in.specularAlbedo);
-                case 104: return in.specularHitDistance ? G(in.specularHitDistance) : Resource{};
-                case 152: return in.disocclusionMask ? G(in.disocclusionMask) : Resource{};
-                case 352: return T(hist[par ^ 1], true); case 368: return G(in.depth);
+                case 16: return G(in.color, true, in.colorLayout);
+                case 24: return G(in.motion, false, in.motionLayout);
+                case 40: return G(in.normals, false, in.normalsLayout);
+                case 48: return G(in.roughness, false, in.roughnessLayout);
+                case 56: return T(e[0]); case 64: return T(e[1]);
+                case 80: return T(state[par ^ 1], true);
+                case 88: return G(in.diffuseAlbedo, false, in.diffuseAlbedoLayout);
+                case 96: return G(in.specularAlbedo, false, in.specularAlbedoLayout);
+                case 104: return in.specularHitDistance ? G(in.specularHitDistance, false, in.specularHitDistanceLayout) : Resource{};
+                case 152: return in.disocclusionMask ? G(in.disocclusionMask, false, in.disocclusionMaskLayout) : Resource{};
+                case 352: return T(hist[par ^ 1], true);
+                case 368: return G(in.depth, false, in.depthLayout);
             } else if (offset == 160) return T(state[par]);
         } else {
             if (!surface) switch (offset) {
-                case 160: return G(in.color, true);  case 168: return G(in.depth);       case 176: return T(e[0]);
-                case 184: return T(e[1]);            case 192: return T(hist[par ^ 1], true);
-                case 248: return G(in.diffuseAlbedo); case 256: return G(in.specularAlbedo); case 264: return T(state[par]);
+                case 160: return G(in.color, true, in.colorLayout);
+                case 168: return G(in.depth, false, in.depthLayout);
+                case 176: return T(e[0]); case 184: return T(e[1]);
+                case 192: return T(hist[par ^ 1], true);
+                case 248: return G(in.diffuseAlbedo, false, in.diffuseAlbedoLayout);
+                case 256: return G(in.specularAlbedo, false, in.specularAlbedoLayout);
+                case 264: return T(state[par]);
             } else switch (offset) {
                 case 200: return T(hist[par]); case 216: return Resource{output, false, false};
             }
@@ -424,7 +434,7 @@ struct R3Engine {
                     for (uint32_t offset : model.textures[k]) {
                         const auto res = resolve(k, false, offset, par, images, output);
                         bindImage(d.handle, set, binding++, res.view ? res.view : zero.view, res.linear ? linear : nearest,
-                                  res.game ? images.layout : VK_IMAGE_LAYOUT_GENERAL);
+                                  res.layout);
                     }
                     for (const auto& [offset, format] : model.surfaces[k]) {
                         const auto res = resolve(k, true, offset, par, images, output);
@@ -433,7 +443,7 @@ struct R3Engine {
                 }
             b.exposure0 = descriptorSet(d.handle, b.pool, model.exposure[0].descriptors);
             bindBuffer(d.handle, b.exposure0, 0, expP);
-            bindImage(d.handle, b.exposure0, 1, images.color, nearest, images.layout);
+            bindImage(d.handle, b.exposure0, 1, images.color, nearest, images.colorLayout);
             bindBuffer(d.handle, b.exposure0, 2, expSums);
             bindings.push_back(std::move(b));
             found = bindings.end() - 1;

@@ -61,7 +61,7 @@ More (Windows, M/L, 1% lows): [performance](docs/performance.md), [videos](docs/
 |---|---|
 | RDNA3 (RX 7000, gfx110x) and RDNA 3.5 iGPUs (gfx115x) | K, M, L |
 | RDNA4 (RX 9000, gfx120x) | K, M, L (native FP8) |
-| RDNA2 (RX 6000, Steam Deck, gfx103x) | K |
+| RDNA2 (RX 6000, Steam Deck, gfx103x) | K; engine RR preset F via `rr-f-gfx10` (`v_dot2`) |
 | RDNA1 and older | unsupported |
 
 Anything else falls back to ZLUDA and can be much slower. Details: [native kernels](docs/native-kernels.md), [Windows GPU coverage](docs/windows-gpu-support.md).

@@ -102,20 +102,23 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
         !gameDepthFormat(frame.depth.format, frame.depth.aspect) || !gameOutputFormat(frame.output.format))
         throw std::runtime_error("unsupported game texture format");
     // The stages sample every input at its texel coordinates from the origin, so only views at origin zero are
-    // borrowed; anything else is copied first. Borrowed inputs share one layout: GENERAL, or SHADER_READ_ONLY_OPTIMAL
-    // (a native Vulkan game's sampled views, which cannot be copied: every input must then be borrowed).
+    // borrowed; anything else is copied first. Each input can be borrowed in GENERAL or SHADER_READ_ONLY_OPTIMAL
+    // with its own layout (native Vulkan games commonly sample colour/guides as SR0 while depth stays GENERAL).
+    // An input actually in SHADER_READ_ONLY_OPTIMAL cannot be copied without a transition, so it must be borrowed;
+    // GENERAL inputs that are not borrowed fall through to the copy fallback.
     // The four guides, then four optional inputs, with single-channel guides kept in single-channel copy planes.
     const GameImage* guides[8] = {&frame.normals, &frame.roughness, &frame.diffuseAlbedo, &frame.specularAlbedo,
                                   &frame.specularHitDistance, &frame.disocclusionMask, &frame.subsurfaceGuide,
                                   &frame.colorBeforeParticles};
+    const GameImage* const inputs[11] = {&frame.color, &frame.motion, &frame.depth, guides[0], guides[1], guides[2],
+                                         guides[3], guides[4], guides[5], guides[6], guides[7]};
     const VkFormat guideFormats[8] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
                                       VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16_SFLOAT,
                                       VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
     auto present = [&](int i) { return i < 4 || guides[i]->image != VK_NULL_HANDLE; };
-    const VkImageLayout inputLayout = frame.color.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ?
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    auto borrow = [&](const GameImage& image) {
-        return image.view != VK_NULL_HANDLE && !image.x && !image.y && image.layout == inputLayout;
+    auto borrow = [](const GameImage& image) {
+        return image.view != VK_NULL_HANDLE && !image.x && !image.y &&
+            (image.layout == VK_IMAGE_LAYOUT_GENERAL || image.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     };
     RRBindingCache<VkImageView>::Views views{};
     views[0] = borrow(frame.color) ? frame.color.view : VK_NULL_HANDLE;
@@ -129,14 +132,22 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
     views[11] = game_detail::directOutput(frame.output, frame.color, frame.motion, frame.depth, false) &&
         frame.output.format == VK_FORMAT_R16G16B16A16_SFLOAT && !frame.output.x && !frame.output.y ?
         frame.output.view : VK_NULL_HANDLE;
-    // Budget complete combinations, including the output and optional-input presence. Individual inputs with only
-    // two or three views can still produce many combinations. Never recycle a descriptor referenced by recorded work.
-    if (g.bindingCache.useCopies(views, optionalMask)) views.fill(VK_NULL_HANDLE);
-    if (inputLayout != VK_IMAGE_LAYOUT_GENERAL)
-        for (int i = 0; i < 11; ++i)
-            if (views[i] == VK_NULL_HANDLE && (i < 7 || present(i - 3)))
-                throw std::runtime_error("inputs in SHADER_READ_ONLY_OPTIMAL must all be borrowed (at the origin, "
-                                         "within the binding budget); they cannot be copied");
+    // Descriptor layouts are part of the cached identity: the same borrowed views in SR0 vs GENERAL need different
+    // descriptor sets. Only borrowed views can be non-GENERAL; copied fallback planes are always GENERAL.
+    uint32_t layoutMask = 0;
+    for (int i = 0; i < 11; ++i)
+        if (views[i] != VK_NULL_HANDLE && inputs[i]->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            layoutMask |= 1u << i;
+    // Budget complete combinations, including the output, optional-input presence and borrowed layouts. Individual
+    // inputs with only two or three views can still produce many combinations. Never recycle a descriptor referenced
+    // by recorded work.
+    if (g.bindingCache.useCopies(views, optionalMask, layoutMask)) views.fill(VK_NULL_HANDLE);
+    for (int i = 0; i < 11; ++i) {
+        const bool required = i < 7 || present(i - 3);
+        if (required && views[i] == VK_NULL_HANDLE && inputs[i]->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            throw std::runtime_error("inputs in SHADER_READ_ONLY_OPTIMAL must all be borrowed (at the origin, "
+                                     "within the binding budget); they cannot be copied");
+    }
     const bool directColor = views[0] != VK_NULL_HANDLE, directMotion = views[1] != VK_NULL_HANDLE,
                directDepth = views[2] != VK_NULL_HANDLE;
     if (!g.started) {
@@ -157,15 +168,25 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
     game_detail::barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     RFrameImages images{};
-    images.layout = inputLayout;
     images.color = directColor ? frame.color.view : g.fallback.color.view;
     images.motion = directMotion ? frame.motion.view : g.fallback.motion.view;
     images.depth = directDepth ? frame.depth.view : g.fallback.depth.view;
+    images.colorLayout = directColor ? frame.color.layout : VK_IMAGE_LAYOUT_GENERAL;
+    images.motionLayout = directMotion ? frame.motion.layout : VK_IMAGE_LAYOUT_GENERAL;
+    images.depthLayout = directDepth ? frame.depth.layout : VK_IMAGE_LAYOUT_GENERAL;
     VkImageView* guideViews[8] = {&images.normals, &images.roughness, &images.diffuseAlbedo, &images.specularAlbedo,
                                   &images.specularHitDistance, &images.disocclusionMask, &images.subsurfaceGuide,
                                   &images.colorBeforeParticles};
+    VkImageLayout* guideLayouts[8] = {&images.normalsLayout, &images.roughnessLayout, &images.diffuseAlbedoLayout,
+                                      &images.specularAlbedoLayout, &images.specularHitDistanceLayout,
+                                      &images.disocclusionMaskLayout, &images.subsurfaceGuideLayout,
+                                      &images.colorBeforeParticlesLayout};
     for (int i = 0; i < 8; ++i)
-        if (present(i)) *guideViews[i] = views[3 + i] != VK_NULL_HANDLE ? guides[i]->view : g.guides[i].view;
+        if (present(i)) {
+            const bool direct = views[3 + i] != VK_NULL_HANDLE;
+            *guideViews[i] = direct ? guides[i]->view : g.guides[i].view;
+            *guideLayouts[i] = direct ? guides[i]->layout : VK_IMAGE_LAYOUT_GENERAL;
+        }
     const bool directOutput = views[11] != VK_NULL_HANDLE;
     g.engine.setFrame(images, frame.settings, directOutput ? FrameOutput{frame.output.view, frame.output.format} : FrameOutput{});
     g.engine.recordFrame(cb, g.profile.pool(), g.profile.first());

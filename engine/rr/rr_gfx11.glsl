@@ -15,8 +15,10 @@
 // lane l takes row g11_row(l & 15), and a product's physical row 2i + h is then row i + 8h, i.e. the gfx12 layout.
 // That only relabels the outputs (each is its own dot product), so it is exact. Accumulators loaded or built
 // elementwise therefore use the gfx12 positions too.
+#ifndef RR_GFX10
 #define A8 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B8 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#endif
 
 // cvt.rn.satfinite.e4m3 of binary16 bits as ZLUDA computes it on gfx11 (HIP's conversion after clamping infinities
 // to 448): nearest even, |x| > 448 -> 0x7e, NaN -> 0x7f, the sign kept. Equal to it for all 65536 inputs.
@@ -94,6 +96,12 @@ uvec2 g11_sc4(uint packed)
 #endif
 }
 // an operand from its lane's 16 codes in k order (four words): positions in ZLUDA's order
+#ifdef RR_GFX10
+// packed f16x2 dwords: d = [pair0..pair7] where pair p holds positions (2p, 2p+1)
+#define G11_FILL(m, w0, w1, w2, w3) { const uvec2 s0_ = g11_sc4(w0), s1_ = g11_sc4(w1), s2_ = g11_sc4(w2), s3_ = g11_sc4(w3); \
+    (m).d[0] = s0_.x; (m).d[1] = s1_.x; (m).d[2] = s2_.x; (m).d[3] = s3_.x; \
+    (m).d[4] = s0_.y; (m).d[5] = s1_.y; (m).d[6] = s2_.y; (m).d[7] = s3_.y; }
+#else
 #define G11_FILL(m, w0, w1, w2, w3) { \
     const uvec2 s0_ = g11_sc4(w0), s1_ = g11_sc4(w1), s2_ = g11_sc4(w2), s3_ = g11_sc4(w3); f16vec2 l_; \
     l_ = unpackFloat2x16(s0_.x); (m)[0] = l_.x; (m)[1] = l_.y; l_ = unpackFloat2x16(s0_.y); (m)[8] = l_.x; (m)[9] = l_.y; \
@@ -101,18 +109,28 @@ uvec2 g11_sc4(uint packed)
     l_ = unpackFloat2x16(s2_.x); (m)[4] = l_.x; (m)[5] = l_.y; l_ = unpackFloat2x16(s2_.y); (m)[12] = l_.x; (m)[13] = l_.y; \
     l_ = unpackFloat2x16(s3_.x); (m)[6] = l_.x; (m)[7] = l_.y; l_ = unpackFloat2x16(s3_.y); (m)[14] = l_.x; (m)[15] = l_.y; }
 #endif
+#endif
 // the A operand row a lane holds: physical row r carries row (r >> 1) + 8 (r & 1)
 uint g11_row(uint r) { return (r >> 1u) | ((r & 1u) << 3u); }
 // an A operand row-major (rows permuted) or a B operand column-major from a shared byte image (word offset and
 // stride, as coopMatLoad takes them for an FP8 matrix): the lane's row / column is 16 consecutive bytes
+#ifdef RR_GFX10
+#define LD8A(m, ARR, off, stride) { const uint b_ = (off) + g10_arow(gl_SubgroupInvocationID) * (stride); \
+    G11_FILL(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#define LD8B(m, ARR, off, stride) { const uint b_ = (off) + (gl_SubgroupInvocationID & 15u) * (stride); \
+    G11_FILL(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#else
 #define LD8A(m, ARR, off, stride) { const uint b_ = (off) + g11_row(gl_SubgroupInvocationID & 15u) * (stride); \
     G11_FILL(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
 #define LD8B(m, ARR, off, stride) { const uint b_ = (off) + (gl_SubgroupInvocationID & 15u) * (stride); \
     G11_FILL(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#endif
 // natural k order (a matrix loaded from the widened weights) -> ZLUDA's positions
+#ifndef RR_GFX10
 #define G11_PERM(d, s) { (d)[0] = (s)[0]; (d)[1] = (s)[1]; (d)[2] = (s)[4]; (d)[3] = (s)[5]; (d)[4] = (s)[8]; \
     (d)[5] = (s)[9]; (d)[6] = (s)[12]; (d)[7] = (s)[13]; (d)[8] = (s)[2]; (d)[9] = (s)[3]; (d)[10] = (s)[6]; \
     (d)[11] = (s)[7]; (d)[12] = (s)[10]; (d)[13] = (s)[11]; (d)[14] = (s)[14]; (d)[15] = (s)[15]; }
+#endif
 
 // FP8 vectors in the accumulator layout: element i of a lane (row i + 8 half) as byte i & 3 of word i >> 2
 #define F8V uvec2
@@ -120,11 +138,11 @@ uint g11_row(uint r) { return (r >> 1u) | ((r & 1u) << 3u); }
 // RR_G11_CODE1: a code per conversion (g11_code) instead of two (g11_code2), for a stage where that is faster
 #if defined(RR_G11_FAST) && !defined(RR_G11_CODES) && !defined(RR_G11_CODE1)   // (G11_DIRECT, below: g11_code2)
 #define G11_CODES(dst, src) { uint t_[4]; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
-    t_[i_ >> 1] = g11_w2c(g11_wid2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1])))); \
+    t_[i_ >> 1] = g11_w2c(g11_wid2(f16vec2(float16_t(RR_E(src, i_)), float16_t(RR_E(src, i_ + 1))))); \
     (dst) = uvec2(g11_c4(t_[0], t_[1]), g11_c4(t_[2], t_[3])); }
 #else
 #define G11_CODES(dst, src) { (dst) = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
-    (dst)[i_ >> 2] |= g11_code2f(float((src)[i_]), float((src)[i_ + 1])) << (8u * uint(i_ & 3)); }
+    (dst)[i_ >> 2] |= g11_code2f(float(RR_E(src, i_)), float(RR_E(src, i_ + 1))) << (8u * uint(i_ & 3)); }
 #endif
 // the B operand that is the accumulator-layout codes c (the gfx12 elementwise conversion of an accumulator into B):
 // rows 0..7 are half-wave 0's codes, 8..15 half-wave 1's
@@ -209,6 +227,15 @@ uvec2 g11_sc4p(uint p)
 {
     return uvec2(pack32(i16vec2(unpack16(p)) >> int16_t(1)) & 0xbf80bf80u, pack32(i16vec2(unpack16(p << 8u)) >> int16_t(1)) & 0xbf80bf80u);
 }
+#ifdef RR_GFX10
+#define G11_FILLP(m, w0, w1, w2, w3) { const uvec2 s0_ = g11_sc4p(w0), s1_ = g11_sc4p(w1), s2_ = g11_sc4p(w2), s3_ = g11_sc4p(w3); \
+    (m).d[0] = s0_.x; (m).d[1] = s1_.x; (m).d[2] = s2_.x; (m).d[3] = s3_.x; \
+    (m).d[4] = s0_.y; (m).d[5] = s1_.y; (m).d[6] = s2_.y; (m).d[7] = s3_.y; }
+#define LD8AP(m, ARR, off, stride) { const uint b_ = (off) + g10_arow(gl_SubgroupInvocationID) * (stride); \
+    G11_FILLP(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#define LD8BP(m, ARR, off, stride) { const uint b_ = (off) + (gl_SubgroupInvocationID & 15u) * (stride); \
+    G11_FILLP(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#else
 #define G11_FILLP(m, w0, w1, w2, w3) { \
     const uvec2 s0_ = g11_sc4p(w0), s1_ = g11_sc4p(w1), s2_ = g11_sc4p(w2), s3_ = g11_sc4p(w3); f16vec2 l_; \
     l_ = unpackFloat2x16(s0_.x); (m)[0] = l_.x; (m)[1] = l_.y; l_ = unpackFloat2x16(s0_.y); (m)[8] = l_.x; (m)[9] = l_.y; \
@@ -219,10 +246,11 @@ uvec2 g11_sc4p(uint p)
     G11_FILLP(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
 #define LD8BP(m, ARR, off, stride) { const uint b_ = (off) + (gl_SubgroupInvocationID & 15u) * (stride); \
     G11_FILLP(m, ARR[b_], ARR[b_ + 1u], ARR[b_ + 2u], ARR[b_ + 3u]) }
+#endif
 #if defined(RR_G11_FAST) && !defined(RR_G11_CODES) && !defined(RR_G11_CODE1)
 // the codes of an accumulator straight in the P order: g11_w2c words hold (c0, c1) and (c2, c3) at bytes 1 and 3
 #define G11_CODESP(dst, src) { uint t_[4]; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
-    t_[i_ >> 1] = g11_w2c(g11_wid2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1])))); \
+    t_[i_ >> 1] = g11_w2c(g11_wid2(f16vec2(float16_t(RR_E(src, i_)), float16_t(RR_E(src, i_ + 1))))); \
     (dst) = uvec2((t_[0] & 0xff00ff00u) | ((t_[1] >> 8u) & 0x00ff00ffu), (t_[2] & 0xff00ff00u) | ((t_[3] >> 8u) & 0x00ff00ffu)); }
 #else
 #define G11_CODESP(dst, src) { G11_CODES(dst, src) (dst) = uvec2(g11_toP((dst).x), g11_toP((dst).y)); }
@@ -230,6 +258,13 @@ uvec2 g11_sc4p(uint p)
 #define Q8STAP(src, ARR, off, stride) { F8V c_; G11_CODESP(c_, src) G11_ST(c_, ARR, off, stride) }
 // the B operand from the accumulator-layout widened pairs W_ (elements (0,1) (2,3) (4,5) (6,7) of each half-wave):
 // G11_B without the codes; rows 0..7 are half-wave 0's
+#ifdef RR_GFX10
+#define G11_BW(dst, W_) { const uvec4 o_ = uvec4(subgroupShuffleXor((W_).x, 16u), subgroupShuffleXor((W_).y, 16u), \
+    subgroupShuffleXor((W_).z, 16u), subgroupShuffleXor((W_).w, 16u)); const bool h_ = gl_SubgroupInvocationID >= 16u; \
+    const uvec4 a_ = h_ ? o_ : (W_), b_ = h_ ? (W_) : o_; \
+    (dst).d[0] = a_.x; (dst).d[1] = a_.z; (dst).d[2] = b_.x; (dst).d[3] = b_.z; \
+    (dst).d[4] = a_.y; (dst).d[5] = a_.w; (dst).d[6] = b_.y; (dst).d[7] = b_.w; }
+#else
 #define G11_BW(dst, W_) { const uvec4 o_ = uvec4(subgroupShuffleXor((W_).x, 16u), subgroupShuffleXor((W_).y, 16u), \
     subgroupShuffleXor((W_).z, 16u), subgroupShuffleXor((W_).w, 16u)); const bool h_ = gl_SubgroupInvocationID >= 16u; \
     const uvec4 a_ = h_ ? o_ : (W_), b_ = h_ ? (W_) : o_; f16vec2 l_; \
@@ -237,7 +272,8 @@ uvec2 g11_sc4p(uint p)
     l_ = unpackFloat2x16(b_.x); (dst)[4] = l_.x; (dst)[5] = l_.y; l_ = unpackFloat2x16(b_.z); (dst)[6] = l_.x; (dst)[7] = l_.y; \
     l_ = unpackFloat2x16(a_.y); (dst)[8] = l_.x; (dst)[9] = l_.y; l_ = unpackFloat2x16(a_.w); (dst)[10] = l_.x; (dst)[11] = l_.y; \
     l_ = unpackFloat2x16(b_.y); (dst)[12] = l_.x; (dst)[13] = l_.y; l_ = unpackFloat2x16(b_.w); (dst)[14] = l_.x; (dst)[15] = l_.y; }
+#endif
 // an accumulator that holds binary16 values as that B operand
 #define G11_BWA(dst, src) { uvec4 w_; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
-    w_[i_ >> 1] = g11_wid2(f16vec2(float16_t((src)[i_]), float16_t((src)[i_ + 1]))); G11_BW(dst, w_) }
+    w_[i_ >> 1] = g11_wid2(f16vec2(float16_t(RR_E(src, i_)), float16_t(RR_E(src, i_ + 1)))); G11_BW(dst, w_) }
 #endif

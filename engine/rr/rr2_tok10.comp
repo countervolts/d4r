@@ -1,0 +1,431 @@
+#version 460
+// Experimental RDNA2 (gfx10) token-lane exact RR2 block (prototype, KIND 3 only).
+// One workgroup = 256 threads (8 waves of 32) per 8x8-token window: wave w = tokenHalf*4 + channelGroup.
+// Lanes within a wave are 32 raster tokens (tokenHalf 0/1); the 4 waves of a tokenHalf cover the same tokens with
+// different channel groups g = 0..3, each handling 4 rows of every 16-channel output tile (so weights stay
+// wave-uniform scalar loads).  4 waves per SIMD hide dot2 latency and make the scalar-weight dot2 stream run near
+// issue rate.  Products, K orders (16-slot tiles and ZLUDA pair order), roundings and the softmax tree follow
+// engine/rr/rr2_m.comp exactly; validation is against engine/rr/rr2_ref.py.
+#ifndef RR_GFX10
+#error rr2_tok10.comp is for RR_GFX10
+#endif
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_AMD_shader_ballot : require
+layout(local_size_x = 256) in;
+#include "rr2_stage.h"
+#if KIND != 3
+#error rr2_tok10.comp prototype currently implements KIND 3 only
+#endif
+#include "rr_exact.glsl"
+
+layout(set = 0, binding = 0, std430) readonly buffer ParamBlock { uint p[]; } param;
+layout(set = 0, binding = 1, std430) readonly buffer W16 { float16_t w[]; } w16;
+layout(set = 0, binding = 1, std430) readonly buffer W16U { uint16_t w[]; } w16u;
+layout(set = 0, binding = 1, std430) readonly buffer W8U { uint8_t w[]; } w8u;
+layout(set = 0, binding = 1, std430) readonly buffer W32F { float w[]; } w32f;
+layout(set = 0, binding = 1, std430) readonly buffer W32U { uint w[]; } w32u;
+layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
+#define PRM(i) param.p[i]
+
+#define MT (C / 16)
+#define NB32 (C / 32)
+const uint HEAD = W_WQK1 - W_WQK0, BRANCH = W_WD1 - W_WD0;
+
+#define MADD(d, a, b, c) precise float16_t d##_p = (a) * (b); precise float16_t d = (c) + d##_p;
+#define MADD4(d, a, b, c) precise f16vec4 d##_p = (a) * (b); precise f16vec4 d = d##_p + (c);
+#define RESID(d, a, s, c) MADD(d, float16_t(a), s, c)
+#define ACTW(h) uint(w16u.w[W_WIDE + W_ACT + bh(h)])
+
+float d2(uint a, uint b, float c) { return g10_dot2(unpackFloat2x16(a), unpackFloat2x16(b), c); }
+uint wid2f(float16_t a, float16_t b) { return g11_wid2(f16vec2(a, b)); }
+float16_t add16(float16_t a, float16_t b) { precise float16_t r = a + b; return r; }
+float16_t mul16(float16_t a, float16_t b) { precise float16_t r = a * b; return r; }
+uint pairSlot(uint d) { return d < 4u ? d * 4u : (d - 4u) * 4u + 2u; }
+
+// widened A tile: [output tile][input tile][16 output slot rows][16 input slot columns]
+uint wpairA(uint base, uint K, uint mt, uint kt, uint row, uint d)
+{
+    return w32u.w[(W_WIDE + base + 256u * (mt * (K / 16u) + kt) + 16u * row + pairSlot(d)) >> 1u];
+}
+// widened B tile: [kt][output tile][16 output columns][8 ZLUDA k-pair dwords]
+uint wpairB(uint base, uint kt, uint nt, uint col, uint d)
+{
+    return w32u.w[(W_WIDE + base + 256u * (kt * 2u + nt) + 16u * col + 2u * d) >> 1u];
+}
+void widen4(uint w0, uint w1, uint w2, uint w3, out uint d[8])
+{
+    const uvec2 s0 = g11_sc4(w0), s1 = g11_sc4(w1), s2 = g11_sc4(w2), s3 = g11_sc4(w3);
+    d[0] = s0.x; d[1] = s1.x; d[2] = s2.x; d[3] = s3.x;
+    d[4] = s0.y; d[5] = s1.y; d[6] = s2.y; d[7] = s3.y;
+}
+f16vec4 guideAt(uint off, int x, int y, int w)
+{
+    const uint a = (off + uint(y * w + x) * 8u) >> 2u;
+    const uint u0 = arena.w[a], u1 = arena.w[a + 1u];
+    return f16vec4(hb(u0 & 0xffffu), hb(u0 >> 16u), hb(u1 & 0xffffu), hb(u1 >> 16u));
+}
+
+// Shared per token (column t; lane-conflict free):
+//   S_XT : widened activation pairs [K tile*8 + ZLUDA pair d][token] : input x, q8(r), q8(y)
+//   S_AT : f16 adjacent pairs [16-channel tile*8 + q][token] : attention accumulator AT, then r
+//   S_ML : f16 adjacent pairs [q][token] : ML during the MLP; during attention holds the softmax numerator
+//          (keys 8*ch..8*ch+7 in words ch*4..ch*4+3)
+//   S_QV : QK widened pairs [raster token][16], V pairs [channel][32 key pairs], hidden activation [token][16],
+//          then O pairs [token][16]
+shared uint S_XT[(C / 2u) * 64u];
+shared uint S_AT[(C / 2u) * 64u];
+shared uint S_ML[(C / 2u) * 64u];
+shared uint S_QV[64u * 16u];
+
+void loadActXT(uint kt, uint t, out uint act[8])
+{
+    const uint b = kt * 8u;
+    [[unroll]] for (uint d = 0u; d < 8u; ++d) act[d] = S_XT[(b + d) * 64u + t];
+}
+
+void main()
+{
+    RR_ZERO16 = uint16_t(gl_NumWorkGroups.z - 1u);
+    const uint wv = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint h = wv >> 2u, g = wv & 3u;                 // token half, channel group (4 rows of each 16-tile)
+    const uint t = h * 32u + lane;                        // raster token (0..63)
+    const int ex = int(PRM(0)), ey = int(PRM(1)), hx = ex / 2, hy = ey / 2;
+    const uint inOff = PRM(2), outOff = PRM(8), shift = PRM(20);
+    const uint gInOff = PRM(12), gEncOff = PRM(14), gOutOff = PRM(16);
+    const float16_t s0 = hb(PRM(23) & 0xffffu), s1 = hb(PRM(23) >> 16u), s2 = hb(PRM(24) & 0xffffu);
+    const int x0 = 8 * int(gl_WorkGroupID.x) - int(shift & 0xffffu);
+    const int y0 = 8 * int(gl_WorkGroupID.y) - int(shift >> 16u);
+    const int tx = x0 + int(t & 7u), ty = y0 + int(t >> 3u);
+    const bool inside = tx >= 0 && ty >= 0 && tx < ex && ty < ey;
+    const uint planeWords = uint(ex * ey) * 8u;
+    const uint qslot = uninter(t);
+    const uint qTile = qslot >> 4u, qIn = qslot & 15u;
+
+    // ------------------------------------------------------------------ input x widened pairs -> S_XT
+    {
+        const int xx = mirror(tx, ex), yy = mirror(ty, ey);
+        const uint tb = (inOff + uint(yy * ex + xx) * 32u) >> 2u;
+        [[dont_unroll]] for (uint m = 0u; m < MT; ++m) {
+            const uint wd = 4u * m + g;
+            const uint xw = arena.w[tb + (wd >> 3u) * planeWords + (wd & 7u)];
+            const uvec2 sx = g11_sc4(xw);
+            S_XT[(m * 8u + g) * 64u + t] = sx.x;
+            S_XT[(m * 8u + 4u + g) * 64u + t] = sx.y;
+        }
+    }
+    // AT = bo for this group's channel chunk (adjacent pair words m*8+2g, +1)
+    [[dont_unroll]] for (uint m = 0u; m < MT; ++m)
+        [[dont_unroll]] for (uint lp = 0u; lp < 2u; ++lp) {
+            const uint c = 16u * m + 4u * g + 2u * lp;
+            const float16_t a = h16(w32f.w[W_BO_F / 4u + c]);
+            const float16_t b = h16(w32f.w[W_BO_F / 4u + c + 1u]);
+            S_AT[(m * 8u + 2u * g + lp) * 64u + t] = uint(float16BitsToUint16(a)) | (uint(float16BitsToUint16(b)) << 16u);
+        }
+
+    // ------------------------------------------------------------------ attention heads
+    [[dont_unroll]] for (uint hd = 0u; hd < NH; ++hd) {
+        barrier();
+        // QK projection (4 rows of each 16-channel output tile)
+        [[dont_unroll]] for (uint c = 0u; c < 2u; ++c) {
+            float acc[4];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = 0.0;
+            [[dont_unroll]] for (uint kt = 0u; kt < MT; ++kt) {
+                uint act[8];
+                loadActXT(kt, t, act);
+                [[unroll]] for (uint d = 0u; d < 8u; ++d)
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                        acc[r] = d2(wpairA(W_WQK0 + HEAD * hd, C, c, kt, 4u * g + r, d), act[d], acc[r]);
+                if ((kt & 1u) == 1u && kt + 1u < MT)
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = rnd16(acc[r]);
+            }
+            S_QV[t * 16u + c * 8u + g] = wid2f(h16(acc[0]), h16(acc[1]));
+            S_QV[t * 16u + c * 8u + 4u + g] = wid2f(h16(acc[2]), h16(acc[3]));
+        }
+        barrier();
+
+        // scores: each group computes 16 of the 64 keys (two 8-key chunks) for its tokens
+        uint qp[16];
+        [[unroll]] for (uint i = 0u; i < 16u; ++i) qp[i] = S_QV[t * 16u + i];
+        [[dont_unroll]] for (uint chl = 0u; chl < 2u; ++chl) {
+            const uint ch = 2u * g + chl;
+            float accs[8];
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                const uint k = ch * 8u + j;
+                const uint kslot = uninter(k);
+                const uint bi = ((kslot >> 4u) * 4u + qTile) * 256u + 16u * qIn + (kslot & 15u);
+                accs[j] = w32f.w[(W_BIAS0_F + HEAD * hd) / 4u + bi];
+            }
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                const uint qi = qp[i];
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    const uint kv = S_QV[(ch * 8u + j) * 16u + i];
+                    accs[j] = d2(kv, qi, accs[j]);
+                }
+            }
+            [[unroll]] for (uint jp = 0u; jp < 4u; ++jp) {
+                const float16_t sc0 = h16(accs[2u * jp] * 65536.0);
+                const float16_t sc1 = h16(accs[2u * jp + 1u] * 65536.0);
+                const uint e0 = uint(float16BitsToUint16(hb(uint(w16u.w[W_CUBIC / 2u + bh(sc0)]))));
+                const uint e1 = uint(float16BitsToUint16(hb(uint(w16u.w[W_CUBIC / 2u + bh(sc1)]))));
+                S_ML[(ch * 4u + jp) * 64u + t] = e0 | (e1 << 16u);
+            }
+        }
+        barrier();   // all 64 e values (and all QK reads) done
+
+        // exact cubic softmax reduction (rr2_ref.softmax), probabilities (duplicated per channel group)
+        float16_t part[4][2];
+        [[unroll]] for (uint tt = 0u; tt < 4u; ++tt)
+            [[unroll]] for (uint hf = 0u; hf < 2u; ++hf) {
+                const uint xo = 2u * tt + hf;
+                float16_t vv[8];
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    const uint k = 8u * j + xo;
+                    const uint w = S_ML[(k >> 1u) * 64u + t];
+                    vv[j] = hb((k & 1u) == 0u ? (w & 0xffffu) : (w >> 16u));
+                }
+                const float16_t even = add16(add16(vv[0], vv[2]), add16(vv[4], vv[6]));
+                const float16_t odd = add16(add16(vv[1], vv[3]), add16(vv[5], vv[7]));
+                part[tt][hf] = add16(even, odd);
+            }
+        const float16_t out0 = add16(add16(part[0][0], part[1][0]), add16(part[2][0], part[3][0]));
+        const float16_t out1 = add16(add16(part[0][1], part[1][1]), add16(part[2][1], part[3][1]));
+        const float16_t rs = add16(out0, out1);
+        const float16_t rinv = h16(1.0 / float(rs));
+        uint ppair[32];
+        [[unroll]] for (uint kt = 0u; kt < 4u; ++kt)
+            [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+                const uint s0k = 16u * kt + pairSlot(d);
+                const uint k0 = inter(s0k);
+                const uint w = S_ML[(k0 >> 1u) * 64u + t];
+                const float16_t e0 = hb(w & 0xffffu), e1 = hb(w >> 16u);
+                ppair[kt * 8u + d] = wid2f(mul16(e0, rinv), mul16(e1, rinv));
+            }
+
+        // V projection (4 rows of each 16-channel output tile), paired across adjacent tokens -> S_QV V^T
+        const uint v0slot = uninter(t);
+        const uint pairv = v0slot & 15u;
+        const uint kp = (v0slot >> 4u) * 8u + ((pairv & 3u) == 0u ? (pairv >> 2u) : 4u + ((pairv - 2u) >> 2u));
+        [[dont_unroll]] for (uint c = 0u; c < 2u; ++c) {
+            float acc[4];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = 0.0;
+            [[dont_unroll]] for (uint kt = 0u; kt < MT; ++kt) {
+                uint act[8];
+                loadActXT(kt, t, act);
+                [[unroll]] for (uint d = 0u; d < 8u; ++d)
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                        acc[r] = d2(act[d], wpairB(W_WV0 + HEAD * hd, kt, c, 4u * g + r, d), acc[r]);
+                if ((kt & 1u) == 1u && kt + 1u < MT)
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = rnd16(acc[r]);
+            }
+            [[unroll]] for (uint lp = 0u; lp < 2u; ++lp) {
+                const uint vw = wid2f(h16(acc[2u * lp]), h16(acc[2u * lp + 1u]));
+                const uint partner = subgroupShuffleXor(vw, 1u);
+                if ((lane & 1u) == 0u) {
+                    const uint ch0 = c * 16u + 4u * g + 2u * lp;
+                    S_QV[ch0 * 32u + kp] = (vw & 0xffffu) | ((partner & 0xffffu) << 16u);
+                    S_QV[(ch0 + 1u) * 32u + kp] = (vw >> 16u) | (partner & 0xffff0000u);
+                }
+            }
+        }
+        barrier();
+
+        // PV: each group computes 4 output channels of each 16-channel tile (both scaled blocks)
+        uint opair[4];
+        [[unroll]] for (uint oc = 0u; oc < 2u; ++oc) {
+            float acc[4];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = 0.0;
+            [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+                const uint pv = ppair[kk];
+                [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                    acc[r] = d2(S_QV[(oc * 16u + 4u * g + r) * 32u + kk], pv, acc[r]);
+            }
+            [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                acc[r] = rnd16(acc[r] * 65536.0) * 1.52587890625e-05;
+            [[unroll]] for (uint kk = 16u; kk < 32u; ++kk) {
+                const uint pv = ppair[kk];
+                [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                    acc[r] = d2(S_QV[(oc * 16u + 4u * g + r) * 32u + kk], pv, acc[r]);
+            }
+            opair[oc * 2u] = wid2f(h16(acc[0] * 65536.0), h16(acc[1] * 65536.0));
+            opair[oc * 2u + 1u] = wid2f(h16(acc[2] * 65536.0), h16(acc[3] * 65536.0));
+        }
+        barrier();   // all PV reads of S_QV (V^T) done: publish the 32 O channels as 16 pairs per token
+        [[unroll]] for (uint oc = 0u; oc < 2u; ++oc) {
+            S_QV[t * 16u + oc * 8u + g] = opair[oc * 2u];
+            S_QV[t * 16u + oc * 8u + 4u + g] = opair[oc * 2u + 1u];
+        }
+        barrier();
+        uint op16[16];
+        [[unroll]] for (uint i = 0u; i < 16u; ++i) op16[i] = S_QV[t * 16u + i];
+
+        // out-projection onto AT (4 rows of every 16-channel output tile, K32 head step)
+        [[dont_unroll]] for (uint m = 0u; m < MT; ++m) {
+            float accA[4];
+            const uint w0 = S_AT[(m * 8u + 2u * g) * 64u + t];
+            const uint w1 = S_AT[(m * 8u + 2u * g + 1u) * 64u + t];
+            accA[0] = float(hb(w0 & 0xffffu)); accA[1] = float(hb(w0 >> 16u));
+            accA[2] = float(hb(w1 & 0xffffu)); accA[3] = float(hb(w1 >> 16u));
+            [[unroll]] for (uint kt = 0u; kt < 2u; ++kt)
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+                    const uint act = op16[kt * 8u + d];
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                        accA[r] = d2(wpairA(W_WO0 + HEAD * hd, 32u, m, kt, 4u * g + r, d), act, accA[r]);
+                }
+            const uint lo = uint(float16BitsToUint16(h16(accA[0]))) | (uint(float16BitsToUint16(h16(accA[1]))) << 16u);
+            const uint hi = uint(float16BitsToUint16(h16(accA[2]))) | (uint(float16BitsToUint16(h16(accA[3]))) << 16u);
+            S_AT[(m * 8u + 2u * g) * 64u + t] = lo;
+            S_AT[(m * 8u + 2u * g + 1u) * 64u + t] = hi;
+        }
+    }
+    barrier();
+
+    // ------------------------------------------------------------------ r = x + AT * s1; widened q8(r) pairs -> S_XT
+    [[dont_unroll]] for (uint m = 0u; m < MT; ++m) {
+        const uint xw0 = S_XT[(m * 8u + g) * 64u + t], xw1 = S_XT[(m * 8u + 4u + g) * 64u + t];
+        const f16vec2 xp0 = unpackFloat2x16(xw0) * f16vec2(float16_t(256.0), float16_t(256.0));
+        const f16vec2 xp1 = unpackFloat2x16(xw1) * f16vec2(float16_t(256.0), float16_t(256.0));
+        const uint aw0 = S_AT[(m * 8u + 2u * g) * 64u + t], aw1 = S_AT[(m * 8u + 2u * g + 1u) * 64u + t];
+        const float16_t a0 = hb(aw0 & 0xffffu), a1 = hb(aw0 >> 16u);
+        const float16_t a2 = hb(aw1 & 0xffffu), a3 = hb(aw1 >> 16u);
+        RESID(rr0, a0, s1, xp0.x)
+        RESID(rr1, a1, s1, xp0.y)
+        RESID(rr2, a2, s1, xp1.x)
+        RESID(rr3, a3, s1, xp1.y)
+        S_AT[(m * 8u + 2u * g) * 64u + t] = uint(float16BitsToUint16(rr0)) | (uint(float16BitsToUint16(rr1)) << 16u);
+        S_AT[(m * 8u + 2u * g + 1u) * 64u + t] = uint(float16BitsToUint16(rr2)) | (uint(float16BitsToUint16(rr3)) << 16u);
+        S_XT[(m * 8u + g) * 64u + t] = wid2f(rr0, rr1);
+        S_XT[(m * 8u + 4u + g) * 64u + t] = wid2f(rr2, rr3);
+        // ML accumulator = bu (this group's channel chunk)
+        [[dont_unroll]] for (uint lp = 0u; lp < 2u; ++lp) {
+            const uint c = 16u * m + 4u * g + 2u * lp;
+            const float16_t ba = h16(w32f.w[W_BU_F / 4u + c]);
+            const float16_t bb = h16(w32f.w[W_BU_F / 4u + c + 1u]);
+            S_ML[(m * 8u + 2u * g + lp) * 64u + t] = uint(float16BitsToUint16(ba)) | (uint(float16BitsToUint16(bb)) << 16u);
+        }
+    }
+    barrier();
+
+    // ------------------------------------------------------------------ MLP branches
+    [[dont_unroll]] for (uint br = 0u; br < NB; ++br) {
+        // down: 4 hidden rows of each 16-channel hidden tile -> widened activation pairs in S_QV row
+        [[dont_unroll]] for (uint c = 0u; c < 2u; ++c) {
+            float acc[4];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                acc[r] = w32f.w[(W_BD0_F + BRANCH * br) / 4u + c * 16u + 4u * g + r];
+            [[dont_unroll]] for (uint kt = 0u; kt < MT; ++kt) {
+                uint act[8];
+                loadActXT(kt, t, act);
+                [[unroll]] for (uint d = 0u; d < 8u; ++d)
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                        acc[r] = d2(wpairA(W_WD0 + BRANCH * br, C, c, kt, 4u * g + r, d), act[d], acc[r]);
+                if ((kt & 1u) == 1u && kt + 1u < MT)
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = rnd16(acc[r]);
+            }
+            const uint a0 = ACTW(h16(acc[0])), a1 = ACTW(h16(acc[1]));
+            const uint a2 = ACTW(h16(acc[2])), a3 = ACTW(h16(acc[3]));
+            S_QV[t * 16u + c * 8u + g] = (a0 | (a1 << 16u)) & 0xbfffbfffu;
+            S_QV[t * 16u + c * 8u + 4u + g] = (a2 | (a3 << 16u)) & 0xbfffbfffu;
+        }
+        barrier();
+        uint hp[16];
+        [[unroll]] for (uint i = 0u; i < 16u; ++i) hp[i] = S_QV[t * 16u + i];
+        // up: 4 rows of every 16-channel output tile, one K32 step over the 32 hidden channels
+        [[dont_unroll]] for (uint m = 0u; m < MT; ++m) {
+            float accM[4];
+            const uint w0 = S_ML[(m * 8u + 2u * g) * 64u + t];
+            const uint w1 = S_ML[(m * 8u + 2u * g + 1u) * 64u + t];
+            accM[0] = float(hb(w0 & 0xffffu)); accM[1] = float(hb(w0 >> 16u));
+            accM[2] = float(hb(w1 & 0xffffu)); accM[3] = float(hb(w1 >> 16u));
+            [[unroll]] for (uint kt = 0u; kt < 2u; ++kt)
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+                    const uint act = hp[kt * 8u + d];
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                        accM[r] = d2(wpairA(W_WU0 + BRANCH * br, 32u, m, kt, 4u * g + r, d), act, accM[r]);
+                }
+            const uint lo = uint(float16BitsToUint16(h16(accM[0]))) | (uint(float16BitsToUint16(h16(accM[1]))) << 16u);
+            const uint hi = uint(float16BitsToUint16(h16(accM[2]))) | (uint(float16BitsToUint16(h16(accM[3]))) << 16u);
+            S_ML[(m * 8u + 2u * g) * 64u + t] = lo;
+            S_ML[(m * 8u + 2u * g + 1u) * 64u + t] = hi;
+        }
+        barrier();
+    }
+
+    // ------------------------------------------------------------------ y = r + ML * s2, output tokens (codes in S_XT)
+    const uint o = (outOff + uint(ty * ex + tx) * 32u) >> 2u;
+    [[dont_unroll]] for (uint m = 0u; m < MT; ++m) {
+        const uint rw0 = S_AT[(m * 8u + 2u * g) * 64u + t], rw1 = S_AT[(m * 8u + 2u * g + 1u) * 64u + t];
+        const uint mw0 = S_ML[(m * 8u + 2u * g) * 64u + t], mw1 = S_ML[(m * 8u + 2u * g + 1u) * 64u + t];
+        const float16_t r0 = hb(rw0 & 0xffffu), r1 = hb(rw0 >> 16u);
+        const float16_t r2 = hb(rw1 & 0xffffu), r3 = hb(rw1 >> 16u);
+        const float16_t m0 = hb(mw0 & 0xffffu), m1 = hb(mw0 >> 16u);
+        const float16_t m2 = hb(mw1 & 0xffffu), m3 = hb(mw1 >> 16u);
+        float16_t yv0, yv1, yv2, yv3;
+        RESID(ya0, m0, s2, r0)
+        RESID(ya1, m1, s2, r1)
+        RESID(ya2, m2, s2, r2)
+        RESID(ya3, m3, s2, r3)
+        yv0 = ya0; yv1 = ya1; yv2 = ya2; yv3 = ya3;
+        const uint word = g11_code2(f16vec2(yv0, yv1)) | (g11_code2(f16vec2(yv2, yv3)) << 16u);
+        S_XT[(m * 8u + g) * 64u + t] = wid2f(yv0, yv1);
+        S_XT[(m * 8u + 4u + g) * 64u + t] = wid2f(yv2, yv3);
+        if (inside)
+            arena.w[o + ((4u * m + g) >> 3u) * planeWords + ((4u * m + g) & 7u)] = word;
+    }
+    barrier();
+
+    // ------------------------------------------------------------------ guide head (rows 0-3, group 0 only) and blend
+    if (g == 0u) {
+        float16_t hv[4];
+        {
+            float accG[4];
+            [[unroll]] for (uint row = 0u; row < 4u; ++row) accG[row] = w32f.w[W_BH_F / 4u + row];
+            [[dont_unroll]] for (uint blk = 0u; blk < NB32; ++blk) {
+                float sacc[4];
+                [[unroll]] for (uint row = 0u; row < 4u; ++row) sacc[row] = accG[row] * 1.52587890625e-05;
+                [[unroll]] for (uint tt = 0u; tt < 2u; ++tt) {
+                    const uint kt = blk * 2u + tt;
+                    uint act[8];
+                    loadActXT(kt, t, act);
+                    [[unroll]] for (uint d = 0u; d < 8u; ++d)
+                        [[unroll]] for (uint row = 0u; row < 4u; ++row)
+                            sacc[row] = d2(wpairA(W_WH, C, 0u, kt, row, d), act[d], sacc[row]);
+                }
+                if (blk + 1u < NB32)
+                    [[unroll]] for (uint row = 0u; row < 4u; ++row) accG[row] = rnd16(sacc[row] * 65536.0);
+                else
+                    [[unroll]] for (uint row = 0u; row < 4u; ++row) hv[row] = h16(sacc[row] * 65536.0);
+            }
+        }
+        if (inside) {
+            precise f16vec3 gate = f16vec3(sig(hv[0]), sig(hv[1]), sig(hv[2])) * s0;
+            const int bx = tx == 0 ? 0 : (tx - 1) >> 1, by = ty == 0 ? 0 : (ty - 1) >> 1;
+            const float16_t wx = tx == 0 ? float16_t(0.0) : ((tx & 1) != 0 ? float16_t(0.25) : float16_t(0.75));
+            const float16_t wy = ty == 0 ? float16_t(0.0) : ((ty & 1) != 0 ? float16_t(0.25) : float16_t(0.75));
+            const int x1 = min(bx + 1, hx - 1), y1 = min(by + 1, hy - 1);
+            precise float16_t ux = float16_t(1.0) - wx, uy = float16_t(1.0) - wy;
+            precise f16vec4 p00 = guideAt(gInOff, bx, by, hx) * ux, p10 = guideAt(gInOff, x1, by, hx) * wx;
+            precise f16vec4 p01 = guideAt(gInOff, bx, y1, hx) * ux, p11 = guideAt(gInOff, x1, y1, hx) * wx;
+            precise f16vec4 a10 = p10 * uy;
+            MADD4(u0, p00, f16vec4(uy), a10)
+            MADD4(u1, p01, f16vec4(wy), u0)
+            MADD4(up, p11, f16vec4(wy), u1)
+            const float16_t al = sig(hv[3]);
+            precise f16vec4 gt = up * f16vec4(gate, float16_t(0.0));
+            precise float16_t ia = float16_t(1.0) - al;
+            precise f16vec4 pg = gt * al;
+            MADD4(mx, guideAt(gEncOff, tx, ty, ex), f16vec4(ia), pg)
+            const f16vec4 o4 = min(mx, f16vec4(65504.0));
+            const uint a = (gOutOff + uint(ty * ex + tx) * 8u) >> 2u;
+            arena.w[a] = bh(o4.x) | (bh(o4.y) << 16u);
+            arena.w[a + 1u] = bh(o4.z) | (bh(o4.w) << 16u);
+        }
+    }
+}

@@ -221,7 +221,19 @@ struct RFrameImages {
     VkImageView specularHitDistance = VK_NULL_HANDLE, disocclusionMask = VK_NULL_HANDLE;
     // DLSSD.ScreenSpaceSubsurfaceScatteringGuide (one channel) and DLSSD.ColorBeforeParticles (colour), optional too
     VkImageView subsurfaceGuide = VK_NULL_HANDLE, colorBeforeParticles = VK_NULL_HANDLE;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL; // of every view
+    // Each sampled view's layout at record time (usually GENERAL, or SHADER_READ_ONLY_OPTIMAL for a native Vulkan
+    // game's sampled inputs; mixed layouts per input are supported). Engine-owned fallback planes are GENERAL.
+    VkImageLayout colorLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout motionLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout depthLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout normalsLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout roughnessLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout diffuseAlbedoLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout specularAlbedoLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout specularHitDistanceLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout disocclusionMaskLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout subsurfaceGuideLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout colorBeforeParticlesLayout = VK_IMAGE_LAYOUT_GENERAL;
 };
 struct RFrameSettings {
     float jitter[2] = {0, 0};         // Jitter.Offset, render pixels

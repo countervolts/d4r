@@ -1231,7 +1231,7 @@ std::string rr_model_directory(int slot)
         WideCharToMultiByte(CP_ACP, 0, (g_portable.dir + folders[slot]).c_str(), -1, folder, sizeof(folder), nullptr, nullptr);
         directory = folder;
         if (slot < 3 && !g_vk.float8)
-            directory += "-gfx11";
+            directory += g_vk.matrixF16 ? "-gfx11" : "-gfx10";
     }
     return directory[0] == '/' ? "Z:" + directory : directory;
 }

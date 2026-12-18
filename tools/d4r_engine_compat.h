@@ -12,20 +12,23 @@ inline bool d4r_rr_model_compatible(const std::string& metadata, bool f16Matrice
     if (!std::getline(lines, line)) return false;
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line == "D4RR0003") return f16Matrices; // presets A - C, the CNN: binary16 matrices only
-    // D4RR0001 (D, E) and D4RR0002 (F): FP8 matrices unless the model says "arithmetic gfx11", the RDNA3 build
-    // whose FP8 products run on binary16 matrices
+    // D4RR0001 (D, E) and D4RR0002 (F): FP8 matrices unless the model says "arithmetic gfx11" (RDNA3: FP8
+    // products on binary16 cooperative matrices) or "arithmetic gfx10" (RDNA2/RADV: the same arithmetic emulated
+    // with v_dot2_f32_f16, requiring neither cooperative matrices nor float8)
     if (line != "D4RR0001" && line != "D4RR0002") return false;
-    bool widened = false;
+    bool widened = false, software = false;
     while (std::getline(lines, line))
     {
         std::istringstream fields(line);
         std::string key, value; fields >> key >> value;
         if (key == "arithmetic")
         {
-            if (value != "gfx11") return false;
-            widened = true;
+            if (value == "gfx11") widened = true;
+            else if (value == "gfx10") software = true;
+            else return false;
         }
     }
+    if (software) return true;   // v_dot2_f32_f16 (VALVE mixed float dot product) works on RDNA2/3/4
     return widened ? f16Matrices : fp8Matrices;
 }
 

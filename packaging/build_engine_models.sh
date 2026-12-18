@@ -181,10 +181,11 @@ if (( DO_RR )); then
     done
   done
   run ptx-f.log python3 "$KIT/kernels/tools/extract_dlss_ptx.py" "$DLL" "$WORK/ptx-f"
-  for arithmetic in fp8 gfx11; do   # F as well: RDNA3 has no FP8 matrices and takes rr-f-gfx11 (like rr-d-gfx11)
-    name=rr-f; gfx11=0
-    if [[ "$arithmetic" == gfx11 ]]; then name+=-gfx11; gfx11=1; fi
-    run "$name.log" env D4R_RR_GFX11="$gfx11" D4R_RR_ULTRA=0 python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
+  for arithmetic in fp8 gfx11 gfx10; do   # F as well: RDNA3 takes rr-f-gfx11, RDNA2 takes rr-f-gfx10 (v_dot2 software CM)
+    name=rr-f; flags=(D4R_RR_ULTRA=0)
+    if [[ "$arithmetic" == gfx11 ]]; then name+=-gfx11; flags+=(D4R_RR_GFX11=1); fi
+    if [[ "$arithmetic" == gfx10 ]]; then name+=-gfx10; flags+=(D4R_RR_GFX10=1); fi
+    run "$name.log" env "${flags[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
     place "$name" "$WORK/$name" $(model_files "$WORK/$name") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
   done
   # [RayReconstruction] Speed = fast: F's RDNA3 model in this GPU's own arithmetic (compile_rr2.py D4R_RR_ULTRA=1, not bit-exact)

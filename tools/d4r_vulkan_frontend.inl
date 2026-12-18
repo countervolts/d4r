@@ -946,12 +946,9 @@ static void native_vk_engine_init()
             logf("native Vulkan engine: driver %s %s", v12.driverName, v12.driverInfo);
         }
     }
-    if (!cooperative)
-    {
-        logf("native Vulkan engine: the GPU has no VK_KHR_cooperative_matrix");
-        return;
-    }
-    // without the f16 matrix tuple (RDNA2) the K network runs its v_dot2 shaders, as on the vkd3d-proton route
+    // without the f16 matrix tuple (RDNA2) the K/M/L networks and RR preset F run their v_dot2/gfx10 software
+    // stages, so the engine remains available even when VK_KHR_cooperative_matrix is absent
+    if (!cooperative) logf("native Vulkan engine: the GPU has no VK_KHR_cooperative_matrix (using dot2/gfx10 paths)");
     detect_engine_matrices(g_nativeVk.instanceProc, g_nativeVk.instance, g_nativeVk.physical);
     logf("native Vulkan engine: f16 matrix tuple %s; FP8 matrix tuple %s; pipeline binaries %s",
          g_vk.matrixF16 ? "supported" : "unsupported", g_vk.float8 ? "supported" : "unsupported",

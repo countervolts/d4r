@@ -13,7 +13,9 @@
 // KIND 5 is decoder 0's second kernel the same way (gen_rr2_enc0.py --dec0_1 --one-wave): its tokens from the arena,
 // the block, and r and the MLP sum handed to the translated tail on the same wave through shared memory, half the
 // window's tokens at a time (rr2_handoff), so that the shader still declares 4 KiB.
+#ifndef RR_GFX10
 #extension GL_KHR_cooperative_matrix : require
+#endif
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -23,6 +25,13 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
+#ifdef RR_GFX10
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_AMD_shader_ballot : require
+#endif
+#ifdef RR_G10_DP4A
+#extension GL_EXT_integer_dot_product : require
+#endif
 #ifndef RR2_EMBED
 layout(local_size_x = 32) in;
 #endif
@@ -52,8 +61,10 @@ layout(set = 0, binding = 1, std430) readonly buffer W16U { uint16_t w[]; } w16u
 layout(set = 0, binding = 1, std430) readonly buffer W32F { float w[]; } w32f;   // the biases' float32 copies ("_f")
 layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
 
+#ifndef RR_GFX10
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define HAC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#endif
 #define A8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define RM gl_CooperativeMatrixLayoutRowMajor
@@ -61,7 +72,9 @@ layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
 #define LDA(dst, base, k, mt, kt) coopMatLoad((dst), w8.w, (base) + 256u * ((mt) * ((k) / 16u) + (kt)), 16u, RM)
 #define LDB(dst, base, n, kt, nt) coopMatLoad((dst), w8.w, (base) + 256u * ((kt) * ((n) / 16u) + (nt)), 16u, RM)
 #define K32(acc, a0, b0, a1, b1) { (acc) = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), (acc))); }
+#ifndef RR_GFX10
 #define Q8(dst, src) Q8PAIRS(dst, src)
+#endif
 #define ACT8(dst, h) [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { const vec2 x_ = vec2((h)[i_], (h)[i_ + 1]); const vec2 y_ = clamp(x_, vec2(-2.0), vec2(2.0)); const vec2 g_ = fma(y_, fma(-abs(y_), vec2(0.0810546875), vec2(0.412109375)), vec2(0.5)); fe4m3vec2 t_; SAT8V(t_, x_ * g_); (dst)[i_] = t_.x; (dst)[i_ + 1] = t_.y; }
 const uint HEAD = W_WQK1 - W_WQK0, BRANCH = W_WD1 - W_WD0;
 // The block is one wave: its lanes hand values to one another through shared memory (stores by some lanes, loads by
