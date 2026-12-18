@@ -208,6 +208,8 @@ fi
 uninstaller_dir="$STAGE"
 cp "$ROOT/uninstall.sh" "$uninstaller_dir/uninstall.sh"
 chmod +x "$uninstaller_dir/uninstall.sh"
+# the ASI add-on also runs on native Windows (install.ps1 above): its uninstaller too
+[[ "$INSTALL_MODE" != asi ]] || cp "$ROOT/uninstall.ps1" "$ROOT/uninstall.cmd" "$uninstaller_dir/"
 if [[ -n "${D4R_BUNDLE_ENGINE:-}" ]]; then
   for f in input_k.spv output_k.spv exposure_k0.spv exposure_k1.spv; do
     [[ -f "$D4R_BUNDLE_ENGINE/$f" ]] || { echo "D4R_BUNDLE_ENGINE lacks $f (run engine/compile_k.py)" >&2; exit 2; }
@@ -270,6 +272,10 @@ if [[ "$INSTALL_MODE" == asi ]]; then
 fi
 
 # Last line of defence for the published zip: only what this variant contains, never values read from DLSS.
+# Every packaged file's SHA-256, paths relative to the zip's root: uninstall.sh / uninstall.ps1 remove a file outside
+# d4r/ only while it still has the content it was shipped with (install.sh / install.ps1 log what they add beside it)
+(cd "$STAGE" && find . -type f ! -path ./d4r/package-files.sha256 | LC_ALL=C sort | sed 's|^\./||' | tr '\n' '\0' |
+  xargs -0 sha256sum) > "$STAGE/d4r/package-files.sha256"
 python3 "$ROOT/scripts/check_redistributable.py" release "$VARIANT" "$STAGE" ||
   { echo "refusing to build $NAME.zip" >&2; exit 2; }
 

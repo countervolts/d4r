@@ -40,7 +40,7 @@ usage() {
     'Default directory: the one containing this script, regardless of your working directory.' \
     'Run it from a terminal and it asks what to do. The options answer those questions in advance:' \
     '  --yes             accept every default (also the behaviour without a terminal)' \
-    '  --no-engine       only the NVIDIA DLLs, no engine models' \
+    '  --no-engine       only the NVIDIA DLLs, no engine models (they are built by default)' \
     '  --engine-only     only the engine models (the DLLs are already installed)' \
     '  --exact           engine models with NVIDIA'"'"'s exact roundings (slower) instead of the fastest builds' \
     '  --rebuild-engine  build the models again even when a cached build fits' \
@@ -50,13 +50,14 @@ usage() {
     '1. Downloads official NVIDIA DLSS 310.7.0 (Super Resolution), DLSS Ray Reconstruction 310.9.1 and NGX from' \
     '   driver 596.36 (~1 GiB, once: verified copies are kept in ~/.cache/d4r/nvidia).' \
     '2. Builds the native engine'"'"'s models from those DLLs into d4r/engine (once per DLL set and builder version:' \
-    '   ~/.cache/d4r/engine-models). Faster on RDNA4; d4r.ini [Engine] Enabled = auto uses it.' \
+    '   ~/.cache/d4r/engine-models), on every GPU: d4r.ini [Engine] Enabled = auto uses a model where it is the faster' \
+    '   path and the normal path elsewhere. A model that fails to build is skipped (the rest of the install goes on).' \
     '3. Games that ship NVIDIA'"'"'s nvngx_dlssg.dll get DLSS Frame Generation on RDNA3/RDNA4: its kernels are translated' \
     '   on this machine (~1-2 minutes, once per DLL). Run install.sh again after a game update replaces that DLL.' \
     'Requires Bash, curl, sha256sum, 7zz/7z/7za, python3 with numpy, and a Proton in Steam (or' \
     'D4R_PROTON=/path/to/proton-folder). No sudo needed. NVIDIA license terms apply. D4R_CACHE_DIR moves the cache.'
 }
-DO_DLLS=1 DO_ENGINE=ask EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1 DO_OPTIPATCHER=1
+DO_DLLS=1 DO_ENGINE=1 EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1 DO_OPTIPATCHER=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -106,7 +107,28 @@ ask() {   # ask "QUESTION" DEFAULT(y|n): 0 for yes. Enter takes the default; any
 
 TMP=$(mktemp -d)
 STAGED=''
-trap '[[ -z "$STAGED" ]] || rm -f -- "$STAGED"; rm -rf -- "$TMP"' EXIT
+# Files this run adds beside the game (outside d4r/: OptiPatcher, the Streamline DLLs for OptiScaler's DLSS-G output,
+# the ASI's D3D12 pair, INI backups) are logged with their SHA-256 in d4r/installed-files.sha256, as the release's own
+# files are in d4r/package-files.sha256. uninstall.sh removes a logged file only while it still has that content.
+INSTALLED_LOG="$RUNTIME/installed-files.sha256"
+list_game_files() {
+  find "$GAME" -xdev -path "$RUNTIME" -prune -o \( -type f -o -type l \) -print 2>/dev/null | LC_ALL=C sort
+}
+record() {   # record FILE...: its SHA-256 and its path (relative to the release folder, the one holding d4r/, when inside it)
+  local f base
+  base=$(dirname -- "$RUNTIME")
+  for f in "$@"; do
+    [[ -f "$f" ]] || continue
+    printf '%s  %s\n' "$(sha256sum -- "$f" | cut -d' ' -f1)" "$([[ "$f" == "$base"/* ]] && echo "${f#"$base"/}" || echo "$f")" \
+      >> "$INSTALLED_LOG"
+  done
+}
+list_game_files > "$TMP/files-before"
+record_new_files() {
+  local f
+  while IFS= read -r f; do record "$f"; done < <(list_game_files | LC_ALL=C comm -13 "$TMP/files-before" -)
+}
+trap 'record_new_files || true; [[ -z "$STAGED" ]] || rm -f -- "$STAGED"; rm -rf -- "$TMP"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 download() {
@@ -388,7 +410,7 @@ done_msg() {
   fi
 }
 if [[ ! -f "$BUILDER" ]]; then
-  [[ "$DO_ENGINE" != 1 ]] || fail "missing $BUILDER (this release has no engine-model builder)"
+  (( DO_DLLS )) || fail "missing $BUILDER (this release has no engine-model builder)"   # --engine-only
   done_msg; exit 0
 fi
 # the builder lists the Super Resolution models it builds (today the same on every GPU)
@@ -413,26 +435,11 @@ if (( REBUILD == 0 )) && [[ "$DO_ENGINE" != 0 && -f "$STAMP" && "$(cat "$STAMP")
   echo 'The engine models in this folder are up to date.'
   done_msg; exit 0
 fi
-if [[ "$DO_ENGINE" == ask ]] && ! interactive; then DO_ENGINE=1; fi
-if [[ "$DO_ENGINE" == ask ]]; then
-  echo
-  echo "Set up d4r's own DLSS engine (recommended)?"
-  echo '  + Fastest on RDNA3: DLSS 4 / 4.5 (K, M and L) and Ray Reconstruction run inside the game'"'"'s own Vulkan'
-  echo '    command list (vkhip), and K'"'"'s [DLSS] LinearLighting needs it.'
-  echo '  + Faster on RDNA4: DLSS 4 / 4.5 and Ray Reconstruction run on d4r'"'"'s Vulkan engine instead of NVIDIA'"'"'s kernels'
-  echo '    through CUDA emulation (for example Ray Reconstruction at 720p -> 4K in about 3.6 ms per frame).'
-  echo '  + On RDNA2 (Steam Deck) it is the route for DLSS 3'"'"'s CNN presets E and F and for DLSS 4 and 4.5 (K, M and L): those run without cooperative matrices.'
-  echo '  + Lower latency: the game shows the upscaled result of the frame it just rendered, not an older one.'
-  echo '  + No minute-long freeze while DLSS'"'"'s CUDA kernels compile the first time a model is used.'
-  echo '  - Longer setup, once: building its models takes a few minutes (it renders a test frame per model'
-  echo '    through Proton) and needs ~300 MB of temporary space. Later installs reuse the models.'
-  echo '  Without it, d4r uses its normal path; anything the engine does not cover uses that path anyway.'
-  if ask 'Set up the engine now?' y; then DO_ENGINE=1; else DO_ENGINE=0; fi
-fi
 if [[ "$DO_ENGINE" == 0 ]]; then
-  echo 'No engine models: d4r uses its normal path. Run install.sh again to build them later.'
+  echo 'No engine models (--no-engine): d4r uses its normal path. Run install.sh again to build them.'
   done_msg; exit 0
 fi
+failed=()
 KEY="$(key "$EXACT")"
 SHARED="$CACHE/engine-models/$KEY"
 copy_models() {   # copy_models FROM TO: whole model folders, each replaced by a rename
@@ -448,7 +455,6 @@ if (( REBUILD == 0 )) && have "$SHARED"; then
   echo "Using the engine models built earlier ($SHARED)."
   copy_models "$SHARED" "$RUNTIME/engine"
 else
-  failed=()
   flags=(); (( EXACT == 0 )) || flags=(--exact)
   bash "$BUILDER" --rr-only "${flags[@]}" "$RUNTIME" || failed+=('Ray Reconstruction')
   if [[ -z "${D4R_PROTON:-}" && -z "$(bash "$BUILDER" --find-proton)" ]] && interactive; then
@@ -462,19 +468,21 @@ else
     failed+=('Super Resolution')
     echo 'install.sh: no Proton found for the Super Resolution models.' >&2
   fi
-  if (( ${#failed[@]} )); then
-    printf 'install.sh: the engine models for %s were not built (reason above). d4r runs those on its normal path;\n' \
-      "$(IFS=/; echo "${failed[*]}")" >&2
-    printf 'fix the cause and run install.sh again.\n' >&2
-    exit 1
+  if (( ${#failed[@]} == 0 )); then
+    # keep a copy for the next game
+    rm -rf -- "$SHARED.tmp"; mkdir -p -- "$SHARED.tmp"
+    for m in "${models[@]}"; do cp -r -- "$RUNTIME/engine/$m" "$SHARED.tmp/"; done
+    rm -rf -- "$SHARED"; mv -- "$SHARED.tmp" "$SHARED"
   fi
-  # keep a copy for the next game
-  rm -rf -- "$SHARED.tmp"; mkdir -p -- "$SHARED.tmp"
-  for m in "${models[@]}"; do cp -r -- "$RUNTIME/engine/$m" "$SHARED.tmp/"; done
-  rm -rf -- "$SHARED"; mv -- "$SHARED.tmp" "$SHARED"
 fi
-printf '%s\n' "$KEY" > "$STAMP"
+(( ${#failed[@]} )) || printf '%s\n' "$KEY" > "$STAMP"
 if grep -qiE '^[[:space:]]*Enabled[[:space:]]*=[[:space:]]*(false|0|no|off)[[:space:]]*$' <(sed -n '/^\[Engine\]/,/^\[/p' "$RUNTIME/d4r.ini"); then
   echo 'Note: d4r/d4r.ini turns the engine off ([Engine] Enabled = false); set it to auto to use these models.'
 fi
 done_msg
+if (( ${#failed[@]} )); then
+  # not fatal: everything else is set up, and d4r runs what has no engine model on its normal path
+  printf '\nNote: the engine models for %s were not built (reason above). d4r runs those on its normal path.\n' \
+    "$(IFS=/; echo "${failed[*]}")"
+  printf 'Fix the cause and run: bash install.sh --engine-only\n'
+fi

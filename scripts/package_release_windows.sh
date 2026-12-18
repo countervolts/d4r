@@ -132,7 +132,7 @@ done
 cp "$ROOT/packaging/d4r.ini" "$STAGE/d4r/d4r.ini"
 cp "$ROOT/packaging/d4r-check.ps1" "$ROOT/packaging/d4r-check.cmd" "$STAGE/d4r/"
 printf 'install.cmd puts NVIDIA'"'"'s NGX runtime, _nvngx.dll, in this folder.\r\n' > "$STAGE/d4r/ngx/README.txt"
-cp "$ROOT/install.ps1" "$ROOT/install.cmd" "$STAGE/"
+cp "$ROOT/install.ps1" "$ROOT/install.cmd" "$ROOT/uninstall.ps1" "$ROOT/uninstall.cmd" "$STAGE/"
 D4R_KIT_PLATFORM=windows "$ROOT/scripts/stage_engine_kit.sh" "$STAGE/d4r"
 
 # DLSS Frame Generation on RDNA3 / RDNA4: the DLSS-G host with its native D3D12 cubin executor, the PTX scanner, the
@@ -255,6 +255,10 @@ fi
 sed -e "s/@VERSION@/$VERSION/g" -e 's/$/\r/' "$ROOT/packaging/WINDOWS_README.txt" > "$STAGE/D4R_README.txt"
 
 # Last line of defence for the published zip: what the installer variant may contain, never values read from DLSS.
+# Every packaged file's SHA-256, paths relative to the zip's root: uninstall.sh / uninstall.ps1 remove a file outside
+# d4r/ only while it still has the content it was shipped with (install.sh / install.ps1 log what they add beside it)
+(cd "$STAGE" && find . -type f ! -path ./d4r/package-files.sha256 | LC_ALL=C sort | sed 's|^\./||' | tr '\n' '\0' |
+  xargs -0 sha256sum) > "$STAGE/d4r/package-files.sha256"
 "$PYTHON" "$ROOT/scripts/check_redistributable.py" release installer "$STAGE" ||
   { echo "refusing to build $NAME.zip" >&2; exit 2; }
 
