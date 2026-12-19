@@ -66,6 +66,12 @@ REG = r'\b(?:rs|rd|r|f|p|l)\d+(?:_low|_high)?\b'
 DATA = re.compile(r'fetch0|texture|shfl_|GX\d|GA\d|GW\d|SH\d|sust_|movm_|mma_')
 
 
+XF12 = os.environ.get('D4R_RR2_XF12', '1') != '0' and os.environ.get('D4R_RR_ULTRA') == '1'
+BANDS = os.environ.get('D4R_RR2_BANDS', '1') != '0' and os.environ.get('D4R_RR_ULTRA') == '1'
+XROW = 12 if XF12 else 16   # words of a token's row in the record
+XBASE = 64 * XROW           # the saved values' place in the record
+
+
 def tail_inputs(pre, tail):
     """The gather's values the tail reads: (recomputed, saved). Recomputed are the statements, in order, of values
     that are index arithmetic on the parameter block (assigned once, outside any block); saved are the names of the
@@ -121,7 +127,8 @@ def split_layout(xf_word, pre, tail, f16vars):
     for v in saved:
         if not (v in f16vars or re.fullmatch(r'r\d+', v)):
             raise SystemExit(f'the tail reads {v} from the gather: not a 16- or 32-bit register')
-    record = 1024 + 32 * len(saved)
+    # ultra D4R_RR2_XF12: 12-word token rows and the saved binary16 values two to a word
+    record = (768 + 32 * ((len(saved) + 1) // 2)) if XF12 else 1024 + 32 * len(saved)
     # the records' rows of windows lie in up to three ranges of the arena (the runtime's choice, where the network's
     # regions are dead during encoder 0): words XF_WORD, +2, +4 their byte addresses, +1 and +3 the first two's rows
     where = (f'    const uint rr2_gx = (param.w[0] + (param.w[20] & 0xffffu) + 7u) / 8u;\n'
@@ -152,8 +159,25 @@ def gather_pass(xf_word, head, decls, pre, tail, first, f16vars):
             continue
         seen.add((i, s))
         for q, r in enumerate(mm_[3]):
-            store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * 16u + {(32 * s + 16 * (q >> 1)) // 4}u + t_] = RR2_RECW({var(r)});')
-    for n, v in enumerate(saved):
+            if XF12 and s == 1:
+                # features 48 + 4t + (0, 1) (bytes 0, 1 of word 12 + t) to slots 34 + 4t + (0, 1) (bytes 2, 3 of word
+                # 8 + t): those slots' embedding weights are zero, as are those of 50 + 4t + (0, 1), which are dropped
+                if q >> 1:
+                    continue
+                hi = var(mm_[3][q + 2])
+                store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * {XROW}u + 8u + t_] = RR2_RECW(({var(r)} & 0xffffu) | ({hi} << 16u));')
+                continue
+            store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * {XROW}u + {(32 * s + 16 * (q >> 1)) // 4}u + t_] = RR2_RECW({var(r)});')
+    if XF12:
+        if not all(v in f16vars for v in saved):
+            raise SystemExit('D4R_RR2_XF12: the saved values must all be binary16')
+        nw = (len(saved) + 1) // 2
+        for n in range(nw):
+            lo = f'uint(float16BitsToUint16({saved[2 * n]}))'
+            hi = f' | (uint(float16BitsToUint16({saved[2 * n + 1]})) << 16u)' if 2 * n + 1 < len(saved) else ''
+            store.append(f'        rr2_arena.w[rr2_rec + {XBASE}u + {nw}u * l_ + {n}u] = {lo}{hi};')
+    else:
+      for n, v in enumerate(saved):
         bits = f'uint(float16BitsToUint16({v}))' if v in f16vars else v
         store.append(f'        rr2_arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u] = {bits};')
     store.append('    }')
@@ -292,11 +316,16 @@ def main():
     block = ((here / 'rr2_w.comp') if one_wave else (Path(os.environ.get('D4R_RR2_BLOCK_DIR') or here) / 'rr2_m.comp')).read_text().split('\n', 1)[1]
     if split == 'block':   # the second pass: the block on the gather pass's record, then the tail on wave 0
         recomputed, saved, record, where = split_layout(xf_word, pre, tail, f16vars)
-        restore = ['            ' + (f'{v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u]));' if v in f16vars
+        if XF12:
+            nw = (len(saved) + 1) // 2
+            restore = [f'            {v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + {XBASE}u + {nw}u * l_ + {n // 2}u] >> {16 * (n & 1)}u));'
+                       for n, v in enumerate(saved)]
+        else:
+          restore = ['            ' + (f'{v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u]));' if v in f16vars
                                      else f'{v} = arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u];') for n, v in enumerate(saved)]
         load[2:2] = restore
         text = (
-            head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n#define RR2_XF_ARENA 1\n' +
+            head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n#define RR2_XF_ARENA 1\n' + ('#define RR2_XF12 1\n' if XF12 else '') +
             block + '\nuint HDV(uint row, uint col) { return col < 4u ? uint(float16BitsToUint16(HD[gl_SubgroupID * 256u + row * 4u + col])) : 0u; }\n\n'
             'void main()\n{\n' + '\n'.join(body[:nd]) + '\n' + where +
             '    const bool rr2_valid = gl_SubgroupID < 1u && gl_WorkGroupID.x < rr2_gx;\n'
@@ -307,7 +336,12 @@ def main():
         # the ones still in the GPU's last-level cache when the block starts (the records are larger than it), and
         # reading them first keeps the rest from being evicted before it is read. Each window's work is the same;
         # only the order of the workgroups changes (encoder 0 594 -> 578 us at 1280x720 -> 1440p, RX 9070).
-        text = text.replace('gl_WorkGroupID.x', '(gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x)').replace(
+        if BANDS:   # ultra D4R_RR2_BANDS: the grid from the parameters (the runtime may dispatch it in bands of rows)
+            gx, gy = '((param.w[0] + (param.w[20] & 0xffffu) + 7u) / 8u)', '((param.w[1] + (param.w[20] >> 16u) + 7u) / 8u)'
+            text = text.replace('gl_WorkGroupID.x', f'({gx} - 1u - gl_WorkGroupID.x)').replace(
+                'gl_WorkGroupID.y', f'({gy} - 1u - gl_WorkGroupID.y)')
+        else:
+          text = text.replace('gl_WorkGroupID.x', '(gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x)').replace(
             'gl_WorkGroupID.y', '(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y)')
         Path(out).write_text(text)
         return
