@@ -206,6 +206,7 @@ layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
 #define K32(acc, a0, b0, a1, b1) { (acc) = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), (acc))); RND(acc) }
 #define K32H(acc, a0, b0, a1, b1) { ACC p_ = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), ACC(acc))); [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = float16_t(p_[i_]); }
 #endif
+#undef K32F        // rr_gfx11_k32.glsl's K32F (gfx10's chain end) is not this file's first-step form
 #ifndef RR2_WPOS   // (the plain forms: K32P, K32S and UNS are K32 and the value itself)
 #define BVP(X, i) BV(X, i)
 #define BVSP(X, stride, n, i) BVS(X, stride, n, i)

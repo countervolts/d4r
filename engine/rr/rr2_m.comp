@@ -172,11 +172,13 @@ layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
 #define RV(x) (x)
 #define K32(acc, a0, b0, a1, b1) { ACC p_ = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), ACC(0.0))); [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = float16_t(RR_E(p_, i_) + float((acc)[i_])); }
 #define K32H(acc, a0, b0, a1, b1) K32(acc, a0, b0, a1, b1)
+#define K32B(acc, a0, b0, a1, b1) K32(acc, a0, b0, a1, b1)
 #else
 #define RAC ACC
 #define RV(x) float(x)
 #define K32(acc, a0, b0, a1, b1) { (acc) = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), (acc))); RND(acc) }
 #define K32H(acc, a0, b0, a1, b1) { ACC p_ = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), ACC(acc))); [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = float16_t(RR_E(p_, i_)); }
+#define K32B(acc, a0, b0, a1, b1) K32(acc, a0, b0, a1, b1)
 #endif
 #if (defined(RR_G10_PACK) || defined(RR_G10_PACKXR)) && defined(RR_GFX10)
 // Opt-in RDNA2 packed persistent state (D4R_RR_G10_PACK / D4R_RR_G10_PACKXR): between 32-deep K steps AT and ML
