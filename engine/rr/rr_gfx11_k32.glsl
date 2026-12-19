@@ -44,9 +44,6 @@ layout(set = 0, binding = 1, std430) readonly buffer W128 { uvec4 w[]; } w128;
 #if defined(RR_MIX)
 #error RR_GFX11 has no RR_MIX build
 #endif
-#if (defined(RR_MIX) || defined(RR_RELAXED)) && !defined(RR_GFX10)
-#error RR_GFX11 builds the exact arithmetic only
-#endif
 #define RAC ACC
 #define RV(x) float(x)
 // C * 2^-16 (exact), the two halves, * 2^16 (exact), one rounding to binary16
