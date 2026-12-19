@@ -1,0 +1,30 @@
+diff --git a/libs/d3d12/main.c b/libs/d3d12/main.c
+index 6bc2455..9a56354 100644
+--- a/libs/d3d12/main.c
++++ b/libs/d3d12/main.c
+@@ -115,6 +115,25 @@ static void load_d3d12core_once(void)
+ 
+     ret = load_d3d12core_module(SONAME_D3D12CORE);
+ #ifdef _WIN32
++    if (!ret)
++    {
++        /* The bare name can resolve to an unrelated D3D12Core.dll that is already loaded: a game's Agility SDK
++         * copy (Path of Exile 2 ships one in D3D12\), loaded by an injected module before this DLL. Try the
++         * d3d12core.dll next to this d3d12.dll before the system one, so an app-local vkd3d-proton keeps its own
++         * core instead of mixing with the system32 build. */
++        char buf[VKD3D_PATH_MAX];
++        HMODULE self = NULL;
++        char *slash;
++
++        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                (const char *)&load_d3d12core_once, &self) &&
++                GetModuleFileNameA(self, buf, sizeof(buf)) && (slash = strrchr(buf, '\\')))
++        {
++            slash[1] = '\0';
++            vkd3d_strlcat(buf, sizeof(buf), SONAME_D3D12CORE);
++            ret = load_d3d12core_module(buf);
++        }
++    }
+     if (!ret)
+     {
+         /* Fallback to loading directly from the system32 dir, to handle
