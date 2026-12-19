@@ -37,6 +37,7 @@ struct R2Stage {
     std::vector<std::pair<uint32_t, double>> pointers;   // argument offset, arena offset in units
     uint32_t group = 1;    // "xN": a workgroup holds N windows along x (the stages generated around translated code)
     uint32_t record = 0;   // R2Gather, "rN": 32-bit words per window in the arena
+    uint32_t bands = 0;    // R2Enc0 / R2Gather, "bN" (ultra): built for banded dispatch (vkCmdDispatchBase), N bands of window rows
     bool ranges = false;   // R2Gather, "s3": the records' rows lie in three ranges (six words end enc0's block; else one address)
     // "phases": the stage split over several workgroups per window (engine/rr/rr2_m.comp RR2_PHASE 1 - 4): one head per
     // workgroup, the heads' sum and r, one MLP branch per workgroup, the rest; a window's values pass through a record
@@ -83,7 +84,7 @@ struct R2Model {
         std::call_once(st.once, [&] {
             const VkDevice dev = deviceHandle;
             traceStage(directory + "/" + st.file);
-            st.pipeline.create(dev, directory + "/" + st.file, st.types, st.subgroup, cache, 0, specialization);
+            st.pipeline.create(dev, directory + "/" + st.file, st.types, st.subgroup, cache, st.bands ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
             for (int k = 0; k < 5; ++k)
                 if (!st.phaseFile[k].empty()) {
                     traceStage(directory + "/" + st.phaseFile[k]);
@@ -160,6 +161,7 @@ struct R2Model {
                 if (option.size() == 2 && option[0] == 'x' && option[1] >= '1' && option[1] <= '4') st.group = static_cast<uint32_t>(option[1] - '0');
                 if (option.size() > 1 && option[0] == 'r') st.record = static_cast<uint32_t>(std::stoul(option.substr(1)));
                 if (option == "s3") st.ranges = true;
+                if (option.size() > 1 && option[0] == 'b') st.bands = static_cast<uint32_t>(std::stoul(option.substr(1)));
             }
             for (const auto& item : split(textureList)) st.textures.push_back(static_cast<uint32_t>(std::stoul(item)));
             for (const auto& item : split(bufferList)) st.buffers.push_back(static_cast<uint32_t>(std::stoul(item)));
@@ -182,7 +184,7 @@ struct R2Model {
             st.deferred = llpc && stage < R2Network && exists(directory + "/hip/rr2_" + name + ".hsaco");
             if (!st.deferred) {
                 traceStage(directory + "/" + st.file);
-                st.pipeline.create(d.handle, directory + "/" + st.file, types, subgroup, cache, 0, specialization);
+                st.pipeline.create(d.handle, directory + "/" + st.file, types, subgroup, cache, st.bands ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
             }
             { const auto bytes = read(directory + "/" + argsFile); st.args.assign(bytes.begin(), bytes.end()); }
             blob(st.weights, st.pending, weightFile == "-" ? std::vector<char>(16) : read(directory + "/" + weightFile));
@@ -862,6 +864,28 @@ struct R2Engine {
             const int l = R2Level[stage];
             const uint32_t shift = r2Shift(stage, f), sx = shift & 0xffffu, sy = shift >> 16;
             const uint32_t gx = (lw(l) + sx + 7) / 8;
+            // ultra "bN" models: the gather and the block in bands of window rows, band k's block beside band k + 1's
+            // gather (the block finds its window from the parameters, not the dispatch size; it walks rows from the bottom)
+            const uint32_t bands = stage == R2Enc0 && model.gather && model.stages[R2Enc0].bands && model.stages[R2Gather].bands
+                ? (std::getenv("D4R_RR2_GATHER_BANDS") ? uint32_t(std::max(1, std::atoi(std::getenv("D4R_RR2_GATHER_BANDS")))) : model.stages[R2Enc0].bands) : 0;
+            // (rig, 7700 XT: 4 bands Q -0.20, B -0.12, P -0.09 ms; at UP, 60 window rows, slower: no bands below 80 rows)
+            const uint32_t gyb = (lh(l) + sy + 7) / 8;
+            if (bands > 1 && gyb >= 80 && !split[stage] && model.stages[stage].group == 1 && !recorder) {
+                const uint32_t rows = (gyb + bands - 1) / bands;
+                const auto& gp = model.stages[R2Gather].pipeline; const auto& ep = model.stages[stage].pipeline;
+                auto run = [&](const Pipeline& pp, VkDescriptorSet set, uint32_t k, bool reversed) {
+                    const uint32_t y0 = k * rows; if (y0 >= gyb) return;
+                    const uint32_t n = std::min(rows, gyb - y0);
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp.handle);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp.layout, 0, 1, &set, 0, nullptr);
+                    vkCmdDispatchBase(cb, 0, reversed ? gyb - y0 - n : y0, 0, gx, n, 1);
+                };
+                run(gp, b.gather[cur], 0, false); step();
+                for (uint32_t k = 0; k < bands; ++k) { run(ep, b.network[stage][cur], k, true); if (k + 1 < bands) run(gp, b.gather[cur], k + 1, false); step(); }
+                stageStamp();
+                snapArena(cb, stage);
+                continue;
+            }
             if (stage == R2Enc0 && model.gather) {
                 dispatch(cb, model.stages[R2Gather].pipeline, b.gather[cur], gx, (lh(l) + sy + 7) / 8);
                 step();

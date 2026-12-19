@@ -151,6 +151,20 @@ def main():
     e = {}
     if kind == 1:
         e['w1'], e['b1'] = ('A', w['w1'][:, IC]), ('H', w['b1'][IC])
+    if kind == 4 and os.environ.get('D4R_RR_ULTRA') == '1' and os.environ.get('D4R_RR2_XF12', '1') != '0':
+        # ultra XF12 (gen_rr2_enc0.py): the gather puts features 48 + 4t + j (j = 0, 1) in slots 34 + 4t + j and drops
+        # 50 + 4t + j; the embedding's input rows move with them (every slot involved must have zero weights)
+        ewd = np.array(w['ewd'])
+        for b in range(2):
+            v = e4m3(ewd[b]).astype(np.float64)
+            src = ewd[b].copy()
+            for t in range(4):
+                for j in range(2):
+                    assert not v[34 + 4 * t + j].any() and not v[50 + 4 * t + j].any(), 'XF12: slot with weights'
+                    src[34 + 4 * t + j] = ewd[b][48 + 4 * t + j]
+            src[48:] = ewd[b][34:35].copy()   # (a zero row's codes)
+            ewd[b] = src
+        w['ewd'] = ewd
     if kind == 4:   # encoder 0's embedding branches
         for b in range(2):
             e[f'ewd{b}'] = ('A', w['ewd'][b][:, I32])

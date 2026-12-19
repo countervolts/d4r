@@ -80,6 +80,9 @@ layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
 #endif
 #define RM gl_CooperativeMatrixLayoutRowMajor
 #define CMJ gl_CooperativeMatrixLayoutColumnMajor
+#if defined(RR2_KMERGE) && !(defined(RR2_QK16) && defined(RR2_VO) && defined(G11_RELAX) && MT == 2)
+#error RR2_KMERGE: the ultra C = 32 stages (QK16, VO, relaxed)
+#endif
 #ifdef RR_GFX11
 #define CM_UNUSED_ 0
 #include "rr_gfx11_k32.glsl"
@@ -636,7 +639,11 @@ void main()
     // encoder 0: x = bu + sum over two branches of Wu . act(Wd . features + bd)
     {
         B8 fb[4];
-#if defined(RR_GFX11) && defined(RR2_XF_ARENA)
+#if defined(RR_GFX11) && defined(RR2_XF_ARENA) && defined(RR2_XF12)
+        // ultra XF12: 12-word token rows (gen_rr2_enc0.py D4R_RR2_XF12): features 48 - 63 folded into the zero-weight
+        // slots of words 8 - 11, so the embedding is 48 deep (three k tiles)
+        [[unroll]] for (uint kt = 0u; kt < 3u; ++kt) LD8BP(fb[kt], XF_SRC, XF_AT + wv * 192u + 4u * kt, 12u);
+#elif defined(RR_GFX11) && defined(RR2_XF_ARENA)
         // the gather pass writes the record in the P order (gen_rr2_enc0.py RR2_RECW)
         [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) LD8BP(fb[kt], XF_SRC, XF_AT + wv * 256u + 4u * kt, 16u);
 #else
@@ -650,11 +657,24 @@ void main()
             [[unroll]] for (uint c = 0u; c < 2u; ++c) {
                 RAC h;
                 [[unroll]] for (int i = 0; i < 8; ++i) h[i] = BVSP(EBD0, EBRANCHB, br, 16u * c + 8u * hl + uint(i));
+#if defined(RR2_XF12) && defined(RR2_XF_ARENA)
+#ifndef RR2_WU
+#error RR2_XF12 needs the unscaled weight copy (RR2_WU)
+#endif
+                {
+                    A8 a0, a1, a2;
+                    LDA(a0, W_EWD0 + EBRANCH * br, 64u, c, 0u); LDA(a1, W_EWD0 + EBRANCH * br, 64u, c, 1u);
+                    LDA(a2, W_EWD0 + EBRANCH * br, 64u, c, 2u);
+                    K32F(true, h, a0, fb[0], a1, fb[1])
+                    h = coopMatMulAdd(a2, fb[2], h);
+                }
+#else
                 [[unroll]] for (uint kt = 0u; kt < 4u; kt += 2u) {
                     A8 a0, a1;
                     LDA(a0, W_EWD0 + EBRANCH * br, 64u, c, kt); LDA(a1, W_EWD0 + EBRANCH * br, 64u, c, kt + 1u);
                     K32F(kt == 0u, h, a0, fb[kt], a1, fb[kt + 1u])
                 }
+#endif
                 ACT8(Hb[c], h)
             }
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
@@ -935,9 +955,20 @@ void main()
 #endif
         {
             float16_t e[4][8];
+#ifdef RR2_KMERGE
+            // ultra D4R_RR2_KMERGE: keys merged in vertical pairs (key tiles 2m and 2m + 1 hold rows y and y + 1 of the
+            // same slots): K, the bias and V averaged, the softmax over 32 merged keys (each counts twice, which the
+            // normalisation cancels)
+            [[unroll]] for (uint q = 0u; q < 8u; ++q) { e[2][q] = 0.0hf; e[3][q] = 0.0hf; }
+            [[unroll]] for (uint kt = 0u; kt < 2u; ++kt) {
+                A8 k0, k1;
+                { A8 ka_, kb_; SH8A(ka_, KVS, KVA(2u * kt * (16u * KQS)), KQS); SH8A(kb_, KVS, KVA((2u * kt + 1u) * (16u * KQS)), KQS);
+                  k0 = (ka_ + kb_) * float16_t(0.5); }
+#else
             [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) {
                 A8 k0, k1;
                 SH8A(k0, KVS, KVA(kt * (16u * KQS)), KQS);
+#endif
 #ifndef RR2_QK16
                 SH8A(k1, KVS, KVA(kt * (16u * KQS) + 4u), KQS);
 #endif
@@ -953,7 +984,10 @@ void main()
                         // lane l is row i + 8 (l >> 4) of column l & 15; coopMatLoad would give gfx11's row 2i + (l >> 4)
                         const uint o_ = (W_BIAS0_F + HEAD * hd) / 4u + (kt * 4u + wv) * 256u +
                             16u * (gl_SubgroupInvocationID & 15u) + 8u * (gl_SubgroupInvocationID >> 4u);
-#ifdef RR2_WPOS
+#if defined(RR2_KMERGE)
+                        const uint o2_ = o_ + (kt * 4u) * 256u;   // tiles 2kt (o_ + kt * 1024) and 2kt + 1
+                        [[unroll]] for (int i_ = 0; i_ < 8; ++i_) b_[i_] = 0.5 * (w32f.w[W_FSC / 4u + o2_ + uint(i_)] + w32f.w[W_FSC / 4u + o2_ + 1024u + uint(i_)]);
+#elif defined(RR2_WPOS)
                         [[unroll]] for (int i_ = 0; i_ < 8; ++i_) b_[i_] = w32f.w[W_FSC / 4u + o_ + uint(i_)];   // (scaled copy)
 #else
                         [[unroll]] for (int i_ = 0; i_ < 8; ++i_) b_[i_] = w32f.w[o_ + uint(i_)] * 1.52587890625e-05;
@@ -987,6 +1021,9 @@ void main()
             f16vec2 ep[4][4];
             [[unroll]] for (uint kt = 0u; kt < 4u; ++kt)
                 [[unroll]] for (uint q = 0u; q < 4u; ++q) ep[kt][q] = f16vec2(e[kt][2u * q], e[kt][2u * q + 1u]);
+#ifdef RR2_KMERGE
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) { ep[2][q] = f16vec2(0.0hf); ep[3][q] = f16vec2(0.0hf); }
+#endif
             precise f16vec2 st[2];
             [[unroll]] for (uint tq = 0u; tq < 2u; ++tq) {
                 const uint q0 = 2u * tq, q1 = q0 + 1u;
@@ -1037,7 +1074,9 @@ void main()
                 A8 v0, v1;
                 SH8A(v0, KVS, KVA(KVB + c * (16u * KVR) + 8u * ks), KVR);
                 SH8A(v1, KVS, KVA(KVB + c * (16u * KVR) + 8u * ks + 4u), KVR);
-#ifdef RR2_VO
+#if defined(RR2_VO) && defined(RR2_KMERGE)
+                o = coopMatMulAdd((v0 + v1) * float16_t(0.5), Pb[ks], o);   // (merged tile ks: key tiles 2ks, 2ks + 1)
+#elif defined(RR2_VO)
                 o = coopMatMulAdd(v1, Pb[2u * ks + 1u], coopMatMulAdd(v0, Pb[2u * ks], o));
 #else
                 K32(o, v0, Pb[2u * ks], v1, Pb[2u * ks + 1u])

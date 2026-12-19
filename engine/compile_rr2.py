@@ -87,11 +87,16 @@ if ULTRA:
 if ULTRA:
     os.environ.setdefault('D4R_RR2_QK16', 'enc0 dec0_0 dec0_1')
 QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if ULTRA else set()
+# ultra: encoder 0's gather and block dispatched in bands of window rows ("bN" stage option, runtime_rr2.inc;
+# gen_rr2_enc0.py reads D4R_RR2_BANDS=1 too: the block's grid from its parameters)
+BANDS = int(os.environ.get('D4R_RR2_BANDS_N', '4')) if ULTRA and os.environ.get('D4R_RR2_BANDS', '1') != '0' else 0
 # ultra: the C = 32 stages' value and out-projections folded into one matrix per head (rr2_pack.py D4R_RR2_VO: Wv Wo,
 # exact in the binary16 position copy; rr2_m.comp RR2_VO adds P V' straight into the attention sum)
 if ULTRA:
     os.environ.setdefault('D4R_RR2_VO', 'enc0 dec0_0 dec0_1')
 VO = set(os.environ.get('D4R_RR2_VO', '').split()) if ULTRA else set()
+# ultra: keys merged in vertical pairs in these C = 32 stages (rr2_m.comp RR2_KMERGE)
+KMERGE = set(os.environ.get('D4R_RR2_KMERGE', '').split()) if ULTRA else set()
 GFX11_DEFS = (['-DRR_GFX11', '-DRR_G11_FAST'] +
               (['-DRR2_G11_CODE2'] if os.environ.get('D4R_RR2_G11_CODE2', '0') == '1' else []) +
               (['-DRR_GFX10'] if GFX10 else []) +
@@ -171,6 +176,7 @@ def gfx11_defs(stage):
         ([f'-DRR_G11_VPAD={os.environ["D4R_RR_G11_VPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_VPAD') else []) + \
         (['-DRR2_QK16'] if ULTRA and stage in QK16 else []) + \
         (['-DRR2_VO'] if ULTRA and stage in VO else []) + \
+        (['-DRR2_KMERGE'] if ULTRA and stage in KMERGE else []) + \
         (['-DRR_G10_P1LOOP', '-DRR_G10_P1PVLOOP', '-DRR_G10_WSTORE'] if GFX10 else []) + \
         (['-DRR_G10_MERGE_LOOP'] if GFX10 and stage in G10_MERGE_LOOP else []) + \
         (['-DRR_RELAXED=2'] if G10_RELAX_LEVEL >= 2 else []) + \
@@ -480,9 +486,11 @@ def main():
         # lane's own half, engine/rr/ptx2rr.py)
         wave = 32 if network else 64
         lines.append(f'stage {stage} {stage}.spv {wave} {weights} {stage}.args {tex} {surf} {buf} {",".join(ptrs) or "-"}' +
-                     (f' x{GROUP}' if hybrid and GROUP > 1 else ''))   # windows per workgroup (engine/rr/gen_rr2_enc0.py)
+                     (f' x{GROUP}' if hybrid and GROUP > 1 else '') +   # windows per workgroup (engine/rr/gen_rr2_enc0.py)
+                     (f' b{BANDS}' if hybrid and split and BANDS else ''))
         if hybrid and split:   # the same block, bindings and regions; "rN": N words per window record, "s3": in three ranges
-            lines.append(f'stage enc0g enc0g.spv 32 - {stage}.args {tex} {surf} {buf} {",".join(ptrs) or "-"} r{record} s3')
+            lines.append(f'stage enc0g enc0g.spv 32 - {stage}.args {tex} {surf} {buf} {",".join(ptrs) or "-"} r{record} s3' +
+                         (f' b{BANDS}' if BANDS else ''))
         print(f'{stage}: {kernel}, {len(args)} argument bytes' + (' (native block)' if hybrid else ''))
     for p in (0, 1, 2):
         subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', f'-DPASS={p}',
