@@ -114,7 +114,6 @@ void d4rStageInitWaves() {
     source = '''#define equal(a, b) ((a) == (b))
 #define notEqual(a, b) ((a) != (b))
 #define linear d4r_linear
-uint pack32(uint16_t2 v) { return uint(v.x) | (uint(v.y) << 16); }
 int2 d4rTextureSize(Texture2D<float4> image, int level) { uint w, h, levels; image.GetDimensions(level, w, h, levels); return int2(w, h); }
 #define textureSize d4rTextureSize
 ''' + '#define D4R_HLSL_INIT_CALL ' + ' '.join(init) + '\n' + source
