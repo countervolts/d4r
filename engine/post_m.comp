@@ -20,6 +20,10 @@
 // NVIDIA's L kernels have no such variant in the capture.
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_GOOGLE_include_directive : require
+#if !defined(D4R_HLSL)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #include "normalized_store.glsl"
 // One invocation owns a vertical pixel pair; the dispatch still covers 16x16 reconstruction pixels.
 layout(local_size_x = 16, local_size_y = 8) in;
@@ -153,7 +157,7 @@ f16vec4 packTile(f16vec4 value) { return value; }
 f16vec4 unpackTile(f16vec4 value) { return value; }
 #endif
 #endif
-#if !D4R_AMD_DXC
+#if D4R_AMD_DXC || defined(D4R_HLSL)
 shared vec3 colSum[128];          // vertical pair first, then the neighbouring column
 #endif
 const float L10 = 3.3219281;        // log2(10)
@@ -192,8 +196,7 @@ const float PACK = 0.4081632490158081;
 #endif
 ivec2 colourTexel(ivec2 t)
 {
-    return ivec2(t.x > 0 ? min(p.colOrigin.x + t.x, p.colOrigin.x + p.rndSize.x - 1) : p.colOrigin.x,
-                 t.y > 0 ? min(p.colOrigin.y + t.y, p.colOrigin.y + p.rndSize.y - 1) : p.colOrigin.y);
+    return p.colOrigin + clamp(t, ivec2(0), p.rndSize - 1);
 }
 // the previous result at q (pixels), five bilinear taps of a Catmull-Rom filter
 vec3 history(vec2 q)
@@ -234,15 +237,15 @@ void main()
 #if TILE_W * TILE_H > 256
 #error "the tile fill assumes at most two tile entries per thread"
 #endif
-    // 128 invocations cover the tile in at most two entries each (TILE_W*TILE_H <= 225 here)
-    for (int e = 0; e < 2; ++e)
+    // 128 invocations cover the tile in one or two entries each (TILE_W*TILE_H <= 225 here)
+    for (int e = 0; e < (TILE_W * TILE_H + 127) / 128; ++e)
     {
         const int te = e * 128 + li;
         if (te < TILE_W * TILE_H)
         {
             const ivec2 rel = origin + ivec2(te % TILE_W, te / TILE_W);
-            const ivec2 t = ivec2(rel.x > 0 ? min(rel.x, p.rndSize.x - 1) : 0, rel.y > 0 ? min(rel.y, p.rndSize.y - 1) : 0);
-            const vec3 c = e1 * texelFetch(colorTex, colourTexel(rel), 0).rgb;
+            const ivec2 t = clamp(rel, ivec2(0), p.rndSize - 1);
+            const vec3 c = e1 * texelFetch(colorTex, p.colOrigin + t, 0).rgb;
             vec3 l;
 #if LDR
             for (int k = 0; k < 3; ++k) l[k] = isinf(c[k]) || isnan(c[k]) ? 0.0 : min(c[k], 32752.0);
@@ -498,6 +501,18 @@ void main()
     // Exchange across X within each 2x2 quad directly in registers: saves 1536 B LDS and eliminates the final barrier.
     const vec3 myCol = outA0 + outA1;
     const vec3 nbrCol = QuadReadAcrossX(myCol);
+    if (inside0 && (lid.x & 1) == 0)
+    {
+        const bool x1 = gid.x + 1 < p.hiSize.x, y1 = y0 + 1 < p.hiSize.y;
+        vec3 sum = myCol;
+        float n = y1 ? 2.0 : 1.0;
+        if (x1) { sum += nbrCol; n += y1 ? 2.0 : 1.0; }
+#elif !defined(D4R_HLSL)
+    // Vulkan: the neighbouring column (x + 1, same row) is lane (invocation id) ^ 1 in the wave; the paired rows
+    // stay in the same invocation. Saves 1536 B LDS and the final barrier, same sums and order.
+    const vec3 myCol = outA0 + outA1;
+    const uint nid = gl_SubgroupInvocationID ^ 1u;
+    const vec3 nbrCol = vec3(subgroupShuffle(myCol.x, nid), subgroupShuffle(myCol.y, nid), subgroupShuffle(myCol.z, nid));
     if (inside0 && (lid.x & 1) == 0)
     {
         const bool x1 = gid.x + 1 < p.hiSize.x, y1 = y0 + 1 < p.hiSize.y;

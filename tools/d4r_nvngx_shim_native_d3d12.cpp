@@ -146,6 +146,36 @@ static std::string engine_model_directory(const char* variable, const wchar_t* f
 
 static bool rdna4_installed();
 
+// d3dhip could not split the game's list this frame (native_split_frame logged why): the frame completes in the
+// game's list with the network's previous results. True: give d3dhip up for this feature, its next frame runs on the
+// DXIL engine. One miss used to do that at once, and a game whose list cannot be split for a frame or two (Path of
+// Exile 2 on Windows, RX 7900 XTX: frame 2, at its first render-size change) then ran on the DXIL network for the
+// rest of the session; on RDNA 3 that is the portable layout (since 12-06), and the user saw heavy smearing on the
+// moving character that 11-10 (d3dhip throughout) did not have. d3dhip is now retried and only given up after
+// kHipSplitGiveUp misses in a row or kHipSplitGiveUpTotal in all; D4R_D3DHIP_SPLIT_RETRY=0 gives up at once as before.
+static bool engine_dx_hip_split_missed(Feature& feature, uint32_t frame, const char* engine)
+{
+    constexpr unsigned kHipSplitGiveUp = 16, kHipSplitGiveUpTotal = 64;
+    const unsigned run = ++feature.engineHipSplitMisses, total = ++feature.engineHipSplitMissTotal;
+    const bool giveUp = env_uint("D4R_D3DHIP_SPLIT_RETRY", 1) == 0 || run >= kHipSplitGiveUp || total >= kHipSplitGiveUpTotal;
+    if (giveUp)
+        logf("engine backend (D3D12%s, d3dhip): feature %u could not split its list at frame %u (%u in a row, %u in all); "
+             "the DXIL engine replaces it", engine, feature.handle.Id, frame, run, total);
+    else if (total <= 8)
+        logf("engine backend (D3D12%s, d3dhip): feature %u could not split its list at frame %u; this frame keeps the "
+             "network's previous results, d3dhip is tried again next frame", engine, feature.handle.Id, frame);
+    return giveUp;
+}
+
+// a split that worked: a miss before it was transient
+static void engine_dx_hip_split_ok(Feature& feature, uint32_t frame, const char* engine)
+{
+    if (feature.engineHipSplitMisses != 0)
+        logf("engine backend (D3D12%s, d3dhip): feature %u split its list again at frame %u after %u miss(es)", engine,
+             feature.handle.Id, frame, feature.engineHipSplitMisses);
+    feature.engineHipSplitMisses = 0;
+}
+
 static void load_engine_dx_model(std::unique_ptr<d4r::dx::Model>& model, const char* variable, const wchar_t* folder)
 {
     const std::string directory = engine_model_directory(variable, folder);
@@ -902,14 +932,14 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
             std::lock_guard<std::mutex> lock(state.mutex);
             if (split)
             {
+                engine_dx_hip_split_ok(feature, frame, ", RDNA 3 M/L");
                 state.upscalerRdna3->recordBack(back, marks.profiler(1));
                 engine_dx_end_timing(state, timing, back);
             }
             else
             {
-                logf("engine backend (D3D12, RDNA 3 M/L, d3dhip): feature %u could not split its list at frame %u; the DXIL engine replaces it",
-                     feature.handle.Id, frame);
-                feature.engineMHipFailed = true;
+                if (engine_dx_hip_split_missed(feature, frame, ", RDNA 3 M/L"))
+                    feature.engineMHipFailed = true;
                 state.upscalerRdna3->recordBack(list, marks.profiler(1));
                 engine_dx_end_timing(state, timing, list);
             }
@@ -1254,16 +1284,16 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
             std::lock_guard<std::mutex> lock(state.mutex);
             if (split)
             {
+                engine_dx_hip_split_ok(feature, frame, " M/L");
                 state.upscalerM->recordBack(back, marks.profiler(5));
                 endTiming(back);
             }
             else
             {
-                // no second part: complete the frame in the game's list (the network's head is the previous frame's)
-                // and have the next frame's engine run the DXIL network instead
-                logf("engine backend (D3D12, d3dhip): feature %u could not split its list at frame %u; the DXIL engine replaces it",
-                     feature.handle.Id, frame);
-                feature.engineMHipFailed = true;
+                // no second part: complete the frame in the game's list (the network's head is the previous frame's);
+                // repeated misses have the next frame's engine run the DXIL network instead
+                if (engine_dx_hip_split_missed(feature, frame, " M/L"))
+                    feature.engineMHipFailed = true;
                 state.upscalerM->recordBack(list, marks.profiler(5));
                 endTiming(list);
             }
@@ -1522,13 +1552,14 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
             ID3D12GraphicsCommandList *back = nullptr;
             const bool split = native_split_frame(feature, list, frame, engine_dx_hip_network, &state, &back);
             std::lock_guard<std::mutex> lock(state.mutex);
-            if (!split)
+            if (split)
+                engine_dx_hip_split_ok(feature, frame, " RR F");
+            else
             {
                 // no second part: complete the frame in the game's list (the network's results are an earlier
-                // frame's) and have the next frame's engine run the DXIL network instead
-                logf("engine backend (D3D12 RR F, d3dhip): feature %u could not split its list at frame %u; the DXIL "
-                     "engine replaces it", feature.handle.Id, frame);
-                feature.engineMHipFailed = true;
+                // frame's); repeated misses have the next frame's engine run the DXIL network instead
+                if (engine_dx_hip_split_missed(feature, frame, " RR F"))
+                    feature.engineMHipFailed = true;
                 back = list;
             }
             engine_dx_mark(state, timing, back, 2);
@@ -1798,16 +1829,16 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
             std::lock_guard<std::mutex> lock(state.mutex);
             if (split)
             {
+                engine_dx_hip_split_ok(feature, frame, "");
                 state.upscaler->recordBack(back, marks.profiler(5));
                 endTiming(back);
             }
             else
             {
-                // no second part: complete the frame in the game's list (the head is the previous frame's) and have
-                // the next frame's engine run the DXIL network instead
-                logf("engine backend (D3D12, d3dhip): feature %u could not split its list at frame %u; the DXIL engine replaces it",
-                     feature.handle.Id, frame);
-                feature.engineKHipFailed = true;
+                // no second part: complete the frame in the game's list (the head is the previous frame's); repeated
+                // misses have the next frame's engine run the DXIL network instead
+                if (engine_dx_hip_split_missed(feature, frame, ""))
+                    feature.engineKHipFailed = true;
                 state.upscaler->recordBack(list, marks.profiler(5));
                 endTiming(list);
             }

@@ -23,6 +23,17 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_AMD_shader_ballot : require
 #extension GL_EXT_control_flow_attributes : require
+// Quality-gated int8 approximation (off by default), same as layer_dot2.comp: QKV in phase 2 and the per-head
+// attention output projection in phases 3 (quantise O) and 4 (int8 wo).
+#ifndef D4R_K_I8_QKV
+#define D4R_K_I8_QKV 0
+#endif
+#ifndef D4R_K_I8_WO
+#define D4R_K_I8_WO 0
+#endif
+#if D4R_K_I8_QKV || D4R_K_I8_WO
+#extension GL_EXT_integer_dot_product : require
+#endif
 #ifndef FOLD_GAINS
 #define FOLD_GAINS 1
 #endif
@@ -73,6 +84,15 @@ spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabiliti
 float dot2acc(f16vec2 a, f16vec2 b, float c);
 float d2(uint a, uint b, float c) { return dot2acc(unpackFloat2x16(a), unpackFloat2x16(b), c); }
 const uint UC = uint(C), HC = UC / 2u, NHU = uint(NH);
+#if D4R_K_I8_QKV || D4R_K_I8_WO
+// four f32 values (|v * inv| <= 127.5) as a word of int8 (x in the low byte), rounded to nearest even (q8x4)
+uint q8x4(vec4 v, float inv)
+{
+    const uint a = packFloat2x16(f16vec2(fma(v.x, inv, 1536.0), fma(v.z, inv, 1536.0)));
+    const uint b = packFloat2x16(f16vec2(fma(v.y, inv, 1536.0), fma(v.w, inv, 1536.0)));
+    return (a & 0x00FF00FFu) | ((b & 0x00FF00FFu) << 8);
+}
+#endif
 #if PHASE == 1
 const uint XH = uint(XC) / 2u, LRS = XH + 4u;
 shared uint L[16u * LRS];
@@ -222,18 +242,53 @@ void main()
         uvec4 xr[HC / 4u];
         [[unroll]] for (uint q = 0u; q < HC / 4u; ++q) xr[q] = x04(tok, 4u * q);
         vec2 s2 = vec2(0.0);
-        [[unroll]] for (uint d = 0u; d < HC; ++d) { const vec2 f = vec2(unpackFloat2x16(xr[d >> 2][d & 3u])); s2 += f * f; }
+#if D4R_K_I8_QKV
+        float mxabs = 0.0;
+#endif
+        [[unroll]] for (uint d = 0u; d < HC; ++d)
+        {
+            const vec2 f = vec2(unpackFloat2x16(xr[d >> 2][d & 3u]));
+            s2 += f * f;
+#if D4R_K_I8_QKV
+            mxabs = max(mxabs, max(abs(f.x), abs(f.y)));
+#endif
+        }
         const float16_t rs = float16_t(inversesqrt(float(float16_t(s2.x + s2.y))));
-        [[unroll]] for (uint d = 0u; d < HC; ++d) xr[d >> 2][d & 3u] = packFloat2x16(unpackFloat2x16(xr[d >> 2][d & 3u]) * rs);
         // zc: head, V Q or K, and which NN2 of its 32 channels
         const uint part = zc % (32u / uint(NN2)), hm = zc / (32u / uint(NN2)), h = hm / 3u, m = hm % 3u, col = part * uint(NN2);
         const uint wa = p.o[(m == 0u ? 6u : m == 1u ? 4u : 5u) + 5u * h] / 2u + col;
+        const uint qb = qkvBase() + ((wi * NHU + h) * 3u + m) * 64u * 16u;
+#if D4R_K_I8_QKV
+        // h1 = f16(x0 * rs) quantised per token to int8 (max/127); weights [C/4][32] words + 32 f32 column scales.
+        // max|f16(x * rs)| is f16(max|x| * rs): f16 multiplication by positive rs is monotone, so max|x| (tracked
+        // in the sum-of-squares pass) gives the exact same token scale without a second pass over the row.
+        const f16vec2 mxh = f16vec2(float16_t(mxabs), float16_t(0.0)) * rs;
+        const float mx = abs(float(mxh.x));
+        const float ts = mx * (1.0 / 127.0), inv = mx > 0.0 ? 127.0 / mx : 0.0;
+        int ia[NN2];
+        [[unroll]] for (uint n = 0u; n < uint(NN2); ++n) ia[n] = 0;
+        [[unroll]] for (uint kq = 0u; kq < HC / 2u; ++kq)
+        {
+            const f16vec2 h0 = unpackFloat2x16(xr[(2u * kq) >> 2][(2u * kq) & 3u]) * rs;
+            const f16vec2 h1 = unpackFloat2x16(xr[(2u * kq + 1u) >> 2][(2u * kq + 1u) & 3u]) * rs;
+            const uint aq = q8x4(vec4(float(h0.x), float(h0.y), float(h1.x), float(h1.y)), inv);
+            [[unroll]] for (uint n = 0u; n < uint(NN2); ++n)
+                ia[n] += dotPacked4x8EXT(int(aq), int(wb.w[wa + kq * 32u + n]));
+        }
+        [[unroll]] for (uint n = 0u; n < uint(NN2); n += 2u)
+        {
+            const float s0 = uintBitsToFloat(wb.w[wa + (HC / 2u) * 32u + n]);
+            const float s1 = uintBitsToFloat(wb.w[wa + (HC / 2u) * 32u + n + 1u]);
+            scr.a[qb + tok * 16u + (col + n) / 2u] = pk(float(ia[n]) * (ts * s0), float(ia[n + 1u]) * (ts * s1));
+        }
+#else
+        [[unroll]] for (uint d = 0u; d < HC; ++d) xr[d >> 2][d & 3u] = packFloat2x16(unpackFloat2x16(xr[d >> 2][d & 3u]) * rs);
         float a[NN2];
         [[unroll]] for (uint n = 0u; n < uint(NN2); ++n) a[n] = 0.0;
         [[unroll]] for (uint kp = 0u; kp < HC; ++kp) [[unroll]] for (uint n = 0u; n < uint(NN2); ++n)
             a[n] = d2(xr[kp >> 2][kp & 3u], wb.w[wa + kp * 32u + n], a[n]);
-        const uint qb = qkvBase() + ((wi * NHU + h) * 3u + m) * 64u * 16u;
         [[unroll]] for (uint n = 0u; n < uint(NN2); n += 2u) scr.a[qb + tok * 16u + (col + n) / 2u] = pk(a[n], a[n + 1u]);
+#endif
     }
 #elif PHASE == 3
     // ------------------------------------------------------------ attention of head z / QS (layer_dot2.comp's, for
@@ -301,8 +356,20 @@ void main()
         [[unroll]] for (uint t = 0u; t < TQ; ++t)
         {
             const float r = float(float16_t(1.0 / float(float16_t(sum[t].x + sum[t].y))));
+            const uint rowb = ob + ((wi * NHU + h) * 64u + lane + 32u * (tq0 + t)) * 16u;
+#if D4R_K_I8_WO
+            // O rounded to binary16 then quantised per token and head to int8 (max/127): 8 words and the scale at 8
+            [[unroll]] for (uint n = 0u; n < 32u; ++n) o[t][n] = float(float16_t(o[t][n] * r));
+            float mx = 0.0;
+            [[unroll]] for (uint n = 0u; n < 32u; ++n) mx = max(mx, abs(o[t][n]));
+            const float inv = mx > 0.0 ? 127.0 / mx : 0.0;
+            [[unroll]] for (uint n = 0u; n < 32u; n += 4u)
+                scr.a[rowb + n / 4u] = q8x4(vec4(o[t][n], o[t][n + 1u], o[t][n + 2u], o[t][n + 3u]), inv);
+            scr.a[rowb + 8u] = floatBitsToUint(mx * (1.0 / 127.0));
+#else
             [[unroll]] for (uint n = 0u; n < 32u; n += 2u)
-                scr.a[ob + ((wi * NHU + h) * 64u + lane + 32u * (tq0 + t)) * 16u + n / 2u] = pk(o[t][n] * r, o[t][n + 1u] * r);
+                scr.a[rowb + n / 2u] = pk(o[t][n] * r, o[t][n + 1u] * r);
+#endif
         }
     }
 #elif PHASE == 4
@@ -317,7 +384,35 @@ void main()
         }
 #define AO_ROW(c) (aoBase() + ((wi * NHU + (c)) * 64u + tok) * 16u)
 #define AO_W(c) (p.o[8u + 5u * (c)] / 2u + col)
+#if D4R_K_I8_WO
+        // each head's attention output is int8 with its token scale at AO row dword 8; wo [8][C] words + C scales.
+        // Two 16-byte loads per head, the next head's words and scale requested while this head is computed.
+        uvec4 a0 = sc4(AO_ROW(0u)), a1 = sc4(AO_ROW(0u) + 4u);
+        float ts = uintBitsToFloat(scr.a[AO_ROW(0u) + 8u]);
+        [[dont_unroll]] for (uint c = 0u; c < NHU; ++c)
+        {
+            const uint nr = AO_ROW(min(c + 1u, NHU - 1u));
+            const uvec4 n0 = sc4(nr), n1 = sc4(nr + 4u);
+            const float nts = uintBitsToFloat(scr.a[nr + 8u]);
+            int ia[NN4];
+            [[unroll]] for (uint n = 0u; n < uint(NN4); ++n) ia[n] = 0;
+            const uint wq = AO_W(c);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j)
+                [[unroll]] for (uint n = 0u; n < uint(NN4); ++n)
+                {
+                    ia[n] += dotPacked4x8EXT(int(a0[j]), int(wb.w[wq + j * UC + n]));
+                    ia[n] += dotPacked4x8EXT(int(a1[j]), int(wb.w[wq + (j + 4u) * UC + n]));
+                }
+            [[unroll]] for (uint n = 0u; n < uint(NN4); ++n)
+            {
+                const float sc = uintBitsToFloat(wb.w[wq + 8u * UC + n]);
+                acc[n] = fma(float(ia[n]), ts * sc, acc[n]);
+            }
+            a0 = n0; a1 = n1; ts = nts;
+        }
+#else
         STREAM_GEMM(acc, NN4, NHU, sc4, AO_ROW, AO_W, UC)
+#endif
         [[unroll]] for (uint n = 0u; n < uint(NN4); n += 2u)
         {
             const f16vec2 y = f16vec2(acc[n], acc[n + 1u]) + unpackFloat2x16(x0Word(tok, (col + n) / 2u));

@@ -69,6 +69,17 @@ KModelData loadKModel(const std::string& directory, bool dot2) {
         throw std::runtime_error("invalid K model sizes");
     m.hasRatioTables = lut.size() != KTableBytes;
     std::memcpy(m.offsets.data(), offsets.data() + 16, sizeof(m.offsets));
+    // int8 QKV/output-projection packages (compile_k.py K_I8_QKV/K_I8_WO): their qkv and wo matrices are packed as
+    // [K/4][N] int8 words followed by per-column f32 scales inside the same tensor spans, so they are not pair-
+    // interleaved here; the other matrices keep the f16 pair interleave layer_dot2.comp reads.
+    uint32_t i8flags = 0;
+    if (fileExists(directory + "/int8_qkvwo.bin")) {
+        auto marker = readFile(directory + "/int8_qkvwo.bin");
+        if (marker.size() != 8 || std::memcmp(marker.data(), "D4K8", 4))
+            throw std::runtime_error("invalid int8 QKV/WO marker");
+        std::memcpy(&i8flags, marker.data() + 4, 4);
+        if (i8flags & ~3u) throw std::runtime_error("unsupported int8 QKV/WO marker flags");
+    }
     // layer_dot2.comp reads every matrix W[K][N] with each pair of rows interleaved, so one 32-bit word holds
     // W[2i][n] and W[2i+1][n] (test_k.py dot2_weights): done here, on the validated spans, in place
     std::vector<char> pairs;
@@ -79,9 +90,9 @@ KModelData loadKModel(const std::string& directory, bool dot2) {
             if (offset % 16 || (uint64_t(offset) + elements) * 2 > weights.size())
                 throw std::runtime_error(std::string("invalid tensor span in ") + KLayerNames[i]);
         };
-        auto matrix = [&](unsigned slot, uint32_t k, uint32_t n) {
+        auto matrix = [&](unsigned slot, uint32_t k, uint32_t n, uint32_t i8bit = 0) {
             span(slot, uint64_t(k) * n);
-            if (!dot2) return;
+            if (!dot2 || (i8bit && (i8flags & i8bit))) return;
             uint16_t* w = reinterpret_cast<uint16_t*>(weights.data()) + layer[slot];
             pairs.resize(size_t(k) * n * 2);
             uint16_t* t = reinterpret_cast<uint16_t*>(pairs.data());
@@ -91,8 +102,8 @@ KModelData loadKModel(const std::string& directory, bool dot2) {
         };
         for (unsigned j = 0; j < 4; ++j) span(j, 16 * c);
         for (unsigned h = 0; h < KHeads[i]; ++h) {
-            for (unsigned j = 0; j < 3; ++j) matrix(4 + 5 * h + j, c, 32);
-            span(7 + 5 * h, 4096); matrix(8 + 5 * h, 32, c);
+            for (unsigned j = 0; j < 3; ++j) matrix(4 + 5 * h + j, c, 32, 1u);
+            span(7 + 5 * h, 4096); matrix(8 + 5 * h, 32, c, 2u);
         }
         for (unsigned ch = 0; ch < c / 8; ++ch) {
             matrix(44 + 3 * ch, c, 32); span(45 + 3 * ch, 512); matrix(46 + 3 * ch, 32, c);

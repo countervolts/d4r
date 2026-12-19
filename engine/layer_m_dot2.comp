@@ -49,6 +49,17 @@ layout(local_size_x = 32 * NW) in;
 #include "m_buffers.hlsli"
 #else
 layout(set = 0, binding = 0, std430) readonly buffer Pb { int W; int Hh; int sx; int sy; uint o[72]; } p;
+// Compile-time parameter offsets (D4RM0007 / D4RL0002 layout, test_m.pack_layer): identical for M and L
+// shared network layers and HDR/LDR packages.  Fall back to the runtime block for other shapes.
+#if C == 64 && NH == 2
+const uint PO[72] = uint[72](0u, 64u, 1088u, 1152u, 4096u, 6144u, 2176u, 0u, 8192u, 10240u, 2432u, 2048u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 12288u, 2688u, 14336u, 16384u, 3200u, 18432u, 20480u, 3712u, 22528u, 24576u, 4224u, 26624u, 28672u, 4736u, 30720u, 32768u, 5248u, 34816u, 36864u, 5760u, 38912u, 40960u, 6272u, 43008u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 45056u, 6784u, 0u, 0u);
+#elif C == 96 && NH == 4
+const uint PO[72] = uint[72](0u, 96u, 1632u, 1728u, 12288u, 15360u, 3264u, 0u, 18432u, 21504u, 3520u, 3072u, 24576u, 27648u, 3776u, 6144u, 30720u, 33792u, 4032u, 9216u, 36864u, 4288u, 39936u, 43008u, 4800u, 46080u, 49152u, 5312u, 52224u, 55296u, 5824u, 58368u, 61440u, 6336u, 64512u, 67584u, 6848u, 70656u, 73728u, 7360u, 76800u, 79872u, 7872u, 82944u, 86016u, 8384u, 89088u, 92160u, 8896u, 95232u, 98304u, 9408u, 101376u, 104448u, 9920u, 107520u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 110592u, 10432u, 0u, 0u);
+#elif C == 128 && NH == 4
+const uint PO[72] = uint[72](0u, 128u, 2176u, 2304u, 16384u, 20480u, 4352u, 0u, 24576u, 28672u, 4608u, 4096u, 32768u, 36864u, 4864u, 8192u, 40960u, 45056u, 5120u, 12288u, 49152u, 5376u, 53248u, 57344u, 5888u, 61440u, 65536u, 6400u, 69632u, 73728u, 6912u, 77824u, 81920u, 7424u, 86016u, 90112u, 7936u, 94208u, 98304u, 8448u, 102400u, 106496u, 8960u, 110592u, 114688u, 9472u, 118784u, 122880u, 9984u, 126976u, 131072u, 10496u, 135168u, 139264u, 11008u, 143360u, 147456u, 11520u, 151552u, 155648u, 12032u, 159744u, 163840u, 12544u, 167936u, 172032u, 13056u, 176128u, 0u, 0u, 0u, 0u);
+#else
+#define PO p.o
+#endif
 layout(set = 0, binding = 1, std430) readonly buffer Wb { uint w[]; } wb;             // binary16 pairs
 layout(set = 0, binding = 2, std430) readonly buffer W16 { uint w[]; } w16;           // f16 vectors, as pairs
 layout(set = 0, binding = 3, std430) readonly buffer Ib { uint a[]; } inb;            // FP8 [H][W][C]; decoders [H/2][W/2][XC]
@@ -251,10 +262,10 @@ void main()
         {
             const uint qd = task % UC, r0 = (task / UC) * ER;
             const uint col = 4u * qd, q = col / UC, c = col % UC;
-            const uvec2 b01 = uvec2(f16w(p.o[69] + col), f16w(p.o[69] + col + 2u));
+            const uvec2 b01 = uvec2(f16w(PO[69] + col), f16w(PO[69] + col + 2u));
             float e[ER][4];
             [[unroll]] for (uint r = 0u; r < ER; ++r) { e[r][0] = lo(b01.x); e[r][1] = hi(b01.x); e[r][2] = lo(b01.y); e[r][3] = hi(b01.y); }
-            const uint wbase = p.o[68] / 2u + col;
+            const uint wbase = PO[68] / 2u + col;
 #if EXPAND_INT8
             {
                 int ie[ER][4];
@@ -341,7 +352,7 @@ void main()
         const f16vec2 x = unpackFloat2x16(L[XA + (lane + 32u * t) * RS + (wave * CW + n) / 2u]);
         const vec2 f = vec2(x);
         s2[t] += f.x * f.x + f.y * f.y;
-        const f16vec2 y = x + unpackFloat2x16(f16w(p.o[1] + wave * CW + n));
+        const f16vec2 y = x + unpackFloat2x16(f16w(PO[1] + wave * CW + n));
         acc[t][n] = float(y.x); acc[t][n + 1u] = float(y.y);
     }
 #define NORM_SUMS L[RH + wave * 64u + lane] = floatBitsToUint(s2[0]); L[RH + wave * 64u + lane + 32u] = floatBitsToUint(s2[1]);
@@ -362,7 +373,7 @@ void main()
     NORM_SUMS
     barrier();
     float tokScale1[2];
-    normInt8(p.o[0], tokScale1);
+    normInt8(PO[0], tokScale1);
     barrier();
     // ------------------------------------------------------------ attention: wave h TSPLIT + tb is head h for the lane's
     // tokens from slot tb on
@@ -374,13 +385,13 @@ void main()
         {
             int ia[TT][32];
             [[unroll]] for (uint t = 0u; t < TT; ++t) [[unroll]] for (uint n = 0u; n < 32u; ++n) ia[t][n] = 0;
-            const uint wq = p.o[4u + 4u * h] / 2u;
+            const uint wq = PO[4u + 4u * h] / 2u;
             gemmHeadI8(ia, wq, tb);
             [[unroll]] for (uint t = 0u; t < TT; ++t) [[unroll]] for (uint n = 0u; n < 32u; n += 2u)
             {
                 const float ts = tokScale1[tb + t];
-                qc[t][n / 2u] = q8p(float(ia[t][n]) * (ts * uintBitsToFloat(wb.w[wq + (UC / 4u) * 32u + n])),
-                                    float(ia[t][n + 1u]) * (ts * uintBitsToFloat(wb.w[wq + (UC / 4u) * 32u + n + 1u])));
+                qc[t][n / 2u] = packFloat2x16(f16vec2(float(ia[t][n]) * (ts * uintBitsToFloat(wb.w[wq + (UC / 4u) * 32u + n])),
+                                    float(ia[t][n + 1u]) * (ts * uintBitsToFloat(wb.w[wq + (UC / 4u) * 32u + n + 1u]))));
             }
         }
         {
@@ -388,7 +399,7 @@ void main()
             {
                 int ia[TT][32];
                 [[unroll]] for (uint t = 0u; t < TT; ++t) [[unroll]] for (uint n = 0u; n < 32u; ++n) ia[t][n] = 0;
-                const uint wq = p.o[5u + 4u * h] / 2u;
+                const uint wq = PO[5u + 4u * h] / 2u;
                 gemmHeadI8(ia, wq, tb);
                 [[unroll]] for (uint t = 0u; t < TT; ++t) [[unroll]] for (uint n = 0u; n < 32u; ++n)
                     a[t][n] = float(ia[t][n]) * (tokScale1[tb + t] * uintBitsToFloat(wb.w[wq + (UC / 4u) * 32u + n]));
@@ -402,7 +413,7 @@ void main()
         }
         // scores of the lane's query against the window's 16 keys: the own group of eight (keys 8 og + r), then the other
         // (the registers of the two groups swapped), plus the relative position bias [query][key], one binary16 rounding
-        const uint og = (lane >> 3) & 1u, qr = lane & 15u, ob = p.o[6u + 4u * h];
+        const uint og = (lane >> 3) & 1u, qr = lane & 15u, ob = PO[6u + 4u * h];
         uint e[TT][2][4];       // [token][group: own, other][key pair] softmax numerators, binary16 pairs
         [[unroll]] for (uint g = 0u; g < 2u; ++g)
         {
@@ -449,7 +460,7 @@ void main()
         [[unroll]] for (uint t = 0u; t < TT; ++t)
         {
             float mx = 0.0;
-            [[unroll]] for (uint n = 0u; n < 32u; ++n) { o[t][n] = e4m3GridF32(o[t][n]); mx = max(mx, abs(o[t][n])); }
+            [[unroll]] for (uint n = 0u; n < 32u; ++n) { mx = max(mx, abs(o[t][n])); }
             L[RH + h * 64u + lane + 32u * (tb + t)] = floatBitsToUint(mx);
         }
         barrier();      // every wave has read the normalised rows and written its largest magnitudes
@@ -476,7 +487,7 @@ void main()
         }
         int ia[2][CW];
         [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < CW; ++n) ia[t][n] = 0;
-        const uint wq = p.o[7u] / 2u, c0 = wave * CW;
+        const uint wq = PO[7u] / 2u, c0 = wave * CW;
         [[dont_unroll]] for (uint kq = 0u; kq < NA / 4u; kq += 4u)
         {
             uvec4 a[2];
@@ -504,13 +515,13 @@ void main()
         L[XA + (lane + 32u * t) * RS + (wave * CW + n) / 2u] = packFloat2x16(x);
         const vec2 f = vec2(x);
         s2[t] += f.x * f.x + f.y * f.y;
-        const f16vec2 y = x + unpackFloat2x16(f16w(p.o[3] + wave * CW + n));
+        const f16vec2 y = x + unpackFloat2x16(f16w(PO[3] + wave * CW + n));
         acc[t][n] = float(y.x); acc[t][n + 1u] = float(y.y);
     }
     NORM_SUMS
     barrier();
     float tokScale[2];
-    normInt8(p.o[2], tokScale);
+    normInt8(PO[2], tokScale);
     barrier();
     // ------------------------------------------------------------ the MLP, two chunks of 32 hidden channels (NGX's
     // w1 / b1 / w2 blocks c and c + 1) at a time, so their scales meet in one exchange (the residual stays f32 across
@@ -526,12 +537,12 @@ void main()
             {
                 [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < HW; n += 2u)
                 {
-                    const uint b = f16w(p.o[21u + 3u * (c + k)] + col + n);
+                    const uint b = f16w(PO[21u + 3u * (c + k)] + col + n);
                     hh[t][k * HW + n] = lo(b); hh[t][k * HW + n + 1u] = hi(b);
                 }
                 int ia[2][HW];
                 [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < HW; ++n) ia[t][n] = 0;
-                const uint wq = p.o[20u + 3u * (c + k)] / 2u;
+                const uint wq = PO[20u + 3u * (c + k)] / 2u;
                 gemmI8(ia, UC / 4u, wq + col);
                 [[unroll]] for (uint n = 0u; n < HW; ++n)
                 {
@@ -594,7 +605,7 @@ void main()
                 int ia[2][CW];
                 [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < CW; ++n) ia[t][n] = 0;
 #endif
-                const uint wq = p.o[22u + 3u * (c + k)] / 2u;
+                const uint wq = PO[22u + 3u * (c + k)] / 2u;
                 [[unroll]] for (uint kq = 0u; kq < 8u; kq += 4u)
                 {
                     uvec4 a[2];
@@ -615,7 +626,7 @@ void main()
 #endif
             }
 #if MLP_PAIR_SCALE
-            const uint ws = p.o[22u + 3u * c] / 2u + 8u * UC;
+            const uint ws = PO[22u + 3u * c] / 2u + 8u * UC;
             [[unroll]] for (uint n = 0u; n < CW; ++n)
             {
                 const float sw = uintBitsToFloat(wb.w[ws + c0 + n]);
@@ -623,7 +634,6 @@ void main()
             }
 #endif
         }
-        barrier();
     }
     // ------------------------------------------------------------ the block output: q8 of the binary16 stream, into the
     // rows, then out

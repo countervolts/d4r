@@ -25,6 +25,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "fp8_soft.glsl"
 #define ENC0_DEDUP 1
+#define ENC0_PAIRS 1
 #define F8T float16_t
 #define F8OF(h) e4m3Round(float(h))
 #elif defined(D4R_HLSL)
@@ -172,11 +173,19 @@ shared uint FE[64 * 68];
 #include "enc0_features.glsl"
 void gatherPixel(uint pi, ivec2 block, uint first, float e1, float e2, bool fusedFourth)
 {
+#if ENC0_PAIRS
+    uint fe[16];
+    gatherFeatures(pi, block, e1, e2, fusedFourth, fe);
+    const uint px = pi & 7u, py = pi >> 3;
+    const uint at = (first + (py >> 1) * 4u + (px >> 1)) * 68u + ((py & 1u) * 2u + (px & 1u)) * 16u;
+    [[unroll]] for (uint k = 0u; k < 16u; ++k) FE[at + k] = fe[k];
+#else
     float16_t fe[32];
     gatherFeatures(pi, block, e1, e2, fusedFourth, fe);
     const uint px = pi & 7u, py = pi >> 3;
     const uint at = (first + (py >> 1) * 4u + (px >> 1)) * 68u + ((py & 1u) * 2u + (px & 1u)) * 16u;
     for (uint k = 0u; k < 32u; k += 2u) FE[at + k / 2u] = packFloat2x16(f16vec2(fe[k], fe[k + 1u]));
+#endif
 }
 uvec4 fe4(uint i) { return uvec4(FE[i], FE[i + 1u], FE[i + 2u], FE[i + 3u]); }
 // the block of token b (0..63) of this workgroup: 2x2 blocks of 8x8 pixels

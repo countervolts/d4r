@@ -768,6 +768,18 @@ bool native_split_frame(Feature& feature,  ID3D12GraphicsCommandList* list,  uin
     if (!d4r_split::begin(list, part.list, feature.splitFence, frame, part.retire, part.retireValue, done, &part,
                           beforeSecond, beforeOwner))
     {
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1) < 32)
+        {
+            uint64_t existing = 0;
+            const char* why = d4r_split::refusal(list, &existing);
+            if (existing != 0)
+                logf("feature %u frame %u: the command list could not be split: %s (split at frame %llu)", feature.handle.Id,
+                     frame, why, static_cast<unsigned long long>(existing));
+            else
+                logf("feature %u frame %u: the command list could not be split: %s", feature.handle.Id, frame,
+                     why != nullptr ? why : "no reason found (a race with the list's submission?)");
+        }
         part.list->Close();
         part.retire->Signal(part.retireValue);
         return false;
