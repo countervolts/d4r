@@ -1634,8 +1634,9 @@ def _enc0g_2w_pack(source, stage):
     if m_start < 0 or m_end < 0 or tail_end < 0:
         return source
     store_blk = source[m_end:tail_end]
-    # Verify expected 16 half-1 feature registers and 3 saved half registers before rewriting.
-    if ('r241);' not in store_blk or 'float16BitsToUint16(rs138)' not in store_blk or
+    # Verify expected 16 half-1 feature registers and 3 saved half registers before rewriting. The stores' values
+    # may be parenthesised: gen_rr2_enc0.py writes them through RR2_RECW(w), which is (w) outside RR_GFX11.
+    if (not re.search(r'\br241\)*;', store_blk) or 'float16BitsToUint16(rs138)' not in store_blk or
             'float16BitsToUint16(rs255)' not in store_blk):
         return source
     out = source.replace('#define D4R_THREADS 32', '#define D4R_THREADS 64', 1)
