@@ -325,6 +325,7 @@ struct Model::Impl {
     std::vector<char> weightBytes, lutBytes;   // until recordUpload
     std::array<std::array<uint32_t, 108>, KLayers> offsets{};
     std::array<Pipeline, KLayers> network;
+    bool adaptiveSplit = false;      // marker dot2_split_adaptive.bin: enc3/dec3 split phases are retuned (model marker)
     // layer_dot2_split.comp: a layer as up to seven dispatches (<layer>_dot2_s1..s7.spv; <layer>_dot2_split.bin holds
     // each phase's z group count, 0 for none), used when the model folder has it (D4R_ENGINE_K_SPLIT=0 ignores it):
     // the same results over many more workgroups, for the deep layers' few windows
@@ -370,6 +371,9 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     if (network == KNetwork::Auto) network = m.device.coopmat ? KNetwork::Matrix : KNetwork::Dot2;
 #endif
     m.dot2 = network == KNetwork::Dot2;
+    // An int8 QKV/output-projection K package is only supported by the Vulkan dot2 (no cooperative matrices) network.
+    const bool i8Package = exists(directory + "/int8_qkvwo.bin");
+    if (i8Package && !m.dot2) throw std::runtime_error("this int8 QKV/WO K model needs the dot2 network (no cooperative matrices)");
     auto data = loadKModel(directory, m.dot2);
     m.hasDirectOrigins = data.hasDirectOrigins; m.hasRegularDepth = data.hasRegularDepth;
     m.hasDisplayMotion = data.hasDisplayMotion; m.hasGameExposure = data.hasGameExposure;
@@ -392,6 +396,10 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     m.weights.create(m.device, weights.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     m.lut.create(m.device, lut.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     m.weightBytes = std::move(weights); m.lutBytes = std::move(lut);
+    if (m.dot2 && exists(directory + "/dot2_split_adaptive.bin")) {
+        const auto marker = read(directory + "/dot2_split_adaptive.bin");
+        m.adaptiveSplit = marker.size() == 8 && !std::memcmp(marker.data(), "D4RSPL01", 8);
+    }
     const auto b = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, s = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     for (unsigned i = 0; i < KLayers; ++i) {
         std::string spv = directory + "/" + Names[i] + (m.dot2 ? "_dot2.spv" : llpcTiles ? "_llpc.spv" : ".spv");
@@ -404,9 +412,12 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
         m.network[i].create(device, spv, {b,b,b,b,b,b}, 32, cache);
         const char* splitEnv = std::getenv("D4R_ENGINE_K_SPLIT");
         const std::string base = directory + "/" + Names[i] + "_dot2_s", zFile = directory + "/" + Names[i] + "_dot2_split.bin";
+        // enc3 and dec3 have enough windows on RDNA2 (20-30 at 720p, 40-54 at 1080p) that the whole layer beats
+        // the split phases' global scratch traffic; run them whole unless D4R_ENGINE_K_SPLIT=1 forces split.
+        const bool forceSplit = splitEnv && !std::strcmp(splitEnv, "1");
         // not on AMD's Windows driver: the split phases use the same v_dot2 products its LLPC rejects (no _llpc build
         // of them), so the layer runs whole there, as its _dot2_llpc.spv
-        if (m.dot2 && !(splitEnv && !std::strcmp(splitEnv, "0")) && exists(zFile) &&
+        if (m.dot2 && !(splitEnv && !std::strcmp(splitEnv, "0")) && (forceSplit || (i != 3 && i != 7) || m.adaptiveSplit) && exists(zFile) &&
             driverId(physical) != VK_DRIVER_ID_AMD_PROPRIETARY) {
             const auto zb = read(zFile);
             bool all = zb.size() == sizeof(m.phaseZ[i]);
@@ -546,6 +557,7 @@ struct Engine::Impl {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, KLayers> layerSets{};
     std::array<VkDescriptorSet, KLayers> phaseSets{};   // split layers: the six bindings + the scratch buffer
+    std::array<bool, KLayers> runSplit{};               // this engine's selected split schedule (geometry-adaptive)
     Buffer scratch;
     std::array<VkDescriptorSet, 2> inputSets{}, outputSets{};
     VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
@@ -585,6 +597,27 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         shape.outputHeight > d.properties.limits.maxImageDimension2D / 2) throw std::runtime_error("unsupported output dimensions");
     auto base = shape.layers[0];
     validateKShape(shape);
+    {
+        const char* splitEnv = std::getenv("D4R_ENGINE_K_SPLIT");
+        const bool noSplit = splitEnv && !std::strcmp(splitEnv, "0");
+        const bool forceSplit = splitEnv && !std::strcmp(splitEnv, "1");
+        for (unsigned i = 0; i < KLayers; ++i) {
+            bool on = e.model.split[i] && !noSplit;
+            if (on && (i == 3 || i == 7)) {
+                if (forceSplit) on = true;
+                else if (!e.model.adaptiveSplit) on = false;
+                else {
+                    // Tuned enc3/dec3 split phases win only when the geometry has enough windows to amortise their
+                    // scratch traffic: worst-case windows over every legal shift (smax = 6 for i != 5), e.g. 30 at
+                    // 720p (whole), 54 at 1080p (split), 160 at 4K (split).
+                    const auto& ls = shape.layers[i];
+                    const VkDeviceSize windows = VkDeviceSize((ls.w + 6 + 7) / 8) * ((ls.h + 6 + 7) / 8);
+                    on = windows >= 36;
+                }
+            }
+            e.runSplit[i] = on;
+        }
+    }
     e.external = external != nullptr;
     e.compactHead = external && external->compactHead;
     if (e.compactHead && !e.model.head32) throw std::runtime_error("the network writes the compact head but the model has no output stage for it");
@@ -636,9 +669,13 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
     // (C, 4C, C per token), Q K V (3 x 32 per head and token), attention outputs (32 per head)
     VkDeviceSize scratchBytes = 0;
     for (unsigned i = 0; i < KLayers && !e.external; ++i)
-        if (e.model.split[i]) {
+        if (e.runSplit[i]) {
             const auto& ls = shape.layers[i];
-            const VkDeviceSize windows = VkDeviceSize((ls.w + ls.sx + 7) / 8) * ((ls.h + ls.sy + 7) / 8);
+            // Worst case over every window shift a frame may use (validateKFrame: 0..7 for dec5, even for the rest):
+            // the phases index scratch by the frame's own nWin, which can exceed the construction-time shape shifts
+            // (e.g. 1280x720 enc4/dec4 at shift (6,4) has 12 windows against 9 for the shape's (4,4)).
+            const int smax = i == 5 ? 7 : 6;
+            const VkDeviceSize windows = VkDeviceSize((ls.w + smax + 7) / 8) * ((ls.h + smax + 7) / 8);
             scratchBytes = std::max(scratchBytes, windows * 64 * (Channels[i] * 7 + KHeads[i] * 128) * 2);
         }
     if (scratchBytes) {
@@ -646,7 +683,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         e.scratch.create(d, scratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         e.activations += e.scratch.size;
         for (unsigned i = 0; i < KLayers; ++i) {
-            if (!e.model.split[i]) continue;
+            if (!e.runSplit[i]) continue;
             unsigned first = 0;
             while (!e.model.phaseZ[i][first]) ++first;
             auto set = e.phaseSets[i] = descriptorSet(dev, e.pool, e.model.phases[i][first].descriptors);
@@ -882,7 +919,7 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     for (unsigned i = 0; i < layers; ++i) {
         memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        if (e.model.split[i] && e.scratch.handle) {
+        if (e.runSplit[i] && e.scratch.handle) {
             const auto& ph = e.model.phases[i];
             bool first = true;
             for (unsigned k = 0; k < 7; ++k) {

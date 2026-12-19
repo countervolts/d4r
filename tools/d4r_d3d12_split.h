@@ -341,6 +341,26 @@ inline bool begin(ID3D12GraphicsCommandList* list, ID3D12GraphicsCommandList* se
     return false;
 }
 
+// Why begin() refuses `list` right now (nullptr: it would not): for the log when a split fails. *existing receives the
+// value of the split already on `list`, if that is the reason.
+inline const char* refusal(ID3D12GraphicsCommandList* list, uint64_t* existing = nullptr)
+{
+    using namespace detail;
+    if (!ready.load())
+        return "the split hooks are not installed";
+    std::lock_guard<std::mutex> lock(mutex);
+    if (const Split* split = find(list))
+    {
+        if (existing != nullptr) *existing = split->value;
+        return split->closed ? "the list is still split from an earlier evaluation (closed, not executed yet)"
+                             : "the list is still split from an earlier evaluation (still recording)";
+    }
+    for (const auto& split : splits)
+        if (split.list.load() == nullptr)
+            return nullptr;
+    return "all split slots are in use";
+}
+
 // A split whose second part is `second` outlives the owner of its objects: a feature released between the evaluation
 // that split the game's list and the list's submission (issue #75: Delta Force switching DLSS quality on RDNA 3 kept
 // recording into the released second part, and the new feature's first evaluation crashed in it). The split keeps

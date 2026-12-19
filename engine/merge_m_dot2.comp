@@ -28,6 +28,14 @@ layout(local_size_x = 32 * NW) in;
 #include "m_buffers.hlsli"
 #else
 layout(set = 0, binding = 0, std430) readonly buffer Pb { int W; int Hh; int sx; int sy; uint o[72]; } p;
+// Compile-time merge matrix / bias offsets (identical in M and L shared encoder blocks, HDR/LDR)
+#if C == 64 && XC == 96
+const uint PO[72] = uint[72](0u, 64u, 1088u, 1152u, 4096u, 6144u, 2176u, 0u, 8192u, 10240u, 2432u, 2048u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 12288u, 2688u, 14336u, 16384u, 3200u, 18432u, 20480u, 3712u, 22528u, 24576u, 4224u, 26624u, 28672u, 4736u, 30720u, 32768u, 5248u, 34816u, 36864u, 5760u, 38912u, 40960u, 6272u, 43008u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 45056u, 6784u, 0u, 0u);
+#elif C == 96 && XC == 128
+const uint PO[72] = uint[72](0u, 96u, 1632u, 1728u, 12288u, 15360u, 3264u, 0u, 18432u, 21504u, 3520u, 3072u, 24576u, 27648u, 3776u, 6144u, 30720u, 33792u, 4032u, 9216u, 36864u, 4288u, 39936u, 43008u, 4800u, 46080u, 49152u, 5312u, 52224u, 55296u, 5824u, 58368u, 61440u, 6336u, 64512u, 67584u, 6848u, 70656u, 73728u, 7360u, 76800u, 79872u, 7872u, 82944u, 86016u, 8384u, 89088u, 92160u, 8896u, 95232u, 98304u, 9408u, 101376u, 104448u, 9920u, 107520u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 110592u, 10432u, 0u, 0u);
+#else
+#define PO p.o
+#endif
 layout(set = 0, binding = 1, std430) readonly buffer Wb { uint w[]; } wb;
 layout(set = 0, binding = 2, std430) readonly buffer W16 { uint w[]; } w16;
 layout(set = 0, binding = 3, std430) readonly buffer Ib { uint a[]; } inb;            // FP8 [H][W][C]: the block output
@@ -50,7 +58,7 @@ void main()
     float acc[2][XW];
     [[unroll]] for (uint n = 0u; n < XW; n += 2u)
     {
-        const f16vec2 b = unpackFloat2x16(w16.w[(p.o[69] + col0 + n) / 2u]);
+        const f16vec2 b = unpackFloat2x16(w16.w[(PO[69] + col0 + n) / 2u]);
         [[unroll]] for (uint t = 0u; t < 2u; ++t) { acc[t][n] = float(b.x); acc[t][n + 1u] = float(b.y); }
     }
     for (uint s = 0u; s < 4u; ++s)
@@ -90,7 +98,7 @@ void main()
         [[unroll]] for (uint t = 0u; t < 2u; ++t) sc[t] = float(e4m3Value(MX[lane + 32u * t])) * (1.0 / 127.0);
         int ia[2][XW];
         [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < XW; ++n) ia[t][n] = 0;
-        const uint wbase = p.o[68] / 2u + s * (UC / 4u) * uint(XC) + col0;
+        const uint wbase = PO[68] / 2u + s * (UC / 4u) * uint(XC) + col0;
         [[dont_unroll]] for (uint kq = 0u; kq < UC / 4u; kq += 4u)
         {
             const uvec4 a0 = lds4(lane * QS + kq), a1 = lds4((lane + 32u) * QS + kq);
@@ -103,7 +111,7 @@ void main()
         }
         [[unroll]] for (uint n = 0u; n < XW; ++n)
         {
-            const float sw = uintBitsToFloat(wb.w[p.o[68] / 2u + UC * uint(XC) + col0 + n]);
+            const float sw = uintBitsToFloat(wb.w[PO[68] / 2u + UC * uint(XC) + col0 + n]);
             [[unroll]] for (uint t = 0u; t < 2u; ++t) acc[t][n] += float(ia[t][n]) * (sc[t] * sw);
         }
     }

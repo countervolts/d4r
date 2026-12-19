@@ -48,7 +48,7 @@ float colour1(float v) { return isinf(v) || isnan(v) ? 0.0 : min(v, 32752.0); }
 #else
 float colour1(float v) { return compress1(isinf(v) || isnan(v) ? 0.0 : min(v, 32752.0)); }
 #endif
-ivec2 texel(ivec2 t) { return ivec2(t.x > 0 ? min(t.x, EP.size.x - 1) : 0, t.y > 0 ? min(t.y, EP.size.y - 1) : 0); }
+ivec2 texel(ivec2 t) { return clamp(t, ivec2(0), EP.size - 1); }
 vec2 motion(ivec2 t) { return EP.mvScale * (EP.mvOffs + texelFetch(motionTex, texel(t), 0).xy); }
 #if !ENC0_PAIRS
 // NGX's dithered truncation of an f16 value to the FP8 grid
@@ -91,7 +91,7 @@ void gatherFeatures(uint pi, ivec2 block, float e1, float e2, bool fusedFourth, 
     {
         // one vector per pixel, no depth: the display-resolution texel the pixel's unjittered centre falls in
         const ivec2 t = ivec2(floor(f * EP.mvPix));
-        mvA = EP.mvScale * (EP.mvOffs + texelFetch(motionTex, ivec2(t.x > 0 ? min(t.x, EP.mvMax.x) : 0, t.y > 0 ? min(t.y, EP.mvMax.y) : 0), 0).xy);
+        mvA = EP.mvScale * (EP.mvOffs + texelFetch(motionTex, clamp(t, ivec2(0), EP.mvMax), 0).xy);
         mvB = mvA; mvC = mvA;
     }
     else

@@ -200,6 +200,44 @@ def validate(index, weight_bytes):
                 raise ValueError(f'{name}: tensor at {offset} with {size} elements is outside/alignment-invalid')
 
 
+def pack_i8_weights(weights_path, index, qkv, wo):
+    """Quality-gated int8 K approximation (K_I8_QKV / K_I8_WO): repack the qkv and/or wo matrices of the copied
+    weights.bin in place into [K/4][N] int8 words (four K values per column word, low byte first) followed by N f32
+    per-column scales, inside each matrix's unchanged f16 span (fits for K >= 4; offset and size unchanged), and write
+    the int8_qkvwo.bin marker (magic D4K8 + flags bit0 qkv bit1 wo) the runtime reads. All other matrices stay
+    canonical f16 (the dot2 runtime still pair-interleaves them)."""
+    w = np.fromfile(weights_path, dtype='<f2')
+    buf = bytearray(w.tobytes())
+
+    def pack(off, k, n):
+        if off % 16 or k % 4:
+            raise ValueError('int8 weight slot alignment: offset must be 16 and K a multiple of 4')
+        wf = w[off:off + k * n].reshape(k, n).astype(np.float32)
+        mx = np.max(np.abs(wf), axis=0).astype(np.float32)
+        sc = (mx * (np.float32(1.0) / np.float32(127.0))).astype(np.float32)
+        inv = np.where(mx > 0, np.float32(127.0) / np.where(mx > 0, mx, np.float32(1.0)), np.float32(0.0)).astype(np.float32)
+        q = np.clip(np.rint(wf * inv[None, :]), -127, 127).astype(np.int8)
+        qu = q.reshape(k // 4, 4, n).astype(np.uint32) & 0xff
+        words = (qu[:, 0, :] | (qu[:, 1, :] << 8) | (qu[:, 2, :] << 16) | (qu[:, 3, :] << 24)).astype('<u4')
+        data = words.tobytes() + sc.astype('<f4').tobytes()
+        if len(data) > k * n * 2:
+            raise ValueError('int8 matrix packing exceeds its f16 tensor span')
+        d0 = (off // 2) * 4
+        buf[d0:d0 + len(data)] = data
+
+    for e in index.values():
+        c, h = e['C'], e['H']
+        for hh in range(h):
+            if qkv:
+                for j in range(3):
+                    pack(e['qkv'][3 * hh + j], c, 32)
+            if wo:
+                pack(e['wo'][hh], 32, c)
+    Path(weights_path).write_bytes(buf)
+    flags = (1 if qkv else 0) | (2 if wo else 0)
+    (Path(weights_path).parent / 'int8_qkvwo.bin').write_bytes(b'D4K8' + struct.pack('<I', flags))
+
+
 def d3d12_weight_tiles(index, weights, llpc=False, wvo_scaled=False):
     """Transpose individual 16x16 B-operand tiles, preserving binary16 bits and
     all offsets/strides. Nonmatrix data and the canonical Vulkan file are untouched.
@@ -292,6 +330,8 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
     the pending RDNA3 qualification are recorded in linux-k-stage-tuning.md."""
     if target not in ('windows', 'vkd3d'):
         raise ValueError('D3D12 target must be windows or vkd3d')
+    if os.environ.get('K_I8_QKV', '0') == '1' or os.environ.get('K_I8_WO', '0') == '1':
+        raise ValueError('K_I8_QKV/K_I8_WO int8 packing is Vulkan dot2 only; DXIL/D3D12 packaging is not supported')
     vkd3d = target == 'vkd3d'
     k_exact = os.environ.get('K_EXACT') == '1'
     fast_approx = os.environ.get('D4R_K_FAST_APPROX') == '1'
@@ -450,13 +490,18 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
 # dec4 .120 -> .059, dec3 .132 -> .088 ms. The C = 64 layers stay whole: enc2 split .139 against .127 whole with
 # layer_dot2.comp's SWZ (five windows per CU), dec2 and dec1 are slower split, and enc1's position-only attention has
 # no split. K_DOT2_SPLIT=0 builds none.
-SPLIT_WIDE = {'QS': 2, 'NN2': 16, 'NN4': 8, 'NN5': 16, 'NN6': 8, 'NN7': 8}
 SPLIT_NARROW = {'QS': 2, 'NN2': 8, 'NN4': 4, 'NN5': 8, 'NN6': 4, 'NN7': 4}
-DOT2_SPLIT = {'enc3': SPLIT_WIDE, 'dec3': SPLIT_WIDE,
-              'enc4': SPLIT_NARROW, 'dec5': SPLIT_NARROW, 'dec4': SPLIT_NARROW}
-# layer_dot2.comp defines per layer, before K_DOT2_DEFS. dec1 keeps the padded rows (SWZ=0): its swizzled five-window
-# build is .005 ms slower on the RDNA2 proxy (dec2 gains .028 from it, enc2 .027, enc1 nothing)
-DOT2_DEFS = {'dec1': ['-DSWZ=0']}
+SPLIT_TUNED = {'QS': 2, 'NN2': 16, 'NN4': 8, 'NN5': 8, 'NN6': 4, 'NN7': 4}
+SPLIT_ENC3 = {'QS': 2, 'NN2': 32, 'NN4': 8, 'NN5': 32, 'NN6': 8, 'NN7': 8}
+SPLIT_DEC3 = {'QS': 2, 'NN2': 32, 'NN4': 8, 'NN5': 32, 'NN6': 8}
+# enc3/dec3 have retuned split phases (marker dot2_split_adaptive.bin). The runtime runs them split only where the
+# geometry has enough windows (worst-case windows >= 36: not 720p, yes 1080p/4K) and whole elsewhere.
+DOT2_SPLIT = {'enc3': SPLIT_ENC3, 'enc4': SPLIT_TUNED, 'dec5': SPLIT_NARROW, 'dec4': SPLIT_TUNED, 'dec3': SPLIT_DEC3}
+# layer_dot2.comp defines per layer, before K_DOT2_DEFS. dec1 uses SWZ (explicit so out0 is declared readable for the
+# decoder's parked x0): RX 6600 XT 32 CU, 640x360 -> 1280x720, dec1 SWZ=1 (SEQATT=1, 5 waves/SIMD instead of 4) is
+# 24-32 us/frame faster than SWZ=0 and byte-identical on the four synthetic frames; the old 6-CU proxy measured the
+# swizzled build .005 ms slower.
+DOT2_DEFS = {'dec1': ['-DSWZ=1']}
 
 
 def split_groups(e, t):
@@ -512,6 +557,9 @@ def main():
         p.error('--hip needs --capture (the weights come from a captured frame)')
     if a.hip_accuracy and not a.hip:
         p.error('--hip-accuracy needs --hip')
+    i8_qkv = os.environ.get('K_I8_QKV', '0') == '1'
+    i8_wo = os.environ.get('K_I8_WO', '0') == '1'
+    i8_extra = (['-DD4R_K_I8_QKV=1'] if i8_qkv else []) + (['-DD4R_K_I8_WO=1'] if i8_wo else [])
     weights = Path(str(a.model_prefix) + '.bin')
     index = json.loads(Path(str(a.model_prefix) + '.json').read_text())
     validate(index, weights.stat().st_size)
@@ -523,6 +571,10 @@ def main():
         print('warning: one reconstruction table only; output at other upscaling ratios will not match NGX', file=sys.stderr)
     a.output.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(weights, a.output / 'weights.bin')
+    if i8_qkv or i8_wo:
+        pack_i8_weights(a.output / 'weights.bin', index, i8_qkv, i8_wo)
+    else:
+        (a.output / 'int8_qkvwo.bin').unlink(missing_ok=True)
     shutil.copyfile(a.lut, a.output / 'lut.bin')
     # Only offsets; dimensions and window shifts belong to the Engine, not the Model.
     class ZeroShape:
@@ -550,14 +602,20 @@ def main():
             extra = os.environ.get('K_DOT2_DEFS', '').split() + os.environ.get('K_DOT2_DEFS_' + name.upper(), '').split()
             given = {d.split('=')[0] for d in extra}
             nw = [d for d in nw + DOT2_DEFS.get(name, []) if d.split('=')[0] not in given]
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra),
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + i8_extra),
                             str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2.spv'))], check=True)
             # AMD's Windows driver (LLPC) rejects SPV_VALVE_mixed_float_dot_product (capability 6912): the same layer
             # with the f16 pair products as two f32 FMAs (runtime.cpp loads it on that driver only)
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + ['-DD4R_PORTABLE_DOT2=1']),
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + ['-DD4R_PORTABLE_DOT2=1'] + i8_extra),
                             str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2_llpc.spv'))], check=True)
             if name in DOT2_SPLIT and os.environ.get('K_DOT2_SPLIT', '1') != '0':
-                compile_split(a.output, name, e, nw + extra)
+                compile_split(a.output, name, e, nw + extra + i8_extra)
+    # enc3/dec3 split-phase tuning marker (runtime.cpp: geometry-adaptive schedule; absent on older packages)
+    adaptive = os.environ.get('K_DOT2_SPLIT', '1') != '0' and 'enc3' in DOT2_SPLIT and 'dec3' in DOT2_SPLIT
+    if adaptive:
+        (a.output / 'dot2_split_adaptive.bin').write_bytes(b'D4RSPL01')
+    else:
+        (a.output / 'dot2_split_adaptive.bin').unlink(missing_ok=True)
 
     # The colour history as three images (Y and Co; Cg; alpha) instead of one RGBA16F image: the input stage takes no
     # alpha and is bound by the memory it reads (RX 7700 XT, 2560x1440: whole frame 28 us faster; the same frames).

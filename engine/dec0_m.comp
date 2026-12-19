@@ -164,7 +164,7 @@ shared f16vec4 EO[16 * 88 / 4];
 #endif
 #endif
 #ifndef D4R_HLSL
-#if WIDE
+#if WIDE || DOT2
 f16vec4 q8(f16vec4 v) { return f16vec4(unpackFloat2x16(e4m3RoundHalf2(v.xy)), unpackFloat2x16(e4m3RoundHalf2(v.zw))); }
 #else
 f16vec4 q8(f16vec4 v) { return f16vec4(q8(v.x), q8(v.y), q8(v.z), q8(v.w)); }

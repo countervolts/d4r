@@ -127,7 +127,7 @@ def dot2_merge_defines(name):
     """merge_m_dot2.comp's build of an encoder's patch merge: channels, merged channels, waves per 8x8 merged tokens
     (the faster count on the Steam Deck)"""
     C, heads, NPM, CIN = mm.LAYERS[name]
-    return [f'-DC={C}', f'-DXC={NPM}', f'-DNW={ {"enc1": 4, "enc2": 8}[name]}']
+    return [f'-DC={C}', f'-DXC={NPM}', f'-DNW={ {"enc1": 8, "enc2": 8}[name]}']
 
 
 def widen(b8, o, name):
