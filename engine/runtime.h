@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <type_traits>
 
 #include "k_frame.h"
 #include "m_shared.h"
@@ -234,7 +235,12 @@ struct RFrameImages {
     VkImageLayout disocclusionMaskLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout subsurfaceGuideLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout colorBeforeParticlesLayout = VK_IMAGE_LAYOUT_GENERAL;
+    // The runtimes find a frame's cached descriptor sets with memcmp over this struct: no padding may be left
+    // uninitialised (11 layouts after 11 views left 4 tail bytes, so every frame looked new and Ray Reconstruction
+    // ran out of binding slots and fell back to CUDA at frame 33)
+    uint32_t reserved = 0;
 };
+static_assert(std::has_unique_object_representations_v<RFrameImages>, "RFrameImages must have no padding (memcmp)");
 struct RFrameSettings {
     float jitter[2] = {0, 0};         // Jitter.Offset, render pixels
     float motionScale[2] = {1, 1};    // MV.Scale
