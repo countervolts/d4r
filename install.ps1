@@ -266,8 +266,15 @@ function Get-Python {
         $exe = $candidate[0]
         $arguments = @($candidate | Select-Object -Skip 1)
         if (Get-Command $exe -ErrorAction SilentlyContinue) {
-            $found = Native { & $exe @arguments -c 'import sys, numpy, importlib.util as u; assert sys.version_info >= (3, 11); assert u.find_spec(''compression'') or u.find_spec(''zstandard''); print(sys.executable)' 2>$null } |
-                Select-Object -Last 1
+            # A python.exe that Windows cannot start (wrong architecture, empty or damaged file, often a stray copy
+            # in C:\Windows) throws instead of failing: skip it and fall back to the private Python below
+            try {
+                $found = Native { & $exe @arguments -c 'import sys, numpy, importlib.util as u; assert sys.version_info >= (3, 11); assert u.find_spec(''compression'') or u.find_spec(''zstandard''); print(sys.executable)' 2>$null } |
+                    Select-Object -Last 1
+            } catch {
+                Write-Host "Skipping $exe ($((Get-Command $exe).Source)): it does not start on this PC."
+                continue
+            }
             if ($LASTEXITCODE -eq 0 -and $found -and (Test-Path $found)) { return $found }
         }
     }
