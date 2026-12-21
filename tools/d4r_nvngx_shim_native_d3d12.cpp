@@ -560,6 +560,12 @@ static void engine_dx_submitted(void* owner, ID3D12Fence* fence, uint64_t value,
 {
     auto* state = static_cast<EngineDxFeature*>(owner);
     std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->denoiser && !fence)
+    {
+        // The list already ran. Without a fence there is no proof of completion, so neither discard nor reuse is safe.
+        logf("engine backend (D3D12 RR): no submission fence; the recording's resources are kept");
+        return;
+    }
     if (state->pending)
         state->submitted(fence, value);
     if (state->pendingTiming >= 0)
@@ -591,6 +597,9 @@ static void engine_dx_discarded(void* owner)
 
 static void engine_dx_settle(EngineDxFeature& state)
 {
+    // RR cannot retire a recording without a fence. It stays pending, and in the retired list after a release, until
+    // the hooks report the list executed, reset or destroyed.
+    if (state.denoiser) return;
     const bool forgotten = d4r_submit::forget(&state) != 0;
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.pending && (forgotten || !g_engineDx.hooks))
@@ -614,7 +623,8 @@ static void reap_engine_dx()
         if (d4r_split::uses(state.get()))
             return false;
         std::lock_guard<std::mutex> stateLock(state->mutex);
-        return !state->pending && (state->idle() || now - state->released > std::chrono::seconds(5));
+        return !state->pending && (state->idle() ||
+            (!state->denoiser && now - state->released > std::chrono::seconds(5)));
     }), retired.end());
 }
 
@@ -1521,7 +1531,6 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
             feature.engineDx = std::move(state);
         }
         auto &state = *feature.engineDx;
-        engine_dx_settle(state);
 #ifdef D4R_ENGINE_D3DHIP
         const bool hip = state.hipRr != nullptr;
 #else
@@ -1530,6 +1539,14 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         int timing = -1;
         {
             std::lock_guard<std::mutex> lock(state.mutex);
+            // A second evaluation before the first list executed: only the hooks may resolve that recording. Skip this
+            // frame and restart the history on the next one.
+            if (state.pending)
+            {
+                feature.engineHistoryLost = true;
+                feature.engineFrameSkipped = true;
+                return false;
+            }
             const char *name = feature.preset == 6 ? "RR_F" : (feature.preset == 4 ? "RR_D" : "RR_E");
             timing = hip ? engine_dx_timing(state, frame, name, kEngineDxStagesRRHip, stage_count(kEngineDxStagesRRHip),
                                             p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight)

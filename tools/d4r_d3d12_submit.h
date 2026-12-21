@@ -3,11 +3,11 @@
 // NGX hands the shim an open command list and never says what becomes of it, so ID3D12CommandQueue's
 // ExecuteCommandLists and ID3D12GraphicsCommandList's Reset are hooked in their vtables (shared by every queue and
 // list the game's device creates): after a batch that holds a tracked list the hook signals d4r's own fence on that
-// queue, and a tracked list reset before it was executed was discarded. Without the hooks (install failed) or for a
-// recording no hook saw, the shim reports it submitted without a fence (the engine then keeps its resources for a
-// fixed number of frames).
+// queue, and a tracked list reset or destroyed before it was executed was discarded. SR can retire unfenced
+// recordings by frame count. RR requires the hooks and keeps each recording until one of the three happens.
 #pragma once
 #include <d3d12.h>
+#include <wrl/client.h>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -31,7 +31,6 @@ constexpr size_t ExecuteSlot = 10, ResetSlot = 10;
 struct State {
     std::mutex mutex;
     std::unordered_map<ID3D12CommandList*, std::vector<Pending>> pending;
-    ID3D12Fence* fence = nullptr;
     uint64_t value = 0;
     Execute execute = nullptr;
     Reset reset = nullptr;
@@ -51,12 +50,28 @@ inline bool patch(void** vtable, size_t slot, void* hook, void** original) {
     return true;
 }
 
+// A signal on one queue says nothing about another queue's progress. Store each fence on its queue so
+// queue destruction and address reuse cannot alias timelines. Called under State::mutex.
+inline Microsoft::WRL::ComPtr<ID3D12Fence> queue_fence(ID3D12CommandQueue* queue) {
+    static constexpr GUID key = {0x151dab40, 0x37b8, 0x47fb, {0xb0,0x33,0x57,0xa0,0x75,0x38,0x8e,0x46}};
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    UINT bytes = sizeof(ID3D12Fence*);
+    if (SUCCEEDED(queue->GetPrivateData(key, &bytes, fence.GetAddressOf()))) return fence;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return {};
+    // If caching fails, this batch can still use the new fence. Callbacks retain their own references.
+    queue->SetPrivateDataInterface(key, fence.Get());
+    return fence;
+}
+
 inline void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     State& s = state();
     const auto split = s.splitExecute.load();
     if (split == nullptr || !split(queue, count, lists, s.execute))
         s.execute(queue, count, lists);
     std::vector<Pending> done;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0, frequency = 0;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
@@ -71,13 +86,14 @@ inline void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3
         queue->GetTimestampFrequency(&frequency);
         value = ++s.value;
         // after the batch on the same queue: reached once every list of it has executed
-        if (FAILED(queue->Signal(s.fence, value))) value = 0;
+        fence = queue_fence(queue);
+        if (!fence || FAILED(queue->Signal(fence.Get(), value))) value = 0;
     }
-    for (const Pending& p : done) p.submitted(p.owner, value ? s.fence : nullptr, value, frequency);
+    for (const Pending& p : done) p.submitted(p.owner, value ? fence.Get() : nullptr, value, frequency);
 }
 
-inline HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator,
-                                       ID3D12PipelineState* pipeline) {
+// Reports the recordings of a list that will never execute.
+inline void drop(ID3D12CommandList* list) {
     State& s = state();
     std::vector<Pending> dropped;
     {
@@ -86,6 +102,48 @@ inline HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12Co
         if (it != s.pending.end()) { dropped = std::move(it->second); s.pending.erase(it); }
     }
     for (const Pending& p : dropped) p.discarded(p.owner);
+}
+
+// Private data of every tracked list. D3D12 releases it with the list, which is the only sign that a game destroyed a
+// list it neither executed nor reset. It holds no reference to the list.
+class Sentinel final : public IUnknown {
+public:
+    explicit Sentinel(ID3D12CommandList* list) : list_(list) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        *out = id == __uuidof(IUnknown) ? static_cast<IUnknown*>(this) : nullptr;
+        if (!*out) return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --references_;
+        if (left == 0) {
+            if (attached) drop(list_);
+            delete this;
+        }
+        return left;
+    }
+    bool attached = false;
+private:
+    ~Sentinel() = default;
+    ID3D12CommandList* list_;
+    std::atomic<ULONG> references_{1};
+};
+inline void watch(ID3D12GraphicsCommandList* list) {
+    static constexpr GUID key = {0x4d3b8f1e, 0x9c52, 0x4a07, {0x8e,0x6d,0x21,0xf4,0x5b,0x90,0xc7,0x3a}};
+    UINT bytes = 0;
+    if (SUCCEEDED(list->GetPrivateData(key, &bytes, nullptr)) && bytes) return;
+    auto* sentinel = new Sentinel(list);
+    sentinel->attached = SUCCEEDED(list->SetPrivateDataInterface(key, sentinel));
+    sentinel->Release();   // the list keeps the other reference
+}
+
+inline HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator,
+                                       ID3D12PipelineState* pipeline) {
+    State& s = state();
+    drop(list);
     if (const auto split = s.splitReset.load()) split(list);
     return s.reset(list, allocator, pipeline);
 }
@@ -103,8 +161,8 @@ inline bool install(ID3D12Device* device, const char** failure = nullptr) {
     ID3D12CommandAllocator* allocator = nullptr;
     ID3D12GraphicsCommandList* list = nullptr;
     D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
-    bool ok = SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.fence))) &&
-              SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))) &&
+    bool ok = SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))) &&
+              queue_fence(queue) &&
               SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
               SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)));
     if (!ok && failure) *failure = "the probe queue or list could not be created";
@@ -122,14 +180,14 @@ inline bool install(ID3D12Device* device, const char** failure = nullptr) {
     if (list) { list->Close(); list->Release(); }
     if (allocator) allocator->Release();
     if (queue) queue->Release();
-    if (!ok && s.fence) { s.fence->Release(); s.fence = nullptr; }
     s.installed = ok;
     return ok;
 }
 inline bool installed() { return detail::state().installed.load(); }
 
-// The recording just made into `list`: reported through `p` when the list is executed or reset.
+// The recording just made into `list`: reported through `p` when the list is executed, reset or destroyed.
 inline void track(ID3D12GraphicsCommandList* list, const Pending& p) {
+    detail::watch(list);
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.pending[list].push_back(p);

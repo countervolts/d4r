@@ -919,6 +919,9 @@ void HipNetworkRr::stage(unsigned index, const void* block, size_t bytes, uint32
             if (!q.gatherBytes || q.gatherAt + q.gatherBytes > n.arenaBytes) throw std::runtime_error("the gather records lie outside the arena");
         }
     }
+    // A frame records its stages in ascending order. A lower or equal index starts a new frame: the stages still
+    // queued belong to one that never ran (a discarded command list or a missed split).
+    if (!n.queued.empty() && index <= n.queued.back().index) n.queued.clear();
     n.queued.push_back(std::move(q));
 }
 void HipNetworkRr::run() {
