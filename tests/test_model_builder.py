@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from platform_support import bash
 
@@ -96,6 +97,21 @@ class ModelBuildTests(unittest.TestCase):
         for source in sorted((ROOT / 'kernels/k').glob('dltss_pwin_*.hip')):
             if 'd4r-build-flags-gfx12:' in source.read_text():
                 self.assertIn(['gfx12', source.stem], flags)
+
+    def test_windows_builder_ignores_inherited_rr_options(self):
+        spec = importlib.util.spec_from_file_location('build_engine_models', ROOT / 'packaging/build_engine_models.py')
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        with tempfile.TemporaryDirectory() as t:
+            b = builder.Builder(Path(t), Path(t), Path(t), 60)
+            b.arch, b.place, seen = '', mock.Mock(), []
+            b.python = lambda *a: seen.append({k: v for k, v in os.environ.items() if k.startswith(('D4R_RR', 'D4R_PTX2RR_'))})
+            inherited = {'D4R_RR_RELAXED': '2', 'D4R_RR2_POOLED': 'rgba32f', 'D4R_PTX2RR_NO_PAIR': '1', 'D4R_RR_GFX11': '1'}
+            with mock.patch.dict(os.environ, inherited):
+                b.rr('rr-f')
+                self.assertEqual({k: os.environ.get(k) for k in inherited}, inherited)
+                self.assertNotIn('D4R_RR_ULTRA', os.environ)
+        self.assertEqual(seen[1], {'D4R_RR_GFX11': '0', 'D4R_RR_ULTRA': '0'})
 
     def test_child_exit_status_and_timeout_are_preserved(self):
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
