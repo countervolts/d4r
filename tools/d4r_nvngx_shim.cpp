@@ -717,6 +717,26 @@ static bool native_d3d12_requested()
          env_uint("D4R_ENGINE_NATIVE_D3D12", 0) != 0);
 }
 
+// vkd3d-proton's own object behind a proxy (ReShade), through an interface every vkd3d-proton build has: a proxy
+// forwards the QueryInterface it does not know, and the extension object answers for the list or device it belongs to.
+// This needs no d4r patch in d3d12core.dll, so an older d3d12core.dll beside a newer d4r still works.
+static const GUID kVkd3dCommandListExt = {0x77A86B09, 0x2BEA, 0x4801, {0xB8, 0x9A, 0x37, 0x64, 0x8E, 0x10, 0x4A, 0xF1}};
+static const GUID kVkd3dDeviceExt = {0x11EA7A1A, 0x0F6A, 0x49BF, {0xB6, 0x12, 0x3E, 0x30, 0xF8, 0xE2, 0x01, 0xDD}};
+
+template <typename T> static T* vkd3d_native_object(T* object, const GUID& extension)
+{
+    IUnknown* ext = nullptr;
+    if (object == nullptr || FAILED(object->QueryInterface(extension, reinterpret_cast<void**>(&ext))) || ext == nullptr)
+        return object;
+    T* native = nullptr;
+    const HRESULT hr = ext->QueryInterface(__uuidof(T), reinterpret_cast<void**>(&native));
+    ext->Release();
+    if (FAILED(hr) || native == nullptr)
+        return object;
+    native->Release(); // the proxy keeps the object it wraps alive
+    return native;
+}
+
 static NgxResult initialize(unsigned long long applicationId, const wchar_t* dataPath, ID3D12Device* device,
                             const NgxFeatureCommonInfo* featureInfo, unsigned int sdkVersion,
                             const ProjectIdentity* project = nullptr)
@@ -731,6 +751,13 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
     if (ensure_workers_started() != NGX_SUCCESS)
         return NGX_FAIL_PLATFORM_ERROR;
     ensure_portable_config();
+    // The game's lists are unwrapped for the interop (native_command_list), and a native list takes only native objects:
+    // a descriptor heap made through ReShade's device proxy is a proxy itself.
+    if (ID3D12Device* native = vkd3d_native_object(device, kVkd3dDeviceExt); native != device)
+    {
+        logf("the D3D12 device is a proxy; using the vkd3d-proton device it wraps");
+        device = native;
+    }
     // A game on vkd3d-proton under native Windows (its d3d12.dll in the game's folder) takes the Proton route instead:
     // the Vulkan engine through vkd3d-proton's interop, with vkhip, so K's native kernels run in the game's own
     // command list without a second queue. D4R_ENGINE_NATIVE_D3D12=1 keeps the native D3D12 engine there too.
@@ -1718,11 +1745,13 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
         else if (presetOverride.enabled)
         {
             const unsigned int value = presetOverride.value;
-            const char* model = value == 5 ? "E" : value == 11 ? "K" : value == 12 ? "L" : value == 13 ? "M" : "custom";
-            logf("DLSS model override: D4R_DLSS_PRESET=%s (model %s) overrides game presets "
+            const char* model = value == 4 ? "D" : value == 5 ? "E" : value == 6 ? "F" : value == 11 ? "K"
+                              : value == 12 ? "L" : value == 13 ? "M" : "custom";
+            logf("DLSS model override: %s=%s (model %s) overrides game presets "
                  "[DLAA=%u Quality=%u Balanced=%u Performance=%u UltraPerformance=%u UltraQuality=%u]; "
                  "using preset=%u for all quality modes",
-                 forced.c_str(), model, presets[0], presets[1], presets[2], presets[3], presets[4], presets[5], value);
+                 d4r_render_preset_variable(rayReconstruction), forced.c_str(), model, presets[0], presets[1], presets[2],
+                 presets[3], presets[4], presets[5], value);
             presetOverride.apply(presets);
         }
     }
@@ -2740,6 +2769,15 @@ static ID3D12GraphicsCommandList* native_command_list(ID3D12GraphicsCommandList*
                 return native;
             }
         }
+    }
+
+    // The same for a d3d12core.dll without that interface (older than patches/vkd3d-proton/0015).
+    if (ID3D12GraphicsCommandList* native = vkd3d_native_object(list, kVkd3dCommandListExt); native != list)
+    {
+        if (!logged.exchange(true))
+            logf("evaluate: the command list is a proxy; recording into the native list it wraps (vkd3d-proton without "
+                 "the d4r list interface: update d3d12.dll and d3d12core.dll with d4r)");
+        return native;
     }
 
     IUnknown* base = nullptr;
