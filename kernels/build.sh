@@ -78,6 +78,7 @@ case "$ARCH" in
 esac
 CLANG="$ROCM/lib/llvm/bin/clang++"
 [[ -x "$CLANG" ]] || { echo "clang++ not found in $ROCM/lib/llvm/bin (set D4R_ROCM_DIR)" >&2; exit 2; }
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WINDOWS_HOST=1 ;; *) WINDOWS_HOST=0 ;; esac
 # ROCm keeps the device libraries in amdgcn/bitcode, AMD's Windows HIP SDK in lib/llvm/amdgcn/bitcode
 DEVICE_LIBS="$ROCM/amdgcn/bitcode"
 [[ -d "$DEVICE_LIBS" ]] || DEVICE_LIBS="$ROCM/lib/llvm/amdgcn/bitcode"
@@ -162,9 +163,9 @@ if [[ "$WHAT" == all || "$WHAT" == k ]]; then
     [[ "${D4R_VKHIP_LAYERS:-0}" == 1 ]] && pwin_flags+=" -DPWIN_DATAFLOW"
     pwin_flags+=" ${D4R_PWIN_CFLAGS:-}"
     for src in "$HERE"/k/dltss_pwin_*.hip; do job build_hip "$src" "$pwin_flags"; done
-    # RDNA3 and RDNA 3.5 fast sets: dec0 once more with the compact head (32 values per token), for vkhip only
+    # RDNA3, RDNA 3.5 and (Linux) RDNA4 fast sets: dec0 once more with the compact head (32 values per token), for vkhip
     # (engine/vkhip/head32.h; the engine's model packages it and its output stages take the matching variant)
-    [[ "$ARCH" == gfx11* && "$ACCURACY" != 1 ]] && job build_hip "$HERE/k/dltss_pwin_dec0_layer.hip" "$pwin_flags -DPWIN_HEAD32" _h32
+    [[ ( "$ARCH" == gfx11* || ( "$ARCH" == gfx12* && "$WINDOWS_HOST" == 0 ) ) && "$ACCURACY" != 1 ]] && job build_hip "$HERE/k/dltss_pwin_dec0_layer.hip" "$pwin_flags -DPWIN_HEAD32" _h32
     drain
 fi
 if [[ "$RDNA2" == 0 && ( "$WHAT" == all || "$WHAT" == m || "$WHAT" == l ) ]]; then
@@ -175,9 +176,14 @@ if [[ "$RDNA2" == 0 && ( "$WHAT" == all || "$WHAT" == m || "$WHAT" == l ) ]]; th
     [[ "${D4R_ENC3_CONTENT_CACHE:-0}" == 1 ]] && swin_flags+=" -DD4R_ENC3_CONTENT_CACHE"
     # Experimental scheduling/register tuning; appended after per-target flags.
     [[ "${D4R_VKHIP_LAYERS:-0}" == 1 ]] && swin_flags+=" -DSWIN_DATAFLOW -DSWIN_DIRECT_E4M3"
-    # op_sel widening on RDNA4 only: on RDNA3 it makes enc1 and dec2 spill (RX 7700 XT, vkhip: 120 - 150 us more per
-    # M / L frame at 1440p, same bytes)
-    [[ "${D4R_VKHIP_LAYERS:-0}" == 1 && "$ARCH" == gfx12* ]] && swin_flags+=" -DSWIN_HI_OPSEL"
+    # RDNA4: op_sel widening (on RDNA3 it makes enc1 and dec2 spill: RX 7700 XT, vkhip, 120 - 150 us more per M / L
+    # frame at 1440p, same bytes). The Linux fast FP8 set also loads its weights in 16-byte pairs (-mcumode) and lets
+    # the hardware saturate f16 -> e4m3 (SWIN_AMD_SAT8): M's 4K network 1.78 -> 1.65 ms, the same bytes. On Windows
+    # the flags come from windows-flags.txt.
+    if [[ "${D4R_VKHIP_LAYERS:-0}" == 1 && "$ARCH" == gfx12* ]]; then
+        swin_flags+=" -DSWIN_HI_OPSEL"
+        [[ "$FP8" == 1 && "$ACCURACY" != 1 && "$WINDOWS_HOST" == 0 ]] && swin_flags+=" -DSWIN_TOK_WPAIR -mcumode -DSWIN_AMD_SAT8"
+    fi
     swin_flags+=" ${D4R_SWIN_CFLAGS:-}"
     for src in "$HERE"/m/rrlite_*.hip; do job build_hip "$src" "$swin_flags"; done
     drain

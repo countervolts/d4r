@@ -6,6 +6,8 @@
 // gfx11: the compiler raises the wave priority while a wave issues its first loads (amdgpu-set-wave-priority;
 // otherwise the same code, byte-identical output): -1.0 / -1.7 us
 // d4r-build-flags-gfx11: -DPWIN_NO_BUFFER_IMG -DPWIN_VEC_FROM_WEIGHTS -DPWIN_NORM_OWNER -mllvm -amdgpu-set-wave-priority
+// RDNA4: native f16-accumulator WMMA + norm owner + wave priority (spills 40 bytes, still faster; see dec1)
+// d4r-build-flags-gfx12: -DPWIN_NO_BUFFER_IMG -DPWIN_VEC_FROM_WEIGHTS -DPWIN_NORM_OWNER -DPWIN_PK_ELEM -DPWIN_F16ACC_NATIVE -mllvm -amdgpu-set-wave-priority
 #define PWIN_F32ACC
 #include "pwin_layer.h"
 PWIN_DECODER(dltss_pwin_dec2_layer, 2, 64, 96)

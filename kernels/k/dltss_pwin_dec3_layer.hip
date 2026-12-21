@@ -3,5 +3,7 @@
 // gfx11: the compiler raises the wave priority while a wave issues its first loads (amdgpu-set-wave-priority;
 // otherwise the same code, byte-identical output): -0.7 / -2.2 us
 // d4r-build-flags-gfx11: -DWM_HALF_BPERMUTE -mllvm -amdgpu-set-wave-priority
+// RDNA4: native f16-accumulator WMMA + wave priority (-6.5% at 4K)
+// d4r-build-flags-gfx12: -DWM_HALF_BPERMUTE -DPWIN_F16ACC_NATIVE -DPWIN_PK_ELEM -mllvm -amdgpu-set-wave-priority
 #include "pwin_wide.h"
 WIDE_DECODER(dltss_pwin_dec3_layer, 4, 96, 128, 2)
