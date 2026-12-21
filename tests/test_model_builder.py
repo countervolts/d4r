@@ -71,12 +71,16 @@ class ModelBuildTests(unittest.TestCase):
             root = Path(t)
             (root / 'tools').mkdir()
             (root / 'tools/compiler.py').write_text('compiler fixture')
+            (root / 'builder').write_text('[[ $1 == --gpu-arch ]] && echo "${D4R_GPU_ARCH:-gfx1201}"\n')
+            layer = root / 'kernels/gfx1201-pwin-hip/dltss_pwin_enc0_layer.hsaco'
+            layer.parent.mkdir(parents=True)
+            layer.write_bytes(b'first build')
             for name in ('nvngx_dlss.dll', 'nvngx_dlssd.dll'): (root / name).write_bytes(b'DLL fixture')
             env = {k: v for k, v in os.environ.items()
                    if not k.startswith(('D4R_RR_', 'D4R_RR2_', 'D4R_PTX2RR_', 'D4R_SPIRV_OPT', 'K_', 'M_'))}
 
             def cache_key(exact, overrides=None):
-                command = bash('-c', f'RUNTIME=$1\n{key}\nkey {exact}', '_', t)
+                command = bash('-c', f'RUNTIME=$1; BUILDER=$1/builder\n{key}\nkey {exact}', '_', t)
                 return subprocess.check_output(command, env=dict(env, **(overrides or {})))
 
             baseline = cache_key(0)
@@ -89,6 +93,32 @@ class ModelBuildTests(unittest.TestCase):
                 self.assertEqual(baseline, cache_key(0, {name: '1'}), name)
                 self.assertEqual(baseline, cache_key(0, {name: 'hostile'}), name)
             self.assertEqual(cache_key(1), cache_key(1, {'D4R_RR_RELAXED': '2'}))
+            # another GPU, or new native kernels for the same builder, need new models
+            self.assertNotEqual(baseline, cache_key(0, {'D4R_GPU_ARCH': 'gfx1101'}))
+            layer.write_bytes(b'second build')
+            self.assertNotEqual(baseline, cache_key(0))
+
+    def test_rdna4_packages_native_layers_for_k_only(self):
+        """RDNA4's Vulkan network renders M and L exactly as NVIDIA does; the native layers do not."""
+        text = (ROOT / 'packaging/build_engine_models.sh').read_text()
+        k = text[text.index('  hip_args=()'):text.index('  for v in k k-ldr; do')]
+        m = text[text.index('      m_set="$RUNTIME/kernels/$arch"'):text.index('      run "$v.log" python3 "$KIT/engine/compile_m.py"')]
+        with tempfile.TemporaryDirectory() as t:
+            for arch in ('gfx1101', 'gfx1201', 'gfx1030'):
+                for folder in (arch, f'{arch}-pwin-hip', f'accuracy/{arch}', f'accuracy/{arch}-pwin-hip', f'{arch}-swin-hip'):
+                    d = Path(t) / 'kernels' / folder
+                    d.mkdir(parents=True)
+                    for name in ('dltss_pwin_enc0_layer', 'rrlite_enc1_4x4', 'rrlite_enc0l_net'):
+                        (d / f'{name}.hsaco').write_bytes(b'fixture')
+            def args(arch, body, out):
+                return subprocess.check_output(bash('-c', f'gpu_arch() {{ echo {arch}; }}; arch={arch}; RUNTIME=$1; WORK=w; m=m\n'
+                                                    f'{body}\necho "${{{out}[*]}}"', '_', t), text=True).strip()
+            for arch in ('gfx1101', 'gfx1201'):
+                self.assertEqual(args(arch, k, 'hip_args'), f'--hip {t}/kernels/{arch}-pwin-hip --capture w/k '
+                                 f'--hip-accuracy {t}/kernels/accuracy/{arch}-pwin-hip')
+            self.assertEqual(args('gfx1030', k, 'hip_args'), '')
+            self.assertEqual(args('gfx1101', m, 'm_hip'), f'--hip {t}/kernels/gfx1101-swin-hip')
+            self.assertEqual(args('gfx1201', m, 'm_hip'), '')
 
     def test_windows_builds_keep_their_own_gfx12_flags(self):
         """The K sources' gfx12 lines are tuned on RADV: every layer that has one needs a Windows line."""

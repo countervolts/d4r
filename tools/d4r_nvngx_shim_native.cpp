@@ -2019,7 +2019,8 @@ std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& direct
     bool binaries = false;
     // AMD's own driver (native Windows, vkd3d-proton with VK_KHR_pipeline_binary) qualifies as for M, RDNA2 (gfx103x
     // code objects) included, unofficially
-    if (!vkhip_adapter(false, true, mach, binaries, gfx, timestampPeriod, reason)) return unavailable(reason);
+    // K also runs on RDNA4 under RADV: 1080p -> 4K 2.31 -> 1.96 ms, as close to NVIDIA's output as the Vulkan network
+    if (!vkhip_adapter(!presetM, true, mach, binaries, gfx, timestampPeriod, reason)) return unavailable(reason);
     auto& load = vkhip_load;
     vkhip::NetFiles files;
     files.mach = mach;

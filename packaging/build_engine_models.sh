@@ -5,6 +5,7 @@
 # usage: bash d4r/tools/build-engine-models.sh [--rr-only | --sr-only] [--exact] [D4R_FOLDER]
 #        bash d4r/tools/build-engine-models.sh --find-proton      prints the Proton it would use (or nothing)
 #        bash d4r/tools/build-engine-models.sh --list-sr-models   prints the Super Resolution models it builds here
+#        bash d4r/tools/build-engine-models.sh --gpu-arch         prints the GPU target (gfx1201; for install.sh's cache)
 #   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-gfx11-fast, rr-f-gfx10, rr-f-gfx10-fast)   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
 #   Super Resolution    engine/e, f, k, k-ldr, l, l-ldr, m, m-ldr
 #                       NVIDIA's DLSS keeps these weights packed in nvngx_dlss.dll; they are read where NGX unpacks
@@ -54,7 +55,7 @@ unset _rr_name
 # Parse the builder options before building the recipes: --exact selects NVIDIA's roundings for every model that has
 # an exact variant, independent of the caller's environment (RR_ENV_CLEAR removes inherited RR compiler variables
 # from every Ray Reconstruction compiler invocation below).
-DO_RR=1 DO_SR=1 FIND_PROTON=0 LIST_SR=0 RR_EXACT=0
+DO_RR=1 DO_SR=1 FIND_PROTON=0 LIST_SR=0 LIST_ARCH=0 RR_EXACT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --rr-only) DO_SR=0; shift ;;
@@ -62,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --exact) RR_EXACT=1; export M_EXACT=1; shift ;;
     --find-proton) FIND_PROTON=1; shift ;;
     --list-sr-models) LIST_SR=1; shift ;;
+    --gpu-arch) LIST_ARCH=1; shift ;;
     -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) break ;;
   esac
@@ -190,6 +192,7 @@ stub_network() {
   esac
 }
 if (( LIST_SR )); then sr_models; exit 0; fi
+if (( LIST_ARCH )); then gpu_arch; exit 0; fi
 if (( FIND_PROTON )); then find_proton; [[ -z "$PROTON" ]] || printf '%s\n' "$PROTON"; exit 0; fi
 TOOLS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 KIT="$TOOLS/models"
@@ -371,11 +374,12 @@ if (( DO_SR )); then
   finish k
   run k-extract.log python3 "$KIT/engine/extract_k.py" "$WORK/k/replay" "$WORK/k/model"
   run k-lut.log python3 "$KIT/engine/prepare_k.py" "$WORK/k" "$WORK/k/case" --lut-only
-  # RDNA3 vkhip uses these same captured weights and the shipped native kernels: the fast set by default and,
+  # RDNA3 and RDNA4 vkhip use these same captured weights and the shipped native kernels: the fast set by default and,
   # when the release has it, the accuracy set too ([Kernels] PreferAccuracy; byte-identical to the CUDA backend).
   hip_args=()
   arch=$(gpu_arch)
-  if [[ "$arch" == gfx11[05][0-3] && -f "$RUNTIME/kernels/$arch/dltss_pwin_enc0_layer.hsaco" ]]; then
+  if [[ ( "$arch" == gfx11[05][0-3] || "$arch" == gfx120[01] ) &&
+        -f "$RUNTIME/kernels/$arch/dltss_pwin_enc0_layer.hsaco" ]]; then
     # the release's dataflow sets when it has both (kernels/<target>-pwin-hip: the same layers, which vkhip chains
     # without barriers; compile_k.py takes some layers of hip/ from the accuracy set, so the two go together)
     k_set="$RUNTIME/kernels/$arch" k_accuracy="$RUNTIME/kernels/accuracy/$arch"
@@ -398,7 +402,8 @@ if (( DO_SR )); then
     [[ "$models" == *" $m "* ]] || continue
     finish "$m"
     for v in "$m" "$m-ldr"; do
-      # RDNA3: M's and L's native layers for vkhip, from the same uploads (docs/experimental-vkhip.md)
+      # RDNA3: M's and L's native layers for vkhip, from the same uploads (docs/experimental-vkhip.md). Not on RDNA4:
+      # the Vulkan network gives NVIDIA's exact pixels there, the native layers about 45 dB from them.
       # (the release's dataflow set when it has one: kernels/<target>-swin-hip, the same layers, which vkhip chains
       # without barriers)
       m_set="$RUNTIME/kernels/$arch"
