@@ -880,7 +880,7 @@ beside the exact `rr-f-gfx11` (`D4R_RR_GFX11=1 D4R_RR_ULTRA=1 engine/compile_rr2
 model stays the default, and its shaders are unchanged: the ultra build takes `rr2_m.comp` and `rr2_g1.glsl` from
 `engine/rr/ultra/`, and every other change is behind a define that only that build sets. The exact gfx11 and
 RDNA4 models build byte-identical to HEAD (every `.spv` and weight file). When the folder is missing the shim logs
-it and uses the exact model; RDNA4 already runs its own arithmetic (`D4R_RR_RELAXED=3`) and has no separate folder.
+it and uses the exact model. RDNA4 has a fast model of its own: "RDNA4 fast" below.
 
 Speed has two levels: **exact** (default) and **fast** (this build, slot 6 in the shim). RDNA2's fast slot (`rr-f-gfx10-fast`) is selected only by the Vulkan engine route (`tools/d4r_nvngx_shim_native.cpp`); the native Windows D3D12 route (`tools/d4r_nvngx_shim_native_d3d12.cpp`) only knows RDNA3's `rr-f-gfx11-fast`, so RDNA2 runs exact there. A third level, **fastest**
 (`engine/rr-f-gfx11-fastest`: a trimmed low-resolution network, two of four attention heads on level 2 and level 1's
@@ -984,3 +984,34 @@ uses `rr-f-gfx11-fast`; the native Windows D3D12 route has only the RDNA3 fast m
 omitted prune-calibrated `fastest` preset needs private calibration/prune data and is not source-reproducible
 (`Speed = fastest` is normalized to `fast`). Development history and rejected int8 experiments are in
 [`docs/rdna2-rr-int8-history.md`](../../docs/rdna2-rr-int8-history.md).
+
+## RDNA4 fast: preset F's fast model for FP8 matrices (2026-12-21)
+
+`[RayReconstruction] Speed = fast` on RDNA4 (Vulkan engine route only) runs `engine/rr-f-fast`: the standard `rr-f`
+build plus `D4R_RR_ULTRA=1`, without `D4R_RR_GFX11`. It is an approximation; the default stays `rr-f`, whose files are
+byte-identical with and without this change. What the profile does:
+
+- the C = 32 stages (enc0, dec0_0, dec0_1) use rank-16 queries / keys (`RR2_QK16`) and one folded value-and-output
+  matrix per head (`RR2_VO`), as RDNA3's fast model does;
+- encoder 0's gather and block run in four bands of window rows, with 12-word gather records (`RR2_XF12`);
+- the softmax cubic is computed in the ALU instead of read from the table (`RR2_CUBIC_ALU`, every stage but dec1_0), and
+  its division is deferred (`RR2_NO_SOFTMAX_DIV`).
+
+RX 9070 XT, 10th percentile of the profiled GPU frame:
+
+| Input -> output | rr-f | rr-f-fast |
+|---|---|---|
+| 1080p -> 4K | 7.14 ms | 6.79 ms |
+| 960p -> 1440p | 5.24 ms | 4.91 ms |
+
+The test app's synthetic scene, PSNR to the CUDA path (NVIDIA's kernels), mean of the first 8 frames:
+
+| Input -> output | rr-f | rr-f-fast |
+|---|---|---|
+| 540p -> 1080p | 32.39 dB | 32.03 dB |
+| 720p -> 1440p | 33.76 dB | 33.27 dB |
+| 1080p -> 1440p | 35.57 dB | 35.21 dB |
+| 720p -> 4K | 32.96 dB | 32.74 dB |
+
+No game capture has been compared yet. Like the other F models the installer builds, it has no pass for scaling below
+4/3 (DLAA).

@@ -1333,25 +1333,21 @@ int rr_engine_slot(uint32_t preset)
     const int slot = preset == 5 ? 1 : (haveF && preset != 4) ? 2 : 0;
     // [RayReconstruction] Speed (D4R_RR_SPEED, read at every feature creation so OptiScaler's menu can switch it while
     // the game runs): fast = preset F's GPU-optimized approximate model, a model slot of its own
-    // (engine\rr-f-gfx11-fast on RDNA3, engine\rr-f-gfx10-fast on RDNA2 on this Vulkan engine route; the native Windows
-    // D3D12 route has only the RDNA3 fast model). The old values ultra and fastest are fast. Fast without its folder
-    // runs exact. RDNA4's own model already runs that GPU's arithmetic, so it has no fast model.
+    // (engine\rr-f-fast on RDNA4, engine\rr-f-gfx11-fast on RDNA3, engine\rr-f-gfx10-fast on RDNA2 on this Vulkan
+    // engine route; the native Windows D3D12 route has only the RDNA3 fast model). The old values ultra and fastest
+    // are fast. Fast without its folder runs exact.
     const std::string speed = env_string("D4R_RR_SPEED");
     const bool fast = speed == "fast" || speed == "fastest" || speed == "ultra";
     if (slot == 2 && fast)
     {
         static const bool haveFast =
             GetFileAttributesA((rr_model_directory(6) + "\\rr.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (!g_vk.float8 && haveFast)
+        if (haveFast)
             return 6;
         static std::once_flag noted;
         std::call_once(noted, [] {
-            if (g_vk.float8)
-                logf("engine backend (Ray Reconstruction F): Speed = fast has no separate model on this GPU (FP8 "
-                     "matrices); using the exact model");
-            else
-                logf("engine backend (Ray Reconstruction F): Speed = fast needs engine\\%s (run install.sh again); "
-                     "using the exact model", g_vk.matrixF16 ? "rr-f-gfx11-fast" : "rr-f-gfx10-fast");
+            logf("engine backend (Ray Reconstruction F): Speed = fast needs %s (run install.sh again); using the "
+                 "exact model", rr_model_directory(6).c_str());
         });
     }
     return slot;

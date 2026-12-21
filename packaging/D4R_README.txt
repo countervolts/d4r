@@ -137,8 +137,8 @@ Settings
   true / false force it on / off. It needs Mesa RADV with VK_KHR_cooperative_matrix (on RDNA2, which
   lacks it, K, M, E and F run on the engine without it; RDNA2 Ray Reconstruction uses rr-f-gfx10) and the
   models in d4r/engine: k (K), k-ldr (K in games without HDR), m and m-ldr (M), l and l-ldr (L),
-  rr-d, rr-e, rr-f and their -gfx11/-gfx10 RDNA variants, plus the RDNA3/RDNA2 fast models rr-f-gfx11-fast and
-  rr-f-gfx10-fast (Ray Reconstruction; the RDNA2 fast model is selected on the Vulkan engine route only). Games
+  rr-d, rr-e, rr-f and their -gfx11/-gfx10 RDNA variants, plus the RDNA4/RDNA3/RDNA2 fast models rr-f-fast,
+  rr-f-gfx11-fast and rr-f-gfx10-fast (Ray Reconstruction; the RDNA4 and RDNA2 fast models are selected on the Vulkan engine route only). Games
   and settings it does not cover (other models,
   display-resolution motion vectors with L) keep using the normal path,
   and d4r/d4r_nvngx.log says which one ran and why. Tested in a few games so far.

@@ -145,10 +145,17 @@ void main()
     // ---------------------------------------------------------------- the block's input: x = bu + sum over two
     // branches of Wu . act(Wd . features + bd); the features are the gather pass's record, read once per slice
     {
-        B8 fb[4][4];
+#if defined(RR2_XF12) && defined(RR2_XF_ARENA)
+#define XKT 3u
+#define XROW_W 12u
+#else
+#define XKT 4u
+#define XROW_W 16u
+#endif
+        B8 fb[4][XKT];
         ACC X[4][MT];
         [[unroll]] for (uint wv = 0u; wv < 4u; ++wv) {
-            [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) coopMatLoad(fb[wv][kt], XF_SRC, XF_AT + wv * 256u + 4u * kt, 16u, CMJ);
+            [[unroll]] for (uint kt = 0u; kt < XKT; ++kt) coopMatLoad(fb[wv][kt], XF_SRC, XF_AT + wv * (16u * XROW_W) + 4u * kt, XROW_W, CMJ);
             [[unroll]] for (uint m = 0u; m < MT; ++m)
                 [[unroll]] for (int i = 0; i < 8; ++i) X[wv][m][i] = w32f.w[W_EBU_F / 4u + 16u * m + 8u * hl + uint(i)];
         }
@@ -156,9 +163,9 @@ void main()
         barrier();   // XF is read: KVS takes its place
 #endif
         [[unroll]] for (uint br = 0u; br < 2u; ++br) {
-            A8 ewd[2][4], ewu0[MT], ewu1[MT];
+            A8 ewd[2][XKT], ewu0[MT], ewu1[MT];
             [[unroll]] for (uint c = 0u; c < 2u; ++c)
-                [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) LDA(ewd[c][kt], W_EWD0 + EBRANCH * br, 64u, c, kt);
+                [[unroll]] for (uint kt = 0u; kt < XKT; ++kt) LDA(ewd[c][kt], W_EWD0 + EBRANCH * br, 64u, c, kt);
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
                 LDA(ewu0[m], W_EWU0 + EBRANCH * br, 32u, m, 0u); LDA(ewu1[m], W_EWU0 + EBRANCH * br, 32u, m, 1u);
             }
@@ -167,12 +174,19 @@ void main()
                 [[unroll]] for (uint c = 0u; c < 2u; ++c) {
                     ACC h;
                     [[unroll]] for (int i = 0; i < 8; ++i) h[i] = w32f.w[(W_EBD0_F + EBRANCH * br) / 4u + 16u * c + 8u * hl + uint(i)];
+#if defined(RR2_XF12) && defined(RR2_XF_ARENA)
+                    K32(h, ewd[c][0], fb[wv][0], ewd[c][1], fb[wv][1])
+                    h = coopMatMulAdd(ewd[c][2], fb[wv][2], h);
+#else
                     [[unroll]] for (uint kt = 0u; kt < 4u; kt += 2u) K32(h, ewd[c][kt], fb[wv][kt], ewd[c][kt + 1u], fb[wv][kt + 1u])
+#endif
                     ACT8(Hb[c], h)
                 }
                 [[unroll]] for (uint m = 0u; m < MT; ++m) K32(X[wv][m], ewu0[m], Hb[0], ewu1[m], Hb[1])
             }
         }
+#undef XKT
+#undef XROW_W
         [[unroll]] for (uint wv = 0u; wv < 4u; ++wv)
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
                 Q8(qx[wv][m], X[wv][m])
@@ -263,8 +277,16 @@ void main()
     [[unroll]]
 #endif
     for (uint hd = 0u; hd < NH; ++hd) {
-        A8 keys[4][2], values[2][4], wo0[MT], wo1[MT];
-        B8 allQ[4][2];
+#ifdef RR2_QK16
+#define QKC 1u
+#else
+#define QKC 2u
+#endif
+        A8 keys[4][QKC], values[2][4];
+#ifndef RR2_VO
+        A8 wo0[MT], wo1[MT];
+#endif
+        B8 allQ[4][QKC];
         [[unroll]] for (uint c = 0u; c < 2u; ++c) {
             B8 wvt[MT];
             [[unroll]] for (uint kt = 0u; kt < MT; ++kt) LDB(wvt[kt], W_WV0 + HEAD * hd, 32u, kt, c);
@@ -276,7 +298,7 @@ void main()
                 Q8(values[c][n], v)
             }
         }
-        [[unroll]] for (uint c = 0u; c < 2u; ++c) {
+        [[unroll]] for (uint c = 0u; c < QKC; ++c) {
             A8 wk[MT];
             [[unroll]] for (uint kt = 0u; kt < MT; ++kt) LDA(wk[kt], W_WQK0 + HEAD * hd, C, c, kt);
             [[unroll]] for (uint n = 0u; n < 4u; ++n) {
@@ -288,13 +310,18 @@ void main()
                 [[unroll]] for (int i = 0; i < 8; ++i) allQ[n][c][i] = keys[n][c][i];
             }
         }
+#ifndef RR2_VO
         [[unroll]] for (uint m = 0u; m < MT; ++m) {
             LDA(wo0[m], W_WO0 + HEAD * hd, 32u, m, 0u); LDA(wo1[m], W_WO0 + HEAD * hd, 32u, m, 1u);
         }
+#endif
         WAVE_SYNC
         [[unroll]] for (uint wv = 0u; wv < 4u; ++wv) {
             if (wv == 2u) { memoryBarrierShared(); WAVE_SYNC }
             B8 Pb[4];
+#ifdef RR2_NO_SOFTMAX_DIV
+            float rsc;
+#endif
             {
                 float16_t e[4][8];
                 [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) {
@@ -306,8 +333,19 @@ void main()
                     } else {
                         ACC c;   // the bias tile's float32 copy, [key tile][query tile] column-major (rr2_pack.py)
                         coopMatLoad(c, w32f.w, (W_BIAS0_F + HEAD * hd) / 4u + (kt * 4u + wv) * 256u, 16u, CMJ);
+#ifdef RR2_QK16
+                        ACC p_ = coopMatMulAdd(keys[kt][0], allQ[wv][0], c);
+#else
                         ACC p_ = coopMatMulAdd(keys[kt][1], allQ[wv][1], coopMatMulAdd(keys[kt][0], allQ[wv][0], c));
+#endif
+#ifdef RR2_CUBIC_ALU
+                        [[unroll]] for (int i = 0; i < 8; i += 2) {
+                            const f16vec2 g_ = cubic2_alu(p_[i], p_[i + 1]);
+                            e[kt][i] = g_.x; e[kt][i + 1] = g_.y;
+                        }
+#else
                         [[unroll]] for (int i = 0; i < 8; ++i) e[kt][i] = hb(uint(w16u.w[W_CUBIC / 2u + bh(float16_t(p_[i]))]));
+#endif
                         if (wv < 2u && kt >= 2u) {
                             HAC cached;
                             [[unroll]] for (int i = 0; i < 8; ++i) cached[i] = e[kt][i];
@@ -329,6 +367,14 @@ void main()
                 const uint other = subgroupShuffleXor(packFloat2x16(loc), 16u);
                 precise f16vec2 o = hl == 0u ? loc + unpackFloat2x16(other) : unpackFloat2x16(other) + loc;
                 precise float16_t rs = o.x + o.y;
+#ifdef RR2_NO_SOFTMAX_DIV
+                rsc = 1.0 / float(rs);
+                [[unroll]] for (uint kt = 0u; kt < 4u; ++kt)
+                    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                        const fe4m3vec2 t_ = fe4m3vec2(ep[kt][q]);
+                        Pb[kt][2u * q] = t_.x; Pb[kt][2u * q + 1u] = t_.y;
+                    }
+#else
                 const float16_t r = float16_t(1.0 / float(rs));
                 const f16vec2 r2 = f16vec2(r, r);
                 [[unroll]] for (uint kt = 0u; kt < 4u; ++kt)
@@ -336,15 +382,33 @@ void main()
                         precise f16vec2 pv = ep[kt][q] * r2;
                         { const fe4m3vec2 t_ = fe4m3vec2(pv); Pb[kt][2u * q] = t_.x; Pb[kt][2u * q + 1u] = t_.y; }
                     }
+#endif
             }
+#ifdef RR2_VO
+            // V' = x Wv Wo (rr2_pack.py D4R_RR2_VO, C = 32): P V' is already in the output channel basis.
+            [[unroll]] for (uint c = 0u; c < 2u; ++c) {
+#ifdef RR2_NO_SOFTMAX_DIV
+                ACC o = ACC(0.0);
+                [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) K32(o, values[c][2u * ks], Pb[2u * ks], values[c][2u * ks + 1u], Pb[2u * ks + 1u])
+                [[unroll]] for (int i = 0; i < 8; ++i) AT[wv][c][i] = fma(o[i], rsc, AT[wv][c][i]);
+#else
+                [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) K32(AT[wv][c], values[c][2u * ks], Pb[2u * ks], values[c][2u * ks + 1u], Pb[2u * ks + 1u])
+#endif
+            }
+#else
             B8 Ob[2];
             [[unroll]] for (uint c = 0u; c < 2u; ++c) {
                 ACC o = ACC(0.0);
                 [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) K32(o, values[c][2u * ks], Pb[2u * ks], values[c][2u * ks + 1u], Pb[2u * ks + 1u])
+#ifdef RR2_NO_SOFTMAX_DIV
+                [[unroll]] for (int i = 0; i < 8; ++i) o[i] *= rsc;
+#endif
                 Q8(Ob[c], o)
             }
             [[unroll]] for (uint m = 0u; m < MT; ++m) K32(AT[wv][m], wo0[m], Ob[0], wo1[m], Ob[1])
+#endif
         }
+#undef QKC
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; the MLP

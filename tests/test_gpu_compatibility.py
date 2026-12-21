@@ -127,7 +127,7 @@ int main() {
     assert(std::wcscmp(d4r_rr_model_folder(2, false, false), L"\\engine\\rr-f") == 0);
     assert(std::wcscmp(d4r_rr_model_folder(6, false, false), L"\\engine\\rr-f-gfx10-fast") == 0);
     assert(std::wcscmp(d4r_rr_model_folder(6, true, false), L"\\engine\\rr-f-gfx11-fast") == 0);
-    assert(std::wcscmp(d4r_rr_model_folder(6, true, true), L"\\engine\\rr-f-gfx11-fast") == 0);
+    assert(std::wcscmp(d4r_rr_model_folder(6, true, true), L"\\engine\\rr-f-fast") == 0);
 }
 ''', cxx=True)
 

@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from enc1_ref import inter  # noqa: E402
 from enc1_pack import a_tiles, b_tiles, cubic_table, act_table  # noqa: E402
 from rr2_ref import STAGES, EXPAND, dll_weights, find_tables  # noqa: E402
+from rrmath import e4m3, q8  # noqa: E402
 
 
 def _q8_pack_float(v, group=1):
@@ -52,7 +53,6 @@ def q8_tiles(a, group=1):
     a lane's accumulator half so the dequant needs one multiply per lane).  Layout: [n_tile][16 float32
     scales][kt][16 rows (n%16) x 4 word of 4 consecutive K bytes], so one output tile's 16 scales are contiguous and
     each 16-deep K tile is 64 words (16 rows of 4 packed words).  Returned as little-endian uint32 bytes."""
-    from rrmath import e4m3
     return _q8_pack_float(e4m3(a).astype(np.float32), group)
 
 def q8_tiles_f(v, group=1):
@@ -95,7 +95,6 @@ def main():
     # Wqk = U S V^T gives the same scores from x . U S; its first 16 columns go to the head's first channel tile
     # (slots 0 - 15), the rest are zero and rr2_m.comp RR2_QK16 skips them
     if os.environ.get('D4R_RR_ULTRA') == '1' and stage in os.environ.get('D4R_RR2_QK16', '').split():
-        from rrmath import e4m3, q8
         i32 = inter(32)
         heads = []
         for m in w['wqk']:   # C (k order) x 32 FP8 codes
@@ -125,7 +124,6 @@ def main():
     # optionally refitted 'wu' / 'bu')
     mlpk = {k: int(v) for k, v in (x.split(':') for x in os.environ.get('D4R_RR2_MLPK', '').split(',') if x)}
     if os.environ.get('D4R_RR_ULTRA') == '1' and stage in mlpk:
-        from rrmath import e4m3, q8
         keep, i32 = mlpk[stage], list(inter(32))
         assert keep % 32 == 0 and 0 < keep < 32 * NB, (stage, keep, NB)
         cal = os.path.join(os.environ.get('D4R_RR2_MLPCAL', ''), stage + '.npz')
@@ -162,7 +160,6 @@ def main():
     hk = {k: [int(c) for c in v] for k, v in (x.split(':') for x in os.environ.get('D4R_RR2_HEADS', '').split(',') if x)}
     wo_f = None
     if os.environ.get('D4R_RR_ULTRA') == '1' and stage in hk:
-        from rrmath import e4m3, q8
         keep = hk[stage]
         cal = os.path.join(os.environ.get('D4R_RR2_HEADCAL', ''), stage + '.npz')
         cal = dict(np.load(cal)) if os.environ.get('D4R_RR2_HEADCAL') and os.path.exists(cal) else {}
@@ -201,7 +198,6 @@ def main():
         I4C = [C * (j // C) + IC[j % C] for j in range(4 * C)]
         e['we'], e['be'] = ('A', w['we'][:, I4C]), ('H', w['be'][I4C])
     if vo:
-        from rrmath import e4m3, q8
         assert C == 32, stage
         # (the out-projection's input k is the value projection's output slot k, which holds its natural column I32[k])
         wvo = [e4m3(w['wv'][h]).astype(np.float64)[:, I32] @ (wo_f[h] if wo_f is not None else e4m3(w['wo'][h]).astype(np.float64))
@@ -251,7 +247,6 @@ def main():
             f[name + '_f'] = ('F', np.asarray(a, np.float32))
     e = f
     if int8_stage:
-        from rrmath import e4m3
         m_over = {}
         wofold = set(os.environ.get('D4R_RR_G10_INT8_WOFOLD', 'enc0 dec0_0 dec0_1').split())
         grp8 = set(os.environ.get('D4R_RR_G10_INT8_GRP8', '').split())

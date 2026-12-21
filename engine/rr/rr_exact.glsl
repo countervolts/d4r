@@ -205,6 +205,17 @@ float16_t cubic_e(float16_t x)
     const float16_t u = fma16(m, t, float16_t(1.375));
     return hb((bh(u) << 5u) & 0x7FE0u);
 }
+#ifdef RR2_CUBIC_ALU
+// Packed binary16 ALU cubic softmax numerator (same formula as enc1_pack.cubic_table, no global LUT gather).
+f16vec2 cubic2_alu(float x0, float x1)
+{
+    const f16vec2 lim = f16vec2(0.55615234375hf);
+    const f16vec2 m = clamp(f16vec2(float16_t(x0), float16_t(x1)) * float16_t(0.017181396484375), -lim, lim);
+    const f16vec2 t = fma(m, -m, f16vec2(0.92724609375hf));
+    const f16vec2 u = fma(m, t, f16vec2(1.375hf));
+    return unpackFloat2x16((packFloat2x16(u) << 5u) & 0x7FE07FE0u);
+}
+#endif
 // FP8 operands from a shared byte image (word offset and stride): an A row-major, a B column-major; and an accumulator
 // quantized and stored as the transposed A row-major / as a B column-major (the same bytes)
 #if defined(RR_GFX11)

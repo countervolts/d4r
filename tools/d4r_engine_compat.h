@@ -35,12 +35,13 @@ inline bool d4r_rr_model_compatible(const std::string& metadata, bool f16Matrice
 // The engine subfolder of Ray Reconstruction slot `slot` (0 D, 1 E, 2 F, 3 A, 4 B, 5 C, 6 F at
 // [RayReconstruction] Speed = fast) for a GPU with (or without) f16/FP8 cooperative-matrix tuples. Exact models
 // get their -gfx11/-gfx10 suffix in rr_model_directory; the fast slot follows the same GPU arithmetic split on
-// the Vulkan engine route (the native Windows D3D12 route only knows rr-f-gfx11-fast).
+// the Vulkan engine route: rr-f-fast with FP8 matrices (RDNA4), rr-f-gfx11-fast with f16 ones (RDNA3), else
+// rr-f-gfx10-fast (RDNA2). The native Windows D3D12 route only knows rr-f-gfx11-fast.
 inline const wchar_t* d4r_rr_model_folder(int slot, bool f16Matrices, bool fp8Matrices)
 {
     static const wchar_t* const folders[7] = {L"\\engine\\rr-d", L"\\engine\\rr-e", L"\\engine\\rr-f",
                                               L"\\engine\\rr-a", L"\\engine\\rr-b", L"\\engine\\rr-c",
-                                              L"\\engine\\rr-f-gfx11-fast"};
+                                              L"\\engine\\rr-f-fast"};
     if (slot < 0 || slot > 6) return folders[0];
     if (slot == 6 && !fp8Matrices)
         return f16Matrices ? L"\\engine\\rr-f-gfx11-fast" : L"\\engine\\rr-f-gfx10-fast";
