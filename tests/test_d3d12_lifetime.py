@@ -73,6 +73,31 @@ int main() {
 }
 ''')
 
+    def test_ml_fast_network_respects_accuracy(self):
+        src = (ROOT / 'tools/d4r_nvngx_shim_native_d3d12.cpp').read_text()
+        policy = src[src.index('static bool engine_m_hip_allowed()'):].split('#endif', 1)[0]
+        package = src[src.index('static bool engine_m_d3dhip_package('):src.index('// The split hooks patch')]
+        self.run_host(r'''
+#include <cassert>
+#include <string>
+namespace d4r::dx { struct MModel { bool isPresetL() const { return false; } }; }
+int GetFileAttributesA(const char*) { return 0; }
+constexpr int INVALID_FILE_ATTRIBUTES = -1;
+bool accuracy;
+std::string net;
+unsigned env_uint(std::string name, unsigned fallback) { return name == "D4R_PREFER_ACCURACY" ? accuracy : fallback; }
+std::string env_string(std::string name) { assert(name == "D4R_DX_NET"); return net; }
+''' + policy + package + r'''
+int main() {
+    assert(engine_m_d3dhip_package(".", {}));
+    accuracy = true;
+    assert(!engine_m_d3dhip_package(".", {}));
+    accuracy = false;
+    net = "dxil";
+    assert(!engine_m_d3dhip_package(".", {}));
+}
+''')
+
     def test_rr_hip_queue_starts_over_with_a_new_frame(self):
         # A discarded frame, or one whose split was missed, leaves its stages queued.
         src = (ROOT / 'engine/d3d12/hip_net_rr.cpp').read_text()

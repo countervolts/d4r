@@ -782,6 +782,11 @@ static void engine_dx_end_timing(EngineDxFeature& state, int slot, ID3D12Graphic
 static bool engine_dx_split_ready();
 static void engine_dx_hip_fence(EngineDxFeature& state);
 static void engine_dx_hip_network(void* owner, ID3D12CommandQueue* queue);
+// M's and L's HIP layers exist in the fast arithmetic only, so PreferAccuracy keeps the DXIL network.
+static bool engine_m_hip_allowed()
+{
+    return env_uint("D4R_PREFER_ACCURACY", 0) == 0 && env_uint("D4R_D3DHIP_M", 1) != 0 && env_string("D4R_DX_NET") != "dxil";
+}
 #endif
 
 // Presets M and L on GPUs without FP8 WMMA (engine/d3d12/runtime_m_rdna3.h): the same frame, recorded into the game's
@@ -842,9 +847,7 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
         {
 #ifdef D4R_ENGINE_D3DHIP
             const std::string directory = engine_m_directory(ldr, presetL);
-            const char* net = std::getenv("D4R_DX_NET");
-            const bool hipWanted = env_uint("D4R_D3DHIP_M", 1) != 0 && !(net && !std::strcmp(net, "dxil")) &&
-                                   !feature.engineMHipFailed && model.hasExternalStages() &&
+            const bool hipWanted = engine_m_hip_allowed() && !feature.engineMHipFailed && model.hasExternalStages() &&
                                    GetFileAttributesA((directory + "/hipnet.bin").c_str()) != INVALID_FILE_ATTRIBUTES &&
                                    GetFileAttributesA((directory + "/hip").c_str()) != INVALID_FILE_ATTRIBUTES;
             if (hipWanted && engine_dx_split_ready() && (feature.splitFence != nullptr || create_native_split(feature)) && load_hip_net())
@@ -988,8 +991,7 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
 
 static bool engine_m_d3dhip_package(const std::string& directory, const d4r::dx::MModel& model)
 {
-    const char* net = std::getenv("D4R_DX_NET");
-    if (net != nullptr && !std::strcmp(net, "dxil")) return false;
+    if (!engine_m_hip_allowed()) return false;
     const bool presetL = model.isPresetL();
     auto exists = [&](const char* name) {
         return GetFileAttributesA((directory + "/" + name).c_str()) != INVALID_FILE_ATTRIBUTES;
