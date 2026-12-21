@@ -419,6 +419,9 @@ models=(rr-d rr-e rr-f rr-d-gfx11 rr-e-gfx11 rr-f-gfx11 rr-f-gfx11-fast rr-f-gfx
 key() {   # key EXACT(0|1)
   { echo "exact=$1"
     echo "models=${models[*]}"
+    # K's (and on RDNA3 M's, L's and Ray Reconstruction's) native layers come from the kernels folder, for this GPU
+    echo "arch=$(bash "$BUILDER" --gpu-arch)"
+    [[ ! -d "$RUNTIME/kernels" ]] || (cd "$RUNTIME/kernels" && find . -type f \( -name '*.hsaco' -o -name rr-hip.txt \) -print0 | LC_ALL=C sort -z | xargs -0r sha256sum)
     # Model compilers accept per-layer K_DEFS_*, M_* arithmetic/tile options. Ray Reconstruction recipes ignore
     # inherited D4R_RR_*, D4R_RR2_* and D4R_PTX2RR_* (the builder clears them); the exact/fast choice is covered by
     # exact=$1 above. Only K_/M_ environment options can still change a model for the same accuracy choice.

@@ -158,6 +158,28 @@ Quality against pure ZLUDA (NVIDIA's PTX, no native kernels) in the Proton Vulka
 panning pattern, RGB PSNR: frame 8 Vulkan 43.24 dB, vkhip 43.30 dB; 32 frames Vulkan 44.41 dB, vkhip
 44.18 dB.
 
+## Preset K on RDNA4 under RADV (2026-12-21)
+
+K's eleven layers run on gfx1200/gfx1201 too, in Linux games on vkd3d-proton and in native Vulkan games.
+`install.sh` packages them from `kernels/<target>-pwin-hip`. The layers keep their accumulators in f16 registers
+(`PWIN_F16ACC_NATIVE`, gfx12's f16-output WMMA) and dec0 writes the compact 32-value head. The other targets and the
+Windows builds compile to the same code as before; Windows keeps its flags in `kernels/windows-flags.txt`.
+
+RX 9070 XT, Mesa RADV, `d3d12_dlss_harness` through the shim, 1920x1080 -> 3840x2160 panning pattern, five
+interleaved runs, 10th percentile of the GPU time:
+
+| Network | Network time | Frame |
+|---|---:|---:|
+| Vulkan | 1.345 ms | 2.314 ms |
+| vkhip | 1.014 ms | 1.963 ms (-15%) |
+
+RGB PSNR against the CUDA path (NVIDIA's PTX on ZLUDA), 1280x720 -> 2560x1440, mean of frames 9 - 16: Vulkan
+54.00 dB, vkhip 53.89 dB, vkhip with `PreferAccuracy` 54.04 dB.
+
+M and L are not packaged for RDNA4: in the same test the Vulkan network's M and L frames equal the CUDA path's (M from
+frame 2), and the native layers' are 44.7 and 47.1 dB from them. Their RDNA4 kernels remain available through
+`compile_m.py --hip` (M at 4K: 3.87 -> 3.02 ms median).
+
 ## Preset M on native Windows (AMD's driver)
 
 AMD's own Vulkan driver (PAL/LLPC) keeps its shaders out of the pipeline cache data (the blob is a 52-byte header),
