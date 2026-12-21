@@ -884,12 +884,14 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
                 presetL ? static_cast<size_t>(d4r::MEngine::lStageBufferBytes(p.renderWidth, p.renderHeight, true)) : bytes, true,
                 p.renderWidth, p.renderHeight);
             if (vkhipM && !vkhipWide) return refuse("vkhip is unavailable");
-            const bool hip = !vkhipWide && create_engine_network(feature, g_engineM.directories[presetL][ldr], name,
+            // M's and L's native layers exist in the fast arithmetic only: [Kernels] PreferAccuracy keeps the Vulkan ones
+            const bool accuracy = env_uint("D4R_PREFER_ACCURACY", 0) != 0;
+            const bool hip = !vkhipWide && !accuracy && create_engine_network(feature, g_engineM.directories[presetL][ldr], name,
                                                                  model->hasExternalNetworkStages(), p.renderWidth, p.renderHeight,
                                                                  bytes, bytes);
             // vkhip (D4R_ENGINE_VKHIP): M's and L's native layers in the game's command list, on a fixed grid of
             // this frame's render size; other sizes go to engineMDynamic
-            if (!vkhipWide && !hip && model->hasExternalNetworkStages())
+            if (!vkhipWide && !hip && !accuracy && model->hasExternalNetworkStages())
                 feature.engineMVkHip = create_engine_vkhip_net(g_engineM.directories[presetL][ldr], p.renderWidth,
                                                                p.renderHeight, bytes);
             const bool vkhip = vkhipWide || feature.engineMVkHip != nullptr;
@@ -1964,7 +1966,8 @@ std::unique_ptr<vkhip::RRStages> create_engine_rr_vkhip(const std::string& direc
 std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& directory, uint32_t renderWidth,
                                                                 uint32_t renderHeight, uint64_t bufferBytes)
 {
-    if (env_uint("D4R_ENGINE_VKHIP", 1) == 0) return nullptr;
+    if (env_uint("D4R_ENGINE_VKHIP", 1) == 0 || env_uint("D4R_ENGINE_M_VKHIP", 1) == 0 ||
+        env_uint("D4R_PREFER_ACCURACY", 0) != 0) return nullptr;
     auto unavailable = [&](const std::string& reason) {
         logf("experimental vkhip (M/L) unavailable: %s; using the standard engine network", reason.c_str());
         return nullptr;
