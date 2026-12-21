@@ -402,9 +402,7 @@ static bool fsr_rr_passes_ready()
         VkPhysicalDevice physical = VK_NULL_HANDLE;
         if (FAILED(g_fsr.interop->GetVulkanHandles(&instance, &physical, &g_fsr.vkDevice)))
             return;
-        HMODULE vulkan = GetModuleHandleA("vulkan-1.dll");
-        if (vulkan == nullptr)
-            vulkan = LoadLibraryA("vulkan-1.dll");
+        HMODULE vulkan = d4r_vkd3d_vulkan_module();
         PFN_vkGetInstanceProcAddr instanceProc = nullptr;
         if (vulkan == nullptr || !load_export(vulkan, "vkGetInstanceProcAddr", instanceProc))
             return;

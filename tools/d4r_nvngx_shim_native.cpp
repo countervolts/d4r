@@ -99,7 +99,7 @@ void init_engine_vulkan()
         logf("engine backend: the vkd3d-proton interop interfaces are unavailable");
         return;
     }
-    HMODULE vulkan = GetModuleHandleA("vulkan-1.dll");
+    HMODULE vulkan = d4r_vkd3d_vulkan_module();
     PFN_vkGetInstanceProcAddr instanceProc = nullptr;
     if (vulkan == nullptr || !load_export(vulkan, "vkGetInstanceProcAddr", instanceProc) ||
         !d4r::loadVulkan(instanceProc, instance, g_vk.device))
@@ -1458,7 +1458,14 @@ void start_engine_preload()
              rr && (srM || srK) ? "," : "", srM ? (sr == 12 ? " Super Sampling preset L" : " Super Sampling preset M")
                                          : srK ? " Super Sampling preset K" : "");
         if (rr)
-            begin_engine_model_rr(rr_engine_slot(0));
+        {
+            // The model a feature will run: D4R_RR_PRESET ([RayReconstruction] Model) forces every Ray Reconstruction
+            // feature's preset at CreateFeature, so preload that one; without it, the one a feature with no hint runs.
+            // (Preloading slot 0 always loaded F beside a forced E: a second model and its VRAM for nothing.)
+            const auto forcedRr =
+                d4r_parse_render_preset_override(env_string(d4r_render_preset_variable(true)).c_str());
+            begin_engine_model_rr(rr_engine_slot(forcedRr.enabled ? forcedRr.value : 0));
+        }
         if (srM || srK)
         {
             ID3D12Device* const device = g.device;

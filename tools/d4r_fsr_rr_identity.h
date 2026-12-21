@@ -71,6 +71,20 @@ inline bool d4r_read_hex_file(const char* path, uint32_t& value)
     return true;
 }
 
+// The Vulkan loader whose handles a vkd3d-proton device returns. vkd3d-proton's d3d12core loads winevulkan.dll
+// directly when it can, past vulkan-1.dll, and a native Khronos vulkan-1.dll that a game's redistributables install
+// into the prefix (Red Dead Redemption 2, which Steam runs with Proton's nativevulkanloader) does not know
+// winevulkan's instance: its vkGetInstanceProcAddr then resolves nothing for it.
+inline HMODULE d4r_vkd3d_vulkan_module()
+{
+    HMODULE vulkan = GetModuleHandleA("winevulkan.dll");
+    if (vulkan == nullptr)
+        vulkan = GetModuleHandleA("vulkan-1.dll");
+    if (vulkan == nullptr)
+        vulkan = LoadLibraryA("vulkan-1.dll");
+    return vulkan;
+}
+
 // The real PCI identity of the GPU behind a vkd3d-proton device: Vulkan's PCI bus address, then that
 // device's sysfs vendor/device files.
 inline D4rPciIdentity d4r_true_identity(ID3D12Device* device, std::string& detail, std::string* address = nullptr)
@@ -87,9 +101,7 @@ inline D4rPciIdentity d4r_true_identity(ID3D12Device* device, std::string& detai
     VkDevice vkDevice = VK_NULL_HANDLE;
     const HRESULT handles = interop->GetVulkanHandles(&instance, &physical, &vkDevice);
     interop->Release();
-    HMODULE vulkan = GetModuleHandleA("vulkan-1.dll");
-    if (vulkan == nullptr)
-        vulkan = LoadLibraryA("vulkan-1.dll");
+    HMODULE vulkan = d4r_vkd3d_vulkan_module();
     auto instanceProc = vulkan != nullptr ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
                                                 reinterpret_cast<void*>(GetProcAddress(vulkan, "vkGetInstanceProcAddr")))
                                           : nullptr;

@@ -371,9 +371,7 @@ void init_vram_interop()
     }
     logf("engine backend: buffer robustness %s", pipelineRobustness && env_uint("D4R_ENGINE_BUFFER_ROBUSTNESS", 0) == 0 ?
          "off for the engine's pipelines (VK_EXT_pipeline_robustness)" : "on (the device's default)");
-    HMODULE vulkan = GetModuleHandleA("vulkan-1.dll");
-    if (vulkan == nullptr)
-        vulkan = LoadLibraryA("vulkan-1.dll");
+    HMODULE vulkan = d4r_vkd3d_vulkan_module();
     PFN_vkGetInstanceProcAddr instanceProc = nullptr;
     if (vulkan != nullptr)
         load_export(vulkan, "vkGetInstanceProcAddr", instanceProc);
@@ -389,7 +387,10 @@ void init_vram_interop()
     auto memoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
         instanceProc(instance, "vkGetPhysicalDeviceMemoryProperties"));
     if (deviceProc == nullptr || memoryProperties == nullptr)
+    {
+        logf("VRAM interop: the Vulkan loader does not resolve vkd3d-proton's instance");
         return;
+    }
     g_vk.deviceProc = deviceProc;
     g_vk.instance = instance;
     g_vk.instanceProc = instanceProc;
