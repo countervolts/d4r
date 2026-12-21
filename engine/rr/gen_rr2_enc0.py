@@ -16,7 +16,7 @@ With --group N (2 to 4) a workgroup holds N windows along x: waves 0 ... N - 1 r
 each and the block then runs once per window; the stage's dispatch is 1 / N as wide ("xN" in rr.txt). Measured on
 an RX 9070 XT (2026-10-13) that is slower than one window per workgroup (network +0.4 ms at 1280x720 with N = 4).
 With --one-wave (D4R_RR_RELAXED=3) the block is engine/rr/rr2_w.comp in NVIDIA's own 32-thread group: the gather, the
-block and the tail all run on the one wave, and XF shares its 4 KiB with the block's XT and KVS (rr2_w.comp
+block and the tail all run on the one wave, and XF shares its 4 KiB with the block's KVS (rr2_w.comp
 RR2_XF_SHARED), so nothing goes through memory. (The gather was made a pass of its own because on the four-wave block
 it ran on one wave while three waited; on one wave there is nothing to wait for.)
 With --dec0_1 the same for dec0's second kernel (rr2_m.comp KIND 5): nothing before the block (it reads its tokens

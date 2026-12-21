@@ -1168,10 +1168,38 @@ are binary16 (eight registers a tile where FP8 takes two): two tiles per wave on
 spill 15 to 568 values and the frame takes 3.16 ms. `compile_k.py` therefore builds two tiles per wave in the
 32-channel layers only: 2.86 -> 2.81 ms. The native HIP network measures 2.83 - 2.85 ms on the same frames.
 
-### Defaults since 2026-10-14
+### RDNA4 Vulkan replay (2026-12-21)
 
-Every model builder now makes the fastest build measured above unless told otherwise, and the shim runs the network
-on the Vulkan shaders unless `[Engine] Network = hip`:
+The Linux M/L builder defaults to `M_EXACT=1`. Its FP8 shaders process two windows per wave, keep
+the binary16 rounding after each k32 step with SPIR-V `NoContraction`, and convert pairs of channels
+to FP8 together. The final 65,536 bytes of `weights8.bin` encode GELU for every binary16 bit pattern.
+Rebuild the model as a unit so the new shaders, weights and `offsets.bin` stay together. The existing
+`M_RELAXED=1` option uses a different arithmetic path and skips the table.
+
+K evaluates GELU before the shared-memory tile store and reads only one copy of each repeated bias row.
+RR F's one-wave attention keeps its inputs, keys and values in registers. RR F used the default
+`D4R_RR_RELAXED=3` for both builds.
+
+Median GPU milliseconds over five alternating pairs of runs on an RX 9070 XT (gfx1201, RADV, 250 W).
+The comparison uses the same replay runtime from `f448aa4` on both sides, with the original RGBA32F
+half-resolution history for M/L. The inputs come from `tools/make_local_sr_inputs.py` and
+`tools/make_local_rr_inputs.cpp`. These times cover the engine passes, excluding game rendering and readback.
+
+| Preset | 1920x1080 -> 3840x2160 | 1707x960 -> 2560x1440 |
+|---|---:|---:|
+| SR K | 2.718 -> 2.646 | 1.273 -> 1.235 |
+| SR M | 4.082 -> 3.533 | 2.908 -> 2.511 |
+| SR L | 6.600 -> 5.646 | 4.704 -> 3.930 |
+| RR F | 7.718 -> 7.632 | 5.724 -> 5.701 |
+
+All four output frames per preset matched byte for byte at both sizes and on a moving 1280x720 -> 1920x1080
+sequence. Run `D4R_RUN_GPU_TESTS=1 python3 tests/test_m_exact_fp8.py` to check the activation table and
+compare the optimized encoder with the original shader on synthetic weights.
+
+### Defaults on 2026-10-14
+
+At that point each model builder made the fastest build measured above unless told otherwise. The shim ran
+the network on the Vulkan shaders unless `[Engine] Network = hip`.
 
 | model | default build | the exact build (NVIDIA's roundings, bit-identical to the CUDA path) |
 |---|---|---|

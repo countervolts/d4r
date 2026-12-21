@@ -19,9 +19,8 @@
 //
 // NVIDIA's arithmetic (the semantics of kernels/m/swin_common.h K32_MIX, which the captured launches agree with)
 // rounds the accumulator to binary16 after every logical 32 products; the 16x16x16 cells have no K32 form, so a
-// logical k32 is two K16 steps summed in f32 and rounded once. RADV folds a register-only f32 -> f16 -> f32
-// conversion away, so the rounding of P + the previous accumulator passes through a per-invocation binary16
-// scratch slot (no cross-lane traffic: a subgroup memory barrier is enough). The tile loops are written out one
+// logical k32 is two K16 steps summed in f32 and rounded once. The exact build keeps the rounding with a
+// NoContraction decoration on the conversions or a binary16 scratch slot. The tile loops are written out one
 // tile at a time because a cooperative matrix indexed by a loop variable is not a register any more.
 //
 // The two norms do NOT use the natural element order of this shader's accumulators: the native register element
@@ -234,14 +233,11 @@ int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 #define CL8(v) clamp(v, float16_t(-448.0), float16_t(448.0))
 const float16_t MCL = float16_t(6.2831855);
 // NVIDIA's accumulator rounding: one binary16 rounding of the whole tile after every logical 32 products.
-// RADV folds a register-only f32->f16->f32 conversion away (measured: half of all values and every tie
-// midpoint unchanged), so the rounding has to pass through binary16 memory. Each invocation owns 8 halves of
-// its own scratch: no cross-lane traffic, so a subgroup fence is enough (no workgroup barrier).
-// M_RELAXED (M_DEFS=-DM_RELAXED for compile_m.py): this GPU's own arithmetic instead. The accumulator stays f32
-// across the 32-deep steps and is rounded once where it is used, with no scratch round trip; a layer is then no
-// longer bit-identical to NVIDIA's kernel (FP8 codes flip by one step here and there), which two NVIDIA setups
-// are not either (engine/rr/README.md).
-#ifdef M_RELAXED
+// RADV can fold f32->f16->f32 away. M_EXACT_FP8 uses NoContraction on the conversions (compile_m.py),
+// so K32H can round in registers and the attention result rounds in MK8_F8F immediately after R16.
+// The standalone shader keeps the scratch round trip. M_RELAXED can also skip scratch, but keeps
+// selected accumulators in f32 across steps (M_F32ACT).
+#if defined(M_RELAXED) || defined(M_EXACT_FP8)
 #define R16(m) { }
 #define K32H(dst, a0, b0, a1, b1) { \
     ACC P_ = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), ACC(dst))); \
@@ -276,7 +272,7 @@ uint ldaLane;                               // the lane's dword in a tile: 4 (l 
 #define LDA8(dst, base, ks, stride, moff) coopMatLoad((dst), w8.w, (base) + 256u * (uint(ks) * (uint(stride) / 16u) + (uint(moff) / 16u)), 16u, RM)
 #endif
 
-#if defined(M_RELAXED)
+#if defined(M_RELAXED) || defined(M_EXACT_FP8)
 #elif TEXL
 // ZLUDA's lowering of m16n8k32 (K32_NO_MIX): the accumulator enters the first product as C, f32 throughout the step,
 // one binary16 rounding at its end
@@ -362,11 +358,18 @@ vec2 finite2_(vec2 v) { return vec2(isinf(v.x) ? uintBitsToFloat(0x7fc00000u) : 
 #ifdef M_F32ACT
 #error layer_m.comp: M_F32ACT needs M_RELAXED
 #endif
+#ifdef M_EXACT_FP8
+fe4m3vec2 fp8Pair(f16vec2 v) { return fe4m3vec2(vec2(clamp(v, f16vec2(-448.0), f16vec2(448.0)))); }
+#define MK8_F8(dst, a) { [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) { \
+    const fe4m3vec2 t_ = fp8Pair(f16vec2((a)[i_], (a)[i_ + 1])); \
+    (dst)[i_] = t_.x; (dst)[i_ + 1] = t_.y; } }
+#else
 #define MK8_F8(dst, a) { \
     const float16_t q0_ = CL8(Q16((a)[0])), q1_ = CL8(Q16((a)[1])), q2_ = CL8(Q16((a)[2])), q3_ = CL8(Q16((a)[3])); \
     const float16_t q4_ = CL8(Q16((a)[4])), q5_ = CL8(Q16((a)[5])), q6_ = CL8(Q16((a)[6])), q7_ = CL8(Q16((a)[7])); \
     (dst)[0] = floate4m3_t(q0_); (dst)[1] = floate4m3_t(q1_); (dst)[2] = floate4m3_t(q2_); (dst)[3] = floate4m3_t(q3_); \
     (dst)[4] = floate4m3_t(q4_); (dst)[5] = floate4m3_t(q5_); (dst)[6] = floate4m3_t(q6_); (dst)[7] = floate4m3_t(q7_); }
+#endif
 #define MK8_F8F MK8_F8
 #endif
 // M_F32ACT (part of M_RELAXED): the products whose only use is an FP8 conversion (Q, the MLP's hidden layer, the
@@ -398,6 +401,12 @@ vec2 finite2_(vec2 v) { return vec2(isinf(v.x) ? uintBitsToFloat(0x7fc00000u) : 
 #define H1N(N, r_) { const float f_ = float(r_); \
         SATN2_(h1[N], 0, vec2(x0, x1) * (f_ * vec2(g0.xy))) SATN2_(h1[N], 2, vec2(x2, x3) * (f_ * vec2(g0.zw))) \
         SATN2_(h1[N], 4, vec2(x4, x5) * (f_ * vec2(g1.xy))) SATN2_(h1[N], 6, vec2(x6, x7) * (f_ * vec2(g1.zw))) }
+#elif defined(M_EXACT_FP8)
+#define H1N_PAIR(N, i, lo, hi, g, r) { const fe4m3vec2 t_ = fp8Pair(f16vec2(lo, hi) * (f16vec2(r) * (g))); \
+    h1[N][i] = t_.x; h1[N][(i) + 1] = t_.y; }
+#define H1N(N, r_) { \
+    H1N_PAIR(N, 0, x0, x1, g0.xy, r_) H1N_PAIR(N, 2, x2, x3, g0.zw, r_) \
+    H1N_PAIR(N, 4, x4, x5, g1.xy, r_) H1N_PAIR(N, 6, x6, x7, g1.zw, r_) }
 #else
 #define H1N(N, r_) { \
         h1[N][0] = floate4m3_t(CL8(x0 * float16_t(r_ * g0.x))); h1[N][1] = floate4m3_t(CL8(x1 * float16_t(r_ * g0.y))); \
@@ -976,16 +985,7 @@ void main()
             FORW {
                 for (uint m = 0u; m < 2u; ++m)
                 {
-#ifdef M_RELAXED
                     MK8_A(QA_[w][m], q[w][m])
-#else
-            const float16_t q0 = CL8(q[w][m][0]), q1 = CL8(q[w][m][1]), q2 = CL8(q[w][m][2]), q3 = CL8(q[w][m][3]);
-            const float16_t q4 = CL8(q[w][m][4]), q5 = CL8(q[w][m][5]), q6 = CL8(q[w][m][6]), q7 = CL8(q[w][m][7]);
-            QA_[w][m][0] = floate4m3_t(q0); QA_[w][m][1] = floate4m3_t(q1);
-            QA_[w][m][2] = floate4m3_t(q2); QA_[w][m][3] = floate4m3_t(q3);
-            QA_[w][m][4] = floate4m3_t(q4); QA_[w][m][5] = floate4m3_t(q5);
-            QA_[w][m][6] = floate4m3_t(q6); QA_[w][m][7] = floate4m3_t(q7);
-#endif
                 }
             }
         }
@@ -1268,6 +1268,12 @@ void main()
         FORW {
 #ifdef M_RELAXED
         GELU8(G0_[w], hm[w][0]) GELU8(G1_[w], hm[w][1])
+#elif defined(M_EXACT_FP8)
+        const uint table = uint(w8.w.length()) - 65536u;
+        [[unroll]] for (int i = 0; i < 8; ++i) {
+            G0_[w][i] = w8.w[table + uint(float16BitsToUint16(hm[w][0][i]))];
+            G1_[w][i] = w8.w[table + uint(float16BitsToUint16(hm[w][1][i]))];
+        }
 #else
         { const float16_t v0 = gelu1(hm[w][0][0]), v1 = gelu1(hm[w][0][1]), v2 = gelu1(hm[w][0][2]), v3 = gelu1(hm[w][0][3]);
           const float16_t v4 = gelu1(hm[w][0][4]), v5 = gelu1(hm[w][0][5]), v6 = gelu1(hm[w][0][6]), v7 = gelu1(hm[w][0][7]);
@@ -1432,6 +1438,13 @@ void main()
     if (inside)
         for (uint nt = 0u; nt < NT; ++nt)
         {
+#ifdef M_EXACT_FP8
+            [[unroll]] for (int i = 0; i < 8; i += 2) {
+                const fe4m3vec2 t = fp8Pair(f16vec2(res[nt][i], res[nt][i + 1]));
+                out0.a[dst + 16u * nt + uint(i)] = t.x;
+                out0.a[dst + 16u * nt + uint(i) + 1u] = t.y;
+            }
+#else
 #ifdef M_RES32
 #define OUT8(I) out0.a[dst + 16u * nt + uint(I)] = floate4m3_t(clamp(res[nt][I], -448.0, 448.0));
 #else
@@ -1439,6 +1452,7 @@ void main()
 #endif
             OUT8(0) OUT8(1) OUT8(2) OUT8(3) OUT8(4) OUT8(5) OUT8(6) OUT8(7)
 #undef OUT8
+#endif
         }
 #endif
     }
@@ -1489,9 +1503,17 @@ void main()
                 if (mok)
                 {
 // NVIDIA's encoders clamp the merged result to +-2 pi (as f16) before its e4m3 encoding (kernels/m merge_clamp)
+#ifdef M_EXACT_FP8
+                    [[unroll]] for (int i = 0; i < 8; i += 2) {
+                        const fe4m3vec2 t = fe4m3vec2(vec2(clamp(f16vec2(y[i], y[i + 1]), f16vec2(-MCL), f16vec2(MCL))));
+                        out1.a[MADDR(16u * u + ch8 + uint(i))] = t.x;
+                        out1.a[MADDR(16u * u + ch8 + uint(i) + 1u)] = t.y;
+                    }
+#else
 #define MGO(I) out1.a[MADDR(16u * u + ch8 + uint(I))] = floate4m3_t(clamp(float16_t(y[I]), -MCL, MCL));
                     MGO(0) MGO(1) MGO(2) MGO(3) MGO(4) MGO(5) MGO(6) MGO(7)
 #undef MGO
+#endif
 #undef MADDR
                 }
             }

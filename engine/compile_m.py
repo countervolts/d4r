@@ -8,9 +8,9 @@ usage: compile_m.py CAPTURE_DIR OUT_DIR [--frame N]
   (offsets.bin `D4RL0002`, L_NOTES.md): the same network, layer_m.comp's L input and expansion stages, post_m.comp's
   L reconstruction.
 Writes weights8.bin (the layers' FP8 matrices in the blocked fixed-16 tile layout of test_m.pack8, with the front-end
-enc0/dec0 matrices plain and NGX-ordered as their own stages read them), weights16.bin (f16 vectors and the dither
-table), offsets.bin and the compiled shaders. The weights are values read from NVIDIA's DLSS and are not redistributable
-with d4r; the shaders are d4r's own.
+enc0/dec0 matrices plain and NGX-ordered as their own stages read them, plus the 64 KiB activation table for exact
+Linux FP8 shaders), weights16.bin (f16 vectors and the dither table), offsets.bin and the compiled shaders.
+The weights are values read from NVIDIA's DLSS and are not redistributable with d4r. The shaders are d4r's own.
 """
 # D4RM0007 makes the dot2 expansion stage's and decoders' expansion products int8 (dec0_m.comp INT8, layer_m_dot2.comp
 # EXPAND_INT8; runtime_m.inc widenM packs them so).
@@ -32,10 +32,11 @@ import m_d3d12_build
 from test_m import pack_layer, defines, dot2_defines, dot2_merge_defines
 import hlsl_build
 
-# The network is built with this GPU's own arithmetic and two windows per wave by default (layer_m.comp M_RELAXED, WPW;
-# engine/README.md): the fastest build, about 1 dB further from an NVIDIA card than NVIDIA's roundings reproduced
-# Default is bit-exact NVIDIA rounding (M_EXACT=1). Set M_EXACT=0 or M_RELAXED=1 for the relaxed/2-WPW path.
+# Default to NVIDIA's roundings. M_EXACT=0 or M_RELAXED=1 selects the relaxed arithmetic.
 EXACT = os.environ.get('M_RELAXED', '0') != '1' and os.environ.get('M_EXACT', '1') != '0'
+# Linux FP8 cooperative matrices (RDNA4): preserve the half conversions in registers,
+# pack FP8 in pairs and look up the exact activation in the model's FP8 buffer.
+EXACT_FP8 = EXACT and sys.platform.startswith('linux') and '-DM_RELAXED' not in os.environ.get('M_DEFS', '')
 FAST = [] if EXACT or '-DM_RELAXED' in os.environ.get('M_DEFS', '').split() else ['-DM_RELAXED']
 FAST_WPW = [] if EXACT or os.environ.get('M_WPW') or 'WPW=' in os.environ.get('M_DEFS', '') else ['-DWPW=2']
 # preset L's expansion stage (dec0l) two windows per wave as well, and its input stage (enc0l) since that keeps its FP8
@@ -54,6 +55,49 @@ if RESF32 and EXACT:
 L_FAST = [] if EXACT or os.environ.get('M_L_FAST', '1') == '0' else \
     ['-DM_F32ACT', '-DM_PK16', '-DM_BIAS32', '-DM_LDAU'] + (['-DM_RES32'] if RESF32 else [])
 SHADERS = {'enc1': 'm_enc1', 'enc2': 'm_enc2', 'enc3_tube': 'm_tube', 'dec2': 'm_dec2', 'dec1': 'm_dec1'}
+
+
+def gelu_table():
+    """layer_m.comp gelu1 followed by CL8 and e4m3 encoding, indexed by the binary16 bits."""
+    from rr.rrmath import q8
+    h = np.float16
+    x = np.arange(65536, dtype=np.uint16).view(h)
+    with np.errstate(invalid='ignore', over='ignore'):
+        c = np.clip(x, h(-2), h(2))
+        y = x * (h(0.5) + c * (h(0.41216981) - h(0.08108133) * np.abs(c)))
+        # Match the shader's min(max(y, -448), 448), including NaNs.
+        return q8(np.fmin(np.fmax(y, h(-448)), h(448)))
+
+
+def fp8_blob(weights):
+    # bindRange binds each layer through the end of the buffer. Keep the table
+    # last, with no trailing padding, so every layer can find it via w8.w.length().
+    return np.concatenate([*weights, gelu_table()] if EXACT_FP8 else weights)
+
+
+def compile_fp8_layers(output, ldr=None):
+    """Compile the shared M/L network. Passing L's input defines (even []) also builds its outer stages."""
+    def layer(name, stem, extra):
+        flags = defines(name) + FAST + RESF32 + extra
+        exact_fp8 = EXACT_FP8 and not any(f.startswith('-DM_RELAXED') for f in flags)
+        if exact_fp8:
+            flags.append('-DM_EXACT_FP8')
+            if not any(f.startswith('-DWPW=') for f in flags):
+                flags.append('-DWPW=2')
+        spv = output / (stem + '.spv')
+        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags,
+                        str(HERE / 'layer_m.comp'), '-o', str(spv)], check=True, stdout=subprocess.DEVNULL)
+        if exact_fp8:
+            subprocess.run([sys.executable, str(HERE / 'rr/spv_exact_convert.py'), str(spv)],
+                           check=True, stdout=subprocess.DEVNULL)
+
+    for name, stem in SHADERS.items():
+        layer(name, stem, ['-DTEXL=1'] + FAST_WPW)
+    if ldr is not None:
+        for planes, suffix in ((0, ''), (1, '_planes')):
+            flags = [f'-DPLANES={planes}'] + L_FAST
+            layer('enc0l', 'enc0_l' + suffix, ldr + flags + L_WPW_ENC0)
+            layer('dec0l', 'dec0_l' + suffix, flags + L_WPW)
 
 
 def build_dxil(output, ldr, preset_l=False, target='windows'):
@@ -267,7 +311,7 @@ def main():
     for P, name in zip(Ps, mm.ORDER):
         o, b8, b16 = pack_layer(mm.plain_layer(P, name), name)
         layers.append((add8(b8), add16(b16), o))
-    blob8, blob16 = np.concatenate(w8), np.concatenate(w16)
+    blob8, blob16 = fp8_blob(w8), np.concatenate(w16)
     blob8.tofile(a.output / 'weights8.bin'); blob16.tofile(a.output / 'weights16.bin')
     head = struct.pack('<8sII', b'D4RM0007', blob8.size, blob16.size) + struct.pack('<5I', *enc0, *dec0)
     for o8, o16, o in layers: head += struct.pack('<2I72I', o8, o16, *o)
@@ -277,7 +321,7 @@ def main():
     # the network in the arithmetic of ZLUDA's lowering of NVIDIA's PTX (TEXL): byte-identical to the CUDA backend
     # with NVIDIA's translated kernels in the harness (2026-10-11), where the native accuracy kernels' K32_MIX order
     # drifted to 36-41 dB through the FP8 tube
-    for name, out in SHADERS.items(): glsl('layer_m.comp', out + '.spv', defines(name) + ['-DTEXL=1'] + FAST + FAST_WPW + RESF32)
+    compile_fp8_layers(a.output)
     for s in ('enc0_m', 'dec0_m', 'post_m', 'down_m'): glsl(s + '.comp', s + '.spv', ['-DLDR=1'] if a.ldr and s != 'dec0_m' else [])
     glsl('down_m.comp', 'down_m_rgb10.spv', ['-DOUTPUT_RGB10=1'] + (['-DLDR=1'] if a.ldr else []))
     # the final store into an R11G11B10F output (Indiana Jones on its native Vulkan route)
@@ -362,7 +406,7 @@ def compile_l(a, one, R):
     Ps, dirs = mm.launches(a.capture, a.frame)
     for P, name in zip(Ps, mm.ORDER): layer(mm.plain_layer(P, name), name)
     layer(lm.dec0_layer(blob_of(one('rrlite_dec0_4x4'))), 'dec0l')
-    blob8, blob16 = np.concatenate(w8), np.concatenate(w16)
+    blob8, blob16 = fp8_blob(w8), np.concatenate(w16)
     blob8.tofile(a.output / 'weights8.bin'); blob16.tofile(a.output / 'weights16.bin')
     # the stages' constants, as NGX passes them (they differ from preset M's): the input stage's motion-change scale and
     # gain, the expansion's covariance sigma and rho, the reconstruction's first-gate gain
@@ -377,10 +421,7 @@ def compile_l(a, one, R):
         subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / src), '-o', str(a.output / out)], check=True, stdout=subprocess.DEVNULL)
     ldr = ['-DLDR=1'] if a.ldr else []
     # the network in the arithmetic of ZLUDA's lowering of NVIDIA's PTX (TEXL), as for preset M (L_NOTES.md)
-    for name, out in SHADERS.items(): glsl('layer_m.comp', out + '.spv', defines(name) + ['-DTEXL=1'] + FAST + FAST_WPW + RESF32)
-    for planes, suffix in ((0, ''), (1, '_planes')):
-        glsl('layer_m.comp', f'enc0_l{suffix}.spv', defines('enc0l') + ldr + [f'-DPLANES={planes}'] + FAST + L_WPW_ENC0 + RESF32 + L_FAST)
-        glsl('layer_m.comp', f'dec0_l{suffix}.spv', defines('dec0l') + [f'-DPLANES={planes}'] + FAST + L_WPW + RESF32 + L_FAST)
+    compile_fp8_layers(a.output, ldr)
     # AMD's Windows driver (LLPC) crashes compiling these FP8 cooperative-matrix modules as glslang writes them, and
     # compiles them after SPIRV-Tools' -O (as preset F's enc0_llpc.spv, compile_rr2.py). RX 9070 XT, driver 26.10.1,
     # 1280x720 -> 2560x1440: the input and expansion stages 0.61 / 0.47 ms against 2.16 / 1.83 ms of the soft-dot2

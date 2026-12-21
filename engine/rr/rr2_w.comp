@@ -83,30 +83,21 @@ const uint HEAD = W_WQK1 - W_WQK0, BRANCH = W_WD1 - W_WD0;
 #define WAVE_SYNC subgroupMemoryBarrierShared();
 
 #if KIND == 4 && defined(RR2_XF_SHARED)
-// the gather's features (XF, [token slot][64 FP8 feature slots], 4 KiB) are all in registers before the block first
-// writes XT or KVS, so the three share 4 KiB: KVS words 0 - 511, XT words 512 - 1023
+// The gather's features are consumed before attention writes the 32x32 half-precision numerator cache.
 shared uint XF[64 * 16];
 #define KVS XF
-#define XT XF
-#define XTA(o) (512u + (o))
 #elif KIND == 5
-// KVS words 0 - 511, XT words 512 - 1023; after the block the 4 KiB hold r and the MLP sum for half the tokens
+// After attention the tail uses all 4 KiB for r and the MLP sum of half the tokens.
 shared uint SM[1024];
 #define KVS SM
-#define XT SM
-#define XTA(o) (512u + (o))
 #else
-shared uint XT[16 * C];
-shared uint KVS[512];          // the expansion (input phase), then per head V^T, then QK
-#define XTA(o) (o)
+shared uint KVS[512];          // the expansion (KIND 2), then the numerator cache
 #endif
-// Shared memory is what limits how many waves this GPU keeps running: above about 4 KiB per wave the rate falls in
-// proportion (build/rr/f/nv/cost/occ2.py). So the input phase borrows KVS, which the attention only needs later
-// (LOW at word 0, EX at word 512), and the block's unquantised input stays in registers (xr), not in memory.
-// (4 KiB in all: the low tokens borrow XT, which is only written after they are in registers; the expansion borrows
-// KVS; V^T is stored, read into registers, and then overwritten by QK.)
-#if KIND == 2 && (4 * CL > 16 * C || 16 * C > 512)
+#if KIND == 2
+shared uint XT[4 * CL];        // low-resolution tokens
+#if 4 * CL > 512 || 16 * C > 512
 #error rr2_w.comp: the input phase no longer fits
+#endif
 #endif
 #define EX_AT 0u
 #if KIND == 4
@@ -148,11 +139,11 @@ void main()
     const float16_t s1 = hb(PRM(23) >> 16u), s2 = hb(PRM(24) & 0xffffu), s3 = hb(PRM(24) >> 16u);
     const int x0 = 8 * int(RR2_WGX) - int(shift & 0xffffu), y0 = 8 * int(gl_WorkGroupID.y) - int(shift >> 16u);
     const uint plane = uint(ex * ey) * 32u, lplane = uint(hx * hy) * 32u;
+    B8 qx[4][MT];             // FP8 input reused across heads and, for KIND 4/5, the residual
 
 #if KIND == 4
     // ---------------------------------------------------------------- the block's input: x = bu + sum over two
     // branches of Wu . act(Wd . features + bd); the features are the gather pass's record, read once per slice
-    B8 qx[4][MT];             // x as FP8, this lane's part per token slice (the residual step decodes it again)
     {
         B8 fb[4][4];
         ACC X[4][MT];
@@ -162,7 +153,7 @@ void main()
                 [[unroll]] for (int i = 0; i < 8; ++i) X[wv][m][i] = w32f.w[W_EBU_F / 4u + 16u * m + 8u * hl + uint(i)];
         }
 #ifdef RR2_XF_SHARED
-        barrier();   // XF is read: XT and KVS take its place
+        barrier();   // XF is read: KVS takes its place
 #endif
         [[unroll]] for (uint br = 0u; br < 2u; ++br) {
             A8 ewd[2][4], ewu0[MT], ewu1[MT];
@@ -185,20 +176,21 @@ void main()
         [[unroll]] for (uint wv = 0u; wv < 4u; ++wv)
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
                 Q8(qx[wv][m], X[wv][m])
-                coopMatStore(qx[wv][m], XT, XTA(wv * 4u * C + 4u * m), C / 4u, CMJ);
             }
-        WAVE_SYNC
     }
 #elif KIND == 5
-    // ---------------------------------------------------------------- the block's input: the window's 64 tokens from the
-    // arena, two per lane ([token slot][C FP8 channels in slot order], as rr2_m.comp's XT)
-    for (uint tk = lane; tk < 64u; tk += 32u) {
-        const uint k = inter(tk);
+    // Each lane reads its eight channels of one token per slice directly into the B operand.
+    [[unroll]] for (uint wv = 0u; wv < 4u; ++wv) {
+        const uint k = inter(16u * wv + col);
         const int xx = mirror(x0 + int(k & 7u), ex), yy = mirror(y0 + int(k >> 3u), ey);
         const uint tb = (inOff + uint(yy * ex + xx) * 32u) / 4u;
-        [[unroll]] for (uint wd = 0u; wd < C / 4u; ++wd) XT[XTA(tk * (C / 4u) + wd)] = arena.w[tb + (wd >> 3u) * (plane >> 2u) + (wd & 7u)];
+        [[unroll]] for (uint m = 0u; m < MT; ++m)
+            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                const uint word = arena.w[tb + 4u * m + 2u * hl + j];
+                [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                    qx[wv][m][4u * j + i] = uintBitsToFloate4m3EXT(uint8_t(word >> (8u * i)));
+            }
     }
-    barrier();
 #else
     // ---------------------------------------------------------------- the block's input: expansion plus skip
     float16_t xr[4][MT][8];   // this lane's part of x for each token slice: [slice][channel tile][element]
@@ -245,9 +237,7 @@ void main()
                     }
                 }
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
-                B8 q;
-                Q8(q, xr[wv][m])
-                coopMatStore(q, XT, wv * 4u * C + 4u * m, C / 4u, CMJ);
+                Q8(qx[wv][m], xr[wv][m])
             }
         }
         WAVE_SYNC
@@ -259,61 +249,48 @@ void main()
     [[unroll]] for (uint wv = 0u; wv < 4u; ++wv)
         [[unroll]] for (uint m = 0u; m < MT; ++m)
             [[unroll]] for (int i = 0; i < 8; ++i) AT[wv][m][i] = w32f.w[W_BO_F / 4u + 16u * m + 8u * hl + uint(i)];
-    [[unroll]] for (uint hd = 0u; hd < NH; ++hd) {
-        WAVE_SYNC
-        // V^T of every token tile first: stored, read back as the product's A operands, then QK takes its place
-        A8 kt0[4], kt1[4], v0[2][2], v1[2][2], wo0[MT], wo1[MT];
+    // On RDNA4 a row-major A tile and the corresponding column-major B tile
+    // have the same eight elements per lane. Transpose by copying those elements
+    // between operand types, keeping X, V and the shared keys/queries in registers.
+    A8 xt[4][MT];
+    [[unroll]] for (uint n = 0u; n < 4u; ++n)
+        [[unroll]] for (uint m = 0u; m < MT; ++m)
+            [[unroll]] for (int i = 0; i < 8; ++i) xt[n][m][i] = qx[n][m][i];
+
+#if KIND == 4
+    [[dont_unroll]]   // keep the encoder's embedding and attention code small
+#else
+    [[unroll]]
+#endif
+    for (uint hd = 0u; hd < NH; ++hd) {
+        A8 keys[4][2], values[2][4], wo0[MT], wo1[MT];
+        B8 allQ[4][2];
         [[unroll]] for (uint c = 0u; c < 2u; ++c) {
             B8 wvt[MT];
             [[unroll]] for (uint kt = 0u; kt < MT; ++kt) LDB(wvt[kt], W_WV0 + HEAD * hd, 32u, kt, c);
             [[unroll]] for (uint n = 0u; n < 4u; ++n) {
                 ACC v = ACC(0.0);
                 [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
-                    A8 xa0, xa1;
-                    coopMatLoad(xa0, XT, XTA(n * 4u * C + 4u * kt), C / 4u, RM);
-                    coopMatLoad(xa1, XT, XTA(n * 4u * C + 4u * kt + 4u), C / 4u, RM);
-                    K32(v, xa0, wvt[kt], xa1, wvt[kt + 1u])
+                    K32(v, xt[n][kt], wvt[kt], xt[n][kt + 1u], wvt[kt + 1u])
                 }
-                A8 va;
-                Q8(va, v)
-                coopMatStore(va, KVS, c * 256u + 4u * n, 16u, RM);
+                Q8(values[c][n], v)
             }
         }
-        WAVE_SYNC
-        [[unroll]] for (uint c = 0u; c < 2u; ++c)
-            [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-                coopMatLoad(v0[c][ks], KVS, c * 256u + 8u * ks, 16u, RM);
-                coopMatLoad(v1[c][ks], KVS, c * 256u + 8u * ks + 4u, 16u, RM);
-            }
-        WAVE_SYNC
         [[unroll]] for (uint c = 0u; c < 2u; ++c) {
             A8 wk[MT];
             [[unroll]] for (uint kt = 0u; kt < MT; ++kt) LDA(wk[kt], W_WQK0 + HEAD * hd, C, c, kt);
             [[unroll]] for (uint n = 0u; n < 4u; ++n) {
                 ACC a = ACC(0.0);
                 [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
-                    B8 xb0, xb1;
-                    coopMatLoad(xb0, XT, XTA(n * 4u * C + 4u * kt), C / 4u, CMJ);
-                    coopMatLoad(xb1, XT, XTA(n * 4u * C + 4u * kt + 4u), C / 4u, CMJ);
-                    K32(a, wk[kt], xb0, wk[kt + 1u], xb1)
+                    K32(a, wk[kt], qx[n][kt], wk[kt + 1u], qx[n][kt + 1u])
                 }
-                A8 ka;
-                Q8(ka, a)
-                coopMatStore(ka, KVS, n * 128u + 4u * c, 8u, RM);
+                Q8(keys[n][c], a)
+                [[unroll]] for (int i = 0; i < 8; ++i) allQ[n][c][i] = keys[n][c][i];
             }
-        }
-        WAVE_SYNC
-        [[unroll]] for (uint kt = 0u; kt < 4u; ++kt) {
-            coopMatLoad(kt0[kt], KVS, kt * 128u, 8u, RM);
-            coopMatLoad(kt1[kt], KVS, kt * 128u + 4u, 8u, RM);
         }
         [[unroll]] for (uint m = 0u; m < MT; ++m) {
             LDA(wo0[m], W_WO0 + HEAD * hd, 32u, m, 0u); LDA(wo1[m], W_WO0 + HEAD * hd, 32u, m, 1u);
         }
-        // Preserve all query operands before KVS becomes a 32x32 f16 numerator cache.
-        B8 allQ[4][2];
-        [[unroll]] for (uint wv = 0u; wv < 4u; ++wv)
-            [[unroll]] for (uint c = 0u; c < 2u; ++c) coopMatLoad(allQ[wv][c], KVS, wv * 128u + 4u * c, 8u, CMJ);
         WAVE_SYNC
         [[unroll]] for (uint wv = 0u; wv < 4u; ++wv) {
             if (wv == 2u) { memoryBarrierShared(); WAVE_SYNC }
@@ -329,7 +306,7 @@ void main()
                     } else {
                         ACC c;   // the bias tile's float32 copy, [key tile][query tile] column-major (rr2_pack.py)
                         coopMatLoad(c, w32f.w, (W_BIAS0_F + HEAD * hd) / 4u + (kt * 4u + wv) * 256u, 16u, CMJ);
-                        ACC p_ = coopMatMulAdd(kt1[kt], allQ[wv][1], coopMatMulAdd(kt0[kt], allQ[wv][0], c));
+                        ACC p_ = coopMatMulAdd(keys[kt][1], allQ[wv][1], coopMatMulAdd(keys[kt][0], allQ[wv][0], c));
                         [[unroll]] for (int i = 0; i < 8; ++i) e[kt][i] = hb(uint(w16u.w[W_CUBIC / 2u + bh(float16_t(p_[i]))]));
                         if (wv < 2u && kt >= 2u) {
                             HAC cached;
@@ -363,7 +340,7 @@ void main()
             B8 Ob[2];
             [[unroll]] for (uint c = 0u; c < 2u; ++c) {
                 ACC o = ACC(0.0);
-                [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) K32(o, v0[c][ks], Pb[2u * ks], v1[c][ks], Pb[2u * ks + 1u])
+                [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) K32(o, values[c][2u * ks], Pb[2u * ks], values[c][2u * ks + 1u], Pb[2u * ks + 1u])
                 Q8(Ob[c], o)
             }
             [[unroll]] for (uint m = 0u; m < MT; ++m) K32(AT[wv][m], wo0[m], Ob[0], wo1[m], Ob[1])
@@ -378,11 +355,8 @@ void main()
     [[unroll]] for (uint wv = 0u; wv < 4u; ++wv)
         [[unroll]] for (uint m = 0u; m < MT; ++m) {
             [[unroll]] for (int i = 0; i < 8; ++i) {
-#if KIND == 4
+#if KIND == 4 || KIND == 5
                 const float xb = float(qx[wv][m][i]);
-#elif KIND == 5
-                const uint xw = XT[XTA((16u * wv + col) * (C / 4u) + 4u * m + 2u * hl + (uint(i) >> 2u))];
-                const float xb = float(uintBitsToFloate4m3EXT(((uint(i) & 2u) == 0u ? unpack8(xw).xy : unpack8(xw).zw)[uint(i) & 1u]));
 #else
                 const float xb = float(xr[wv][m][i]);
 #endif

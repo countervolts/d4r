@@ -10,7 +10,7 @@
 //
 // usage: make_rr_inputs OUT_DIR RENDER_W RENDER_H OUTPUT_W OUTPUT_H ENTRIES
 // ENTRIES frames.txt lines: the first resets, the rest continue the history; every entry reuses frame 0's files.
-#include "../../../tools/fsr_rr_scene.h"
+#include "fsr_rr_scene.h"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
