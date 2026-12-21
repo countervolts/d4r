@@ -19,6 +19,10 @@
 #if defined(D4R_ACCURACY) && defined(PWIN_F32ACC)
 #undef PWIN_F32ACC
 #endif
+#ifdef D4R_ACCURACY
+#undef PWIN_NATIVE_F16ACC
+#undef PWIN_F16ACC_NATIVE
+#endif
 // PWIN_FOLD_GAINS: the two per-channel gains live in the weights they feed, (x * g) W = x (diag(g) W). The prep kernel
 // multiplies gamma1 into Q, K, V and the MLP gain into fc1, each product rounded once to f16; the layers apply only the
 // per-token reciprocal norm and pass the residual straight to fc1. The accuracy set keeps NVIDIA's separate multiplies.

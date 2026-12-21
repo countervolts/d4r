@@ -37,6 +37,16 @@ gfx1101 dltss_pwin_dec4_layer -DPOS_NORM_LANE
 gfx1101 dltss_pwin_dec3_layer -DWM_HALF_BPERMUTE -mllvm -amdgpu-set-wave-priority -DPWIN_PK_ELEM
 gfx1101 dltss_pwin_dec1_layer -DPWIN_QKV_SPLIT -DWM_CVT_ASM -DWM_PERMLANE_ASM -mllvm -amdgpu-set-wave-priority -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL
 gfx1101 dltss_pwin_dec0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -DPOS_HB_SYNC -mllvm -amdgpu-set-wave-priority
+# the layers without a tuned gfx1201 / gfx12 line keep the flags they had before the sources got gfx12 lines (native f16
+# accumulators, measured on RADV only); D4R_NO_EXTRA_FLAGS stands for "none": an empty line would not count as one
+gfx12 dltss_pwin_enc1_layer -DPOS_VSHARE1 -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM
+gfx12 dltss_pwin_enc2_layer -DPWIN_NO_BUFFER_IMG -DPWIN_VEC_FROM_WEIGHTS
+gfx12 dltss_pwin_enc3_layer -DD4R_NO_EXTRA_FLAGS
+gfx12 dltss_pwin_enc4_layer -DD4R_NO_EXTRA_FLAGS
+gfx12 dltss_pwin_dec1_layer -DPWIN_VEC_FROM_WEIGHTS -DPWIN_QKV_SPLIT
+gfx12 dltss_pwin_dec2_layer -DPWIN_NO_BUFFER_IMG -DPWIN_VEC_FROM_WEIGHTS
+gfx12 dltss_pwin_dec3_layer -DWM_HALF_BPERMUTE
+gfx12 dltss_pwin_dec4_layer -DD4R_NO_EXTRA_FLAGS
 # the other gfx12 targets (gfx1200): the sources' gfx12 lines plus the fix
 gfx12 dltss_pwin_enc0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC
 gfx12 dltss_pwin_dec0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC

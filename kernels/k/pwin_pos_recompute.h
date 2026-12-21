@@ -80,11 +80,11 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
     STAMP(2);
 
     // ---- attention: O = P V per head (P from the table), output projection accumulated head by head
-    f8v acc[MT][KT];
+    pacc acc[MT][KT];
 #pragma unroll
     for (int nt = 0; nt < KT; ++nt)
     {
-        const f8v bo = acc_vec<L>(img, w, L::BO + 32 * nt, L::V_BO + nt);
+        const pacc bo = acc_vec_p<L>(img, w, L::BO + 32 * nt, L::V_BO + nt);
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi)
             acc[mi][nt] = bo;
@@ -112,11 +112,11 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
             for (int mi = 0; mi < MT; ++mi)
             {
                 const int kt = wv * MT + mi;
-                f8v d = splat8(0.0f);
+                pacc d = acc_zero();
 #pragma unroll
                 for (int ks = 0; ks < KT; ++ks)
-                    d = mma16(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
-                op_img_store(&vsh1[nt][0][0], kt * 16 + m, operand_from_f8(d));
+                    d = mma16p(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
+                op_img_store(&vsh1[nt][0][0], kt * 16 + m, ACC_OPERAND(d));
             }
         block_sync();
         (void)vtop;
@@ -127,11 +127,11 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
             for (int mi = 0; mi < MT; ++mi)
             {
                 const int kt = wv * MT + mi;
-                f8v d = splat8(0.0f);
+                pacc d = acc_zero();
 #pragma unroll
                 for (int ks = 0; ks < KT; ++ks)
-                    d = mma16(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
-                op_img_store(&vsh[h][nt][0][0], kt * 16 + m, operand_from_f8(d));
+                    d = mma16p(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
+                op_img_store(&vsh[h][nt][0][0], kt * 16 + m, ACC_OPERAND(d));
             }
         block_sync();
 #pragma unroll
@@ -145,11 +145,11 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
 #pragma unroll
             for (int kt = 0; kt < 4; ++kt)
             {
-                f8v d = splat8(0.0f);
+                pacc d = acc_zero();
 #pragma unroll
                 for (int ks = 0; ks < KT; ++ks)
-                    d = mma16(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
-                vtop[nt][kt] = operand_from_f8(d);
+                    d = mma16p(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
+                vtop[nt][kt] = ACC_OPERAND(d);
             }
 #endif
         op_t oop[MT][2];
@@ -164,17 +164,17 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt)
             {
-                f8v d = splat8(0.0f);
+                pacc d = acc_zero();
 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt)
                 {
 #ifdef POS_VSHARE1
-                    d = mma16(op_img(&vsh1[nt][0][0], kt * 16 + m), pop[kt], d);
+                    d = mma16p(op_img(&vsh1[nt][0][0], kt * 16 + m), pop[kt], d);
 #else
-                    d = mma16(vtop[nt][kt], pop[kt], d);
+                    d = mma16p(vtop[nt][kt], pop[kt], d);
 #endif
                 }
-                oop[mi][nt] = operand_from_f8(d);
+                oop[mi][nt] = ACC_OPERAND(d);
             }
         }
 #pragma unroll
@@ -185,7 +185,7 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
                 const op_t wo = op_imgt(img, L::T_WO + (2 * h + ks) * KT + nt);
 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi)
-                    acc[mi][nt] = mma16(wo, oop[mi][ks], acc[mi][nt]);
+                    acc[mi][nt] = mma16p(wo, oop[mi][ks], acc[mi][nt]);
             }
     }
 
@@ -210,13 +210,13 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
             if constexpr (L::CIN != 0)
             {
                 const half_t* xin = (const half_t*)p.in + (size_t)(Y * p.W + X) * L::CIN;
-                f8v d = acc_vec<L>(img, w - L::CB, 32 * nt, L::V_EMB + nt);
+                pacc d = acc_vec_p<L>(img, w - L::CB, 32 * nt, L::V_EMB + nt);
 #pragma unroll
                 for (int ks = 0; ks < L::KE; ++ks)
-                    d = mma16(op_imgt(img, L::T_EMB + ks * KT + nt), op_gload(xin + 16 * ks), d);
+                    d = mma16p(op_imgt(img, L::T_EMB + ks * KT + nt), op_gload(xin + 16 * ks), d);
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
-                    x0[i] = hmax((half_t)d[i], (half_t)0.0f);
+                    x0[i] = hmax(acc_elem(d, i), (half_t)0.0f);
             }
             else
             {
@@ -230,9 +230,9 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
 #pragma unroll
             for (int i = 0; i < 8; ++i)
             {
-                const half_t x1 = (half_t)acc[mi][nt][i] + x0[i];
+                const half_t x1 = acc_elem(acc[mi][nt], i) + x0[i];
                 mv[i] = PWIN_MLP_INPUT(x1, g2[i]);
-                acc[mi][nt][i] = (float)(half_t)(x1 + b2[i]);
+                acc_set_elem(acc[mi][nt], i, (half_t)(x1 + b2[i]));
             }
             op_store(&hb[tok][16 * nt], operand_from_dt(mv));
         }
@@ -247,8 +247,8 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
 #pragma unroll
         for (int hn = 0; hn < 2; ++hn)
         {
-            const f8v bb = acc_vec<L>(img, w, L::B1 + 64 * c + 32 * hn, L::V_B1 + 2 * c + hn);
-            f8v d[MT];
+            const pacc bb = acc_vec_p<L>(img, w, L::B1 + 64 * c + 32 * hn, L::V_B1 + 2 * c + hn);
+            pacc d[MT];
 #pragma unroll
             for (int mi = 0; mi < MT; ++mi)
                 d[mi] = bb;
@@ -258,12 +258,12 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
                 const op_t w1 = op_imgt(img, L::T_W1 + (c * KT + kt) * 2 + hn);
 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi)
-                    d[mi] = mma16(w1, op_lds(&hb[16 * (wv * MT + mi) + m][16 * kt]), d[mi]);
+                    d[mi] = mma16p(w1, op_lds(&hb[16 * (wv * MT + mi) + m][16 * kt]), d[mi]);
             }
 #pragma unroll
             for (int mi = 0; mi < MT; ++mi)
             {
-                gop[mi][hn] = gelu_op(d[mi]);
+                gop[mi][hn] = gelu_op_p(d[mi]);
             }
         }
 #pragma unroll
@@ -274,7 +274,7 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
                 const op_t w2 = op_imgt(img, L::T_W2 + (c * 2 + ks) * KT + nt);
 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi)
-                    acc[mi][nt] = mma16(w2, gop[mi][ks], acc[mi][nt]);
+                    acc[mi][nt] = mma16p(w2, gop[mi][ks], acc[mi][nt]);
             }
     }
     STAMP(5);
@@ -284,7 +284,7 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
 #pragma unroll
         for (int nt = 0; nt < KT; ++nt)
         {
-            op_store(&act[16 * (wv * MT + mi) + m][16 * nt], operand_from_f8(acc[mi][nt]));
+            op_store(&act[16 * (wv * MT + mi) + m][16 * nt], ACC_OPERAND(acc[mi][nt]));
         }
     block_sync();
     PROF(6);
@@ -382,14 +382,14 @@ __device__ void pos_recompute_encoder(const PwinParams& p0, const u8v* __restric
 #pragma unroll
                 for (int nt = 0; nt < C / 16; ++nt)
                 {
-                    f8v d = acc_vec<L>(img, p0.w, 32 * nt, L::V_EMB + nt);
+                    pacc d = acc_vec_p<L>(img, p0.w, 32 * nt, L::V_EMB + nt);
 #pragma unroll
                     for (int ks = 0; ks < L::KE; ++ks)
-                        d = mma16(op_imgt(img, L::T_EMB + ks * (C / 16) + nt), xe[ks], d);
+                        d = mma16p(op_imgt(img, L::T_EMB + ks * (C / 16) + nt), xe[ks], d);
                     half_t xo[8];
 #pragma unroll
                     for (int i = 0; i < 8; ++i)
-                        xo[i] = hmax((half_t)d[i], (half_t)0.0f);
+                        xo[i] = hmax(acc_elem(d, i), (half_t)0.0f);
                     op_store(&act[tok][16 * nt], operand_from_dt(xo));
                 }
             }
@@ -425,15 +425,15 @@ __device__ void pos_recompute_encoder(const PwinParams& p0, const u8v* __restric
     half_t* mout = (half_t*)p.out24 + (size_t)(Ym * (p.W / 2) + Xm) * L::COUT;
     for (int vt = wv; vt < L::PMT; vt += NW)
     {
-        f8v d = acc_vec<L>(img, p.w, L::PMB + 32 * vt, L::V_PM + vt);
+        pacc d = acc_vec_p<L>(img, p.w, L::PMB + 32 * vt, L::V_PM + vt);
         for (int ks = 0; ks < C / 4; ++ks)
         {
             const int sub = ks / L::KT, dy = sub >> 1, dx = sub & 1;
             const int src = 8 * (2 * my + dy) + 2 * mx + dx;
-            d = mma16(op_imgt(img, L::T_PM + ks * L::PMT + vt), op_lds(&act[src][16 * (ks % L::KT)]), d);
+            d = mma16p(op_imgt(img, L::T_PM + ks * L::PMT + vt), op_lds(&act[src][16 * (ks % L::KT)]), d);
         }
         const int g = vt / (L::NPA / 16), u = vt % (L::NPA / 16), valid = L::NPW - 16 * u;
-        op_gstore(mout + L::NPW * g + 16 * u, operand_from_f8(d), minb, valid);
+        op_gstore(mout + L::NPW * g + 16 * u, ACC_OPERAND(d), minb, valid);
     }
     STAMP(28);
 }

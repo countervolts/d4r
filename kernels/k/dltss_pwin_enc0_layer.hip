@@ -12,9 +12,8 @@
 // RDNA3: one token per lane in the norm (POS_NORM_LANE: the same sums, half the norm work; 0.288 -> 0.286 ms at 1440p,
 // byte-identical)
 // d4r-build-flags-gfx11: -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DWM_CVT_ASM -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -DPOS_HB_SYNC
-// RDNA4: no WM_CVT_ASM (its inline asm needs the compiler's real-true16 mode on gfx12; the plain conversion
-// costs one pack per pair and gfx12 operands need no lane exchange anyway)
-// d4r-build-flags-gfx12: -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC
+// RDNA4: native f16-accumulator WMMA (v_wmma_f16_16x16x16_f16, 4 VGPRs/acc, 0 spills) + POS_NORM_LANE (-18.5% at 4K)
+// d4r-build-flags-gfx12: -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -DPOS_HB_SYNC -DPWIN_F16ACC_NATIVE
 // PWIN_DATAFLOW (D4R_VKHIP_LAYERS, vkhip's chain): not this layer. A chained block sets its flag only once its stores
 // have landed, which costs enc0 more than the overlap with enc1 saves (RX 7700 XT, 1706x960 -> 2560x1440: 215 ->
 // 239 us); vkhip_net.cpp chains a boundary only where both layers export d4r_dataflow.

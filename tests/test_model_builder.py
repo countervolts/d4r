@@ -89,6 +89,14 @@ class ModelBuildTests(unittest.TestCase):
                 self.assertEqual(baseline, cache_key(0, {name: 'hostile'}), name)
             self.assertEqual(cache_key(1), cache_key(1, {'D4R_RR_RELAXED': '2'}))
 
+    def test_windows_builds_keep_their_own_gfx12_flags(self):
+        """The K sources' gfx12 lines are tuned on RADV: every layer that has one needs a Windows line."""
+        flags = [line.split()[:2] for line in (ROOT / 'kernels/windows-flags.txt').read_text().splitlines()
+                 if line and not line.startswith('#')]
+        for source in sorted((ROOT / 'kernels/k').glob('dltss_pwin_*.hip')):
+            if 'd4r-build-flags-gfx12:' in source.read_text():
+                self.assertIn(['gfx12', source.stem], flags)
+
     def test_child_exit_status_and_timeout_are_preserved(self):
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             log = Path(t) / 'capture.log'

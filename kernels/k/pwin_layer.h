@@ -456,13 +456,38 @@ __device__ __forceinline__ op_t gelu_op(const f8v& d)
 #endif
 }
 
-// ---- accumulator abstraction for the POS layers (pwin_pos.h).
+// ---- accumulator abstraction (pwin_pos.h, pwin_pos_recompute.h, pwin_layer.h).
 // Exact builds: pacc = f8v and every helper is the operation the code used before (bit-identical).
 // PWIN_F16ACC_NATIVE (opt-in approximate variant): accumulators stay in f16 registers through
-// the native f16-output WMMA (value i in the low half of dword i); this rounds every k16 step to f16 instead of
-// keeping f32 through the chain (harness PSNR ~62 dB vs the exact output), and removes most f32 -> f16 conversions.
+// the native f16-output WMMA; this rounds every k16 step to f16 instead of keeping f32 through the chain,
+// removes f32 <-> f16 conversions, and on gfx12 halves accumulator VGPRs (h8 = 4 VGPRs vs f8v = 8 VGPRs)
+// where the accumulator layout matches the next GEMM's B-operand layout directly (0-instruction operand_from_acc_p).
 #ifdef PWIN_F16ACC_NATIVE
-static_assert(D4R_WMMA_LAYOUT == 11, "f16 accumulator variant: gfx11 layout");
+#if D4R_WMMA_LAYOUT == 12 && defined(__GFX12__)
+typedef wm_h8 pacc;
+__device__ __forceinline__ pacc acc_zero() { return (pacc){}; }
+template <class L> __device__ __forceinline__ pacc acc_vec_p(const u8v* img, const uint8_t* w, int byte, int v)
+{
+    (void)img;
+    (void)v;
+    return *(const wm_h8*)((const half_t*)(w + byte) + 8 * wm_half());
+}
+__device__ __forceinline__ pacc acc_bias_p(const u4v& bi) { return __builtin_bit_cast(pacc, bi); }
+__device__ __forceinline__ pacc mma16p(const op_t& a, const op_t& b, pacc c)
+{
+    return __builtin_amdgcn_wmma_f16_16x16x16_f16_w32_gfx12(__builtin_bit_cast(wm_h8, a), __builtin_bit_cast(wm_h8, b), c);
+}
+__device__ __forceinline__ uint32_t acc_pair(const pacc& d, int j) { return __builtin_bit_cast(u4v, d)[j]; }
+__device__ __forceinline__ void acc_set_pair(pacc& d, int j, hv2 y)
+{
+    d[2 * j] = y[0];
+    d[2 * j + 1] = y[1];
+}
+__device__ __forceinline__ half_t acc_elem(const pacc& d, int i) { return d[i]; }
+__device__ __forceinline__ void acc_set_elem(pacc& d, int i, half_t h) { d[i] = h; }
+__device__ __forceinline__ op_t operand_from_acc_p(const pacc& d) { return __builtin_bit_cast(op_t, d); }
+#else
+static_assert(D4R_WMMA_LAYOUT == 11, "f16 accumulator variant: gfx11 or gfx12 layout");
 typedef h16 pacc;
 __device__ __forceinline__ pacc acc_zero() { return (pacc){}; }
 template <class L> __device__ __forceinline__ pacc acc_vec_p(const u8v* img, const uint8_t* w, int byte, int v)
@@ -472,6 +497,17 @@ template <class L> __device__ __forceinline__ pacc acc_vec_p(const u8v* img, con
 #pragma unroll
     for (int i = 0; i < 8; ++i)
         r[2 * i] = (half_t)f[i];
+    return r;
+}
+__device__ __forceinline__ pacc acc_bias_p(const u4v& bi)
+{
+    pacc r = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        r[4 * i] = lo16(bi[i]);
+        r[4 * i + 2] = hi16(bi[i]);
+    }
     return r;
 }
 __device__ __forceinline__ pacc mma16p(const op_t& a, const op_t& b, pacc c)
@@ -489,6 +525,8 @@ __device__ __forceinline__ void acc_set_pair(pacc& d, int j, hv2 y)
     d[4 * j] = y[0];
     d[4 * j + 2] = y[1];
 }
+__device__ __forceinline__ half_t acc_elem(const pacc& d, int i) { return d[2 * i]; }
+__device__ __forceinline__ void acc_set_elem(pacc& d, int i, half_t h) { d[2 * i] = h; }
 __device__ __forceinline__ op_t operand_from_acc_p(const pacc& d)
 {
     uint32_t mine[4];
@@ -497,6 +535,9 @@ __device__ __forceinline__ op_t operand_from_acc_p(const pacc& d)
         mine[j] = acc_pair(d, j);
     return wm_op_from_mine(mine);
 }
+#endif
+#define ACC_OPERAND operand_from_acc_p
+#define ACC_PAIR acc_pair
 __device__ __forceinline__ op_t gelu_op_p(const pacc& d)
 {
     const hv2 k1 = (hv2)(half_t)__builtin_bit_cast(float, 0x3ED306EBu), k2 = (hv2)(half_t)__builtin_bit_cast(float, 0x3DA60DD6u);
@@ -513,17 +554,23 @@ __device__ __forceinline__ op_t gelu_op_p(const pacc& d)
 }
 #else
 typedef f8v pacc;
-__device__ __forceinline__ pacc acc_zero() { return splat8(0.0f); }
-template <class L> __device__ __forceinline__ pacc acc_vec_p(const u8v* img, const uint8_t* w, int byte, int v) { return acc_vec<L>(img, w, byte, v); }
-__device__ __forceinline__ pacc mma16p(const op_t& a, const op_t& b, pacc c) { return mma16(a, b, c); }
+#define acc_zero() splat8(0.0f)
+#define acc_vec_p acc_vec
+// macros, not wrappers, and ACC_* beside the POS layers' functions: another call level changes how the compiler unrolls
+// and schedules the RDNA2 / RDNA3 layers, which must keep their code
+#define mma16p mma16
 __device__ __forceinline__ uint32_t acc_pair(const pacc& d, int j) { return wm_cvt2(d[2 * j], d[2 * j + 1]); }
 __device__ __forceinline__ void acc_set_pair(pacc& d, int j, hv2 y)
 {
     d[2 * j] = (float)y[0];
     d[2 * j + 1] = (float)y[1];
 }
+#define acc_elem(d, i) ((half_t)(d)[i])
+#define acc_set_elem(d, i, h) ((d)[i] = (float)(h))
 __device__ __forceinline__ op_t operand_from_acc_p(const pacc& d) { return operand_from_f8(d); }
-__device__ __forceinline__ op_t gelu_op_p(const pacc& d) { return gelu_op(d); }
+#define ACC_OPERAND operand_from_f8
+#define ACC_PAIR(d, j) wm_cvt2((d)[2 * (j)], (d)[2 * (j) + 1])
+#define gelu_op_p gelu_op
 #endif
 
 
@@ -633,6 +680,17 @@ __device__ __forceinline__ half_t ptx_row_sum(const half_t (&e)[4][8])
 // consecutive slots with b128 loads hit disjoint LDS banks; an unpadded 32 B pitch conflicts 2-way)
 #define PWIN_VT_ROWS 43 /* 43 x LDSR(64) halves = 6192 B >= 128 x 48 B */
 static_assert(PWIN_VT_ROWS * LDSR(64) * 2 >= 128 * 48, "vt operand slots");
+#if D4R_WMMA_LAYOUT == 12
+static_assert(sizeof(op_t) == 16, "gfx12 operand layout");
+__device__ __forceinline__ void vt_op_store(half_t* vt, int r, const op_t& v)
+{
+    *(u4v*)((uint8_t*)vt + 48 * r + 16 * wm_half()) = v;
+}
+__device__ __forceinline__ op_t vt_op_load(const half_t* vt, int r)
+{
+    return *(const u4v*)((const uint8_t*)vt + 48 * r + 16 * wm_half());
+}
+#else
 static_assert(sizeof(op_t) == 32, "gfx11 operand layout");
 __device__ __forceinline__ void vt_op_store(half_t* vt, int r, const op_t& v)
 {
@@ -649,6 +707,7 @@ __device__ __forceinline__ op_t vt_op_load(const half_t* vt, int r)
     const u4v a = q[0], b = q[1];
     return (op_t){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
 }
+#endif
 #else
 #define PWIN_VT_ROWS 32
 #endif
@@ -789,10 +848,10 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
         block_sync(); // V of all 64 tokens is computed by every wave from hb
     STAMP(2);
     // ---- attention, one head at a time; the output projection accumulates head by head
-    f8v acc[KT];
+    pacc acc[KT];
 #pragma unroll
     for (int nt = 0; nt < KT; ++nt)
-{ acc[nt] = acc_vec<L>(img, w, L::BO + 32 * nt, L::V_BO + nt); }
+{ acc[nt] = acc_vec_p<L>(img, w, L::BO + 32 * nt, L::V_BO + nt); }
     for (int h = 0; h < H; ++h)
     {
         // position-only attention: V^T A operands straight from D = h1 Wv (lane = dim, 16 keys per tile)
@@ -804,10 +863,10 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt)
             {
-                f8v d = splat8(0.0f);
+                pacc d = acc_zero();
                 for (int ks = 0; ks < KT; ++ks)
-                    d = mma16(op_lds(&hb[16 * wv + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
-                op_img_store(&vsh[h][nt][0][0], wv * 16 + m, operand_from_f8(d));
+                    d = mma16p(op_lds(&hb[16 * wv + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
+                op_img_store(&vsh[h][nt][0][0], wv * 16 + m, ACC_OPERAND(d));
             }
             block_sync();
 #pragma unroll
@@ -838,7 +897,7 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #pragma unroll
         for (int j = 2; j >= 0; --j)
         {
-            f8v dj[2] = {splat8(0.0f), splat8(0.0f)};
+            pacc dj[2] = {acc_zero(), acc_zero()};
             for (int kt = 0; kt < KT; ++kt)
             {
                 const op_t row = op_lds(hrow + 16 * kt);
@@ -847,38 +906,38 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
                 {
                     const op_t wt = op_imgt(img, L::T_QKV + ((h * 3 + j) * KT + kt) * 2 + nt);
 #ifdef PWIN_VT_DIRECT
-                    dj[nt] = j == 2 ? mma16(row, wt, dj[nt]) : mma16(wt, row, dj[nt]);
+                    dj[nt] = j == 2 ? mma16p(row, wt, dj[nt]) : mma16p(wt, row, dj[nt]);
 #else
-                    dj[nt] = mma16(wt, row, dj[nt]);
+                    dj[nt] = mma16p(wt, row, dj[nt]);
 #endif
                 }
             }
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt)
             {
-                const f8v d = dj[nt];
+                const pacc d = dj[nt];
                 if (j == 0)
-                    qop[nt] = operand_from_f8(d);
+                    qop[nt] = ACC_OPERAND(d);
                 else if (j == 1)
-                    op_store(&kl[16 * wv + m][16 * nt], operand_from_f8(d));
+                    op_store(&kl[16 * wv + m][16 * nt], ACC_OPERAND(d));
                 else
                 {
 #ifdef PWIN_VT_DIRECT
-                    vt_op_store(&vt[0][0], 64 * nt + wv * 16 + m, operand_from_f8(d));
+                    vt_op_store(&vt[0][0], 64 * nt + wv * 16 + m, ACC_OPERAND(d));
 #else
 #pragma unroll
                     for (int i = 0; i < 8; ++i)
-                        vt[16 * nt + wm_acc_row(i)][16 * wv + m] = (half_t)d[i];
+                        vt[16 * nt + wm_acc_row(i)][16 * wv + m] = acc_elem(d, i);
 #endif
                 }
             }
         }
 #else
         // six independent chains (Q, K, V x 2 n-tiles), each over kt in order
-        f8v dq[6];
+        pacc dq[6];
 #pragma unroll
         for (int u = 0; u < 6; ++u)
-            dq[u] = splat8(0.0f);
+            dq[u] = acc_zero();
         for (int kt = 0; kt < KT; ++kt)
         {
             const op_t row = op_lds(hrow + 16 * kt);
@@ -886,14 +945,14 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
             // V chains with the operands swapped (as in the POS layers): D = V^T of this wave's 16 keys, lane = dim
 #pragma unroll
             for (int u = 0; u < 4; ++u)
-                dq[u] = mma16(op_imgt(img, L::T_QKV + ((h * 3 + (u >> 1)) * KT + kt) * 2 + (u & 1)), row, dq[u]);
+                dq[u] = mma16p(op_imgt(img, L::T_QKV + ((h * 3 + (u >> 1)) * KT + kt) * 2 + (u & 1)), row, dq[u]);
 #pragma unroll
             for (int u = 4; u < 6; ++u)
-                dq[u] = mma16(row, op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + kt) * 2 + (u & 1)), dq[u]);
+                dq[u] = mma16p(row, op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + kt) * 2 + (u & 1)), dq[u]);
 #else
 #pragma unroll
             for (int u = 0; u < 6; ++u)
-                dq[u] = mma16(op_imgt(img, L::T_QKV + ((h * 3 + (u >> 1)) * KT + kt) * 2 + (u & 1)), row, dq[u]);
+                dq[u] = mma16p(op_imgt(img, L::T_QKV + ((h * 3 + (u >> 1)) * KT + kt) * 2 + (u & 1)), row, dq[u]);
 #endif
         }
 #pragma unroll
@@ -901,22 +960,22 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt)
             {
-                const f8v d = dq[2 * j + nt];
+                const pacc d = dq[2 * j + nt];
                 if (j == 0)
-                    qop[nt] = operand_from_f8(d);
+                    qop[nt] = ACC_OPERAND(d);
                 else if (j == 1)
                 {
-                    op_store(&kl[16 * wv + m][16 * nt], operand_from_f8(d));
+                    op_store(&kl[16 * wv + m][16 * nt], ACC_OPERAND(d));
                 }
                 else
                 {
 #ifdef PWIN_VT_DIRECT
                     // V^T operand of key tile wv -> slot nt * 64 + wv * 16 + m of the vt buffer (128 x 48 B)
-                    vt_op_store(&vt[0][0], 64 * nt + wv * 16 + m, operand_from_f8(d));
+                    vt_op_store(&vt[0][0], 64 * nt + wv * 16 + m, ACC_OPERAND(d));
 #else
 #pragma unroll
                     for (int i = 0; i < 8; ++i)
-                        vt[16 * nt + wm_acc_row(i)][16 * wv + m] = (half_t)d[i];
+                        vt[16 * nt + wm_acc_row(i)][16 * wv + m] = acc_elem(d, i);
 #endif
                 }
             }
@@ -932,6 +991,9 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #else
             const u4v bi = bias[((h * 4 + wv) * 4 + kt) * 32 + l];
 #endif
+#ifdef PWIN_F16ACC_NATIVE
+            pacc d = acc_bias_p(bi);
+#else
             f8v d;
 #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -939,13 +1001,14 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
                 d[2 * i] = (float)lo16(bi[i]);
                 d[2 * i + 1] = (float)hi16(bi[i]);
             }
+#endif
 #pragma unroll
             for (int ds = 0; ds < 2; ++ds)
-                d = mma16(op_lds(&kl[16 * kt + m][16 * ds]), qop[ds], d);
+                d = mma16p(op_lds(&kl[16 * kt + m][16 * ds]), qop[ds], d);
 #pragma unroll
             for (int i = 0; i < 8; ++i)
             {
-                e[kt][i] = softmax_e((half_t)d[i]);
+                e[kt][i] = softmax_e(acc_elem(d, i));
                 if constexpr (!kShimRowSum)
                     rs += (float)e[kt][i];
             }
@@ -965,33 +1028,33 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
         {
-            f8v d = splat8(0.0f);
+            pacc d = acc_zero();
 #pragma unroll
             for (int kt = 0; kt < 4; ++kt)
             {
                 if constexpr (L::POS)
-                    d = mma16(vtop[nt][kt], pop[kt], d);
+                    d = mma16p(vtop[nt][kt], pop[kt], d);
                 else
                 {
 #ifdef PWIN_VT_DIRECT
-                    d = mma16(vt_op_load(&vt[0][0], 64 * nt + kt * 16 + m), pop[kt], d);
+                    d = mma16p(vt_op_load(&vt[0][0], 64 * nt + kt * 16 + m), pop[kt], d);
 #else
-                    d = mma16(op_lds(&vt[16 * nt + m][16 * kt]), pop[kt], d);
+                    d = mma16p(op_lds(&vt[16 * nt + m][16 * kt]), pop[kt], d);
 #endif
                 }
             }
-            oop[nt] = operand_from_f8(d);
+            oop[nt] = ACC_OPERAND(d);
 #ifdef PWIN_DBG
             if (DBG_ON)
                 for (int i = 0; i < 8; ++i)
-                    g_dbg[2 + h][16 * wv + m][16 * nt + wm_acc_row(i)] = (float)(half_t)d[i];
+                    g_dbg[2 + h][16 * wv + m][16 * nt + wm_acc_row(i)] = (float)acc_elem(d, i);
 #endif
         }
 #pragma unroll
         for (int nt = 0; nt < KT; ++nt)
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks)
-                acc[nt] = mma16(op_imgt(img, L::T_WO + (2 * h + ks) * KT + nt), oop[ks], acc[nt]);
+                acc[nt] = mma16p(op_imgt(img, L::T_WO + (2 * h + ks) * KT + nt), oop[ks], acc[nt]);
         if constexpr (!L::POS)
             block_sync(); // kl / vt are reused by the next head
     }
@@ -1000,7 +1063,7 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
     if (DBG_ON)
         for (int nt = 0; nt < KT; ++nt)
             for (int i = 0; i < 8; ++i)
-                g_dbg[1][16 * wv + m][16 * nt + wm_acc_row(i)] = acc[nt][i];
+                g_dbg[1][16 * wv + m][16 * nt + wm_acc_row(i)] = (float)acc_elem(acc[nt], i);
 #endif
     STAMP(3);
     // ---- residual; MLP init acc = x1 + b2, MLP input m = x1 * g2 (-> hb)
@@ -1021,12 +1084,11 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #pragma unroll
         for (int j = 0; j < 4; ++j)
         {
-            const hv2 x1 = __builtin_bit_cast(hv2, wm_cvt2(acc[nt][2 * j], acc[nt][2 * j + 1])) +
+            const hv2 x1 = __builtin_bit_cast(hv2, ACC_PAIR(acc[nt], j)) +
                            __builtin_bit_cast(hv2, wm_op_acc_pair(xv, j));
             mine[j] = __builtin_bit_cast(uint32_t, PWIN_MLP_INPUT(x1, ((hv2){g2[2 * j], g2[2 * j + 1]})));
             const hv2 y = x1 + (hv2){b2[2 * j], b2[2 * j + 1]};
-            acc[nt][2 * j] = (float)y[0];
-            acc[nt][2 * j + 1] = (float)y[1];
+            acc_set_pair(acc[nt], j, y);
         }
         (void)mv;
         op_store(hrow + 16 * nt, wm_op_from_mine(mine));
@@ -1034,9 +1096,9 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #pragma unroll
         for (int i = 0; i < 8; ++i)
         {
-            const half_t x1 = (half_t)acc[nt][i] + wm_op_acc_elem(xv, i);
+            const half_t x1 = acc_elem(acc[nt], i) + wm_op_acc_elem(xv, i);
             mv[i] = PWIN_MLP_INPUT(x1, g2[i]);
-            acc[nt][i] = (float)(half_t)(x1 + b2[i]);
+            acc_set_elem(acc[nt], i, (half_t)(x1 + b2[i]));
         }
         op_store(hrow + 16 * nt, operand_from_dt(mv));
 #endif
@@ -1050,24 +1112,24 @@ __device__ void pwin_core(const PwinParams& p, const u8v* __restrict__ img, cons
 #pragma unroll
         for (int hn = 0; hn < 2; ++hn)
         {
-            f8v d;
-{ d = acc_vec<L>(img, w, L::B1 + 64 * c + 32 * hn, L::V_B1 + 2 * c + hn); }
+            pacc d;
+{ d = acc_vec_p<L>(img, w, L::B1 + 64 * c + 32 * hn, L::V_B1 + 2 * c + hn); }
             for (int kt = 0; kt < KT; ++kt)
-                d = mma16(op_imgt(img, L::T_W1 + (c * KT + kt) * 2 + hn), op_lds(hrow + 16 * kt), d);
-            gop[hn] = gelu_op(d);
+                d = mma16p(op_imgt(img, L::T_W1 + (c * KT + kt) * 2 + hn), op_lds(hrow + 16 * kt), d);
+            gop[hn] = gelu_op_p(d);
         }
 #pragma unroll
         for (int nt = 0; nt < KT; ++nt)
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks)
-                acc[nt] = mma16(op_imgt(img, L::T_W2 + (c * 2 + ks) * KT + nt), gop[ks], acc[nt]);
+                acc[nt] = mma16p(op_imgt(img, L::T_W2 + (c * 2 + ks) * KT + nt), gop[ks], acc[nt]);
     }
     STAMP(4);
     // y -> act (rows of this wave)
 #pragma unroll
     for (int nt = 0; nt < KT; ++nt)
     {
-        op_store(arow + 16 * nt, operand_from_f8(acc[nt]));
+        op_store(arow + 16 * nt, ACC_OPERAND(acc[nt]));
     }
     __builtin_amdgcn_wave_barrier();
     PROF(5);
@@ -1141,15 +1203,15 @@ __device__ void pwin_encoder(const PwinParams& p0, const u8v* __restrict__ img, 
 #pragma unroll
             for (int nt = 0; nt < C / 16; ++nt)
             {
-                f8v d;
-                { d = acc_vec<L>(img, p0.w, 32 * nt, L::V_EMB + nt); }
+                pacc d;
+                { d = acc_vec_p<L>(img, p0.w, 32 * nt, L::V_EMB + nt); }
 #pragma unroll
                 for (int ks = 0; ks < L::KE; ++ks)
-                    d = mma16(op_imgt(img, L::T_EMB + ks * (C / 16) + nt), xe[ks], d);
+                    d = mma16p(op_imgt(img, L::T_EMB + ks * (C / 16) + nt), xe[ks], d);
                 half_t xo[8];
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
-                    xo[i] = hmax((half_t)d[i], (half_t)0.0f);
+                    xo[i] = hmax(acc_elem(d, i), (half_t)0.0f);
                 op_store(&act[tok][16 * nt], operand_from_dt(xo));
             }
         }
@@ -1183,19 +1245,19 @@ __device__ void pwin_encoder(const PwinParams& p0, const u8v* __restrict__ img, 
     const uint8_t* w = p.w;
     for (int vt = wv; vt < L::PMT; vt += 4)
     {
-        f8v d;
-{ d = acc_vec<L>(img, w, L::PMB + 32 * vt, L::V_PM + vt);
+        pacc d;
+{ d = acc_vec_p<L>(img, w, L::PMB + 32 * vt, L::V_PM + vt);
 
     STAMP(7); }
         for (int ks = 0; ks < C / 4; ++ks)
         {
             const int sub = ks / L::KT, dy = sub >> 1, dx = sub & 1;
             const int src = 8 * (2 * my + dy) + 2 * mx + dx;
-            d = mma16(op_imgt(img, L::T_PM + ks * L::PMT + vt), op_lds(&act[src][16 * (ks % L::KT)]), d);
+            d = mma16p(op_imgt(img, L::T_PM + ks * L::PMT + vt), op_lds(&act[src][16 * (ks % L::KT)]), d);
         }
         // allocated column 16 vt + c belongs to original warp g, local column 16 u + c
         const int g = vt / (L::NPA / 16), u = vt % (L::NPA / 16), valid = L::NPW - 16 * u;
-        op_gstore(mout + L::NPW * g + 16 * u, operand_from_f8(d), minb, valid);
+        op_gstore(mout + L::NPW * g + 16 * u, ACC_OPERAND(d), minb, valid);
     }
 }
 
@@ -1358,23 +1420,23 @@ __device__ void pwin_decoder(const PwinParams& p, const u8v* __restrict__ img, c
         for (int nt = 0; nt < C / 16; ++nt)
         {
             const int gnt = wv * (C / 16) + nt; // expand output column tile
-            f8v d;
-{ d = acc_vec<L>(img, p.w, L::EXPB + 32 * gnt, L::V_EXP + gnt); }
+            pacc d;
+{ d = acc_vec_p<L>(img, p.w, L::EXPB + 32 * gnt, L::V_EXP + gnt); }
             for (int ks = 0; ks < L::KL; ++ks)
-                d = mma16(op_imgt(img, L::T_EXP + ks * L::EXPN + gnt), op_gload(xl + 16 * ks), d);
+                d = mma16p(op_imgt(img, L::T_EXP + ks * L::EXPN + gnt), op_gload(xl + 16 * ks), d);
             const op_t sv = op_gload(sk + 16 * nt);
 #if defined(PWIN_PK_ELEM) && !defined(PWIN_PK_NO_EXPAND)
             uint32_t mine[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j)
-                mine[j] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(hv2, wm_cvt2(d[2 * j], d[2 * j + 1])) +
+                mine[j] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(hv2, ACC_PAIR(d, j)) +
                                                            __builtin_bit_cast(hv2, wm_op_acc_pair(sv, j)));
             op_store(&dst[t][16 * nt], wm_op_from_mine(mine));
 #else
             half_t xo[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i)
-                xo[i] = (half_t)d[i] + wm_op_acc_elem(sv, i);
+                xo[i] = acc_elem(d, i) + wm_op_acc_elem(sv, i);
             op_store(&dst[t][16 * nt], operand_from_dt(xo));
 #endif
         }
@@ -1399,12 +1461,12 @@ __device__ void pwin_decoder(const PwinParams& p, const u8v* __restrict__ img, c
 #pragma unroll
         for (int nt = 0; nt < L::NOUTA / 16; ++nt)
         {
-            f8v d;
-{ d = acc_vec<L>(img, q.w, L::HB + 32 * nt, L::V_HB + nt); }
+            pacc d;
+{ d = acc_vec_p<L>(img, q.w, L::HB + 32 * nt, L::V_HB + nt); }
 #pragma unroll
             for (int kt = 0; kt < L::KT; ++kt)
-                d = mma16(op_imgt(img, L::T_HEAD + kt * (L::NOUTA / 16) + nt), op_lds(&act[tok][16 * kt]), d);
-            op_gstore(hout + 16 * nt, operand_from_f8(d), inb, L::NOUT - 16 * nt);
+                d = mma16p(op_imgt(img, L::T_HEAD + kt * (L::NOUTA / 16) + nt), op_lds(&act[tok][16 * kt]), d);
+            op_gstore(hout + 16 * nt, ACC_OPERAND(d), inb, L::NOUT - 16 * nt);
         }
     }
     else if (inb)

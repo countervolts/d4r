@@ -8,9 +8,8 @@
 // RDNA3: one token per lane in the norm (POS_NORM_LANE: the same sums, half the norm work; 0.299 -> 0.296 ms at 1440p,
 // byte-identical)
 // d4r-build-flags-gfx11: -mcumode -DWM_HALF_BPERMUTE -DWM_CVT_ASM -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -DPOS_HB_SYNC
-// RDNA4: no WM_CVT_ASM (its inline asm needs the compiler's real-true16 mode on gfx12; the plain conversion
-// costs one pack per pair and gfx12 operands need no lane exchange anyway)
-// d4r-build-flags-gfx12: -mcumode -DWM_HALF_BPERMUTE -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC
+// RDNA4: native f16-accumulator WMMA (256 VGPR/12B scratch -> 235 VGPR/0 scratch, occ 5 -> 6) + POS_NORM_LANE (-11.4% at 4K)
+// d4r-build-flags-gfx12: -mcumode -DWM_HALF_BPERMUTE -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_NORM_LANE -DPOS_HB_SYNC -DPWIN_F16ACC_NATIVE
 #define PWIN_F32ACC
 // the reference folds the residual into the output projection in this layer (accuracy builds follow it)
 #ifdef D4R_ACCURACY
