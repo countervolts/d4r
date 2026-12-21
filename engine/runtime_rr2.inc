@@ -876,7 +876,13 @@ struct R2Engine {
                 ? (std::getenv("D4R_RR2_GATHER_BANDS") ? uint32_t(std::max(1, std::atoi(std::getenv("D4R_RR2_GATHER_BANDS")))) : model.stages[R2Enc0].bands) : 0;
             // (rig, 7700 XT: 4 bands Q -0.20, B -0.12, P -0.09 ms; at UP, 60 window rows, slower: no bands below 80 rows)
             const uint32_t gyb = (lh(l) + sy + 7) / 8;
+            auto ensure = [&] {   // the first frame (and input set) that runs a deferred stage here
+                if (!model.stages[stage].deferred || b.network[stage][cur]) return;
+                model.ensureStage(stage);
+                for (uint32_t par = 0; par < 2; ++par) b.network[stage][par] = stageSet(b, stage, paramAt[stage], par, b.output);
+            };
             if (bands > 1 && gyb >= 80 && !split[stage] && model.stages[stage].group == 1 && !recorder) {
+                ensure();
                 const uint32_t rows = (gyb + bands - 1) / bands;
                 const auto& gp = model.stages[R2Gather].pipeline; const auto& ep = model.stages[stage].pipeline;
                 auto run = [&](const Pipeline& pp, VkDescriptorSet set, uint32_t k, bool reversed) {
@@ -904,10 +910,7 @@ struct R2Engine {
                 snapArena(cb, stage);
                 continue;
             }
-            if (st.deferred && !b.network[stage][cur]) {   // the first frame (and input set) that runs this stage here
-                model.ensureStage(stage);
-                for (uint32_t par = 0; par < 2; ++par) b.network[stage][par] = stageSet(b, stage, paramAt[stage], par, b.output);
-            }
+            ensure();
             if (split[stage]) {   // the phases: heads, their sum and r, MLP branches, the rest
                 const uint32_t parts[4] = {st.heads, 1, st.branches, 1};
                 if (!st.phaseFile[4].empty()) {   // a decoder's first kernel: its input, once per window
