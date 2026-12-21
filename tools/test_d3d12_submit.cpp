@@ -56,12 +56,41 @@ int main() {
         d4r_submit::track(lists[1].Get(), pending(b));
         check(SUCCEEDED(lists[0]->Close()) && SUCCEEDED(lists[1]->Close()), "close batch");
         queue->ExecuteCommandLists(2, batch); wait(a); wait(b);
-        check(a.submitted == 2 && b.submitted == 1 && a.value == b.value && a.frequency == b.frequency, "batch callbacks");
+        check(a.submitted == 2 && b.submitted == 1 && a.fence.Get() == b.fence.Get() &&
+              a.value == b.value && a.frequency == b.frequency, "batch callbacks");
         uint64_t expected = 0; queue->GetTimestampFrequency(&expected);
         check(a.frequency == expected, "timestamp frequency was not from the submitting queue");
+        // A later submission on another queue may finish first. Its fence must never retire queue one's work.
+        ComPtr<ID3D12CommandQueue> other;
+        check(SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&other))), "second queue");
+        check(SUCCEEDED(alloc[1]->Reset()) && SUCCEEDED(lists[1]->Reset(alloc[1].Get(), nullptr)), "reset second list");
+        d4r_submit::track(lists[1].Get(), pending(b));
+        check(SUCCEEDED(lists[1]->Close()), "close second list");
+        other->ExecuteCommandLists(1, batch + 1);
+        wait(b);
+        check(b.submitted == 2 && b.fence.Get() != a.fence.Get(), "queues shared a completion fence");
         check(SUCCEEDED(alloc[0]->Reset()) && SUCCEEDED(lists[0]->Reset(alloc[0].Get(), nullptr)), "reset batch");
         d4r_submit::track(lists[0].Get(), pending(a));
         check(d4r_submit::forget(&a) == 1 && !d4r_submit::pending(&a), "forget pending owner");
+        // Lists destroyed without execution or reset report a discard; executed ones report nothing more.
+        ComPtr<ID3D12CommandAllocator> temporaryAlloc;
+        check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&temporaryAlloc))), "allocator");
+        for (const bool run : {false, true}) {
+            Owner c;
+            ComPtr<ID3D12GraphicsCommandList> temporary;
+            check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, temporaryAlloc.Get(), nullptr,
+                                                      IID_PPV_ARGS(&temporary))), "temporary list");
+            d4r_submit::track(temporary.Get(), pending(c));
+            d4r_submit::track(temporary.Get(), pending(c));
+            check(SUCCEEDED(temporary->Close()) && c.discarded == 0, "close temporary list");
+            if (run) {
+                ID3D12CommandList* one[] = {temporary.Get()};
+                queue->ExecuteCommandLists(1, one); wait(c);
+            }
+            temporary.Reset();
+            check(c.discarded == (run ? 0u : 2u) && c.submitted == (run ? 2u : 0u) && !d4r_submit::pending(&c),
+                  "destroyed list");
+        }
         lists[0]->Close();
         check(SUCCEEDED(device->GetDeviceRemovedReason()), "device removed");
         std::puts("delayed submission, discard, batched lists, timestamp frequency and owner retirement passed");

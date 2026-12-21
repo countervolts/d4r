@@ -2339,7 +2339,7 @@ public:
         ready_.notify_one();
     }
 private:
-    struct Item { IUnknown* object; ID3D12Fence* fence; uint64_t value; };
+    struct Item { IUnknown* object; d4r::dx::ComPtr<ID3D12Fence> fence; uint64_t value; };
     void run()
     {
         for (;;)
@@ -2351,7 +2351,7 @@ private:
                 item = queue_.front();
                 queue_.pop_front();
             }
-            // fence values only grow, so waiting in submission order only ever delays a release
+            // each item keeps its queue's fence alive, even when the game destroys that queue
             if (item.fence == nullptr)
                 Sleep(1000);
             else if (item.fence->GetCompletedValue() < item.value &&

@@ -1658,6 +1658,11 @@ struct R2Engine
     {
         if (recorded != SIZE_MAX)
             return false;
+        // A reused binding remembers only its latest submission. Earlier copies can still be in flight on a
+        // different queue and must keep the whole denoiser alive.
+        for (const auto &p : paramCopies)
+            if (p.used && (!p.fence || p.fence->GetCompletedValue() < p.value))
+                return false;
         for (const auto &b : bindings)
             if (b.inFlight && (!b.fence || b.fence->GetCompletedValue() < b.value))
                 return false;
