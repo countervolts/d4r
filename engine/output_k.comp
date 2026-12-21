@@ -21,6 +21,19 @@
 #include "output_store.glsl"
 #include "round_half.glsl"
 #include "input_quant.glsl"
+vec4 roundFilteredLuma(vec4 v)
+{
+#if defined(D4R_HLSL) && D4R_RNE16_EXACT
+    return d4rRne16(v);
+#elif defined(D4R_HLSL) || defined(D4R_ACCURACY)
+    return roundHalfValue(v);
+#else
+    // This dispatch is 2D. An opaque zero on the half bits keeps RADV from
+    // folding the f32 -> f16 -> f32 round trip, as in rr/rr_exact.glsl.
+    const uint16_t zero = uint16_t(gl_NumWorkGroups.z - 1u);
+    return vec4(uint16BitsToFloat16(float16BitsToUint16(f16vec4(v)) | u16vec4(zero)));
+#endif
+}
 // Specialization constant 7 (set by the runtime per pipeline): the frame's colour and motion take the CUDA backend's
 // binary16 conversion (input_quant.glsl). The runtime picks the pipeline from the frame's canonical flags, which only
 // the accuracy stages set; the pipeline without it carries no conversion code.
@@ -825,11 +838,7 @@ void main()
             const vec4 qF = sY / sW;
             F = alongX ? qF : qF.xzyw;
         }
-#if defined(D4R_HLSL) && D4R_RNE16_EXACT
-        F = d4rRne16(F);
-#else
-        F = roundHalfValue(F);
-#endif
+        F = roundFilteredLuma(F);
         vec4 cur = vec4(curh);
         f16vec4 conf;
         {
@@ -1589,11 +1598,7 @@ void main()
     // `fma bl, F - Hq, Hq` that forms N), and the normalisation and the low-exponent fallback also produce
     // halves. Keeping it f32 pulls N a fraction of a half code towards the current luma wherever the history
     // and the current frame differ, which the recurrent history then carries into the next frames.
-#if defined(D4R_HLSL) && D4R_RNE16_EXACT
-    F = d4rRne16(F);
-#else
-    F = roundHalfValue(F);
-#endif
+    F = roundFilteredLuma(F);
     // ---------------------------------------------------------------- 5. blend
     vec4 cur = vec4(curh);
     f16vec4 conf;

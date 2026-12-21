@@ -127,13 +127,16 @@ layout(set = 0, binding = 5, std430) buffer O1 { f16vec4 a[]; } out1;
 #endif
 #endif
 // D4R_LLPC_LOADS (the *_llpc.spv layers, compile_k.py): the patch merge / expansion, embedding and head weights are
-// transposed per 16x16 tile as well (weights_llpc.bin) and read with LDW, and a bias tile (16 equal rows) is read
-// with stride 0, so LLPC loads each column's value once instead of eight times. The values are the same.
+// transposed per 16x16 tile as well (weights_llpc.bin) and read with LDW.
 #if D4R_LLPC_LOADS
 #define LDX(m, off, stride) LDW(m, off, stride)
-#define BIAS_STRIDE(s) 0u
 #else
 #define LDX(m, off, stride) LD(m, wb.w, off, stride)
+#endif
+// All 16 rows of a bias tile are equal. A zero load stride lets Vulkan reuse one row.
+#if !defined(D4R_HLSL) || D4R_LLPC_LOADS
+#define BIAS_STRIDE(s) 0u
+#else
 #define BIAS_STRIDE(s) (s)
 #endif
 #ifdef D4R_HLSL
@@ -300,6 +303,19 @@ f16vec4 gelu(f16vec4 x)
     precise f16vec4 y = f16vec4(0.5) + c * u;
     return x * y;
 }
+#ifndef D4R_HLSL
+// Apply the elementwise activation before the accumulator-to-A layout change in shared
+// memory. Round to half at the same point as the original store, once per component.
+HACC geluTile(ACC x)
+{
+    HACC result;
+    [[unroll]] for (int i = 0; i < x.length(); i += 4) {
+        const f16vec4 v = gelu(f16vec4(x[i], x[i + 1], x[i + 2], x[i + 3]));
+        result[i] = v.x; result[i + 1] = v.y; result[i + 2] = v.z; result[i + 3] = v.w;
+    }
+    return result;
+}
+#endif
 void main()
 {
     const uint mt0 = (gl_LocalInvocationID.x >> 5) * uint(TPW), lane = gl_LocalInvocationID.x & 31u;   // wave = TPW token tiles
@@ -573,14 +589,19 @@ void main()
                 for (uint i = 0u; i < uint(PREFETCH_K) && kt + i < NT; ++i) { LDW(b[2u * i], ow1 + (kt + i) * 512u, 32u); LDW(b[2u * i + 1u], ow1 + (kt + i) * 512u + 16u, 32u); }
                 FORW { for (uint i = 0u; i < uint(PREFETCH_K) && kt + i < NT; ++i) { H0_ TILE = coopMatMulAdd(m[kt + i], b[2u * i], H0_ TILE); H1_ TILE = coopMatMulAdd(m[kt + i], b[2u * i + 1u], H1_ TILE); } }
             }
+#ifdef D4R_HLSL
             FORW { WINV STORE_T_TOKEN(H0_ TILE,mt*16u,0u,SQ); STORE_T_TOKEN(H1_ TILE,mt*16u,16u,SQ); }
-            // fc2's first weight tiles are requested before the activation pass, so they arrive while it runs
+#else
+            FORW { WINV STORE_T_TOKEN(geluTile(H0_ TILE),mt*16u,0u,SQ); STORE_T_TOKEN(geluTile(H1_ TILE),mt*16u,16u,SQ); }
+#endif
             MB w2a[PREFETCH_N], w2b[PREFETCH_N];
             for (uint i = 0u; i < uint(PREFETCH_N) && i < NT; ++i) { LDW(w2a[i], ow2 + i * 16u, UC); LDW(w2b[i], ow2 + 16u * UC + i * 16u, UC); }
             MA GA0_ TILES, GA1_ TILES;
             FORW {
                 WINV
+#ifdef D4R_HLSL
                 for (uint j = 0u; j < 4u; ++j) writeTToken(tok,hf*16u+j*4u,SQ,gelu(readTToken(tok,hf*16u+j*4u,SQ)));
+#endif
                 LOAD_T_TOKEN(GA0_ TILE,mt*16u,0u,SQ); LOAD_T_TOKEN(GA1_ TILE,mt*16u,16u,SQ);
             }
             FORW { for (uint i = 0u; i < uint(PREFETCH_N) && i < NT; ++i) acc[i] = coopMatMulAdd(GA1_ TILE, w2b[i], coopMatMulAdd(GA0_ TILE, w2a[i], acc[i])); }
