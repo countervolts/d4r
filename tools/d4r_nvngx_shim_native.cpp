@@ -757,6 +757,24 @@ std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& dire
 // Presets M (13) and L (12): record the evaluation into `list`, borrowing compatible inputs and copying only
 // fallbacks. L is M's pipeline with its own input, expansion and reconstruction stages (engine/L_NOTES.md).
 
+// A game texture smaller than the rectangle the engine reads or writes this frame: a per-frame state (a menu or a
+// resolution change; Marvel's Spider-Man 2 passes a 4x4 placeholder motion texture while paused, issues #66/#73), not
+// a property of the feature. As the native D3D12 path's engine_dx_skip_uncovered: skip only this frame (the game keeps
+// its own output), keep the feature and its engine, restart the history on the next recorded frame, and never start
+// the CUDA fallback for it. Returns false, as a refusal does.
+static bool engine_vk_skip_uncovered(Feature& feature, const char* name, uint32_t x, uint32_t y, uint32_t width,
+                                     uint32_t height, const D3D12_RESOURCE_DESC& desc, uint32_t frame)
+{
+    feature.engineHistoryLost = true;
+    feature.engineFrameSkipped = true;
+    if (++feature.engineRectMisses <= 3 || feature.engineRectMisses % 600 == 0)
+        logf("engine backend (%s): a texture (%llux%u) does not cover its rectangle (%u,%u %ux%u); feature %u skips "
+             "frame %u (%u such frames so far) and restarts its history on the next one",
+             name, static_cast<unsigned long long>(desc.Width), desc.Height, x, y, width, height, feature.handle.Id,
+             frame, feature.engineRectMisses);
+    return false;
+}
+
 bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Resource* color,
                               ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* output,
                               const FrameParams& p, uint32_t frame)
@@ -818,9 +836,10 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
         D3D12_RESOURCE_DESC desc;
         source.resource->GetDesc(&desc);
         if (FAILED(g_vk.interop->GetVulkanResourceInfo1(source.resource, &handle, &offset, &source.image->format)) ||
-            handle == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
-            source.x + source.width > desc.Width || source.y + source.height > desc.Height)
-            return refuse("a texture is not a single-sample 2D image covering its rectangle");
+            handle == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+            return refuse("a texture is not a single-sample 2D image");
+        if (source.x + source.width > desc.Width || source.y + source.height > desc.Height)
+            return engine_vk_skip_uncovered(feature, name, source.x, source.y, source.width, source.height, desc, frame);
         source.image->image = reinterpret_cast<VkImage>(handle);
         source.image->x = source.x;
         source.image->y = source.y;
@@ -849,8 +868,9 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
     }
     game.renderWidth = p.renderWidth;
     game.renderHeight = p.renderHeight;
-    game.reset = p.reset != 0 || feature.engineM == nullptr ||
+    game.reset = p.reset != 0 || feature.engineM == nullptr || feature.engineHistoryLost ||
         p.renderWidth != feature.engineMLastWidth || p.renderHeight != feature.engineMLastHeight;
+    feature.engineHistoryLost = false;
     game.depthInverted = (feature.flags & 0x8) != 0;
     try
     {
@@ -1116,9 +1136,10 @@ bool engine_evaluate_e(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
         D3D12_RESOURCE_DESC desc;
         source.resource->GetDesc(&desc);
         if (FAILED(g_vk.interop->GetVulkanResourceInfo1(source.resource, &handle, &offset, &source.image->format)) ||
-            handle == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
-            source.x + source.width > desc.Width || source.y + source.height > desc.Height)
-            return refuse("a texture is not a single-sample 2D image covering its rectangle");
+            handle == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+            return refuse("a texture is not a single-sample 2D image");
+        if (source.x + source.width > desc.Width || source.y + source.height > desc.Height)
+            return engine_vk_skip_uncovered(feature, name, source.x, source.y, source.width, source.height, desc, frame);
         source.image->image = reinterpret_cast<VkImage>(handle);
         source.image->x = source.x;
         source.image->y = source.y;
@@ -1154,7 +1175,8 @@ bool engine_evaluate_e(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
     }
     const bool resized = feature.engineE != nullptr &&
         (p.renderWidth != feature.engineERenderWidth || p.renderHeight != feature.engineERenderHeight);
-    game.reset = p.reset != 0 || feature.engineE == nullptr || resized;
+    game.reset = p.reset != 0 || feature.engineE == nullptr || resized || feature.engineHistoryLost;
+    feature.engineHistoryLost = false;
     try
     {
         if (feature.engineE == nullptr || resized)
@@ -1221,17 +1243,15 @@ std::string rr_model_directory(int slot)
                                              "D4R_ENGINE_MODEL_RR_F_DIR", "D4R_ENGINE_MODEL_RR_A_DIR",
                                              "D4R_ENGINE_MODEL_RR_B_DIR", "D4R_ENGINE_MODEL_RR_C_DIR",
                                              "D4R_ENGINE_MODEL_RR_F_FAST_DIR"};
-    static const wchar_t* const folders[7] = {L"\\engine\\rr-d", L"\\engine\\rr-e", L"\\engine\\rr-f",
-                                              L"\\engine\\rr-a", L"\\engine\\rr-b", L"\\engine\\rr-c",
-                                              L"\\engine\\rr-f-gfx11-fast"};
     std::string directory = env_string(variables[slot]);
     if (directory.empty())
     {
-        char folder[MAX_PATH * 3] = {};
-        WideCharToMultiByte(CP_ACP, 0, (g_portable.dir + folders[slot]).c_str(), -1, folder, sizeof(folder), nullptr, nullptr);
-        directory = folder;
+        std::wstring path = g_portable.dir + d4r_rr_model_folder(slot, g_vk.matrixF16, g_vk.float8);
         if (slot < 3 && !g_vk.float8)
-            directory += g_vk.matrixF16 ? "-gfx11" : "-gfx10";
+            path += g_vk.matrixF16 ? L"-gfx11" : L"-gfx10";
+        char folder[MAX_PATH * 3] = {};
+        WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, folder, sizeof(folder), nullptr, nullptr);
+        directory = folder;
     }
     return directory[0] == '/' ? "Z:" + directory : directory;
 }
@@ -1310,9 +1330,10 @@ int rr_engine_slot(uint32_t preset)
         return int(preset) + 2;
     const int slot = preset == 5 ? 1 : (haveF && preset != 4) ? 2 : 0;
     // [RayReconstruction] Speed (D4R_RR_SPEED, read at every feature creation so OptiScaler's menu can switch it while
-    // the game runs): fast = preset F's RDNA3 model built with D4R_RR_ULTRA=1 (the same network, this GPU's rounding),
-    // a model slot of its own. The old values ultra and fastest are fast. Fast without its folder runs exact. RDNA4's
-    // own model already runs that GPU's arithmetic, so it has no fast model.
+    // the game runs): fast = preset F's GPU-optimized approximate model, a model slot of its own
+    // (engine\rr-f-gfx11-fast on RDNA3, engine\rr-f-gfx10-fast on RDNA2 on this Vulkan engine route; the native Windows
+    // D3D12 route has only the RDNA3 fast model). The old values ultra and fastest are fast. Fast without its folder
+    // runs exact. RDNA4's own model already runs that GPU's arithmetic, so it has no fast model.
     const std::string speed = env_string("D4R_RR_SPEED");
     const bool fast = speed == "fast" || speed == "fastest" || speed == "ultra";
     if (slot == 2 && fast)
@@ -1323,9 +1344,12 @@ int rr_engine_slot(uint32_t preset)
             return 6;
         static std::once_flag noted;
         std::call_once(noted, [] {
-            logf("engine backend (Ray Reconstruction F): Speed = fast %s; using the exact model",
-                 g_vk.float8 ? "is for RDNA3 (this GPU has FP8 matrices)"
-                             : "needs engine\\rr-f-gfx11-fast (run install.sh again)");
+            if (g_vk.float8)
+                logf("engine backend (Ray Reconstruction F): Speed = fast has no separate model on this GPU (FP8 "
+                     "matrices); using the exact model");
+            else
+                logf("engine backend (Ray Reconstruction F): Speed = fast needs engine\\%s (run install.sh again); "
+                     "using the exact model", g_vk.matrixF16 ? "rr-f-gfx11-fast" : "rr-f-gfx10-fast");
         });
     }
     return slot;
@@ -1475,7 +1499,7 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         return false;
     };
     const int slot = start_engine_model_rr(feature);
-    cudaLacksF = slot == 2 && !denoiser_has_preset_f();
+    cudaLacksF = (slot == 2 || slot == 6) && !denoiser_has_preset_f();
     int state = g_engineR.state[slot].load();
     if (state == 1 && feature.cudaCreationDeferred)
     {
@@ -1498,18 +1522,32 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
     }
     d4r::RModel* const model = g_engineR.models[slot].get();
     if (state != 2 || model == nullptr)
-        return refuse(slot == 1 ? "no preset E model (engine\\rr-e)" : slot == 2 ? "no preset F model (engine\\rr-f)" :
+        return refuse(slot == 1 ? "no preset E model (engine\\rr-e)" : (slot == 2 || slot == 6) ? "no preset F model" :
                       slot >= 3 ? "no preset A - C model (engine\\rr-a, rr-b, rr-c)" : "no preset D model (engine\\rr-d)");
     // NVSDK_NGX_DLSS_Feature_Flags: IsHDR 1, MVLowRes 2, MVJittered 4, DepthInverted 8.
     if ((feature.flags & 0x3) != 0x3)
         return refuse("needs the HDR flag and render-resolution motion vectors");
     if ((feature.flags & 0x4) != 0)
         return refuse("jittered motion vectors are not implemented");
-    // Preset F below 4/3 scaling (DLAA and the like): NGX runs another output filter there, rr2_post_kernel_3_2,
-    // which the model does not have (harness runs at 1920x1080 output, 2026-10-13: 1440x810 and smaller render sizes
-    // use rr2_post_kernel, 1456x820 and larger rr2_post_kernel_3_2)
-    if (slot == 2 && (3ull * feature.outWidth < 4ull * p.renderWidth || 3ull * feature.outHeight < 4ull * p.renderHeight))
-        return refuse("preset F below 4/3 scaling uses an output filter the engine does not have (rr2_post_kernel_3_2)");
+    // Preset F below 4/3 scaling (DLAA and the like): NGX runs another output filter there, rr2_post_kernel_3_2
+    // (harness runs at 1920x1080 output, 2026-10-13: 1440x810 and smaller render sizes use rr2_post_kernel, 1456x820
+    // and larger rr2_post_kernel_3_2). A model with post32.spv serves it; without it the frame is refused here, and
+    // unlike other refusals it must not create the CUDA fallback (nvngx_dlssd's CUDA path crashes on RDNA2/ZLUDA).
+    if ((slot == 2 || slot == 6) &&
+        d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight) && !model->hasPost32())
+    {
+        feature.engineUnsupportedFrame = true;
+        if (!feature.engineUnsupportedWarned)
+        {
+            feature.engineUnsupportedWarned = true;
+            logf("WARNING: engine backend (Ray Reconstruction): preset F below 4/3 scaling (%ux%u -> %ux%u) needs "
+                 "rr2_post_kernel_3_2, which model %s does not have (rebuild it with D4R_RR_POST_3_2=1); feature %u "
+                 "is disabled for such frames and the CUDA fallback is not tried; the game keeps its own output",
+                 p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight, rr_model_directory(slot).c_str(),
+                 feature.handle.Id);
+        }
+        return false;
+    }
     if (feature.engineR != nullptr &&
         (p.renderWidth != feature.engineMRenderWidth || p.renderHeight != feature.engineMRenderHeight))
         return refuse("changing the effective render resolution after initialization is not implemented");
@@ -1521,7 +1559,7 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
     // texture is bound (harness run against the CUDA path, 2026-10-13); D and E use the bound texture (AW2 D capture:
     // enc0 byte 366 is zero despite mode 1). Match that choice for presets D/E.
     const bool roughnessPacked = p.auxScalar[AuxRoughnessMode] == 1 &&
-        (slot == 2 || get_resource(parameters, "GBuffer.Roughness") == nullptr);
+        (slot == 2 || slot == 6 || get_resource(parameters, "GBuffer.Roughness") == nullptr);
     for (int i = 0; i < 4; ++i)
     {
         guides[i] = get_resource(parameters, guideNames[i][0]);
@@ -1577,9 +1615,10 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         D3D12_RESOURCE_DESC desc;
         source.resource->GetDesc(&desc);
         if (FAILED(g_vk.interop->GetVulkanResourceInfo1(source.resource, &handle, &offset, &source.image->format)) ||
-            handle == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
-            source.x + source.width > desc.Width || source.y + source.height > desc.Height)
-            return refuse("a texture is not a single-sample 2D image covering its rectangle");
+            handle == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+            return refuse("a texture is not a single-sample 2D image");
+        if (source.x + source.width > desc.Width || source.y + source.height > desc.Height)
+            return engine_vk_skip_uncovered(feature, "Ray Reconstruction", source.x, source.y, source.width, source.height, desc, frame);
         source.image->image = reinterpret_cast<VkImage>(handle);
         source.image->x = source.x;
         source.image->y = source.y;
@@ -1629,7 +1668,8 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
     s.motionScale[0] = p.mvScaleX; s.motionScale[1] = p.mvScaleY;
     s.preExposure = p.preExposure;
     s.frameTimeMs = p.frameTime;
-    s.reset = p.reset != 0 || feature.engineR == nullptr;
+    s.reset = p.reset != 0 || feature.engineR == nullptr || feature.engineHistoryLost;
+    feature.engineHistoryLost = false;
     s.depthInverted = (feature.flags & 0x8) != 0;
     s.hardwareDepth = p.auxScalar[AuxHardwareDepth] != 0;
     s.roughnessPacked = roughnessPacked;

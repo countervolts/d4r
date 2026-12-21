@@ -7,55 +7,45 @@ Subject: [PATCH] d4r: switch Ray Reconstruction between DLSS RR and FSR RR in
 d4r serves Ray Reconstruction with NVIDIA's denoiser (DLSS RR) or AMD's FSR Ray Regeneration followed by DLSS
 Super Resolution (FSR RR), picked by D4R_RR_BACKEND, which d4r reads at every feature creation once
 D4R_RR_SWITCHABLE=1 has made it prepare both backends at NGX init. DLSS RR's speed is D4R_RR_SPEED (exact or fast:
-d4r's preset F models for RDNA3; the old fastest reads as fast), also read at every feature creation.
+d4r's preset F models for RDNA3, and for RDNA2 on the Vulkan engine route; the old fastest reads as fast), also read at every feature creation.
 
 - At startup OptiScaler sets D4R_RR_SWITCHABLE=1 (unless already set), D4R_RR_BACKEND from the new
   [DLSSD] D4RDenoiser (auto keeps d4r.ini's [RayReconstruction] Backend; dlss, fsr) and D4R_RR_SPEED from
   [DLSSD] D4RSpeed (auto keeps d4r.ini's [RayReconstruction] Speed; exact, fast). The earlier
   D4RDenoiser=dlss-ultra reads as dlss with Speed fast.
 - With a DLSSD feature active and d4r's shim loaded (it exports d4r_WindowsBackendVersion), the Upscalers
-  section shows a Denoiser combo (DLSS RR / FSR RR) and, for DLSS RR, a Speed combo (Exact / Fast)
-  with Apply, which sets D4R_RR_BACKEND and D4R_RR_SPEED and recreates the feature like an upscaler change. Any
-  loaded module with that export counts: OptiScaler's NvngxPath can name a host (d4r's DLSS-G host) that loads
-  the shim itself.
+  section shows a Denoiser combo (DLSS RR / FSR RR) and, for DLSS RR, a Speed combo (Exact / Fast) with Apply,
+  which sets D4R_RR_BACKEND and D4R_RR_SPEED and recreates the feature like an upscaler change. Any loaded
+  module with that export counts: OptiScaler's NvngxPath can name a host (d4r's DLSS-G host) that loads the
+  shim itself. When FSR RR is unavailable d4r falls back to DLSS RR.
 - AMD's FSR Ray Regeneration denoiser checks FP8 WMMA through IAmdExtD3DDevice8. OptiScaler's own (for FSR 4)
   reports FP8 only to FSR 4 and frame generation, so the denoiser found no provider in games; it gets the real
   interface (Proton's amdxc64: vkd3d-proton's emulated FP8) instead.
-- If FSR RR fails to initialise, OptiScaler goes back to DLSS RR with a toast instead of retrying FSR RR
-  every frame.
+- If FSR RR fails to initialise, OptiScaler goes back to DLSS RR with a toast instead of retrying the same
+  backend every frame.
 
 - OptiScaler kept a released feature's entry in its pending backend-change map; an in-game quality change (old
   feature released, new one created) could leave it true for good, so the Denoiser Apply button stayed disabled and
   the switch did nothing. Release now erases the entry, and the menu only looks at the live feature's entry.
 
-Ported from m4r's 0004-rr-denoiser-switch without its MetalFX parts.
 ---
- OptiScaler.ini                                |  11 ++++++
- OptiScaler/Config.cpp                         |   4 ++
- OptiScaler/Config.h                           |  27 ++++++++++++++
- OptiScaler/dllmain.cpp                        |  15 ++++++++
- OptiScaler/hooks/Amdxc64_Hooks.cpp            |   9 +++++
- OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp         |   5 +++
- OptiScaler/menu/menu_common.cpp               | 111 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- OptiScaler/upscalers/FeatureProvider_Dx12.cpp |  13 +++++++
- 8 files changed, 195 insertions(+)
-
 diff --git a/OptiScaler.ini b/OptiScaler.ini
-index 934e2a5..36ee8d2 100644
+index 934e2a5357b15dd1db39bcdc1c905bb684928786..b99f676b4951f701942d1ba3b6cf27bf1408b007 100644
 --- a/OptiScaler.ini
 +++ b/OptiScaler.ini
-@@ -743,6 +743,17 @@ UseGenericAppIdWithDlss=auto
+@@ -743,6 +743,18 @@ UseGenericAppIdWithDlss=auto
  ; -------------------------------------------------------
  [DLSSD]
  ; -------------------------------------------------------
 +; d4r only: the denoiser d4r runs for Ray Reconstruction, also switchable in the menu while the game runs
-+; auto (d4r.ini's [RayReconstruction] Backend), dlss (DLSS RR), fsr (AMD FSR Ray Regeneration, then DLSS SR)
++; auto (d4r.ini's [RayReconstruction] Backend), dlss (DLSS RR), fsr (AMD FSR Ray Regeneration, then DLSS SR).
++; If FSR does not start, d4r falls back to DLSS RR.
 +; Default (auto) is auto
 +D4RDenoiser=auto
 +
-+; d4r only: DLSS RR's speed (preset F on RDNA3), also switchable in the menu while the game runs
-+; auto (d4r.ini's [RayReconstruction] Speed), exact (NVIDIA's arithmetic, bit-identical),
-+; fast (the same network with this GPU's rounding, ~30% faster; the old fastest reads as fast)
++; d4r only: DLSS RR's speed (preset F on RDNA3, and on RDNA2's Vulkan engine route), also switchable in the
++; menu while the game runs. auto (d4r.ini's [RayReconstruction] Speed), exact (NVIDIA's arithmetic, bit-identical),
++; fast (approximate model: ~30% faster on RDNA3, the no-prune int8 DP4A fast model on RDNA2; the old fastest reads as fast)
 +; Default (auto) is auto
 +D4RSpeed=auto
 +
@@ -63,7 +53,7 @@ index 934e2a5..36ee8d2 100644
  ; true or false - Default (auto) is false
  RenderPresetOverride=auto
 diff --git a/OptiScaler/Config.cpp b/OptiScaler/Config.cpp
-index f7c9ffe..a21a799 100644
+index f7c9ffe12613b94287913e3d9e94b627f4ce358b..a21a7998b65de1349b316d7361687f1bc644afb4 100644
 --- a/OptiScaler/Config.cpp
 +++ b/OptiScaler/Config.cpp
 @@ -377,6 +377,8 @@ bool Config::Reload(std::filesystem::path iniPath)
@@ -85,10 +75,10 @@ index f7c9ffe..a21a799 100644
                       GetBoolValue(Instance()->DLSSDRenderPresetOverride.value_for_config()).c_str());
          ini.SetValue("DLSSD", "RenderPresetForAll",
 diff --git a/OptiScaler/Config.h b/OptiScaler/Config.h
-index 4f7345e..5463447 100644
+index 4f7345ee06f24d7cbe98b1af4d110da4ba426188..3b031b87e4f04c59e9b8291fc8be927d3343b68a 100644
 --- a/OptiScaler/Config.h
 +++ b/OptiScaler/Config.h
-@@ -312,6 +312,33 @@ class Config
+@@ -312,6 +312,35 @@ class Config
      CustomOptional<uint32_t> RenderPresetUltraPerformance { 0 };
  
      // DLSSD
@@ -107,7 +97,9 @@ index 4f7345e..5463447 100644
 +    std::string DLSSDD4RDenoiserName() const
 +    {
 +        const std::string v = D4RLower(DLSSDD4RDenoiser.value_or_default());
-+        return v == "dlss-ultra" ? "dlss" : v == "dlss" || v == "fsr" ? v : "auto";
++        if (v == "dlss-ultra")
++            return "dlss";
++        return v == "dlss" || v == "fsr" ? v : "auto";
 +    }
 +    std::string DLSSDD4RSpeedName() const
 +    {
@@ -123,15 +115,16 @@ index 4f7345e..5463447 100644
      CustomOptional<uint32_t> DLSSDRenderPresetForAll { 0 };
      CustomOptional<uint32_t> DLSSDRenderPresetDLAA { 0 };
 diff --git a/OptiScaler/dllmain.cpp b/OptiScaler/dllmain.cpp
-index 8bdc265..f2045a1 100644
+index 8bdc265a0e2185739af3e657cb50900164587c62..75f90cfa279bb606a6947386d037cbbcd7ae905d 100644
 --- a/OptiScaler/dllmain.cpp
 +++ b/OptiScaler/dllmain.cpp
-@@ -1643,6 +1643,21 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
+@@ -1643,6 +1643,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          Config::Instance()->CheckForUpdate.set_volatile_value(false);
  #endif
  
-+        // d4r: prepare both of d4r's Ray Reconstruction backends at NGX init, so the menu can switch between DLSS RR and
-+        // FSR RR while the game runs (d4r reads D4R_RR_BACKEND at every feature creation). A value already set wins.
++        // d4r: prepare both of d4r's Ray Reconstruction backends at NGX init, so the menu can switch between
++        // DLSS RR and FSR RR while the game runs (d4r reads D4R_RR_BACKEND at every feature creation). A value
++        // already set wins.
 +        if (GetEnvironmentVariableA("D4R_RR_SWITCHABLE", nullptr, 0) == 0)
 +            SetEnvironmentVariableA("D4R_RR_SWITCHABLE", "1");
 +        if (const std::string rr = Config::Instance()->DLSSDD4RDenoiserName(); rr != "auto")
@@ -149,7 +142,7 @@ index 8bdc265..f2045a1 100644
          State::Instance().activeFgInput = Config::Instance()->FGInput.value_or_default();
          State::Instance().activeFgOutput = Config::Instance()->FGOutput.value_or_default();
 diff --git a/OptiScaler/hooks/Amdxc64_Hooks.cpp b/OptiScaler/hooks/Amdxc64_Hooks.cpp
-index 47eed94..aa81124 100644
+index 47eed94bcc3a5715015a8bc27b6880800635d661..aa81124f6a97bdc26aba39af9fd619155c4ecfaf 100644
 --- a/OptiScaler/hooks/Amdxc64_Hooks.cpp
 +++ b/OptiScaler/hooks/Amdxc64_Hooks.cpp
 @@ -36,6 +36,15 @@ struct AmdExtD3DFactory : public IAmdExtD3DFactory
@@ -169,7 +162,7 @@ index 47eed94..aa81124 100644
          else if (riid == __uuidof(IAmdExtD3DDevice8) && (linux || fsr4ForcedSupport))
          {
 diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
-index 682ac48..0ea93aa 100644
+index 682ac48c6a258b5b900bcb2f1c161a2e74a41436..0ea93aa345f1aff52b2fa49f188f4fec81239737 100644
 --- a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
 +++ b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
 @@ -865,6 +865,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle*
@@ -185,7 +178,7 @@ index 682ac48..0ea93aa 100644
      if (auto it = Dx12Contexts.find(handleId); it != Dx12Contexts.end())
      {
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
-index cb2dc61..1282413 100644
+index cb2dc6187cc4b2118a70e8716b01e6c6d9f3cc4a..ed6e493718184785f2cdc27923710dc3bdd36cfd 100644
 --- a/OptiScaler/menu/menu_common.cpp
 +++ b/OptiScaler/menu/menu_common.cpp
 @@ -1,5 +1,6 @@
@@ -203,7 +196,7 @@ index cb2dc61..1282413 100644
  
  #include <framegen/nvngx/Nvngx_FG.h>
  #include <framegen/reprojection/Reprojection_Dx12.h>
-@@ -3602,6 +3604,51 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
+@@ -3602,6 +3604,60 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
  
  static const char* ApiName(API api);
  
@@ -211,9 +204,14 @@ index cb2dc61..1282413 100644
 +// between d4r's DLSS RR and FSR RR backends
 +static bool D4RLoaded()
 +{
++    // the menu calls this every frame: look again at most every two seconds while d4r is not found (d4r's shim can
++    // load after the menu first draws), never once it is
 +    static bool found = false;
-+    if (!found)
++    static ULONGLONG lastLook = 0;
++    const ULONGLONG now = GetTickCount64();
++    if (!found && (lastLook == 0 || now - lastLook >= 2000))
 +    {
++        lastLook = now;
 +        const auto isD4R = [](HMODULE module)
 +        { return module != nullptr && GetProcAddress(module, "d4r_WindowsBackendVersion") != nullptr; };
 +        for (HMODULE module : { NVNGXProxy::NVNGXModule(), GetModuleHandleW(L"nvngx.dll"), GetModuleHandleW(L"_nvngx.dll") })
@@ -243,7 +241,11 @@ index cb2dc61..1282413 100644
 +}
 +
 +// D4R_RR_BACKEND as d4r reads it: "fsr" or "dlss" (unset, auto or anything else)
-+static std::string D4RRrBackend() { return D4REnv("D4R_RR_BACKEND") == "fsr" ? "fsr" : "dlss"; }
++static std::string D4RRrBackend()
++{
++    const std::string v = D4REnv("D4R_RR_BACKEND");
++    return v == "fsr" ? "fsr" : "dlss";
++}
 +
 +// D4R_RR_SPEED as d4r reads it: 0 exact (unset or anything else), 1 fast (also the old "ultra" and "fastest")
 +static int D4RRrSpeed()
@@ -255,7 +257,7 @@ index cb2dc61..1282413 100644
  void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
  {
      auto& state = ctx.state;
-@@ -3655,6 +3702,69 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
+@@ -3655,6 +3711,69 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
          ImGui::TextDisabled("(DRS)");
      }
  
@@ -287,9 +289,9 @@ index cb2dc61..1282413 100644
 +        if (rrPick == 0)
 +        {
 +            ImGui::Combo("Speed##d4r", &speedPick, speedNames, IM_ARRAYSIZE(speedNames));
-+            ShowTooltip("DLSS RR's speed (preset F on RDNA3; other GPUs and presets always run Exact).\n\n"
++            ShowTooltip("DLSS RR's speed (preset F on RDNA3 and on RDNA2's Vulkan route; other GPUs/presets and RDNA2 on native Windows D3D12 run Exact).\n\n"
 +                        "Exact: NVIDIA's arithmetic, bit-identical.\n"
-+                        "Fast: the same network with this GPU's rounding, about 30% faster, near-identical.\n\n"
++                        "Fast: an approximate model (about 30% faster on RDNA3, the no-prune int8 DP4A fast model on RDNA2).\n\n"
 +                        "Fast needs its model from d4r's install.sh; without it d4r runs Exact.\n"
 +                        "Save Settings keeps the choice (OptiScaler.ini [DLSSD] D4RSpeed).");
 +        }
@@ -297,9 +299,9 @@ index cb2dc61..1282413 100644
 +
 +        // a feature change is already pending for the live feature (not for a handle the game has since released)
 +        bool switching = false;
-+        if (state.currentFeature != nullptr && state.currentFeature->Handle() != nullptr)
++        if (ctx.currentFeature != nullptr && ctx.currentFeature->Handle() != nullptr)
 +        {
-+            const auto it = state.changeBackend.find(state.currentFeature->Handle()->Id);
++            const auto it = state.changeBackend.find(ctx.currentFeature->Handle()->Id);
 +            switching = it != state.changeBackend.end() && it->second;
 +        }
 +        const bool changed = rrPick != rrNow || (rrPick == 0 && speedPick != speedNow);
@@ -326,15 +328,15 @@ index cb2dc61..1282413 100644
      {
          if (state.newBackend != Upscaler::Reset && state.newBackend != currentBackend)
 diff --git a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
-index 5cdb737..339ab6e 100644
+index 5cdb73772c9dd3d5d14ad28da156df865907698c..acc295c4122235ad1a77948e46d8740fc7aa4c35 100644
 --- a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
 +++ b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
 @@ -220,6 +220,19 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
              }
              else
              {
-+                // d4r: FSR RR picked in the menu (or [DLSSD] D4RDenoiser) did not start: back to DLSS RR instead of
-+                // retrying the same backend every frame
++                // d4r: FSR RR picked in the menu (or [DLSSD] D4RDenoiser) did not start: back to
++                // DLSS RR instead of retrying the same backend every frame
 +                char backend[16] = {};
 +                const DWORD length = GetEnvironmentVariableA("D4R_RR_BACKEND", backend, sizeof(backend));
 +                if (length > 0 && length < sizeof(backend) && _stricmp(backend, "fsr") == 0)
@@ -349,5 +351,3 @@ index 5cdb737..339ab6e 100644
                  // Retry DLSSD
                  state.newBackend = Upscaler::DLSSD;
              }
--- 
-2.56.1

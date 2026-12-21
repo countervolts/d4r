@@ -2,8 +2,8 @@
 
 `[RayReconstruction] Backend = fsr` answers a game's DLSS Ray Reconstruction request (NGX feature 13)
 with AMD's FSR Ray Regeneration 1.2 instead of NVIDIA's denoiser. `Backend = dlss` (the default) keeps
-d4r's existing DLSS Ray Reconstruction. Changing the backend needs a game restart, or the game
-recreating its Ray Reconstruction feature.
+d4r's existing DLSS Ray Reconstruction.
+Changing the backend needs a game restart, or the game recreating its Ray Reconstruction feature.
 
 Status: works on an RX 7700 XT (gfx1101) under Proton with the synthetic test scene described below.
 Alan Wake 2 logs from 2026-10-14 confirm denoiser dispatch and internal DLSS K upscaling, but the

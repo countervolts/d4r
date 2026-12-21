@@ -130,6 +130,19 @@ float depthFetch(ivec2 t)
 // STAGE_DEPTH: the group's depth footprint (the nearest render texels of its 32x32 pixels and their diagonal
 // neighbours, up to DT x DT) is fetched once into shared memory; the dilation's five taps per pixel read it there.
 // The same values (depthFetch of the same texel), so the same result; larger footprints fetch directly.
+// D4R_K_DOT2_STAGE: the RDNA2 dot2 stage set (compile_k.py writes the *_dot2.spv files with it). The cooperative-
+// matrix stages keep the upstream input stage code and arithmetic; the dot2 stages take the motion-tiled history
+// path below (K_IN_MOTION_TILE), part of the intentionally relaxed RDNA2 K package.
+#ifndef D4R_K_DOT2_STAGE
+#define D4R_K_DOT2_STAGE 0
+#endif
+#ifndef K_IN_MOTION_TILE
+#if D4R_K_DOT2_STAGE && !defined(D4R_HLSL) && !defined(D4R_ACCURACY)
+#define K_IN_MOTION_TILE 1
+#else
+#define K_IN_MOTION_TILE 0
+#endif
+#endif
 #ifndef STAGE_DEPTH
 #ifdef D4R_HLSL
 #define STAGE_DEPTH 0   // the D3D12 stage's workgroups do not cover 32 x 32 pixels
@@ -140,6 +153,9 @@ float depthFetch(ivec2 t)
 #if STAGE_DEPTH
 const int DT = 36;
 shared float depthTile[DT * DT];
+#if K_IN_MOTION_TILE
+shared vec2 motionTile[DT * DT];   // dilated motion (output pixels) of each staged render texel
+#endif
 ivec2 dtOrigin;
 float depthAt(ivec2 t, bool staged)
 {
@@ -205,6 +221,20 @@ void main()
                 const ivec2 r = ivec2(i - qy * ext.x, qy);
                 depthTile[r.y * DT + r.x] = depthFetch(dtOrigin + r);
             }
+#if K_IN_MOTION_TILE
+            barrier();
+            const ivec2 mo0 = min(n0, n1), mo1 = max(n0, n1);
+            const ivec2 moExt = mo1 - mo0 + 1;
+            const int nMo = moExt.x * moExt.y;
+            const float rMo = 1.0 / float(moExt.x);
+            for (int i = int(gl_LocalInvocationIndex); i < nMo; i += 256)
+            {
+                const int qy = int((float(i) + 0.5) * rMo);
+                const ivec2 r = ivec2(i - qy * moExt.x, qy);
+                const ivec2 t = mo0 + r;
+                motionTile[(t.y - dtOrigin.y) * DT + (t.x - dtOrigin.x)] = motionOf(t, true);
+            }
+#endif
         }
         barrier();
     }
@@ -272,6 +302,55 @@ void body(const bool staged)
         const vec3 A = avg * logK(avg.x);
         const vec3 halfr = 0.5 * (hi - lo), den = 8.0 * (hi - lo) + 1.0;
         // history colour of the four pixels, fused with mismatch accumulation (keeps only representative pixel's dq/luma)
+#if K_IN_MOTION_TILE
+        // RDNA2 dot2 history path: motion vectors come from the staged motion tile (or motionOf when unstaged/display
+        // motion); the four sub-pixel history lookups and the representative feature fetch are then done explicitly.
+        const int jr = 2 * sub.x + (1 - sub.y);
+        bool invalid = (p.flags & 1u) != 0u;
+        precise float mismatch = 0.0;
+        vec2 dqr = vec2(0.0);
+        float Yh_raw = 0.0;
+        const ivec2 pix0 = X, pix1 = X + ivec2(1, 0), pix2 = X + ivec2(0, 1), pix3 = X + ivec2(1, 1);
+        const vec2 pc0 = vec2(pix0) + 0.5, pc1 = vec2(pix1) + 0.5, pc2 = vec2(pix2) + 0.5, pc3 = vec2(pix3) + 0.5;
+        const bool dmv = (p.flags & 4u) != 0u;
+        const ivec2 nrt0 = nearest(pc0), nrt1 = nearest(pc1), nrt2 = nearest(pc2), nrt3 = nearest(pc3);
+        const bool useTile = staged && !dmv;
+        const vec2 dq0 = useTile ? motionTile[(nrt0.y - dtOrigin.y) * DT + (nrt0.x - dtOrigin.x)] : motionOf(dmv ? pix0 : nrt0, staged);
+        const vec2 dq1 = useTile ? motionTile[(nrt1.y - dtOrigin.y) * DT + (nrt1.x - dtOrigin.x)] : motionOf(dmv ? pix1 : nrt1, staged);
+        const vec2 dq2 = useTile ? motionTile[(nrt2.y - dtOrigin.y) * DT + (nrt2.x - dtOrigin.x)] : motionOf(dmv ? pix2 : nrt2, staged);
+        const vec2 dq3 = useTile ? motionTile[(nrt3.y - dtOrigin.y) * DT + (nrt3.x - dtOrigin.x)] : motionOf(dmv ? pix3 : nrt3, staged);
+        const vec2 q0 = pc0 + dq0, q1 = pc1 + dq1, q2 = pc2 + dq2, q3 = pc3 + dq3;
+        const vec2 qv0 = q0 * p.invValid, qv1 = q1 * p.invValid, qv2 = q2 * p.invValid, qv3 = q3 * p.invValid;
+        invalid = invalid || qv0.x < 0.0 || qv0.x > 1.0 || qv0.y < 0.0 || qv0.y > 1.0
+                        || qv1.x < 0.0 || qv1.x > 1.0 || qv1.y < 0.0 || qv1.y > 1.0
+                        || qv2.x < 0.0 || qv2.x > 1.0 || qv2.y < 0.0 || qv2.y > 1.0
+                        || qv3.x < 0.0 || qv3.x > 1.0 || qv3.y < 0.0 || qv3.y > 1.0;
+        if (jr == 0) dqr = dq0; else if (jr == 1) dqr = dq1; else if (jr == 2) dqr = dq2; else dqr = dq3;
+        const vec4 featv = invalid ? vec4(0.0) : textureLod(featTex, (tokCentre + dqr) * p.tok2uv, 0.0);
+        const vec3 h0 = historyAt(q0 * p.invHist), h1 = historyAt(q1 * p.invHist),
+                   h2 = historyAt(q2 * p.invHist), h3 = historyAt(q3 * p.invHist);
+        vec2 dq[4]; dq[0] = dq0; dq[1] = dq1; dq[2] = dq2; dq[3] = dq3;
+        vec3 hv[4]; hv[0] = h0; hv[1] = h1; hv[2] = h2; hv[3] = h3;
+#ifdef D4R_HLSL
+        [[unroll]]
+#endif
+        for (int j = 0; j < 4; ++j)
+        {
+            const vec3 h = hv[j];
+#if LDR
+            const vec3 lj = h;
+#else
+            const vec3 lj = (h * expandK(h.r)) * p.expoRatio;
+#endif
+            precise const vec3 Hl = lj * logK(lj.x);
+            precise const vec3 diff = A - Hl;
+            const vec3 d = max(abs(diff) - halfr, 0.0) / den;
+            precise const float e = fma(d.z, 0.5, fma(d.x, 2.0, d.y * 0.5));
+            mismatch += min(e, 1.0);
+            if (j == jr) { dqr = dq[j]; Yh_raw = lj.x; }
+        }
+        mismatch *= 0.25;
+#else
         const int jr = 2 * sub.x + (1 - sub.y);
         bool invalid = (p.flags & 1u) != 0u;
         precise float mismatch = 0.0;
@@ -304,11 +383,17 @@ void body(const bool staged)
             if (j == jr) { dqr = dqj; Yh_raw = lj.x; }
         }
         mismatch *= 0.25;
+#endif
+
         // the sub-block's representative pixel
         const ivec2 pr = X + ivec2(1 - sub.y, sub.x);
         const vec3 cr = colourAt(nearest(vec2(pr) + 0.5));
         const float Yc = 0.25 * cr.r + 0.5 * cr.g + 0.25 * cr.b;
+#if K_IN_MOTION_TILE
+        feat[INPUT_SLOT] = invalid ? vec4(0.0) : featv;
+#else
         feat[INPUT_SLOT] = invalid ? vec4(0.0) : textureLod(featTex, (tokCentre + dqr) * p.tok2uv, 0.0);
+#endif
         const float Yh = invalid ? Yc : Yh_raw;
         if (invalid) mismatch = 0.0;
         // luma channels: exposure ratio of the network's own scale (p.expoIn relative to p.expo)

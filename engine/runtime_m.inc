@@ -310,8 +310,8 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
         m.w16x.create(m.device, m.bytes8.size(), usage);
     }
     else if (m.dot2) {
-        m.bytes8 = m.presetL ? widenM(b8, m.layers, m.enc0, m.dec0, true, true, &m.lEnc0, &m.lDec0)
-                             : widenM(b8, m.layers, m.enc0, m.dec0, m.qvInt8, m.stageInt8);
+        m.bytes8 = m.presetL ? widenM(b8, m.layers, m.enc0, m.dec0, true, true, &m.lEnc0, &m.lDec0, true)
+                             : widenM(b8, m.layers, m.enc0, m.dec0, m.qvInt8, m.stageInt8, nullptr, nullptr, true);
         m.w16x.create(m.device, m.bytes8.size(), usage);
     }
     else { m.w8.create(m.device, b8.size(), usage); m.bytes8 = b8; }
@@ -396,20 +396,6 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
             traceStage(directory + "/down_m_wide_" + name + ".spv");
             pipeline->create(device, directory + "/down_m_wide_" + name + ".spv", {b,t,s,b}, downWave, cache);
         }
-        // the base tier's reconstruction and downsample in one dispatch: the post stage's bindings (12, the game's motion
-        // texture, always bound), 13 the downsample's parameters, 14 the output
-        const char* fusedEnv = std::getenv("D4R_ENGINE_M_FUSED");
-        const std::vector<VkDescriptorType> fusedTypes{b,t,t,t,t,t,t,t,t,s,s,b,t,b,s};
-        static const char* const fusedNames[MModel::Impl::FusedStores] = {"", "_rgb10", "_rgba8", "_r11g11b10", "_rgba32f", "_bgra8", "_e5b9g9r9"};
-        for (unsigned tier = 0; tier < 2 && !(fusedEnv && !std::strcmp(fusedEnv, "0")); ++tier) {
-            const std::string stem = directory + "/postdown_" + (m.presetL ? "l" : "m") + (tier ? "_q" : "") + "_wide";
-            if (!exists(stem + ".spv")) continue;
-            for (unsigned k = 0; k < MModel::Impl::FusedStores; ++k) {
-                if (!exists(stem + fusedNames[k] + ".spv")) continue;
-                traceStage(stem + fusedNames[k] + ".spv");
-                m.fused[tier][k].create(device, stem + fusedNames[k] + ".spv", fusedTypes, postWave, cache);
-            }
-        }
     } else {
         if (exists(directory + "/down_m_rgb10" + down + ".spv")) {
             traceStage(directory + "/down_m_rgb10" + down + ".spv");
@@ -418,6 +404,22 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
         if (exists(directory + "/down_m_r11g11b10" + down + ".spv")) {
             traceStage(directory + "/down_m_r11g11b10" + down + ".spv");
             m.downR11.create(device, directory + "/down_m_r11g11b10" + down + ".spv", {b,t,s,b}, wave, cache);
+        }
+    }
+    if (m.wide || m.dot2) {
+        // the base tier's reconstruction and downsample in one dispatch: the post stage's bindings (12, the game's motion
+        // texture, always bound), 13 the downsample's parameters, 14 the output (wide: f16; dot2: HALF_RGB10/rgba16f halves)
+        const char* fusedEnv = std::getenv("D4R_ENGINE_M_FUSED");
+        const std::vector<VkDescriptorType> fusedTypes{b,t,t,t,t,t,t,t,t,s,s,b,t,b,s};
+        static const char* const fusedNames[MModel::Impl::FusedStores] = {"", "_rgb10", "_rgba8", "_r11g11b10", "_rgba32f", "_bgra8", "_e5b9g9r9"};
+        for (unsigned tier = 0; tier < 2 && !(fusedEnv && !std::strcmp(fusedEnv, "0")); ++tier) {
+            const std::string stem = directory + "/postdown_" + (m.presetL ? "l" : "m") + (tier ? "_q" : "") + (m.wide ? "_wide" : "_dot2");
+            if (!exists(stem + ".spv")) continue;
+            for (unsigned k = 0; k < MModel::Impl::FusedStores; ++k) {
+                if (!exists(stem + fusedNames[k] + ".spv")) continue;
+                traceStage(stem + fusedNames[k] + ".spv");
+                m.fused[tier][k].create(device, stem + fusedNames[k] + ".spv", fusedTypes, postWave, cache);
+            }
         }
     }
     traceStage(directory + "/exposure_m0.spv");
@@ -871,7 +873,10 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
         dispatch(cb, m.inputFeatures, e.enc0Sets[e.current], (e.gw + 9) / 8, (e.gh + 9) / 8);
         nextStage(cb);
     }
-    dispatch(cb, e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + 2 + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks);
+    // preset L's input block grid uses the frame's horizontal shift (2 / 0): with shift 0 the last 8-pixel block
+    // column lies wholly outside the rounded grid and is skipped (its pixels write nothing)
+    const uint32_t sxDispatch = (m.dot2 && m.presetL) ? (2u ^ ((e.frame & 1u) * 2u)) : 2u;
+    dispatch(cb, e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + sxDispatch + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks);
     if (m.dot2 && m.presetL) { nextStage(cb); dispatch(cb, e.external ? m.mergePlanes : m.mergeL, e.mergeLSet, (e.gw / 2 + 7) / 8, (e.gh / 2 + 7) / 8); }
     stamp();
     if (e.external) closeStages(cb); else nextStage(cb);

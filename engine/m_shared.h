@@ -73,7 +73,8 @@ static_assert(sizeof(MLayerParams) == 304, "layer_m.comp");
 // expansion stage's block with its patch expand, all int8 as the network's.
 inline std::vector<char> widenM(const std::vector<char>& b8, const std::array<std::array<uint32_t, 74>, MLayers>& layers,
                          const uint32_t enc0[3], const uint32_t dec0[2], bool qvInt8, bool stageInt8,
-                         const std::array<uint32_t, 74>* lEnc0 = nullptr, const std::array<uint32_t, 74>* lDec0 = nullptr) {
+                         const std::array<uint32_t, 74>* lEnc0 = nullptr, const std::array<uint32_t, 74>* lDec0 = nullptr,
+                         bool dot2Layout = false) {
     const bool pairScale = qvInt8;
     uint16_t half[256];
     for (unsigned c = 0; c < 256; ++c) {
@@ -101,10 +102,17 @@ inline std::vector<char> widenM(const std::vector<char>& b8, const std::array<st
         return c & 0x80 ? -v : v;
     };
     // int8 matrices: [K/4][N] words and N column scales at dword off / 2; with off2 the matrix at off2 shares the
-    // column scales (the largest magnitude of both)
-    auto int8 = [&](size_t off, unsigned K, unsigned N, size_t off2 = SIZE_MAX, bool plainLayout = false) {
+    // column scales (the largest magnitude of both). w1Layout (the MLP w1 matrices [C][32] of the network layers):
+    // the network layers' waves each own HW = 32/NW hidden columns, so store each wave's 16 (HW 4) or 32 (HW 8)
+    // weights of a 4-word k step contiguously: [wave][k/16][4 word rows][HW columns]
+    auto int8 = [&](size_t off, unsigned K, unsigned N, size_t off2 = SIZE_MAX, bool plainLayout = false, bool w1Layout = false, double extra = 1.0) {
         auto at = [&](size_t o, unsigned k, unsigned n) {
             return plainLayout ? o + size_t(k) * N + n : o + 256 * ((k / 16) * (N / 16) + n / 16) + (n % 16) * 16 + k % 16;
+        };
+        const unsigned HW = K == 64 ? 8u : 4u;
+        auto dataIndex = [&](unsigned kw, unsigned n) -> size_t {
+            if (!w1Layout) return size_t(kw) * N + n;
+            return size_t(n / HW) * ((K / 4) * HW) + size_t(kw / 4) * (4 * HW) + size_t(kw % 4) * HW + (n % HW);
         };
         for (unsigned n = 0; n < N; ++n) {
             double largest = 0;
@@ -112,7 +120,7 @@ inline std::vector<char> widenM(const std::vector<char>& b8, const std::array<st
             if (off2 != SIZE_MAX)
                 for (unsigned k = 0; k < K; ++k) largest = std::max(largest, std::abs(value(byte(at(off2, k, n)))));
             const double scale = largest > 0 ? largest / 127.0 : 1.0;
-            const float f = float(scale);
+            const float f = float(scale * extra);
             uint32_t bits; std::memcpy(&bits, &f, 4);
             for (size_t o : {off, off2}) {
                 if (o == SIZE_MAX) continue;
@@ -122,7 +130,7 @@ inline std::vector<char> widenM(const std::vector<char>& b8, const std::array<st
                         const double q = std::clamp(std::nearbyint(value(byte(at(o, k + i, n))) / scale), -127.0, 127.0);
                         word |= uint32_t(uint8_t(int8_t(q))) << (8 * i);
                     }
-                    put(o / 2 + (k / 4) * N + n, word);
+                    put(o / 2 + dataIndex(k / 4, n), word);
                 }
                 put(o / 2 + (K / 4) * N + n, bits);
             }
@@ -132,16 +140,17 @@ inline std::vector<char> widenM(const std::vector<char>& b8, const std::array<st
         for (unsigned k = 0; k < K; k += 2) for (unsigned n = 0; n < N; ++n)
             put(off / 2 + (k / 2) * N + n, half[byte(off + k * N + n)] | (uint32_t(half[byte(off + (k + 1) * N + n)]) << 16));
     };
-    auto block = [&](size_t base, const uint32_t* o, unsigned C, unsigned NH, unsigned merged, unsigned expanded) {
+    auto block = [&](size_t base, const uint32_t* o, unsigned C, unsigned NH, unsigned merged, unsigned expanded, bool repackW1,
+                     double qvMul = 1.0, double w1Mul = 1.0) {
         for (unsigned h = 0; h < NH; ++h) {
-            if (qvInt8) { int8(base + o[4 + 4 * h], C, 32); int8(base + o[5 + 4 * h], C, 32); }
+            if (qvInt8) { int8(base + o[4 + 4 * h], C, 32, SIZE_MAX, false, false, qvMul); int8(base + o[5 + 4 * h], C, 32, SIZE_MAX, false, false, qvMul); }
             else { blocked(base + o[4 + 4 * h], C, 32); blocked(base + o[5 + 4 * h], C, 32); }
             // the heads' output projections are one [NA][C] matrix (consecutive [32][C] blocks)
             if (o[7 + 4 * h] != o[7] + h * 32 * C)
                 throw std::runtime_error("M weights: the output projections are not consecutive");
         }
         int8(base + o[7], 32 * NH, C);
-        for (unsigned c = 0; c < C / 8; ++c) int8(base + o[20 + 3 * c], C, 32);
+        for (unsigned c = 0; c < C / 8; ++c) int8(base + o[20 + 3 * c], C, 32, SIZE_MAX, false, repackW1, w1Mul);
         // D4RM0006 (layer_m_dot2.comp MLP_PAIR_SCALE): a chunk pair's w2 blocks share their column scales
         for (unsigned c = 0; c < C / 8; c += pairScale ? 2 : 1) {
             if (pairScale) int8(base + o[22 + 3 * c], 32, C, base + o[22 + 3 * (c + 1)]);
@@ -151,12 +160,19 @@ inline std::vector<char> widenM(const std::vector<char>& b8, const std::array<st
         if (expanded && stageInt8) int8(base + o[68], expanded, 4 * C);
         else if (expanded) blocked(base + o[68], expanded, 4 * C);
     };
-    for (unsigned i = 0; i < MLayers; ++i) block(layers[i][0], layers[i].data() + 2, MChannels[i], MHeads[i], MMerged[i], MExpanded[i]);
+    // dot2Layout: the RDNA2 v_dot2 stages (layer_m_dot2/layer_l_dot2, with layer_l_dot2's ENC0_FAST and relaxed
+    // post_m math) read the per-wave w1 layout and L's fixed activation scales; these dot2 stages are intentionally
+    // relaxed and not bit-identical to the cooperative-matrix/wide stages. The RDNA 3 D3D12 stages
+    // (runtime_m_rdna3.inc) keep the upstream sequential layout/scales through the default argument.
+    for (unsigned i = 0; i < MLayers; ++i)
+        block(layers[i][0], layers[i].data() + 2, MChannels[i], MHeads[i], MMerged[i], MExpanded[i], dot2Layout);
     if (lEnc0 && lDec0) {
         const uint32_t* o = lEnc0->data() + 2;
-        block((*lEnc0)[0], o, 32, 2, 64, 0);
+        // fixed normalized-activation scales (layer_l_dot2.comp FIX 2.52/5.06/5.09/7.74, KIND 3/4) folded into the
+        // Q/V and MLP W1 column scales: the products token_scale * column_scale become one stored scale
+        block((*lEnc0)[0], o, 32, 2, 64, 0, false, dot2Layout ? 2.52 / 127.0 : 1.0, dot2Layout ? 5.09 / 127.0 : 1.0);
         blocked((*lEnc0)[0] + o[60], 32, 32); int8((*lEnc0)[0] + o[62], 32, 32);
-        block((*lDec0)[0], lDec0->data() + 2, 32, 2, 0, 64);
+        block((*lDec0)[0], lDec0->data() + 2, 32, 2, 0, 64, false, dot2Layout ? 5.06 / 127.0 : 1.0, dot2Layout ? 7.74 / 127.0 : 1.0);
         return out;
     }
     plain(enc0[0], 128, 64);

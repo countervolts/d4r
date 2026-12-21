@@ -1,7 +1,8 @@
 # DLSS Ray Reconstruction preset F on RDNA2 (`gfx10` / `gfx1032`)
 
-*Status: working exact prototype on RX 6600 XT (gfx1032), RADV Mesa 26.3.2, Vulkan 1.4.363. Synthetic replay validated
-bit-exactly against the independent CPU reference for all 16 network stages; not yet run in a game capture.*
+*Status: working exact prototype and no-prune int8 DP4A fast model (Speed = fast) on RX 6600 XT (gfx1032),
+RADV Mesa 26.3.2, Vulkan 1.4.363. Synthetic replay validated bit-exactly against the independent CPU reference for
+all 16 exact network stages; not yet run in a game capture.*
 
 Preset F is DLSS 4.5's Ray Reconstruction model (`D4RR0002`, the `rr2_*` kernels of `nvngx_dlssd.dll` 310.9.1).
 Before this change it could only run on gfx11/gfx12: the native stages were compiled as `rr2_m.comp` /
@@ -50,7 +51,8 @@ bit-identical to gfx11 WMMA on random and whole-network data.
 
 Int8 DP4A was evaluated and rejected for the exact path: an e4m3 value is
 `sign × 4-bit significand × 2^exponent`; four arbitrary e4m3 products in one `dot4` do not share a power-of-two
-scale, so direct int8 quantization is approximate (simulated ~36–45 dB SNR depending on distribution) and would need
+scale, so direct int8 quantization is approximate (simulated ~36–45 dB quantisation SNR depending on distribution;
+this is a quantisation simulation, not an image PSNR or the fixed-peak-1 linear-RGB PSNR used below) and would need
 per-block scale reductions and requantization traffic. It could be tested later as an explicitly relaxed build, not
 as a replacement for the reference arithmetic.
 
@@ -176,7 +178,7 @@ on the exact build:
   `enc1 enc2 dec1_0 dec2_1`. Overridable on either build with `D4R_RR_G10_PACK="stage ..."` / `"all"` (empty
   disables); ignored on gfx11 builds.
 
-Combined fresh build from the pinned DLL (`models/rr-f-gfx10-new`, byte-identical `.spv` to the combined experiment):
+Combined fresh build from the pinned DLL (byte-identical `.spv` to the combined experiment):
 replay timings, 2 interleaved runs vs baseline, frame 0, 20 repeats:
 
 | input -> output | baseline network / total | exact + codegen network / total | total reduction |
@@ -204,76 +206,160 @@ interleaved frame 0, 20 repeats, 640×360 → 1920×1080 and 960×540 → 1920×
 | `D4R_RR_GFX10_RELAXED=1` | 6.593 / 7.450 ms (~2.1%) | 13.206 / 14.081 ms (~2.3%) |
 | `D4R_RR_GFX10_RELAXED=2` | 6.580 / 7.437 ms (~2.3%) | 13.184 / 14.060 ms (~2.4%) |
 
-All outputs are finite. Level 2 on 640×360 → 1920×1080 against exact on the three synthetic temporal frames:
-SNR **42.49 / 43.88 / 43.41 dB**, PSNR 46.17 / 47.50 / 47.01 dB, max abs difference 0.0378–0.0603. This is a
-quality trade-off (~40 dB class like the other relaxed builds), not bit-exact. The gain is much smaller than the
+All outputs are finite. Level 2 on 640×360 → 1920×1080 against exact on the three synthetic temporal frames
+(linear RGB, fixed peak 1, unclipped, alpha excluded; frames 0/1/2 separately, not tonemapped or pooled):
+SNR **42.49 / 43.88 / 43.41 dB**, PSNR 46.17 / 47.50 / 47.01 dB, max abs difference 0.0378–0.0603. (PSNR is
+`-10 log10(mean squared error)` on the linear RGB values with fixed peak 1; SNR is the signal-to-noise ratio on
+the same linear RGB data.) This is a quality trade-off (~40 dB class like the other relaxed builds), not bit-exact. The gain is much smaller than the
 RDNA3 relaxed builds because gfx10 already has pre-scaled widened weights and the `v_dot2` product dominates; the
 conversion/rounding instructions dropped here are only a few percent of frame time, not the ~20–30% they are on
 RDNA3 where FP8 conversions dominate the instruction mix.
 
-### Opt-in int8 DP4A prototype (`D4R_RR_GFX10_INT8=1`, default-off)
+### Speed = fast on RDNA2 (`rr-f-gfx10-fast`)
 
-`D4R_RR_GFX10_INT8=1` builds an explicitly approximate RDNA2 model with a pre-quantized int8 DP4A path
-(`engine/rr/rr_gfx10.glsl` `G10Q8M`/`g10_q8_madd2`, `engine/rr/rr_gfx11_k32.glsl` `LDA8`/`LDB8`/`Q8K32`) for
-non-phased KIND 3 decoder stages. The tested stage set is `dec1_1 dec2_1`, which is also the default when the
-flag is set; `D4R_RR_GFX10_INT8_STAGES="..."` overrides it. All other stages, and every phased/hybrid kernel, stay
-on the exact dot2 path; the exact default build is unchanged (same SPIR-V bytes as `rr-f-gfx10`).
+`[RayReconstruction] Speed = fast` (`D4R_RR_SPEED=fast`; `ultra` and `fastest` are old names normalized to `fast`)
+on RDNA2's **Vulkan engine route** (the model selection in `tools/d4r_nvngx_shim_native.cpp` via
+`d4r_rr_model_folder`) loads `engine/rr-f-gfx10-fast`, the reproducible no-prune int8 DP4A fast model: compiled with
+`D4R_RR_GFX10=1 D4R_RR_GFX10_INT8=1` and the reference stage lists
+`D4R_RR_G10_QK16="enc0 dec0_0 dec0_1"` and
+`D4R_RR_G10_ACC16="enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1"`. No calibration or prune data is required.
+Everything is derived from the user's pinned `nvngx_dlssd.dll`; the build is not bit-exact.
 
-Implementation:
+`packaging/build_engine_models.sh` runs every model compiler through a cleared environment (`RR_ENV_CLEAR` removes
+all inherited `D4R_RR_*`, `D4R_RR2_*` and `D4R_PTX2RR_*` variables) and applies only each recipe's explicit
+switches, so a developer shell cannot change a model. It does **not** post-process the fast model with host
+`spirv-opt`: `enc0.spv` and `enc0g.spv` are the compiler's unoptimised outputs, which makes the recipe independent
+of whether a host has SPIRV-Tools installed. Earlier reference timings applied `spirv-opt -O` to those two stages;
+the measurements in this document and the `Speed = fast` quality numbers below use the unoptimised outputs.
+Measured on the RX 6600 XT at 960×540 → 1920×1080 with the same replay method as the table below (three
+interleaved rounds, frame 0 best of 20): unoptimised fast **8.884 ms total / 8.097 ms network**; with `spirv-opt -O`
+on `enc0.spv` and `enc0g.spv` **8.911 ms total / 8.131 ms network** (slightly slower here, within the round-to-round
+spread). At 640×360 → 1920×1080: unoptimised **4.888 ms total / 4.126 ms network** vs optimised
+**4.890 ms total / 4.130 ms network**. The optimised and unoptimised SPIR-V bytes differ, while the replayed outputs
+were byte-identical on all three synthetic frames; because the speed gain was negligible and host `spirv-opt` made
+the build machine-dependent, the step was dropped.
 
-- `engine/rr/rr2_pack.py q8_tiles` appends, only for the selected stages, a per-16×16-tile int8 copy of every A/B
-  weight matrix except the guide head `W_WH`, plus per-output-column full-K float32 scales (80 uint32 words per
-  tile: 64 packed-int8 words + 16 scales). `widen_weights.py` ignores the `Q` entries; exact weights remain.
-- Shared activations are quantized once per window/head with full-K per-token or per-channel scales: XT from the
-  arena codes, KVS QK/V in place from the exact FP8 codes, MLP operands `Nb`/`Hb` from their exact widened f16
-  values, and attention `P`/`O` from their f16 accumulators. Scale reductions use byte-code maximum (`code & 0x7f`)
-  or f16 magnitude bits via `subgroupShuffleXor`, not atomics. The scale is stored as f16 in shared memory for
-  compactness; conversion uses f32 scaling with truncation (no roundEven), which keeps the speed win.
-- `G10Q8M` products run two 16-deep tiles as one K32 step: 8 `v_dot4c_i32_i8_dpp` per output row (with a runtime
-  zero accumulator source to force DPP fusion), one f32 scale multiply/add per output element and the same K32
-  binary16 rounding point as the exact path. Guide heads remain exact.
-- For int8 stages `compile_rr2.py` disables `RR_G10_PACK` and the RDNA2 pre-widened `WIDE_XT`/`WIDE_KVS` layouts
-  (the int8 path consumes the code layout directly).
+The Vulkan route addresses the fast model with the same GPU-arithmetic split as the exact one:
+`engine/rr-f-gfx11-fast` on RDNA3, `engine/rr-f-gfx10-fast` on RDNA2. The native Windows D3D12 engine route
+(`tools/d4r_nvngx_shim_native_d3d12.cpp`) only knows RDNA3's `engine/rr-f-gfx11-fast`, so Speed = fast there
+applies to RDNA3 and RDNA2 runs exact (there is no gfx10 D3D12 fast package). Exact stays the default; when the
+fast folder is missing the shim logs once and runs exact. The omitted prune-calibrated `fastest` preset requires
+private calibration/prune data (its `engine/rr/s9` tooling/`D4R_RR_G10_PRUNE` support are not part of this tree), so
+it is not source-reproducible; `Speed = fastest` is normalized to `fast`. The separate relaxed gfx10 builds
+(`D4R_RR_GFX10_RELAXED=1|2`) and the experimental `D4R_RR_GFX10_DP4A` build remain explicit opt-ins and are not
+selected by Speed = fast.
 
-Interleaved timing (3 pairs, frame 0, 20 repeats, RX 6600 XT, exact baseline vs int8 build):
+**Speed vs exact on RX 6600 XT.** Measured on RX 6600 XT (gfx1032, RADV), `d4r-rr` built from this tree, three-frame public synthetic inputs from
+`scripts/windows/rr-synthetic-inputs.py` at 640×360 or 960×540 → 1920×1080, with
+`D4R_RR_TIME_REPEAT=20 D4R_RR_NO_UPLOAD=1 D4R_RR_NO_WRITE=1`. Three interleaved rounds rotated the model order;
+the table gives the frame-0 best-of-20 median [min..max] over the three rounds. The published `fast` model is the
+unoptimised compiler output.
 
-| input → output | exact network / total | int8 network / total | `dec2_1` speedup | `dec1_1` speedup |
+| input → 1080p | exact network / total (ms) | fast network / total (ms) | total speedup | fast + `spirv-opt` (dropped) network / total (ms) |
 |---|---:|---:|---:|---:|
-| 640×360 → 1920×1080 | 6.752 / 7.607 ms | 6.571 / 7.429 ms | 1.28× | 1.27× |
-| 960×540 → 1920×1080 | 13.529 / 14.406 ms | 13.179 / 14.054 ms | 1.30× | 1.28× |
+| 640×360 | 6.646 / 7.500 [7.500..7.512] | **4.126 / 4.888 [4.881..4.897]** | 1.53× | 4.130 / 4.890 |
+| 960×540 | 13.302 / 14.173 [14.170..14.192] | **8.097 / 8.884 [8.882..8.891]** | 1.59× | 8.131 / 8.911 |
 
-Both selected stages clear the 1.25× prototype kill criterion at both resolutions, but the total gain is small
-because only two stages are converted. Quality: all outputs finite and deterministic; a single 640×360 → 1080p
-frame gives final-image SNR **40.78 dB RGB / 44.56 dB RGBA** (960×540 → 1080p: **40.89 / 44.67 dB**), max abs
-difference ~0.031–0.036; frame-0 `dec2_1`/`dec1_1` token SNR is ~21 dB (truncation plus the upstream int8 stage)
-against the exact reference (the CPU full/full simulation gives 25.7 dB for `dec1_1` with round-to-nearest).
-The full-network target (≤~5.0 ms at 360→1080, ≤~10.5 ms at 540→1080) is not reached because only these two
-KIND 3 stages are converted; extending the path to KIND 0/1/2, phased records and the hybrid `enc0`/`dec0_1`
-stages remains work.
+The user's earlier in-game Alan Wake 2 testing reported roughly 15 ms → 8 ms at 540→1080; these synthetic replay
+numbers are not game FPS. The exact model stayed `rr-f-gfx10` (`rr.txt` SHA-256 `ad1f2606…`, 54 `.spv`); the fast
+model is `rr-f-gfx10-fast` (`rr.txt` SHA-256 `51b9019d…`, 54 `.spv`).
 
-### Experimental DP4A path (quality probe, opt-in)
+**Quality vs exact.** The fast model is lossy, not a bit-exact variant. On a local Alan Wake 2 clip evaluated in an
+earlier run against the exact model (private capture inputs, not part of this repository and not re-run for this
+change), the reported quality was **49.05 dB mean / 43.48 dB minimum tonemapped PSNR** (tonemapped domain, not linear
+RGB; earlier private-clip run, not re-run here), with 1.78 temporal error and 0.34 max error. On the public synthetic
+replay inputs from `scripts/windows/rr-synthetic-inputs.py` used for the retained timings above (linear RGB, fixed
+peak 1, unclipped, alpha excluded; frames 0/1/2 evaluated separately, not pooled, not tonemapped), fast vs exact
+measures **50.930 / 53.429 / 54.019 dB** at 640×360→1920×1080 (max abs 0.02246 / 0.02051 / 0.01758) and
+**50.691 / 53.345 / 53.935 dB** at 960×540→1920×1080 (max abs 0.02637 / 0.01855 / 0.01758); all outputs are finite.
+Here PSNR is `-10 log10(mean squared error)` computed directly on the linear RGB output values with fixed peak 1
+(the values are not clipped; values above 1 are kept), alpha is excluded, and each named frame is scored on its own.
+These are synthetic-replay numbers, not game-capture quality. An earlier draft/report quoted fast-vs-exact linear
+PSNR of 29–34 dB; that figure used a different metric (16-bit-scale data/normalization) and is not comparable to
+these 50–54 dB linear RGB fixed-peak-1 numbers.
 
-`D4R_RR_GFX10_DP4A=1` (`RR_G10_DP4A`, `engine/rr/rr_gfx10.glsl`) replaces each software cooperative-matrix product
-with an experimental int8 path: every lane quantizes its 16 A/B values to signed int8 with one scale per 16-deep
-row/column tile, broadcasts the A words through the same DPP8 mask, and runs 32 `dotPacked4x8EXT` (`v_dot4_i32_i8`)
-instructions with f32 dequantization instead of 64 `v_dot2_f32_f16_dpp`. The prototype re-quantizes weights and
-activations on every product call, so its timing is not representative (about 2× slower: network ~15.7 ms vs 7.3 ms
-in a 3-repeat 360→1080 run); a production DP4A build would pre-quantize weights in the model and activations once
-per token/shared tile with stored scales. Its quality hit is informative: on 640×360 → 1920×1080 against exact, all
-frames finite, SNR **41.38 / 42.83 / 42.17 dB**, PSNR 45.05 / 46.44 / 45.77 dB, max abs difference 0.0413 / 0.0415 /
-0.0608 — about 1 dB below relaxed level 2, i.e. the same ~40 dB class. This makes DP4A a plausible larger opt-in
-performance path (the hardware int8 dot4 rate is ~2× dot2), but it requires a full pre-quantized operand layout and
-scale scheme across the native stages, hybrid stages, phased records and attention/MLP handoffs; the fine-grained
-per-16-tile scaling measured here is also the optimistic quality case versus one scale per token/column across K.
+Visually the model is approximate: int8 weight/activation quantisation, rank-16 `Wqk` on `enc0`/`dec0_0`/`dec0_1`
+and binary16 accumulators on the deep stages can soften fine detail and edges and can introduce slight temporal
+shimmer on moving high-frequency features. The earlier local AW2 clip review of the more aggressively pruned
+variants (**not** part of this build) noted visible softness, faded fine texture such as wood grain and curtain folds,
+and temporal error concentrated on moving hair/coat outlines (faint shimmer); the unpruned fast model's reported
+temporal error is lower (1.78). Use `Speed = exact` for NVIDIA's arithmetic bit-for-bit.
+
+### Opt-in int8 DP4A path (`D4R_RR_GFX10_INT8=1`, default-off)
+
+`D4R_RR_GFX10_INT8=1` builds an explicitly approximate RDNA2 model whose native stages use pre-quantised int8
+`v_dot4c_i32_i8_dpp` products (`engine/rr/rr2_q8.comp`, `engine/rr/rr_gfx10_int8.glsl`,
+`engine/rr/rr2_pack.py q8_tiles`). The exact default is unchanged: without the flag `compile_rr2.py` emits the same
+shaders and weights as `D4R_RR_GFX10=1` alone, and `D4R_RR_GFX10=1` still selects `rr2_m.comp` and the exact
+arithmetic. `D4R_RR_GFX10_INT8_STAGES="..."` limits the int8 network stages (default `all`, meaning every network
+stage including its phased shaders; hybrid `enc0`/`dec0_1` blocks included). Guide heads use a specialized exact
+two-feature product (only the 3 encoder gate or 4 decoder feature rows that are read are computed, with the same
+binary16 rounding) and the translated hybrid tails remain exact. With `D4R_RR_GFX10_INT8=1` the output passes also
+use the opt-in relaxed forms: `post` is generated with `ptx2rr.py --unguarded` without `spv_exact_convert.py`, and
+`down.spv` is compiled from the native GLSL equivalent `engine/rr/rr2_down_opt.comp` (its `.json`/argument metadata
+still comes from the generated downsampler, so the manifest format is unchanged).
+
+Design:
+
+- Weights are quantised offline per output column over full K (symmetric signed int8, float32 scale, round-to-nearest)
+  and packed as `[output tile][16 float32 scales][K tile][16 rows x 4 packed K words]`. `widen_weights.py` ignores
+  the `Q` entries; original entries and `W_WIDE` are preserved for the exact guide heads.
+- Shared activations are quantised in the producer to signed int8 per token (one scale per channel over all 64
+  tokens for V), using packed f16 maxima and round-to-nearest packing via the f32 magic constant `1.5 * 2^23`
+  (`12582912.0`) with low-byte extraction through `floatBitsToUint` bit operations; this is round-to-nearest-even for
+  `|q| <= 127`. The internal activation quantization is direct from the binary16 product/residual values (no
+  intermediate e4m3 round-trip). Input arena FP8 codes are decoded directly (`g11_sc4`/`g11_sc4p`) and output arena
+  tokens still use the exact FP8 code conversion (`Q8R2`/`G11_CODES`).
+- A product accumulates int32 over its full K, then dequantises once per output tile. In attention, V uses one
+  per-channel scale over all 64 keys so PV accumulates all four 16-key blocks in int32 and dequantises once per
+  channel tile. Persistent residual r is packed as f16x2 pairs.
+- For `C == 32` the symmetric 64×64 score matrix computes only its 10 unique 16×16 blocks (four diagonal plus six
+  off-diagonal pairs) across the four waves, exchanging the six off-diagonal blocks transposed through a padded
+  shared-memory array (9-word row stride; six 16-row slots of 16×9 words) with one barrier. The cubic softmax
+  numerator is evaluated as a packed f16x2 formula instead of `W_CUBIC` table lookups, and its final mask conversion
+  keeps both f16 halves' low 10 bits (bits 5..14) in one packed operation, bit-exact to the scalar half path. The
+  MLP hidden activation is also computed in a packed f16x2 formula and quantised directly to int8 (both the KIND 4
+  embedding branch and the general KIND 0/2/3 path) with `precise` f16 temporaries so phased and single-window shaders
+  stay bit-identical; P quantisation cancels the per-query softmax normalisation `r` (quantising `ep` directly and
+  carrying `r` in `p_eff`).
+- QK/V, attention scores, P, PV, O, Nb, MLP down/up, embedding/expand and the CM merge are all int8 products for
+  KIND 0/1/2/3/4/5. The CM merge computes only tiles with `m = wv + 4*j < CM/16` (no duplicate recomputation of the
+  last tile when `CM/16` is not a multiple of 4). The final guide head uses the exact two-feature `Q8G2` product in
+  `engine/rr/rr_gfx10_int8.glsl`: lane half `hl` computes features `2*hl` and `2*hl+1` from weight rows 0,1 (hl0) or
+  2,3 (hl1) with the original `K32B`/`K32BF` dot2 order, scaling and binary16 rounding, then
+  `subgroupShuffleXor(packFloat2x16(hvH2), 16)` brings hl1's features to hl0 for the gate/alpha/HD stores. KIND 5
+  aliases the XT8/KVS and r/MS handoff buffers into one 8.5 KiB shared allocation with padded 17-word rows for the
+  two 64-row handoff buffers.
+- Phased shaders (`RR2_PHASE` 1-4/5) in `rr2_q8.comp` exchange int8 records (`SC_OB/SC_OSC/SC_NB/SC_NS/SC_RV/SC_HB/
+  SC_HS`, plus KIND 2 `SC_XT/SC_XS/SC_XR`) using padded token-row strides (`64*(C/4+1)` for `SC_NB` and `SC_XT`),
+  and `compile_rr2.py phase_record_words()` emits the matching `phases` words. Phased int8 outputs are byte-identical
+  to the single-window int8 shader (`D4R_RR2_SPLIT_WINDOWS=0`), so any stage can run either routing without changing
+  results.
+- The opt-in output passes: `post` built unguarded (no exact-convert pass, no opaque-zero guards in the translated
+  module) and `down` native (`engine/rr/rr2_down_opt.comp`, equivalent separable 5-tap 3->2 binary16 filter with the
+  same 16x16 workgroups and the same arena/value buffers as the translated kernel). The exact default still builds
+  the guarded translated `post`/`down` through `spv_exact_convert.py`.
+- Explicit quality/speed switches: `D4R_RR_G10_INT8_WOFOLD` (default `enc0 dec0_0 dec0_1`: fold Wv·Wo offline for
+  the C==32 stages), `D4R_RR_G10_INT8_GRP8` (default off: one weight scale per 8 output columns),
+  `D4R_RR_G10_MLP_PAIR` (default off: paired-branch MLP), `D4R_RR_G10_QK16` (default empty: rank-16 `Wqk` in the
+  named stages), `D4R_RR_G10_ACC16` (default empty: binary16 attention/MLP accumulator elements in the named stages)
+  and `D4R_RR_G10_MLPSPLIT` (default empty: branch-split C==32 MLP, not part of the fast recipe). The other stage
+  lists are documented in `compile_rr2.py`. No calibration or prune data is used by any build.
+- Development history for these changes, including rejected experiments and per-session bit-identity checks, is in
+  [rdna2-rr-int8-history.md](rdna2-rr-int8-history.md).
 
 ### Shader build and runtime selection
 
-- `engine/compile_rr2.py`: `D4R_RR_GFX10=1` sets the defines, forces exact arithmetic (`RELAXED=0`), disables the
+- `engine/compile_rr2.py`: `D4R_RR_GFX10=1` sets the defines, defaults to exact arithmetic (`RELAXED=0`), disables the
   one-wave `RR2_G11_1W` variant, appends widened weights (with the gfx10 layout and scale), and writes
   `arithmetic gfx10` to `rr.txt`. Gfx10 also builds the four-phase kernels for the deep stages (KIND 0, 2, 3:
   `enc3..enc5`, `dec4_0..dec3_1`) and the runtime uses the 160-window split threshold (previously gfx10 built no
   phases and split only at 48 windows). `D4R_RR_GFX10_RELAXED=1|2` adds `-DRR_G10_RELAXED` (and `-DRR_RELAXED=2`
   at level 2) without changing the manifest; `D4R_RR_GFX10_DP4A=1` adds the experimental `-DRR_G10_DP4A` path.
+  `D4R_RR_GFX10_INT8=1` builds the int8 DP4A path (`rr2_q8.comp`, all stages or
+  `D4R_RR_GFX10_INT8_STAGES`, unguarded `post`, native `down`), with optional `D4R_RR_G10_QK16`,
+  `D4R_RR_G10_ACC16` and `D4R_RR_G10_MLPSPLIT` stage lists; the reference fast recipe sets the QK16/ACC16 lists
+  and leaves `D4R_RR_G10_MLPSPLIT` empty.
 - `engine/rr/ptx2rr.py`: `GL_KHR_cooperative_matrix` and cooperative-matrix MMA helper definitions are omitted
   under `RR_GFX10` (the translated output stages and the hybrid pre/post tails contain no surviving `mma` calls),
   while the shared `mms` scratch declaration used by `movm_trans` remains.
@@ -281,15 +367,20 @@ per-16-tile scaling measured here is also the optimistic quality case versus one
   indexing goes through `RR_E`; zero accumulators use `RAC_ZERO()`.
 - `engine/runtime_rr2.inc`: recognizes `arithmetic gfx10` (no cooperative matrix or float8 needed).
 - `tools/d4r_engine_compat.h`: accepts `arithmetic gfx10` on devices without f16/FP8 cooperative-matrix tuples.
-- `tools/d4r_nvngx_shim_native.cpp`: on non-FP8 devices selects `engine/rr-*-gfx11` when the f16 cooperative matrix
-  tuple exists, otherwise `engine/rr-*-gfx10`.
+- `tools/d4r_nvngx_shim_native.cpp` (the Vulkan engine route): on non-FP8 devices selects `engine/rr-*-gfx11` when
+  the f16 cooperative matrix tuple exists, otherwise `engine/rr-*-gfx10`; the Speed = fast slot likewise selects
+  `engine/rr-f-gfx11-fast` on RDNA3 or `engine/rr-f-gfx10-fast` on RDNA2 (`tools/d4r_engine_compat.h`
+  `d4r_rr_model_folder`). The native Windows D3D12 engine route
+  (`tools/d4r_nvngx_shim_native_d3d12.cpp`) only knows `engine/rr-f-gfx11-fast`, so RDNA2 runs exact there.
 - `tools/d4r_vulkan_frontend.inl`: no longer disables the native Vulkan engine solely because
   `VK_KHR_cooperative_matrix` is absent (dot2/gfx10 paths do not need it).
 - `engine/replay_rr.cpp`: enables `VK_VALVE_shader_mixed_float_dot_product` and its
   `shaderMixedFloatDotProductFloat16AccFloat32` feature when present (spec-correct for the harness; the game/engine
   path uses the game's device, where RADV already accepts the capability as the existing K/M dot2 stages rely on).
-- Packaging/config lists include `rr-f-gfx10`; `packaging/build_engine_models.sh` builds it from the pinned
-  `nvngx_dlssd.dll` 310.9.1 through the normal installer path.
+- Packaging/config lists include `rr-f-gfx10` and `rr-f-gfx10-fast`; `packaging/build_engine_models.sh` builds both
+  from the pinned `nvngx_dlssd.dll` 310.9.1 through the normal installer path. `rr-f-gfx10-fast` is the no-prune
+  int8 DP4A fast model (`D4R_RR_GFX10=1 D4R_RR_GFX10_INT8=1`, the reference QK16/ACC16 stage lists, no host
+  `spirv-opt` post-processing, and no prune/calibration data requirement or missing-data error).
 
 Model size on disk for `rr-f-gfx10` is ~32 MB (same family as `rr-f-gfx11`), with no extra runtime buffers; the
 engine's memory footprint and launch shape are unchanged. The software product uses only registers (no LDS scratch,
@@ -297,8 +388,7 @@ no extra barriers); the widened shared layout increases LDS only on the selected
 
 ## Validation
 
-On the local RX 6600 XT, using the pinned DLL 310.9.1 from the Deep Rock Galactic d4r folder and the extracted PTX
-corpus:
+On the local RX 6600 XT, using the pinned DLL 310.9.1 and the extracted PTX corpus:
 
 1. **Exact CPU reference, all 16 stages:** a separate validator recomputed every 8×8 window from the independent
    NumPy reference (`engine/rr/rr2_ref.py`, `enc1_ref.py`, `dll_weights`) for frames 0, 1 and 2 (reset + temporal)
@@ -358,9 +448,10 @@ corpus:
 ## Known limits / next steps
 
 - **Exact arithmetic only by default.** The relaxed gfx10 build is opt-in and approximate; exact stays the default.
-- **Game capture validation not done yet:** tested on the synthetic replay harness only; full quality/temporal
-  comparison against a capture or an RDNA3/RDNA4 reference remains to be done, and the model is not copied into a
-  game install directory here.
+- **Game capture validation in this tree not done:** the retained fast-model measurements are synthetic replay
+  runs. The AW2 clip figure above comes from an earlier private local run and was not re-run for this tree; a full
+  comparison against a capture or an RDNA3/RDNA4 reference remains to be done here, and no model is copied into a
+  game install directory.
 - **RDNA2 vkhip/HIP:** `kernels/common/wmma_layout.h`'s `wm_mma` proves the DPP row-share HIP path is ~72
   instructions/product vs 64 DPP8 dot2 instructions here, and RADV refuses gfx10 code objects, so the Vulkan engine
   path is the portable route. A HIP path remains possible on AMD's Windows driver only and is not integrated here.
@@ -369,12 +460,10 @@ corpus:
     measured 84–96% of dot2 peak vs 62–75% for the DPP8 load-heavy pattern, but it requires rewriting accumulator
     layouts/elementwise code and channel-tile chunking; the existing `rr2_tok10.comp` prototype is KIND 3-only and
     was slower, so a full rewrite is a large project with a projected ~1.4–1.5× dense-stage ceiling, not a quick win.
-  - int8 DP4A is the larger opt-in approximate path (~2× dot4 rate); the pre-quantized prototype above converts
-    only non-phased KIND 3 `dec1_1` and `dec2_1` (1.27–1.30× those stages, ~2.4% total, final-image SNR ~40.8 dB
-    RGB / ~44.6 dB RGBA). Full-network conversion needs the remaining KIND 0/1/2 stages, phased records and the
-    hybrid `enc0`/`dec0_1` blocks; the current quantization overhead (full-K per-token/column scales, including
-    the 8 MLP branch `Hb` conversions per window) is significant, so activation-scale conversion is the main cost
-    to attack before broader propagation.
+  - int8 DP4A is the opt-in approximate full-network path (all native/phased/hybrid stages and output passes).
+    The no-prune int8 DP4A fast model (`D4R_RR_GFX10=1 D4R_RR_GFX10_INT8=1` with the QK16/ACC16 stage lists) is
+    the Speed = fast model; it is not bit-exact. The calibrated prune/HSTAT presets are intentionally omitted
+    because they require private calibration/prune data and are not source-reproducible.
   - the gfx10 DPP8 layout inherently duplicates 16×16 operands across lane halves (`G10M` = 8 VGPRs), so some
     C=128/160 stages still hit high VGPR counts; the implemented loop/packing changes cut the largest spills and
     raised occupancy on the attention/MLP stages, but a token-lane scalar-weight layout or sharing widened operands
@@ -384,8 +473,9 @@ corpus:
   - C=32 attention and MLP dominate `enc0`, `dec0_0` and `dec0_1` (~1.0-1.1 ms attention and ~0.5 ms MLP per stage
     at 960x540 -> 1920x1080); a specialized small-C/token-lane path was not implemented.
 - **Windows native D3D12:** the D3D12 RR runtime still requires `gfx12 arithmetic` and has no gfx10 DXIL build;
-  this change targets the Vulkan engine / Linux Proton route. The installer's model builder now produces
-  `rr-f-gfx10` for the Linux runtime, and the config/packaging lists include it.
+  this change targets the Vulkan engine / Linux Proton route. Its Speed = fast selection only knows RDNA3's
+  `rr-f-gfx11-fast`, so RDNA2 there runs exact. The installer's model builder now produces `rr-f-gfx10` and
+  `rr-f-gfx10-fast` for the Vulkan runtime, and the config/packaging lists include them.
 - The model generated during development lives outside the repo (private NVIDIA-derived data). Build it locally with
   `D4R_RR_GFX10=1 python3 engine/compile_rr2.py --dll nvngx_dlssd.dll OUT --ptx-dir PTX_DIR` or let `install.sh`
   build `rr-f-gfx10` automatically.
@@ -394,10 +484,15 @@ corpus:
 
 ```sh
 # 1. extract preset F PTX once from the pinned nvngx_dlssd.dll 310.9.1 (private data, keep outside the repo)
-python3 kernels/tools/extract_dlss_ptx.py nvngx_dlssd.dll /tmp/ptx-f
+python3 kernels/tools/extract_dlss_ptx.py nvngx_dlssd.dll PTX_DIR
 
-# 2. build the RDNA2 model (exact is the default; D4R_RR_GFX10_RELAXED=1 is the opt-in approximate build)
-D4R_RR_GFX10=1 python3 engine/compile_rr2.py --dll nvngx_dlssd.dll OUT/rr-f-gfx10 --ptx-dir /tmp/ptx-f
+# 2. build the exact RDNA2 model
+D4R_RR_GFX10=1 python3 engine/compile_rr2.py --dll nvngx_dlssd.dll OUT/rr-f-gfx10 --ptx-dir PTX_DIR
+# 2b. build the no-prune int8 DP4A fast model (Speed = fast)
+D4R_RR_GFX10=1 D4R_RR_GFX10_INT8=1 D4R_RR_G10_QK16="enc0 dec0_0 dec0_1" \
+  D4R_RR_G10_ACC16="enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1" \
+  python3 engine/compile_rr2.py --dll nvngx_dlssd.dll OUT/rr-f-gfx10-fast --ptx-dir PTX_DIR
+# install.sh / packaging/build_engine_models.sh clears all inherited D4R_RR* variables and builds both recipes itself.
 
 # 3. replay against synthetic inputs (D4R_ENGINE_RR_ARENA_SNAP=1 dumps per-stage arena snapshots for validation)
 engine/build.sh /tmp/d4r-engine
@@ -405,5 +500,8 @@ D4R_RR_TIME_REPEAT=20 D4R_RR_NO_UPLOAD=1 D4R_RR_NO_WRITE=1 D4R_ENGINE_RR_STAGE_S
   /tmp/d4r-engine/d4r-rr OUT/rr-f-gfx10 INPUTS OUT-IMAGES
 ```
 
-For the game runtime the model is placed in `d4r/engine/rr-f-gfx10` (the shim selects it automatically on an
-RDNA2 GPU).
+For the Vulkan engine route's game runtime (Proton/RADV) the exact model is placed in `d4r/engine/rr-f-gfx10` and
+the Speed = fast model (the no-prune int8 DP4A fast model) in `d4r/engine/rr-f-gfx10-fast` (the Vulkan route shim
+selects them automatically on an RDNA2 GPU; the native Windows D3D12 route does not select `rr-f-gfx10-fast`). The
+prune-calibrated `fastest` preset is intentionally omitted and not source-reproducible; `Speed = fastest` is
+normalized to `fast`.

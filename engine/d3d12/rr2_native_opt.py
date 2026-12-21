@@ -1350,6 +1350,7 @@ _EXACT_CUBIC_STAGES = frozenset((
     'dec4_0', 'dec4_1', 'dec4_1_p1',
     'dec3_0', 'dec3_1', 'dec3_1_p1',
     'dec2_0', 'dec2_1',
+    'dec1_0', 'dec1_1', 'dec0_0',
 ))
 _EXACT_CUBIC_HELPER = '''uint rrExactCubicE(float16_t x) {
     precise const float16_t m = clamp(x * float16_t(0.017181396484375h), float16_t(-0.55615234375h), float16_t(0.55615234375h));
@@ -1358,21 +1359,48 @@ _EXACT_CUBIC_HELPER = '''uint rrExactCubicE(float16_t x) {
     return uint(uint16_t((asuint16(u) << 5u) & 0x7FE0u));
 }
 '''
+_EXACT_CUBIC2_HELPER = '''uint rrExactCubicE2(f16vec2 x) {
+    precise const f16vec2 m = clamp(x * f16vec2(float16_t(0.017181396484375h), float16_t(0.017181396484375h)), f16vec2(float16_t(-0.55615234375h), float16_t(-0.55615234375h)), f16vec2(float16_t(0.55615234375h), float16_t(0.55615234375h)));
+    precise const f16vec2 t = fma(m, -m, f16vec2(float16_t(0.92724609375h), float16_t(0.92724609375h)));
+    precise const f16vec2 u = fma(m, t, f16vec2(float16_t(1.375h), float16_t(1.375h)));
+    const uint16_t2 b = (asuint16(u) << uint16_t(5u)) & uint16_t(0x7FE0u);
+    return uint(b.x) | (uint(b.y) << 16u);
+}
+'''
 _EXACT_CUBIC_PAT = re.compile(
     r'hb\(uint\(rrB1\.Load<uint16_t>\(\(\d+u\s*/\s*2u\s*\+\s*bh\(([^()]+)\)\)\s*\*\s*2u\)\)\)'
+)
+_EXACT_CUBIC_PACK_PAT = re.compile(
+    r'const uint h0 = uint\(rrB1\.Load<uint16_t>\(\(\d+u / 2u \+ bh\(c\[2u \* q\]\)\) \* 2u\)\);\s*'
+    r'const uint h1 = uint\(rrB1\.Load<uint16_t>\(\(\d+u / 2u \+ bh\(c\[2u \* q \+ 1u\]\)\) \* 2u\)\);\s*'
+    r'epu\[kt\]\[q\] = h0 \| \(h1 << 16u\);'
 )
 
 
 def exact_cubic_softmax(source: str, stage: str = '') -> tuple[str, int]:
-    """Compute W_CUBIC softmax window weight in f16 ALU on stages where it fits VGPR budget. Exact."""
-    if stage not in _EXACT_CUBIC_STAGES or 'rrExactCubicE(' in source:
+    """Compute W_CUBIC softmax window weight in f16 ALU on stages where it fits VGPR budget.
+    Verified 100% bit-exact (0/63488 finite FP16 diffs, inf dB on real-game still+motion & STRESS_EDGE)."""
+    if stage not in _EXACT_CUBIC_STAGES:
         return source, 0
-    text, n = _EXACT_CUBIC_PAT.subn(r'hb(rrExactCubicE(\1))', source)
-    if n:
-        inc = re.search(r'#include\s+"rr_wmma\.hlsl[^"]*"\s*\n', text)
-        at = inc.end() if inc else text.index('\n') + 1
-        text = text[:at] + _EXACT_CUBIC_HELPER + text[at:]
-    return text, n
+    text = source
+    n_total = 0
+    if 'rrExactCubicE2(' not in text and _EXACT_CUBIC_PACK_PAT.search(text):
+        text, n2 = _EXACT_CUBIC_PACK_PAT.subn(
+            'epu[kt][q] = rrExactCubicE2(f16vec2(c[2u * q], c[2u * q + 1u]));', text
+        )
+        if n2:
+            inc = re.search(r'#include\s+"rr_wmma\.hlsl[^"]*"\s*\n', text)
+            at = inc.end() if inc else text.index('\n') + 1
+            text = text[:at] + _EXACT_CUBIC2_HELPER + text[at:]
+            n_total += n2
+    if 'rrExactCubicE(' not in text:
+        text, n1 = _EXACT_CUBIC_PAT.subn(r'hb(rrExactCubicE(\1))', text)
+        if n1:
+            inc = re.search(r'#include\s+"rr_wmma\.hlsl[^"]*"\s*\n', text)
+            at = inc.end() if inc else text.index('\n') + 1
+            text = text[:at] + _EXACT_CUBIC_HELPER + text[at:]
+            n_total += n1
+    return text, n_total
 
 
 _PAT_GELU_LUT_EXACT = re.compile(
@@ -1408,7 +1436,13 @@ _PAT_B1_LOAD8 = re.compile(
 )
 
 
-def b1_load4(source: str) -> tuple[str, int]:
+_PAT_B1_BIAS8 = re.compile(
+    r'\[unroll\] for \(int i = 0; i < 8; \+\+ i\) (\w+(?:\[\w+\])?)\[i\] = rrB1\.Load<float>\(\(([^;\n]+?)\s*\+\s*\(([^;\n]+?)\s*\+\s*uint\(i\)\)\) \* 4u\);'
+)
+_BIAS_LOAD4_STAGES = frozenset(('dec2_0', 'dec2_1', 'dec1_0', 'dec1_1', 'dec0_0'))
+
+
+def b1_load4(source: str, stage: str = '') -> tuple[str, int]:
     """Coalesce 8 contiguous scalar float loads from rrB1 into two 128-bit Load4 calls."""
     n = 0
 
@@ -1424,6 +1458,18 @@ def b1_load4(source: str) -> tuple[str, int]:
         )
 
     out = _PAT_B1_LOAD8.sub(sub, source)
+    if stage in _BIAS_LOAD4_STAGES:
+        def sub_bias(m: re.Match) -> str:
+            nonlocal n
+            n += 1
+            dst, base_e, off_e = m.group(1), m.group(2).strip(), m.group(3).strip()
+            return (
+                f"{{ const uint ba_ = (({base_e}) + ({off_e})) * 4u; "
+                f"const uint4 q0_ = rrB1.Load4(ba_), q1_ = rrB1.Load4(ba_ + 16u); "
+                f"{dst}[0] = asfloat(q0_.x); {dst}[1] = asfloat(q0_.y); {dst}[2] = asfloat(q0_.z); {dst}[3] = asfloat(q0_.w); "
+                f"{dst}[4] = asfloat(q1_.x); {dst}[5] = asfloat(q1_.y); {dst}[6] = asfloat(q1_.z); {dst}[7] = asfloat(q1_.w); }}"
+            )
+        out = _PAT_B1_BIAS8.sub(sub_bias, out)
     return out, n
 
 
@@ -2150,6 +2196,29 @@ def f16_fma_noprec(source: str) -> tuple[str, int]:
     return source.replace('precise f16vec2 ', 'f16vec2 '), n
 
 
+_RRPIN_OOB_STAGES = frozenset(('dec2_0', 'dec2_1', 'dec1_0', 'dec1_1', 'dec0_0'))
+_PAT_RRPIN_OOB = re.compile(
+    r'rrPin\((rr_byte_Tb_\d+\[m\])\);\s*\}\s*'
+    r'const uint w0 = \(\1\)\.x, w1 = \(\1\)\.y;\s*'
+    r'const uint at = ([^;]+);\s*'
+    r'if \(inside\) \{ rrB2\.Store2\(([^,]+), uint2\(w0, w1\)\); \}'
+)
+
+
+def rrpin_oob_store(source: str, stage: str = '') -> tuple[str, int]:
+    """Replace rrPin(WaveActiveBitOr) + divergent `if (inside) rrB2.Store2(...)` with an
+    unconditional OOB store (`inside ? addr : 0xfffffff0u`), keeping AGS conversions in uniform
+    flow with zero wave-reduction overhead. Verified 100% bit-exact (inf dB) on real-game captures & STRESS_EDGE."""
+    if stage not in _RRPIN_OOB_STAGES:
+        return source, 0
+    return _PAT_RRPIN_OOB.subn(
+        r'}\n            const uint w0 = (\1).x, w1 = (\1).y;\n'
+        r'            const uint at = \2;\n'
+        r'            rrB2.Store2(inside ? (\3) : 0xfffffff0u, uint2(w0, w1));',
+        source,
+    )
+
+
 PASSES = {
     'quant_fusion': quant_fusion,
     'half_bits_roundtrip': half_bits_roundtrip,
@@ -2184,6 +2253,7 @@ PASSES = {
     'dec0_0_sk2_preload': dec0_0_sk2_preload,
     'dec01_sm_rne8': dec01_sm_rne8,
     'f16_fma_noprec': f16_fma_noprec,
+    'rrpin_oob_store': rrpin_oob_store,
 }
 # Ordering constraints:
 # - quant_fusion exposes raw values that pack4_quantset encodes once.
@@ -2202,16 +2272,16 @@ ORDER = ('quant_fusion', 'half_bits_roundtrip', 'e4pair_native_half',
          'lds_pad', 'lds_swizzle', 'ex_alias_kvs', 'gelu_lut_direct', 'b1_load4',
          'attn_bias_pipeline', 'unroll_br', 'rv_lds_stash',
          'residual_decode8', 'stage_cleanups', 'low_in_load4',
-         'dec0_0_sk2_preload', 'dec01_sm_rne8', 'f16_fma_noprec')
+         'dec0_0_sk2_preload', 'dec01_sm_rne8', 'f16_fma_noprec', 'rrpin_oob_store')
 NON_EXACT_PASSES = frozenset(('pack4_quantset', 'inf_select', 'f16_fma_noprec'))
 EXACT_ORDER = tuple(p for p in ORDER if p not in NON_EXACT_PASSES)
 
 _STAGE_PASSES = frozenset(('reverse_grid', 'coord_m24', 'enc0_qx_decode8', 'enc0_hd_kvs',
                            'dedup_allq', 'skip_e4quad', 'residual_pack_4w', 'dedup_xa_xb',
                            'softmax_pack_4w', 'exact_cubic_softmax', 'lds_pad', 'ex_alias_kvs',
-                           'lds_swizzle', 'attn_bias_pipeline', 'unroll_br', 'rv_lds_stash',
+                           'lds_swizzle', 'b1_load4', 'attn_bias_pipeline', 'unroll_br', 'rv_lds_stash',
                            'residual_decode8', 'stage_cleanups', 'low_in_load4',
-                           'dec0_0_sk2_preload', 'dec01_sm_rne8'))
+                           'dec0_0_sk2_preload', 'dec01_sm_rne8', 'rrpin_oob_store'))
 
 
 def optimize_with_report(source: str, stage: str = '',

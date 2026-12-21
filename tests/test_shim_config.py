@@ -170,6 +170,35 @@ int main() {
                 self.assertEqual(result.returncode, 2)
 
 
+class RRPost32PolicyTests(unittest.TestCase):
+    def test_missing_post_3_2_refuses_without_cuda_fallback(self):
+        source = shim_source(ROOT)
+        # the engine refusal checks the model capability and hands the frame to the no-fallback path
+        self.assertIn('d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight)',
+                      source)
+        self.assertIn('!model->hasPost32()', source)
+        self.assertIn('feature.engineUnsupportedFrame = true;', source)
+        # frame evaluation checks it before the CUDA fallback creation
+        start = source.index('feature->engineFrameSkipped = false;')
+        frame = source[start:]
+        unsupported = frame.index('if (feature->engineUnsupportedFrame)')
+        fallback = frame.index('if (feature->cudaCreationDeferred)', unsupported)
+        self.assertLess(unsupported, fallback)
+        # the native D3D12 RR path has the same guard (it has no post32 implementation)
+        d3d12 = source[source.index('static bool engine_evaluate_d3d12_rr('):]
+        self.assertIn('d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight)',
+                      d3d12[:d3d12.index('GameFrameR game;')])
+
+    def test_post32_model_stage_is_opt_in_and_selected_only_below_4_over_3(self):
+        compile_source = (ROOT / 'engine/compile_rr2.py').read_text()
+        self.assertIn("POST32 = os.environ.get('D4R_RR_POST_3_2') == '1'", compile_source)
+        self.assertIn("STAGES = NETWORK + ['post', 'down', 'pooled']", compile_source)
+        self.assertIn('if POST32:', compile_source)
+        runtime = (ROOT / 'engine/runtime_rr2.inc').read_text()
+        self.assertIn('R2Post32 = 21', runtime)
+        self.assertIn('post32 = model.post32 && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh)', runtime)
+
+
 class RenderPresetPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -339,6 +368,11 @@ int main() {
     d4r_sanitize_presets(rr, true);
     const unsigned int rrExpected[6] = {4, 5, 6, 0, 0, 0};
     assert(same(rr, rrExpected));
+    // PRESET A (raw 1) is not a DLSS RR preset and must never reach DLSS RR.
+    unsigned int rrPresetA[6] = {1, 1, 1, 1, 1, 1};
+    d4r_sanitize_presets(rrPresetA, true);
+    const unsigned int zeros6[6] = {0, 0, 0, 0, 0, 0};
+    assert(same(rrPresetA, zeros6));
 ''')
 
     def test_quality_mode_selects_ngx_preset_slot(self):

@@ -54,8 +54,38 @@ inline bool directOutput(const GameImage& output, const GameImage& color, const 
         output.layout == VK_IMAGE_LAYOUT_GENERAL && output.image != color.image &&
         output.image != motion.image && output.image != depth.image;
 }
-inline void copyInput(VkCommandBuffer cb, const GameImage& source, VkImage destination, uint32_t width, uint32_t height,
+inline bool hasStencil(VkFormat format) {
+    return format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT || format == VK_FORMAT_D16_UNORM_S8_UINT;
+}
+// A source in a layout transfers cannot read (SHADER_READ_ONLY_OPTIMAL, the depth read-only layouts) moves to
+// TRANSFER_SRC_OPTIMAL for the copy and back to its own layout afterwards, so the game finds it as it left it.
+// (The engine RR adapter used to refuse such inputs once it ran out of borrowed descriptor sets, which dropped the
+// feature to the CUDA backend in the middle of a game.)
+inline void transitionSource(VkCommandBuffer cb, const GameImage& source, VkImageLayout from, VkImageLayout to, bool before) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = from; b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = source.image;
+    VkImageAspectFlags aspect = source.aspect;
+    if ((aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && hasStencil(source.format)) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    b.subresourceRange = {aspect, 0, 1, 0, 1};
+    b.srcAccessMask = before ? VK_ACCESS_MEMORY_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+    b.dstAccessMask = before ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, before ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         before ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+inline void copyInput(VkCommandBuffer cb, const GameImage& original, VkImage destination, uint32_t width, uint32_t height,
                       VkBuffer depthStaging = VK_NULL_HANDLE) {
+    const bool transition = original.layout != VK_IMAGE_LAYOUT_GENERAL && original.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    GameImage source = original;
+    if (transition) {
+        transitionSource(cb, original, original.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true);
+        source.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    struct Restore {
+        VkCommandBuffer cb; const GameImage& image; bool active;
+        ~Restore() { if (active) transitionSource(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.layout, false); }
+    } restore{cb, original, transition};
     if (source.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};

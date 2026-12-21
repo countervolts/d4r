@@ -104,8 +104,8 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
     // The stages sample every input at its texel coordinates from the origin, so only views at origin zero are
     // borrowed; anything else is copied first. Each input can be borrowed in GENERAL or SHADER_READ_ONLY_OPTIMAL
     // with its own layout (native Vulkan games commonly sample colour/guides as SR0 while depth stays GENERAL).
-    // An input actually in SHADER_READ_ONLY_OPTIMAL cannot be copied without a transition, so it must be borrowed;
-    // GENERAL inputs that are not borrowed fall through to the copy fallback.
+    // Inputs that are not borrowed (off the origin, or past the binding budget below) fall through to the copy
+    // fallback in any layout: copyInput moves a SHADER_READ_ONLY_OPTIMAL source to TRANSFER_SRC for the copy and back.
     // The four guides, then four optional inputs, with single-channel guides kept in single-channel copy planes.
     const GameImage* guides[8] = {&frame.normals, &frame.roughness, &frame.diffuseAlbedo, &frame.specularAlbedo,
                                   &frame.specularHitDistance, &frame.disocclusionMask, &frame.subsurfaceGuide,
@@ -142,12 +142,6 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
     // inputs with only two or three views can still produce many combinations. Never recycle a descriptor referenced
     // by recorded work.
     if (g.bindingCache.useCopies(views, optionalMask, layoutMask)) views.fill(VK_NULL_HANDLE);
-    for (int i = 0; i < 11; ++i) {
-        const bool required = i < 7 || present(i - 3);
-        if (required && views[i] == VK_NULL_HANDLE && inputs[i]->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-            throw std::runtime_error("inputs in SHADER_READ_ONLY_OPTIMAL must all be borrowed (at the origin, "
-                                     "within the binding budget); they cannot be copied");
-    }
     const bool directColor = views[0] != VK_NULL_HANDLE, directMotion = views[1] != VK_NULL_HANDLE,
                directDepth = views[2] != VK_NULL_HANDLE;
     if (!g.started) {

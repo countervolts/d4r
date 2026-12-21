@@ -113,8 +113,9 @@ def main(argv):
         if rr_backend.lower() not in ("dlss", "fsr"):
             fail(f"[RayReconstruction] Backend {rr_backend!r}: use dlss or fsr")
         env["D4R_RR_BACKEND"] = rr_backend.lower()
-    # Speed: exact (default; NVIDIA's arithmetic), fast (preset F on RDNA3 from engine/rr-f-gfx11-fast: this GPU's
-    # own rounding); ultra and fastest = fast (old names)
+    # Speed: exact (default; NVIDIA's arithmetic), fast (preset F on RDNA3 from engine/rr-f-gfx11-fast or, on RDNA2's
+    # Vulkan engine route only, from engine/rr-f-gfx10-fast: the no-prune int8 DP4A fast model; the native
+    # Windows D3D12 route only has RDNA3's fast model and runs RDNA2 exact); ultra and fastest = fast (old names)
     rr_speed = get("RayReconstruction", "Speed")
     if rr_speed is not None and rr_speed.lower() not in ("auto", "default"):
         speed = {"ultra": "fast", "fastest": "fast"}.get(rr_speed.lower(), rr_speed.lower())
@@ -231,7 +232,7 @@ def main(argv):
         models = Path(os.environ.get("D4R_RUNTIME_DIR", path.parent)) / "engine"
         value = any((models / model).is_dir() for model in
                     ("k", "k-ldr", "m", "m-ldr", "l", "l-ldr", "rr-d", "rr-e", "rr-f",
-                     "rr-d-gfx11", "rr-e-gfx11", "rr-f-gfx11", "rr-f-gfx10"))
+                     "rr-d-gfx11", "rr-e-gfx11", "rr-f-gfx11", "rr-f-gfx11-fast", "rr-f-gfx10", "rr-f-gfx10-fast"))
         env["D4R_ENGINE_K"] = "0"
     env["D4R_ENGINE"] = "1" if value else "0"
     if path_value("Engine", "ModelDir"):

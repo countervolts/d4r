@@ -95,11 +95,13 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
     # enc1/dec2/dec1 run 2 windows/wave with -O1 (avoids DXC -O3 explosion on expanded AGS ops),
     # enc2 keeps WPW=1 with PF=4/PFN=4, and enc3_tube keeps WPW=1 with PF=2/PFN=2.
     win_exact_sched = {
+        'enc0l':     (2, 4, 8, '-O1'),
         'enc1':      (2, 2, 4, '-O1'),
         'enc2':      (1, 4, 4, '-O3'),
         'enc3_tube': (1, 2, 2, '-O3'),
         'dec2':      (2, 2, 4, '-O1'),
         'dec1':      (2, 4, 8, '-O1'),
+        'dec0l':     (2, 4, 8, '-O1'),
     } if (target == 'windows' and EXACT and not os.environ.get('M_D3D12_DEFS')) else {}
     for name, out, wpw in builds:
         C, heads, NPM, CIN = mm.LAYERS[name]
@@ -129,19 +131,22 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
             lwpw = [] if tuned or 'WPW=' in os.environ.get('M_D3D12_DEFS', '') else ['-DWPW=2']
             subprocess.run(args + lwpw + ['-DPLANES=1', '-Fo', str(output / (out + '_planes.dxil'))], check=True)
     ldr_define = ['-DLDR=1'] if ldr else []
-    if preset_l and tuned:
-        # vkd3d-proton: L's input stage also in one dispatch (enc0_lx, layer_m.hlsl KIND 3 with L_FUSED and
-        # d3d12/enc0_l_fused.hlsli): the layer gathers its block's feature slots itself, as the Vulkan build's
-        # layer_m.comp does, instead of the two-shader stage's buffer round trip (32 bytes a pixel each way)
+    if preset_l and (tuned or target == 'windows'):
+        # L's input stage in one dispatch (enc0_lx, layer_m.hlsl KIND 3 with L_FUSED and d3d12/enc0_l_fused.hlsli):
+        # the layer gathers its block's feature slots into LDS itself, eliminating enc0_lf's 32 B/pixel VRAM round-trip
+        # and UAV barrier. Verified 100% bit-exact (0 byte diff, inf dB) on Windows RDNA4: input -0.38 ms @ 1440p Q,
+        # -1.97 ms @ 4K P.
         C, heads, NPM, CIN = mm.LAYERS['enc0l']
+        lx_flags = (['-DM_ACC32=1'] if (tuned and not EXACT) else
+                    [*exact, '-DD4R_RNE16_EXTERNAL=1', '-DD4R_RNE16_AGS_SCALAR=1'])
         with tempfile.TemporaryDirectory(prefix='d4r-enc0lx.') as tmp:
             features = HERE / 'enc0_features.glsl'
             lines, _ = hlsl_build.translate(features.read_text(), False, HERE, features.as_posix())
             (Path(tmp) / 'enc0_features_hlsl.hlsli').write_text('\n'.join(lines) + '\n')
             subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'main', '-HV', '2021', '-enable-16bit-types', '-O1',
                             '-I', str(HERE / 'd3d12'), '-I', str(HERE), '-I', tmp, f'-DC={C}', f'-DNH={heads}', '-DKIND=3',
-                            f'-DXC={NPM or CIN or 16}', '-DD4R_WAVE_SIZE=32', '-DL_FUSED=1', '-DWPW=2', '-DM_ACC32=1',
-                            *ags, *ldr_define, *os.environ.get('M_D3D12_DEFS', '').split(),
+                            f'-DXC={NPM or CIN or 16}', '-DD4R_WAVE_SIZE=32', '-DL_FUSED=1', '-DWPW=2',
+                            *lx_flags, *ags, *ldr_define, *os.environ.get('M_D3D12_DEFS', '').split(),
                             str(HERE / 'd3d12' / 'layer_m.hlsl'), '-Fo', str(output / 'enc0_lx.dxil')], check=True)
     # the reconstruction and the downsample convert to binary16 on the hardware (round to nearest even through f32tof16,
     # dialect_hlsl.h D4R_NATIVE_HALF) instead of the emulated rounding: RX 9070 XT, 854x480 -> 2560x1440, 326 -> 304 us
@@ -295,19 +300,27 @@ def main():
     for (define, store), (tier, hmax) in itertools.product((('', ''),) + STORES, (('', []), ('_q', ['-DHMAX_N=9', '-DHMAX_D=20']))):
         glsl('postdown_m.comp', f'postdown_m{tier}_wide{store}.spv', ['-DHALF_RGB10=1'] + hmax + (['-DWIDE_STORE=1', f'-D{define}=1'] if define else [])
              + (['-DLDR=1'] if a.ldr else []))
+    # preset M on RDNA2 (dot2): the reconstruction and downsample as one stage as well (postdown_m.comp with the
+    # RGB10A2 half-resolution mean, EXCHANGE=1 and SEG=4; runtime_m.inc takes postdown_m*_dot2*.spv when present).
+    # M's dot2 stages use the relaxed RDNA2 arithmetic (see FP8_DOT2 below), not the cooperative-matrix path's values.
+    for (define, store), (tier, hmax) in itertools.product((('', ''),) + STORES, (('', []), ('_q', ['-DHMAX_N=9', '-DHMAX_D=20']))):
+        glsl('postdown_m.comp', f'postdown_m{tier}_dot2{store}.spv', ['-DHALF_RGB10=1', '-DEXCHANGE=1', '-DSEG=4'] + hmax
+             + ([f'-D{define}=1'] if define else []) + (['-DLDR=1'] if a.ldr else []))
     # the network, input and expansion stages for GPUs without cooperative matrices or FP8 (RDNA2): v_dot2 on the
-    # matrices widened to binary16 at load (layer_m_dot2.comp, runtime_m.inc widenM), the relaxed build's arithmetic
-    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name))
-    for name, out in (('enc1', 'm_merge1'), ('enc2', 'm_merge2')): glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name))
-    glsl('enc0_m.comp', 'enc0_m_dot2.spv', ['-DDOT2=1'] + (['-DLDR=1'] if a.ldr else []))
-    glsl('dec0_m.comp', 'dec0_m_dot2.spv', ['-DDOT2=1', '-DINT8=1'])
+    # matrices widened to binary16 at load (layer_m_dot2.comp, runtime_m.inc widenM dot2Layout), the relaxed build's
+    # arithmetic. These dot2 stages are intentionally approximate relative to the cooperative-matrix stages.
+    FP8_DOT2 = ['-DD4R_FP8_DOT2=1']
+    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name) + FP8_DOT2)
+    for name, out in (('enc1', 'm_merge1'), ('enc2', 'm_merge2')): glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name) + FP8_DOT2)
+    glsl('enc0_m.comp', 'enc0_m_dot2.spv', ['-DDOT2=1'] + FP8_DOT2 + (['-DLDR=1'] if a.ldr else []))
+    glsl('dec0_m.comp', 'dec0_m_dot2.spv', ['-DDOT2=1', '-DINT8=1'] + FP8_DOT2)
     # AMD's Windows driver (LLPC) crashes compiling the FP8 cooperative-matrix network and front stages and rejects
     # SPV_VALVE_mixed_float_dot_product (capability 6912): the Vulkan network there is the v_dot2 route with these
     # variants of the stages that use it, the f16 pair products as two f32 FMAs (runtime_m.inc loads them on that
     # driver only)
-    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2_llpc.spv', dot2_defines(name) + ['-DD4R_PORTABLE_DOT2=1'])
-    glsl('enc0_m.comp', 'enc0_m_dot2_llpc.spv', ['-DDOT2=1', '-DD4R_PORTABLE_DOT2=1'] + (['-DLDR=1'] if a.ldr else []))
-    glsl('dec0_m.comp', 'dec0_m_dot2_llpc.spv', ['-DDOT2=1', '-DINT8=1', '-DD4R_PORTABLE_DOT2=1'])
+    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2_llpc.spv', dot2_defines(name) + FP8_DOT2 + ['-DD4R_PORTABLE_DOT2=1'])
+    glsl('enc0_m.comp', 'enc0_m_dot2_llpc.spv', ['-DDOT2=1', '-DD4R_PORTABLE_DOT2=1'] + FP8_DOT2 + (['-DLDR=1'] if a.ldr else []))
+    glsl('dec0_m.comp', 'dec0_m_dot2_llpc.spv', ['-DDOT2=1', '-DINT8=1', '-DD4R_PORTABLE_DOT2=1'] + FP8_DOT2)
     # the reconstruction with its half-resolution mean in RGB10A2 (post_m.comp HALF_RGB10)
     for out, flags in (('post_m_dot2', []), ('post_m_q_dot2', ['-DTILE_W=15', '-DTILE_H=15']), ('post_m_c_dot2', ['-DTILE_W=11', '-DTILE_H=11'])):
         glsl('post_m.comp', out + '.spv', ['-DHALF_RGB10=1'] + flags + (['-DLDR=1'] if a.ldr else []))
@@ -399,29 +412,32 @@ def compile_l(a, one, R):
     glsl('down_m.comp', 'down_m_rgb10.spv', ['-DOUTPUT_RGB10=1'] + ldr)
     glsl('down_m.comp', 'down_m_r11g11b10.spv', ['-DOUTPUT_R11G11B10=1'] + ldr)
     # the stages for GPUs without cooperative matrices or FP8 (RDNA2): preset M's network, the input stage
-    # (layer_l_dot2.comp KIND 3, its patch merge merge_l_dot2.comp) and the expansion stage (KIND 4) on v_dot2 / v_dot4
-    # (runtime_m.inc widenM: int8 as preset M's D4RM0007), the reconstruction's half-resolution mean in RGB10A2; these
-    # take display-resolution motion as M's do (post_m.comp DISPLAY_MV, enc0_features.glsl)
-    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name))
-    for name, out in (('enc1', 'm_merge1'), ('enc2', 'm_merge2')): glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name))
-    glsl('layer_l_dot2.comp', 'enc0_l_dot2.spv', ['-DKIND=3'] + ldr)
-    glsl('merge_l_dot2.comp', 'merge_l_dot2.spv')
-    glsl('layer_l_dot2.comp', 'dec0_l_dot2.spv', ['-DKIND=4'])
+    # (layer_l_dot2.comp KIND 3, ENC0_FAST and fixed FIX activation clamps folded into widenM, its patch merge
+    # merge_l_dot2.comp) and the expansion stage (KIND 4) on v_dot2 / v_dot4 (runtime_m.inc widenM dot2Layout: int8 as
+    # preset M's D4RM0007), the relaxed post_m reconstruction (D4R_L_DOT2) and RGB10A2 half-resolution mean; these take
+    # display-resolution motion as M's do (post_m.comp DISPLAY_MV, enc0_features.glsl). Not bit-identical to the
+    # cooperative-matrix stages.
+    FP8_DOT2 = ['-DD4R_FP8_DOT2=1']
+    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name) + FP8_DOT2)
+    for name, out in (('enc1', 'm_merge1'), ('enc2', 'm_merge2')): glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name) + FP8_DOT2)
+    glsl('layer_l_dot2.comp', 'enc0_l_dot2.spv', ['-DKIND=3'] + FP8_DOT2 + ldr)
+    glsl('merge_l_dot2.comp', 'merge_l_dot2.spv', FP8_DOT2)
+    glsl('layer_l_dot2.comp', 'dec0_l_dot2.spv', ['-DKIND=4'] + FP8_DOT2)
     # LLPC: as preset M's *_dot2_llpc.spv (the network, the input and expansion stages without capability 6912)
-    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2_llpc.spv', dot2_defines(name) + ['-DD4R_PORTABLE_DOT2=1'])
-    glsl('layer_l_dot2.comp', 'enc0_l_dot2_llpc.spv', ['-DKIND=3', '-DDOT2_SOFT=1'] + ldr)
-    glsl('layer_l_dot2.comp', 'dec0_l_dot2_llpc.spv', ['-DKIND=4', '-DDOT2_SOFT=1'])
+    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2_llpc.spv', dot2_defines(name) + FP8_DOT2 + ['-DD4R_PORTABLE_DOT2=1'])
+    glsl('layer_l_dot2.comp', 'enc0_l_dot2_llpc.spv', ['-DKIND=3', '-DDOT2_SOFT=1'] + FP8_DOT2 + ldr)
+    glsl('layer_l_dot2.comp', 'dec0_l_dot2_llpc.spv', ['-DKIND=4', '-DDOT2_SOFT=1'] + FP8_DOT2)
     # the same stages with the token buffers in NGX's plane layout, for the native HIP network (vkhip/HIP, runtime_m.inc):
     # AMD's Windows driver (LLPC) crashes compiling the FP8 cooperative-matrix plane stages (enc0_l_planes.spv) and rejects
     # SPV_VALVE_mixed_float_dot_product (capability 6912) when a shader module is created, so preset L takes these there
-    # (runtime_m.inc: the driver gate) and they are built with DOT2_SOFT (the f16 pair products as f32 FMAs of exact f16
+    # (runtime_m.inc: the driver gate) and they are built with DOT2_SOFT (the f16 pair products as f32 FMAs of the f16
     # products; the int8 dot4 and the ballot swizzle are the intrinsics). The merge is the dot2 route's writer of the
     # network's tokens.
-    glsl('layer_l_dot2.comp', 'enc0_l_planes_dot2.spv', ['-DKIND=3', '-DPLANES=1', '-DDOT2_SOFT=1'] + ldr)
-    glsl('merge_l_dot2.comp', 'merge_l_dot2_planes.spv', ['-DPLANES=1'])
-    glsl('layer_l_dot2.comp', 'dec0_l_planes_dot2.spv', ['-DKIND=4', '-DPLANES=1', '-DDOT2_SOFT=1'])
+    glsl('layer_l_dot2.comp', 'enc0_l_planes_dot2.spv', ['-DKIND=3', '-DPLANES=1', '-DDOT2_SOFT=1'] + FP8_DOT2 + ldr)
+    glsl('merge_l_dot2.comp', 'merge_l_dot2_planes.spv', ['-DPLANES=1'] + FP8_DOT2)
+    glsl('layer_l_dot2.comp', 'dec0_l_planes_dot2.spv', ['-DKIND=4', '-DPLANES=1', '-DDOT2_SOFT=1'] + FP8_DOT2)
     for out, tile in (('post_l_dot2', 11), ('post_l_q_dot2', 16), ('post_l_c_dot2', 12)):
-        glsl('post_m.comp', out + '.spv', ['-DPRESET_L=1', '-DHALF_RGB10=1', '-DDISPLAY_MV=1', f'-DTILE_W={tile}', f'-DTILE_H={tile}'] + ldr)
+        glsl('post_m.comp', out + '.spv', ['-DPRESET_L=1', '-DD4R_L_DOT2=1', '-DHALF_RGB10=1', '-DDISPLAY_MV=1', f'-DTILE_W={tile}', f'-DTILE_H={tile}'] + ldr)
     for out, flags in (('down_m_dot2', []), ('down_m_rgb10_dot2', ['-DOUTPUT_RGB10=1']),
                        ('down_m_r11g11b10_dot2', ['-DOUTPUT_R11G11B10=1'])):
         glsl('down_m.comp', out + '.spv', ['-DSEG=2'] + flags + ldr)

@@ -1902,6 +1902,7 @@ def optimize(source, stage, exact_only=False, fast_approx=False):
                 source = source.replace('#define D4R_RNE16_EXTERNAL 1', '#define D4R_NATIVE_HALF 1', 1)
         elif stage == 'post' and os.environ.get('D4R_F_STRICT_POST') != '1':
             source = _post_exp16_and_sec_bilinear(source, stage)
+            source = _post_still_wave_fastpath(source, stage)
         else:
             source = _post_still_wave_fastpath(source, stage)
         # (measured on RDNA4 only: the exact builds, RDNA3's among them, keep their shaders)
@@ -2088,7 +2089,7 @@ def _post_still_wave_fastpath(source, stage):
     if stage != 'post' or 'WaveActiveAllTrue(' in source:
         return source
     matches = list(_POST_BICUBIC_BLOCK.finditer(source))
-    if len(matches) != 8:
+    if len(matches) not in (2, 8):
         return source
     out = source
     for m in reversed(matches):

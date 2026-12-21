@@ -266,6 +266,7 @@ public:
     void recordUpload(VkCommandBuffer command);
     bool uploadRecorded() const;
     uint32_t preset() const; // NVSDK_NGX_RayReconstruction_Hint_Render_Preset: 4 = D, 5 = E
+    bool hasPost32() const;  // preset F model carries rr2_post_kernel_3_2 (post32.spv) for output/render < 4/3
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

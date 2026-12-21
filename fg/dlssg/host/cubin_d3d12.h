@@ -22,6 +22,9 @@ struct Config {
     unsigned queuePriority = 0; // global priority of the kernels' queue: 0 driver default, 1 low, 2 medium, 3 high, 4 realtime
     bool dxil = false;         // the kernels as D3D12 compute in DLSS-G's own command lists (no Vulkan device)
     unsigned ptrHeapMB = 0;    // [Host] PtrHeapMB: pointer heap size in MB, 32-1024 (0 = default 256)
+    unsigned copyFmt = 0;      // [Host] CopyFmt (#88): 0/off keep DLSS-G's RGBA16F output-size internal copies; 1/auto match
+                               // the backbuffer (R10G10B10A2_UNORM / R8G8B8A8_UNORM, else unchanged); 24 force
+                               // R10G10B10A2_UNORM; 28 force R8G8B8A8_UNORM. Not exact (<= 1 LSB of the 10-bit output)
     std::wstring dxc;          // dxc.exe that compiles them on first use (CACHE/hlsl -> CACHE/dxil)
     std::wstring dxilCompare;  // [Host] DxilCompare: one kernel on Vulkan as usual and on DXIL into a shadow of its output,
                                // the two compared on the GPU and logged (finds where a translation differs in a game)
@@ -33,6 +36,9 @@ struct Config {
 
 // Once, before the first query: reads the config. The executor itself starts on the first cubin call.
 void configure(const Config& config);
+// Feature extent and backbuffer format hint at CreateFeature, formats seen at EvaluateFeature (for CopyFmt).
+void setCopyFmtExtent(unsigned w, unsigned h, unsigned backbufFmtHint);
+void noteEvalColorFormats(unsigned backbufFmt, unsigned hudlessFmt);
 // The implementation of an NVAPI function DLSS-G asks nvapi_QueryInterface for, or nullptr (not ours).
 void* queryInterface(unsigned id);
 // The D3D12 device DLSS-G runs on (before its Init): descriptor creation hooks.

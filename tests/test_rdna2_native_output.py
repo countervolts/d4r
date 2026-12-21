@@ -96,6 +96,17 @@ class Rdna2BuildGating(unittest.TestCase):
         self.assertIn("D4R_ZLUDA_EMIT", result.stderr)
 
 
+class Rdna2PresetFPost32(unittest.TestCase):
+    def test_post32_is_optional_and_default_build_is_unchanged(self):
+        source = (ROOT / 'engine/compile_rr2.py').read_text()
+        self.assertIn("POST32 = os.environ.get('D4R_RR_POST_3_2') == '1'", source)
+        self.assertIn("KERNEL.update(post='rr2_post_kernel'", source)
+        self.assertIn("kernel = 'rr2_post_kernel_3_2'", source)
+        runtime = (ROOT / 'engine/runtime_rr2.inc').read_text()
+        self.assertIn('R2Post32 = 21', runtime)
+        self.assertIn('post32 = model.post32 && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh)', runtime)
+
+
 class Rdna2Packaging(unittest.TestCase):
     def rdna2_branch(self, path):
         text = (ROOT / path).read_text()

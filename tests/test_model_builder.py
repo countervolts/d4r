@@ -71,12 +71,23 @@ class ModelBuildTests(unittest.TestCase):
             (root / 'tools').mkdir()
             (root / 'tools/compiler.py').write_text('compiler fixture')
             for name in ('nvngx_dlss.dll', 'nvngx_dlssd.dll'): (root / name).write_bytes(b'DLL fixture')
-            env = {k: v for k, v in os.environ.items() if not k.startswith(('D4R_RR_', 'D4R_RR2_', 'D4R_PTX2RR_', 'K_', 'M_'))}
-            command = bash('-c', 'RUNTIME=$1\n' + key + '\nkey 0', '_', t)
-            baseline = subprocess.check_output(command, env=env)
-            for name in ('K_DEFS_ENC0', 'M_EXACT', 'D4R_RR_MIX', 'D4R_RR2_UNGUARDED', 'D4R_RR2_POOLED',
-                         'D4R_PTX2RR_NO_PAIR'):
-                self.assertNotEqual(baseline, subprocess.check_output(command, env=dict(env, **{name: '1'})))
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(('D4R_RR_', 'D4R_RR2_', 'D4R_PTX2RR_', 'D4R_SPIRV_OPT', 'K_', 'M_'))}
+
+            def cache_key(exact, overrides=None):
+                command = bash('-c', f'RUNTIME=$1\n{key}\nkey {exact}', '_', t)
+                return subprocess.check_output(command, env=dict(env, **(overrides or {})))
+
+            baseline = cache_key(0)
+            self.assertNotEqual(baseline, cache_key(1))   # --exact still changes the model-build key
+            for name in ('K_DEFS_ENC0', 'K_TPW', 'M_EXACT', 'M_WPW'):
+                self.assertNotEqual(baseline, cache_key(0, {name: '1'}), name)
+            # The builder clears inherited Ray Reconstruction variables, so they must not change the cache key.
+            for name in ('D4R_RR_GFX10', 'D4R_RR_GFX10_INT8', 'D4R_RR_RELAXED', 'D4R_RR_MIX',
+                         'D4R_RR2_UNGUARDED', 'D4R_RR2_POOLED', 'D4R_PTX2RR_NO_PAIR', 'D4R_SPIRV_OPT'):
+                self.assertEqual(baseline, cache_key(0, {name: '1'}), name)
+                self.assertEqual(baseline, cache_key(0, {name: 'hostile'}), name)
+            self.assertEqual(cache_key(1), cache_key(1, {'D4R_RR_RELAXED': '2'}))
 
     def test_child_exit_status_and_timeout_are_preserved(self):
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

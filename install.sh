@@ -414,14 +414,15 @@ if [[ ! -f "$BUILDER" ]]; then
   done_msg; exit 0
 fi
 # the builder lists the Super Resolution models it builds (today the same on every GPU)
-models=(rr-d rr-e rr-f rr-d-gfx11 rr-e-gfx11 rr-f-gfx11 rr-f-gfx11-fast rr-f-gfx10 $(bash "$BUILDER" --list-sr-models))
+models=(rr-d rr-e rr-f rr-d-gfx11 rr-e-gfx11 rr-f-gfx11 rr-f-gfx11-fast rr-f-gfx10 rr-f-gfx10-fast $(bash "$BUILDER" --list-sr-models))
 # One build serves every game with the same DLLs, builder and model set: the key covers them and the accuracy choice.
 key() {   # key EXACT(0|1)
   { echo "exact=$1"
     echo "models=${models[*]}"
-    # Model compilers accept per-layer K_DEFS_*, M_* arithmetic/tile options, and D4R_RR_*, D4R_RR2_* and
-    # D4R_PTX2RR_* choices. A cache hit must not silently replace a model built with different compiler options.
-    env | LC_ALL=C sort | sed -n -e '/^K_/p' -e '/^M_/p' -e '/^D4R_RR_/p' -e '/^D4R_RR2_/p' -e '/^D4R_PTX2RR_/p'
+    # Model compilers accept per-layer K_DEFS_*, M_* arithmetic/tile options. Ray Reconstruction recipes ignore
+    # inherited D4R_RR_*, D4R_RR2_* and D4R_PTX2RR_* (the builder clears them); the exact/fast choice is covered by
+    # exact=$1 above. Only K_/M_ environment options can still change a model for the same accuracy choice.
+    env | LC_ALL=C sort | sed -n -e '/^K_/p' -e '/^M_/p'
     sha256sum -- "$RUNTIME/nvngx_dlss.dll" "$RUNTIME/nvngx_dlssd.dll" 2>/dev/null | cut -d' ' -f1
     (cd "$RUNTIME/tools" && find . -type f ! -name '*.pyc' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); } | sha256sum | cut -c1-16
 }

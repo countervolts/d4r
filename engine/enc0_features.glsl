@@ -19,6 +19,9 @@
 #ifndef ENC0_DISPLAY_MV
 #define ENC0_DISPLAY_MV 0
 #endif
+#ifndef ENC0_FAST
+#define ENC0_FAST 0
+#endif
 // F8T: the type of an FP8 feature slot; F8OF(h): a binary16 value on the FP8 grid as one. Without FP8 support (the
 // v_dot2 stages, fp8_soft.glsl) the slots are binary16 values on the FP8 grid.
 #if !ENC0_PAIRS && !defined(F8T)
@@ -33,6 +36,9 @@ const float L10 = 3.3219281;
 #endif
 #if LDR
 float compress1(float v) { return v; }
+#elif ENC0_FAST
+float compress1(float v) { return log2(max(fma(v, 100.0, 1.0), 1e-4)) * (0.30103 * 0.36); }
+vec3 compressScaled(vec3 s, float e1) { return log2(max(fma(s, vec3(100.0 * e1), vec3(1.0)), vec3(1e-4))) * (0.30103 * 0.36); }
 #else
 float compress1(float v) {
     precise float mapped = fma(v, 100.0, 1.0);
@@ -159,14 +165,24 @@ void gatherFeatures(uint pi, ivec2 block, float e1, float e2, bool fusedFourth, 
             s = textureLod(halfTex, q[k] * vec2(EP.halfInvX, EP.halfInvY), 0.0).rgb;
 #else
         {
+#if ENC0_FAST
+            vec3 packedHistory = textureLod(halfTex, q[k] * vec2(EP.halfInvX, EP.halfInvY), 0.0).rgb * (2.45 * L10 / 0.36);
+            vec3 linear = exp2(clamp(packedHistory, (1e-4 * L10 / 0.36), (3.0 * L10 / 0.36))) - 1.0;
+            s = linear * (1.0 / (100.0 * e2));
+#else
             precise vec3 packedHistory = textureLod(halfTex, q[k] * vec2(EP.halfInvX, EP.halfInvY), 0.0).rgb * 2.45;
             precise vec3 scaled = clamp(packedHistory, 1e-4, 3.0) * (1.0 / 0.36);
             precise vec3 exponent = scaled * L10;
             precise vec3 linear = (exp2(exponent) - 1.0) * (1.0 / 100.0);
             s = linear * (1.0 / e2);
+#endif
         }
 #endif
+#if ENC0_FAST && !LDR
+        h[k] = compressScaled(s, e1);
+#else
         h[k] = compress(e1 * s);
+#endif
     }
     vec4 feat = vec4(0.0);
     float mf = 0.0;

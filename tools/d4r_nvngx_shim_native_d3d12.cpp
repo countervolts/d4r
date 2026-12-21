@@ -1338,6 +1338,10 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         return refuse("a matching native D/E/F model is missing");
     if ((feature.flags & 3) != 3 || (feature.flags & 4))
         return refuse("requires HDR and unjittered render-resolution motion");
+    // The native D3D12 RR runtime has no rr2_post_kernel_3_2: below 4/3 scaling (DLAA and near-native) the ordinary
+    // post kernel's 12x21 cache does not cover the output tile, so refuse the feature instead of recording garbage.
+    if (model->preset() == 6 && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight))
+        return refuse("preset F below 4/3 scaling needs rr2_post_kernel_3_2, which native D3D12 RR does not implement");
     if (get_resource(parameters, "DLSSD.OutputAlpha"))
         return refuse("RR output alpha is unsupported");
     if (!p.auxMatrixSet[0] || !p.auxMatrixSet[1])
@@ -1731,11 +1735,15 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         // RDNA3 too from AMD Software 26.10.1 (driver 32.0.32015) on, whose shader compiler schedules the DXIL network
         // about 9% worse than 26.8.1's (docs/windows-k-d3dhip.md): RX 7700 XT, 26.10.1, harness, interleaved:
         // 2.48 -> 2.26 ms at 720p -> 1440p, 2.61 -> 2.39 at 1706x960 -> 1440p. Older drivers keep the DXIL network.
+        // On RDNA4 with D4RCBV09 (transposed + phase-split WMMA DXIL + compactHead + K_OUT_2X1), native DXIL beats
+        // both d3dhip and d3daco by 7-16% at equal GPU clock while saving 50-185 MiB VRAM and avoiding command-list
+        // splits. Only auto-select d3dhip on RDNA4 for older non-compact-head models (or if forced via D4R_D3DHIP_K=1).
         const unsigned d3dhipK = env_uint("D4R_D3DHIP_K", 2);
         const bool rdna3Hip = amd_render_generation(g.device) == AmdGeneration::Rdna3 &&
                               g_renderDriverVersion >= ((uint64_t(32) << 48) | (uint64_t(32015) << 16));
-        if (feature.engineDx == nullptr && !feature.engineKHipFailed &&
-            (d3dhipK == 1 || (d3dhipK == 2 && env_uint("D4R_PREFER_ACCURACY", 0) == 0 && (rdna4_installed() || rdna3Hip))))
+        const bool rdna4AutoHip = rdna4_installed() && (!model->compactHead() || !model->dxilNetwork());
+        if (feature.engineDx == nullptr && !feature.engineKHipFailed && model->externalHead() &&
+            (d3dhipK == 1 || (d3dhipK == 2 && env_uint("D4R_PREFER_ACCURACY", 0) == 0 && (rdna4AutoHip || rdna3Hip))))
         {
             const std::string directory = ldr ? engine_model_directory("D4R_ENGINE_MODEL_LDR_DIR", L"\\engine\\k-ldr")
                                               : engine_model_directory("D4R_ENGINE_MODEL_DIR", L"\\engine\\k");

@@ -41,6 +41,20 @@ layout(constant_id = 7) const bool CANONICAL_INPUT = true;
 layout(constant_id = 8) const bool HEAD32 = false;
 const uint HEAD_T = HEAD32 ? 32u : 40u, HEAD_S = HEAD32 ? 8u : 10u, HEAD_L = HEAD32 ? 7u : 9u, HEAD_F = HEAD32 ? 2u : 3u;
 #endif
+// D4R_K_DOT2_STAGE: the RDNA2 dot2 stage set (compile_k.py writes the *_dot2.spv files with it). These stages
+// intentionally use relaxed arithmetic relative to the cooperative-matrix path: the shared head pass (K_OUT_HEAD_SHARED),
+// the four-tap bilinear history fetch below and crPassRow without tap clamps. The cooperative-matrix stages keep the
+// upstream output stage code and arithmetic.
+#ifndef D4R_K_DOT2_STAGE
+#define D4R_K_DOT2_STAGE 0
+#endif
+#ifndef K_OUT_HEAD_SHARED
+#if D4R_K_DOT2_STAGE && !defined(D4R_HLSL) && !defined(D4R_ACCURACY)
+#define K_OUT_HEAD_SHARED 1
+#else
+#define K_OUT_HEAD_SHARED 0
+#endif
+#endif
 #if defined(D4R_HLSL) && K_OUT_2X1
 layout(local_size_x = 8, local_size_y = 16) in;
 #else
@@ -140,6 +154,9 @@ shared f16vec4 tileC[576];     // compressed Y, Co, Cg and alpha of the footprin
 #define storeTileC(i, v) (tileC[i] = (v))
 #endif
 shared float tileD[576];
+#if K_OUT_HEAD_SHARED
+shared vec4 oHead[64];  // sigmoid, head LUT coords for the block's 64 2x2 sub-blocks
+#endif
 // The Windows D3D12 reconstruction (compile_k.py's D4R_FILTER_F32 build; not vkd3d, which builds this file without
 // it) takes a few paths of its own, noted where they appear: AMD's D3D12 compiler compiles this stage to ~3.2k
 // scalar instructions with six waves per SIMD, so it wants fewer of them and fewer live registers. Vulkan, vkd3d
@@ -272,11 +289,14 @@ CrAxis crAxis(float w0, float w1, float w2, float w3, float mid)
     return CrAxis(mid, 1.0 - mid, p.sharp * w0, p.sharp * (w1 - mid), p.sharp * (w2 - (1.0 - mid)), p.sharp * w3);
 #endif
 }
-#if D4R_WIN_OUTPUT
+#if D4R_WIN_OUTPUT || (D4R_K_DOT2_STAGE && !defined(D4R_ACCURACY))
 // The row pass of the history resample (see the R[] loop in main). crPass clamps its four sharpened taps to [0, 1];
 // two VALU ops each, and they can only bind where the stored luma is above 1, i.e. in the encoded highlight range
 // (the row pass feeds the column pass, which keeps its own clamps). Dropping them saves 80 instructions and moves
-// the output by at most 0.0034 in 40 recurrent frames (82 dB against the control, finite, same mean).
+// the output by at most 0.0034 in 40 recurrent frames (82 dB against the control, finite, same mean). The RDNA2
+// dot2 stages (D4R_K_DOT2_STAGE) intentionally use this relaxed row pass too: the clamps can bind in the encoded
+// highlight range and are not guaranteed to be exact no-ops, so that package is not bit-identical to the
+// cooperative-matrix route.
 float crPassRow(float t0, float t1, float t2, float t3, CrAxis c)
 {
     float t = c.split * t2;
@@ -981,8 +1001,28 @@ void main()
             tileD[TI(t.y, t.x)] = (p.flags & 2u) != 0u ? -depth : depth;
         }
     }
+#if K_OUT_HEAD_SHARED
+    if (gl_LocalInvocationIndex < 64u)
+    {
+        const uint sh = gl_LocalInvocationIndex;
+        const uvec2 tk = (uvec2(wg) << 3u) + uvec2(sh & 7u, sh >> 3u);
+        const uint hb = ((((tk.y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tk.x >> 1u)) * HEAD_T + ((tk.y & 1u) * 2u + (tk.x & 1u)) * HEAD_S);
+        const float xh = 0.5 * float(head.h[hb + HEAD_L]);
+        precise const float x2h = xh * xh;
+        const float sigh = clamp(xh < -3.0 ? 0.0 : xh > 3.0 ? 1.0
+                              : fma((xh * (x2h + 27.0)) / fma(x2h, 9.0, 27.0), 0.5, 0.5), 0.0, 1.0);
+        const f16vec2 hmh = f16vec2(head.h[hb], head.h[hb + 1u]);
+        const f16vec2 mh = f16vec2(vec2(hmh) / vec2(float16_t(1.0) + abs(hmh)));
+        const ivec2 mih = clamp(ivec2(roundEven(vec2(mh * float16_t(p.lutScale)))) + 8, 0, 15);
+        oHead[sh] = vec4(sigh, uintBitsToFloat(uint(mih.x)), uintBitsToFloat(uint(mih.y)), 0.0);
+    }
+#endif
     memoryBarrierShared(); barrier();
     // ---------------------------------------------------------------- network outputs of this pixel's 2x2 sub-block
+#if K_OUT_HEAD_SHARED
+    const vec4 hd = oHead[((int(gl_LocalInvocationID.y) >> 1) * 8 + (int(gl_LocalInvocationID.x) >> 1))];
+    const float sig = hd.x;
+#else
 #if defined(D4R_HLSL) && D4R_COMPACT_HEAD
     const uvec2 tku = uvec2(pix) >> 1u;
     const uint cbase = ((((tku.y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tku.x >> 1u)) * 4u + ((tku.y & 1u) * 2u + (tku.x & 1u))) * 8u;
@@ -1007,6 +1047,7 @@ void main()
     precise const float x2 = x * x;
     const float sig = clamp(x < -3.0 ? 0.0 : x > 3.0 ? 1.0
                           : fma((x * (x2 + 27.0)) / fma(x2, 9.0, 27.0), 0.5, 0.5), 0.0, 1.0);
+#endif
     // ---------------------------------------------------------------- 2. motion
     // Render-resolution vectors come from the nearest diagonal depth neighbour; display-resolution ones belong to the pixel.
     ivec2 mvAt = pix;
@@ -1039,6 +1080,58 @@ void main()
     const vec4 hist = textureLod(histTex, q * p.invOut, 0.0);
 #endif
     // ---------------------------------------------------------------- 3. luma history at the four sub-pixels
+#if D4R_K_DOT2_STAGE && !defined(D4R_HLSL) && !defined(D4R_ACCURACY)
+    // RDNA2 dot2 relaxed history path: four bilinear textureLod fetches at the 2x sub-pixels instead of the 5x5
+    // gathers and sharpened Catmull-Rom resample of the cooperative-matrix stage.
+    vec4 Hq;
+    {
+        const vec2 h = (q - 0.5) * 2.0 + 0.5;
+        const vec2 base = floor(h - 0.5) + 0.5;
+        const vec2 fr = clamp(h - base, 0.0, 1.0);
+        const vec2 ts = p.invOut * 0.5;
+        const vec2 uv0 = ts * (base + fr);
+        Hq = vec4(textureLod(hiresTex, uv0, 0.0).r,
+                  textureLod(hiresTex, uv0 + ts * vec2(1.0, 0.0), 0.0).r,
+                  textureLod(hiresTex, uv0 + ts * vec2(0.0, 1.0), 0.0).r,
+                  textureLod(hiresTex, uv0 + ts, 0.0).r);
+        if (!(max(max(Hq.x, Hq.y), max(Hq.z, Hq.w)) < 0.99))
+            Hq = softIn(Hq);
+        // The history was compressed with last frame's exposure; re-expose through the reference's expand/compress
+        // pair. In LDR mode expandK/compressK are identity and expoRatio is 1.0, so re-exposure is a no-op.
+#if !LDR
+#if D4R_WIN_OUTPUT
+        // The reference re-exposes through expand then compress. Both take their Reinhard branch below 1000, where
+        // the composition is exactly r*v / (1 + v*(r-1)): one wave-level test replaces four pairs of branchy
+        // reciprocal/log2 evaluations (the value differs from the round trip by an ulp or two).
+        if (subgroupAll(all(lessThan(Hq, vec4(0.9)))) && p.expoRatio < 9.0)
+        {
+            const float rm1 = p.expoRatio - 1.0;
+            Hq = (p.expoRatio * Hq) * (vec4(1.0) / fma(Hq, vec4(rm1), vec4(1.0)));
+        }
+        else
+        {
+    #ifdef D4R_HLSL
+        [[unroll]]
+#endif
+        for (int s = 0; s < 4; ++s)
+            {
+                const float L = p.expoRatio * (Hq[s] * expandK(Hq[s]));
+                Hq[s] = L * compressK(L);
+            }
+        }
+#else
+#ifdef D4R_HLSL
+        [[unroll]]
+#endif
+        for (int s = 0; s < 4; ++s)
+        {
+            const float L = p.expoRatio * (Hq[s] * expandK(Hq[s]));
+            Hq[s] = L * compressK(L);
+        }
+#endif
+#endif
+    }
+#else
     vec4 Hq;
     {
         const vec2 h = (q - 0.5) * 2.0 + 0.5;
@@ -1218,7 +1311,7 @@ void main()
             [[unroll]]
 #endif
             for (int c = 0; c < 2; ++c)
-#if D4R_WIN_OUTPUT
+#if D4R_WIN_OUTPUT || (D4R_K_DOT2_STAGE && !defined(D4R_ACCURACY))
                 R[r][c] = crPassRow(T[r][c], T[r][c + 1], T[r][c + 2], T[r][c + 3], cx);
 #else
                 R[r][c] = crPass(T[r][c], T[r][c + 1], T[r][c + 2], T[r][c + 3], cx);
@@ -1275,6 +1368,7 @@ void main()
 #endif
 #endif
     }
+#endif
     {
         precise const float chk = fma(sig, hist.b, fma(hist.r, hist.g, fma(Hq.x, Hq.y, Hq.z * Hq.w)));
         noHist = noHist || !(abs(chk) < uintBitsToFloat(0x7F800000u));
@@ -1320,6 +1414,9 @@ void main()
     bright |= subgroupShuffleXor(bright, 1u);
 #endif
     // ---------------------------------------------------------------- 4. kernel-predicted luma filter
+#if K_OUT_HEAD_SHARED
+    const ivec2 mi = ivec2(floatBitsToInt(hd.y), floatBitsToInt(hd.z));
+#else
 #if defined(D4R_HLSL) && D4R_COMPACT_HEAD
     const f16vec2 hm = unpackFloat2x16(headWord.x);
 #elif defined(D4R_HLSL)
@@ -1329,6 +1426,7 @@ void main()
 #endif
     const f16vec2 m = f16vec2(vec2(hm) / vec2(float16_t(1.0) + abs(hm)));
     const ivec2 mi = clamp(ivec2(roundEven(vec2(m * float16_t(p.lutScale)))) + 8, 0, 15);
+#endif
     const uint fl = (bright << 2) | ((sig < 0.25 && f343 < 0.25) ? 2u : 0u) | (p.alphaThr > f343 ? 1u : 0u);
     const uvec4 le = lut.e[(((p.flags >> 8) & 15u) << 11) | (fl << 8) | uint(mi.x << 4) | uint(mi.y)];
     const float16_t e0 = uint16BitsToFloat16(uint16_t(le.x)), e1 = uint16BitsToFloat16(uint16_t(le.x >> 16));

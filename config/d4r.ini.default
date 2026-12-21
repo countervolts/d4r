@@ -54,11 +54,11 @@ Enable = auto
 ; These presets are independent of [DLSS] Model. E requires a DLL that contains that model.
 Model = auto
 ; Which denoiser answers a game's Ray Reconstruction request (D4R_RR_BACKEND):
-;   dlss = NVIDIA's DLSS Ray Reconstruction (Model above), the default.
-;   fsr  = experimental: AMD's FSR Ray Regeneration 1.2 (amd_fidelityfx_denoiser_dx12.dll, unmodified)
-;          denoises at render resolution, then Super Sampling ([DLSS] Model) upscales to the game's
-;          output size. D3D12 only. The game's combined colour is split into diffuse and specular
-;          by its albedos, which is an approximation; see docs/fsr-ray-regeneration.md.
+;   dlss    = NVIDIA's DLSS Ray Reconstruction (Model above), the default.
+;   fsr     = experimental: AMD's FSR Ray Regeneration 1.2 (amd_fidelityfx_denoiser_dx12.dll, unmodified)
+;             denoises at render resolution, then Super Sampling ([DLSS] Model) upscales to the game's
+;             output size. D3D12 only. The game's combined colour is split into diffuse and specular
+;             by its albedos, which is an approximation; see docs/fsr-ray-regeneration.md.
 ; Changing it needs a game restart (or the game recreating its Ray Reconstruction feature).
 Backend = dlss
 ; The AMD denoiser DLL for Backend = fsr (D4R_FSR_RR_DLL). auto: amd_fidelityfx_denoiser_dx12.dll in
@@ -208,8 +208,13 @@ Network = auto
 ; sizes keep the engine's Vulkan network. (D4R_ENGINE_VKHIP)
 ExperimentalVkHip = true
 ; Ray Reconstruction's network stages on native HIP code objects inside the engine's command list (RDNA4 only).
-; On RDNA2, RR preset F runs from engine/rr-f-gfx10 (software cooperative matrices on v_dot2_f32_f16); build it
-; with D4R_RR_GFX10=1 engine/compile_rr2.py, or let install.sh build rr-f-gfx10 automatically (docs/rdna2-rr-preset-f.md).
+; On RDNA2, RR preset F runs from engine/rr-f-gfx10 (software cooperative matrices on v_dot2_f32_f16) on the Vulkan
+; engine route (Proton/RADV; the native Windows D3D12 engine route has no RDNA2 model), or from the no-prune int8
+; DP4A fast model engine/rr-f-gfx10-fast when [RayReconstruction] Speed = fast on that Vulkan engine route.
+; Build them with D4R_RR_GFX10=1 (for the fast one also D4R_RR_GFX10_INT8=1 with the reference QK16/ACC16 stage lists
+; in packaging/build_engine_models.sh; no calibration/prune data is needed) engine/compile_rr2.py, or let install.sh
+; build both automatically (docs/rdna2-rr-preset-f.md). The native Windows D3D12 engine route's Speed = fast only has
+; RDNA3's engine/rr-f-gfx11-fast and runs RDNA2 exact.
 ; auto = presets A - C and D - E use them (8x and 8% faster than their Vulkan shaders), and preset F does on AMD's
 ; Windows driver (17% faster, byte-identical) but stays on its Vulkan path under RADV (within 1% there); true or
 ; false forces every preset. Needs the model's hip/

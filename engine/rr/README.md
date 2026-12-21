@@ -882,7 +882,7 @@ model stays the default, and its shaders are unchanged: the ultra build takes `r
 RDNA4 models build byte-identical to HEAD (every `.spv` and weight file). When the folder is missing the shim logs
 it and uses the exact model; RDNA4 already runs its own arithmetic (`D4R_RR_RELAXED=3`) and has no separate folder.
 
-Speed has two levels: **exact** (default) and **fast** (this build, slot 6 in the shim). A third level, **fastest**
+Speed has two levels: **exact** (default) and **fast** (this build, slot 6 in the shim). RDNA2's fast slot (`rr-f-gfx10-fast`) is selected only by the Vulkan engine route (`tools/d4r_nvngx_shim_native.cpp`); the native Windows D3D12 route (`tools/d4r_nvngx_shim_native_d3d12.cpp`) only knows RDNA3's `rr-f-gfx11-fast`, so RDNA2 runs exact there. A third level, **fastest**
 (`engine/rr-f-gfx11-fastest`: a trimmed low-resolution network, two of four attention heads on level 2 and level 1's
 MLPs at 192 of 256 units, with weights refitted on the user's machine by a replay-rig calibration), existed on
 2026-12-16 and was dropped on 2026-12-17: Alan Wake 2 1280x720 -> 1440p on an RX 7700 XT ran it at 8.32 ms against
@@ -976,4 +976,11 @@ bit-exact over all 1024 tokens / 65536 bytes against `rr2_ref.py` on an RX 6600 
 640x360 → 1280x720 ~9.5 ms network+output on RX 6600 XT; exact arithmetic only. See
 [`docs/rdna2-rr-preset-f.md`](../../docs/rdna2-rr-preset-f.md) for the full design, hardware findings (`gfx1032` has
 neither cooperative matrices nor float8; FP8/f16-acc dot instructions abort ACO; dp4a rejected for exact products),
-validation and remaining optimizations.
+validation and remaining optimizations. `[RayReconstruction] Speed = fast` on the Vulkan engine route selects the
+no-prune int8 DP4A fast model `engine/rr-f-gfx10-fast` (`D4R_RR_GFX10=1 D4R_RR_GFX10_INT8=1` with the reference
+`D4R_RR_G10_QK16`/`D4R_RR_G10_ACC16` stage lists; `packaging/build_engine_models.sh` builds it without any
+host-dependent post-processing; not bit-exact, no calibration or prune data required), the same way RDNA3's fast slot
+uses `rr-f-gfx11-fast`; the native Windows D3D12 route has only the RDNA3 fast model and runs RDNA2 exact. The
+omitted prune-calibrated `fastest` preset needs private calibration/prune data and is not source-reproducible
+(`Speed = fastest` is normalized to `fast`). Development history and rejected int8 experiments are in
+[`docs/rdna2-rr-int8-history.md`](../../docs/rdna2-rr-int8-history.md).

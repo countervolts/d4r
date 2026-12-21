@@ -2,7 +2,7 @@
 set -euo pipefail
 # Builds OptiScaler for the Linux release on Linux: the source commit pinned in packaging/optiscaler-release.json with
 # the patches below applied, compiled with clang-cl + lld-link against xwin's MSVC CRT and Windows SDK
-# (scripts/optiscaler-linux, from m4r; clang-cl.patch only makes the sources compile with clang-cl). Prints the output
+# (scripts/optiscaler-linux; clang-cl.patch only makes the sources compile with clang-cl). Prints the output
 # folder (OptiScaler.dll, the patched OptiScaler.ini and the applied patches), reused while the commit and patches are
 # unchanged. package_release.sh stages it in place of the release's own OptiScaler.dll.
 # Patches: the d4r Ray Reconstruction denoiser switch (DLSS RR / FSR RR in OptiScaler's menu while the game runs). The

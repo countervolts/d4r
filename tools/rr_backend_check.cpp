@@ -15,7 +15,12 @@
 // the cut, release and shutdown. Timing: CPU time of each EvaluateFeature call and of submit + wait.
 //
 // usage: rr_backend_check.exe SHIM_DLL OUT_DIR [--render WxH] [--output WxH] [--frames N] [--feature 13|1]
-//                             [--hw-depth] [--separate-roughness] [--specular-hit] [--diffuse-hit]
+//                             [--rr-preset N] [--hw-depth] [--game-formats] [--color-r11] [--depth-r16]
+//                             [--output-r11] [--mv-normalized] [--exposure X] [--separate-roughness]
+//                             [--specular-hit] [--diffuse-hit]
+// --rr-preset N sets all six RayReconstruction.Hint.Render.Preset.* to N on feature 13 creation (4/5/6 = DLSS RR
+// D/E/F; 1 = raw PRESET A, sanitized to Default for DLSS RR). --game-formats is the real game's formats together:
+// R11G11B10 colour/output, R16F linear depth, RG32F exposure (0.0625) and normalized motion vectors (MV.Scale = render size).
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #include <windows.h>
 #include <d3d12.h>
@@ -34,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -97,6 +103,35 @@ using PFN_Requirements = NgxResult (*)(void*, const NgxFeatureDiscovery*, NgxFea
 
 namespace
 {
+
+// Diagnostics: the real game's formats (R11G11B10 colour/output, R16F linear depth, RG32F exposure, MV.Scale=render size)
+inline uint32_t pack_r11_11_10(V3 c)
+{
+    auto channel = [](float v, int mantissaBits) -> uint32_t {
+        if (!(v > 0.0f))
+            return 0;
+        const uint16_t half = to_half(v);
+        const uint32_t exponent = (half >> 10) & 0x1fu;
+        const uint32_t mantissa = half & 0x3ffu;
+        if (exponent == 31)
+            return (31u << mantissaBits) | (mantissa ? ((1u << mantissaBits) - 1u) : 0u);
+        return (exponent << mantissaBits) | (mantissa >> (10 - mantissaBits));
+    };
+    return channel(c.x, 6) | (channel(c.y, 6) << 11) | (channel(c.z, 5) << 22);
+}
+inline V3 unpack_r11_11_10(uint32_t word)
+{
+    auto channel = [](uint32_t v, int mantissaBits) -> float {
+        const uint32_t exponent = (v >> mantissaBits) & 0x1fu;
+        const uint32_t mantissa = v & ((1u << mantissaBits) - 1u);
+        if (exponent == 31)
+            return mantissa ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+        if (exponent == 0)
+            return mantissa / static_cast<float>(1u << mantissaBits) * std::ldexp(1.0f, -14);
+        return (1.0f + mantissa / static_cast<float>(1u << mantissaBits)) * std::ldexp(1.0f, static_cast<int>(exponent) - 15);
+    };
+    return {channel(word & 0x7ffu, 6), channel((word >> 11) & 0x7ffu, 6), channel((word >> 22) & 0x3ffu, 5)};
+}
 
 ID3D12Device* g_device;
 ID3D12CommandQueue* g_queue;
@@ -317,7 +352,7 @@ void write_ppm(const std::string& path, uint32_t width, uint32_t height, const s
     std::fclose(file);
 }
 
-// m4r capture replay (--capture DIR): frames recorded by m4r's M4R_DUMP_RR (rr-N.txt + rr-N-<name>.raw, tightly packed planes
+// capture replay (--capture DIR): frames from an external RR capture (rr-N.txt + rr-N-<name>.raw, tightly packed planes
 // in the game's own formats) fed to the backend instead of the synthetic scene; every output is written as out-NNN.rgba16f.
 struct CaptureMeta
 {
@@ -390,12 +425,17 @@ int main(int argc, char** argv)
     if (argc < 3)
     {
         std::printf("usage: rr_backend_check.exe SHIM_DLL OUT_DIR [--render WxH] [--output WxH] [--frames N] "
-                    "[--feature 13|1] [--hw-depth] [--separate-roughness] [--specular-hit] [--diffuse-hit] [--separate-eval-params] [--water] [--measure-all]\n");
+                    "[--feature 13|1] [--rr-preset N] [--hw-depth] [--game-formats] [--color-r11] [--depth-r16] "
+                    "[--output-r11] [--mv-normalized] [--exposure X] [--separate-roughness] [--specular-hit] "
+                    "[--diffuse-hit] [--separate-eval-params] [--water] [--measure-all]\n");
         return 2;
     }
     const std::string outDir = argv[2];
     UINT rw = 960, rh = 540, ow = 1920, oh = 1080, frames = 48, featureId = 13;
+    int rrPreset = -1;
     bool hwDepth = false, separateRoughness = false, specularHit = false, diffuseHit = false, separateEvalParams = false, measureAll = false;
+    bool colorR11 = false, depthR16 = false, outputR11 = false, mvNormalized = false;
+    float exposureValue = 0.0f;
     std::string captureDir;
     UINT captureFirst = 0, captureCount = 6;
     for (int i = 3; i < argc; ++i)
@@ -409,6 +449,8 @@ int main(int argc, char** argv)
             frames = static_cast<UINT>(std::atoi(argv[++i]));
         else if (arg == "--feature" && i + 1 < argc)
             featureId = static_cast<UINT>(std::atoi(argv[++i]));
+        else if (arg == "--rr-preset" && i + 1 < argc)
+            rrPreset = std::atoi(argv[++i]);
         else if (arg == "--hw-depth")
             hwDepth = true;
         else if (arg == "--separate-roughness")
@@ -423,6 +465,13 @@ int main(int argc, char** argv)
             fsr_scene::g_water = true;
         else if (arg == "--measure-all")
             measureAll = true;
+        else if (arg == "--game-formats")
+            colorR11 = depthR16 = outputR11 = mvNormalized = true, exposureValue = 0.0625f;
+        else if (arg == "--color-r11") colorR11 = true;
+        else if (arg == "--depth-r16") depthR16 = true;
+        else if (arg == "--output-r11") outputR11 = true;
+        else if (arg == "--mv-normalized") mvNormalized = true;
+        else if (arg == "--exposure" && i + 1 < argc) exposureValue = static_cast<float>(std::atof(argv[++i]));
         else if (arg == "--capture" && i + 1 < argc)
             captureDir = argv[++i];
         else if (arg == "--first" && i + 1 < argc)
@@ -538,8 +587,12 @@ int main(int argc, char** argv)
 
     // Inputs at render size, output at output size.
     const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    ID3D12Resource* color = create_texture(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
-    ID3D12Resource* depth = create_texture(rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
+    const DXGI_FORMAT colorFormat = colorR11 ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const DXGI_FORMAT depthFormat = depthR16 ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT;
+    const DXGI_FORMAT outputFormat = outputR11 ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const size_t depthBytes = depthR16 ? 2 : 4;
+    ID3D12Resource* color = create_texture(rw, rh, colorFormat, D3D12_RESOURCE_FLAG_NONE, srv);
+    ID3D12Resource* depth = create_texture(rw, rh, depthFormat, D3D12_RESOURCE_FLAG_NONE, srv);
     ID3D12Resource* motion = create_texture(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
     ID3D12Resource* normals = create_texture(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
     ID3D12Resource* roughness = create_texture(rw, rh, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
@@ -548,7 +601,7 @@ int main(int argc, char** argv)
     ID3D12Resource* hitDistance = create_texture(rw, rh, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
     ID3D12Resource* diffuseHitDistance = create_texture(rw, rh, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
     // The output starts out holding a sentinel, so an unwritten texel is detectable.
-    ID3D12Resource* output = create_texture(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    ID3D12Resource* output = create_texture(ow, oh, outputFormat,
                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Uploader uploader;
     uploader.capacity = 256ull << 20; // every input of a 1440p-render frame (64 MB overflowed at 1706x960)
@@ -559,7 +612,7 @@ int main(int argc, char** argv)
     outputDesc.Height = oh;
     outputDesc.DepthOrArraySize = 1;
     outputDesc.MipLevels = 1;
-    outputDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    outputDesc.Format = outputFormat;
     outputDesc.SampleDesc.Count = 1;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT outputFootprint = {};
     UINT outputRows = 0;
@@ -575,6 +628,8 @@ int main(int argc, char** argv)
     }
 
     ID3D12Resource* exposureTex = nullptr;
+    if (!capMeta.ok && exposureValue > 0.0f)
+        exposureTex = create_texture(1, 1, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
     if (capMeta.ok)
     {
         auto fmt = [&](const char* n, DXGI_FORMAT dflt) {
@@ -611,6 +666,16 @@ int main(int argc, char** argv)
         d4r_ngx_set_int(parameters, "DLSS.Denoise.Mode", 1);
         d4r_ngx_set_int(parameters, "DLSS.Roughness.Mode", separateRoughness ? 0 : 1);
         d4r_ngx_set_int(parameters, "DLSS.Use.HW.Depth", hwDepth ? 1 : 0);
+        if (rrPreset >= 0)
+        {
+            static const char* const presetNames[] = {
+                "RayReconstruction.Hint.Render.Preset.DLAA", "RayReconstruction.Hint.Render.Preset.Quality",
+                "RayReconstruction.Hint.Render.Preset.Balanced", "RayReconstruction.Hint.Render.Preset.Performance",
+                "RayReconstruction.Hint.Render.Preset.UltraPerformance",
+                "RayReconstruction.Hint.Render.Preset.UltraQuality"};
+            for (const char* name : presetNames)
+                d4r_ngx_set_uint(parameters, name, static_cast<unsigned int>(rrPreset));
+        }
     }
     NgxHandle* feature = nullptr;
     const auto createStart = std::chrono::steady_clock::now();
@@ -718,11 +783,12 @@ int main(int argc, char** argv)
                 if (!submitted)
                     break;
             }
-            FILE* fo = std::fopen(format("%s\\out-%03u.rgba16f", outDir.c_str(), f).c_str(), "wb");
+            FILE* fo = std::fopen(format(outputR11 ? "%s\\out-%03u.r11" : "%s\\out-%03u.rgba16f", outDir.c_str(), f).c_str(), "wb");
             if (fo)
             {
+                const size_t rowBytes = size_t(ow) * (outputR11 ? 4 : 8);
                 for (UINT y = 0; y < oh; ++y)
-                    std::fwrite(readMapped + outputFootprint.Offset + y * outputFootprint.Footprint.RowPitch, 1, size_t(ow) * 8, fo);
+                    std::fwrite(readMapped + outputFootprint.Offset + y * outputFootprint.Footprint.RowPitch, 1, rowBytes, fo);
                 std::fclose(fo);
             }
             continue;
@@ -733,17 +799,58 @@ int main(int argc, char** argv)
         const float jx = halton(phase, 2) - 0.5f, jy = halton(phase, 3) - 0.5f;
         render(scene, rw, rh, camera, reset ? camera : previous, projection, f, jx, jy);
         uploader.offset = 0;
-        uploader.upload(color, rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, scene.color.data(), 8, srv);
+        if (colorR11)
+        {
+            std::vector<uint32_t> packed(static_cast<size_t>(rw) * rh);
+            for (size_t i = 0; i < packed.size(); ++i)
+                packed[i] = pack_r11_11_10({from_half(scene.color[i * 4]), from_half(scene.color[i * 4 + 1]),
+                                            from_half(scene.color[i * 4 + 2])});
+            uploader.upload(color, rw, rh, colorFormat, packed.data(), 4, srv);
+        }
+        else
+            uploader.upload(color, rw, rh, colorFormat, scene.color.data(), 8, srv);
         if (hwDepth)
-            uploader.upload(depth, rw, rh, DXGI_FORMAT_R32_FLOAT, scene.hardwareDepth.data(), 4, srv);
+        {
+            if (depthR16)
+            {
+                std::vector<uint16_t> packed(scene.hardwareDepth.size());
+                for (size_t i = 0; i < packed.size(); ++i) packed[i] = to_half(scene.hardwareDepth[i]);
+                uploader.upload(depth, rw, rh, depthFormat, packed.data(), depthBytes, srv);
+            }
+            else
+                uploader.upload(depth, rw, rh, depthFormat, scene.hardwareDepth.data(), depthBytes, srv);
+        }
         else
         {
             std::vector<float> linear(scene.depth);
             for (size_t i = 0; i < linear.size(); ++i)
                 linear[i] = scene.valid[i] ? linear[i] : 1.0e7f; // the sky: beyond any geometry
-            uploader.upload(depth, rw, rh, DXGI_FORMAT_R32_FLOAT, linear.data(), 4, srv);
+            if (depthR16)
+            {
+                std::vector<uint16_t> packed(linear.size());
+                for (size_t i = 0; i < packed.size(); ++i) packed[i] = to_half(linear[i]);
+                uploader.upload(depth, rw, rh, depthFormat, packed.data(), 2, srv);
+            }
+            else
+                uploader.upload(depth, rw, rh, depthFormat, linear.data(), 4, srv);
         }
-        uploader.upload(motion, rw, rh, DXGI_FORMAT_R16G16_FLOAT, scene.motionPixels.data(), 4, srv);
+        if (mvNormalized)
+        {
+            std::vector<uint16_t> mv(scene.motionPixels.size());
+            for (size_t i = 0; i + 1 < mv.size(); i += 2)
+            {
+                mv[i] = to_half(from_half(scene.motionPixels[i]) / static_cast<float>(rw));
+                mv[i + 1] = to_half(from_half(scene.motionPixels[i + 1]) / static_cast<float>(rh));
+            }
+            uploader.upload(motion, rw, rh, DXGI_FORMAT_R16G16_FLOAT, mv.data(), 4, srv);
+        }
+        else
+            uploader.upload(motion, rw, rh, DXGI_FORMAT_R16G16_FLOAT, scene.motionPixels.data(), 4, srv);
+        if (exposureTex != nullptr)
+        {
+            const float exposure[2] = {exposureValue, 1.0f / exposureValue};
+            uploader.upload(exposureTex, 1, 1, DXGI_FORMAT_R32G32_FLOAT, exposure, 8, srv);
+        }
         if (rr)
         {
             uploader.upload(normals, rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, scene.normalsRoughness.data(), 8, srv);
@@ -772,10 +879,11 @@ int main(int argc, char** argv)
         d4r_ngx_set_d3d12_resource(parameters, "Depth", depth);
         d4r_ngx_set_d3d12_resource(parameters, "MotionVectors", motion);
         d4r_ngx_set_d3d12_resource(parameters, "Output", output);
+        d4r_ngx_set_d3d12_resource(parameters, "ExposureTexture", exposureTex);
         d4r_ngx_set_float(parameters, "Jitter.Offset.X", -jx); // DLSS: minus the sample offset
         d4r_ngx_set_float(parameters, "Jitter.Offset.Y", -jy);
-        d4r_ngx_set_float(parameters, "MV.Scale.X", 1.0f);
-        d4r_ngx_set_float(parameters, "MV.Scale.Y", 1.0f);
+        d4r_ngx_set_float(parameters, "MV.Scale.X", mvNormalized ? static_cast<float>(rw) : 1.0f);
+        d4r_ngx_set_float(parameters, "MV.Scale.Y", mvNormalized ? static_cast<float>(rh) : 1.0f);
         d4r_ngx_set_int(parameters, "Reset", reset ? 1 : 0);
         d4r_ngx_set_uint(parameters, "DLSS.Render.Subrect.Dimensions.Width", rw);
         d4r_ngx_set_uint(parameters, "DLSS.Render.Subrect.Dimensions.Height", rh);
@@ -794,9 +902,16 @@ int main(int argc, char** argv)
             d4r_ngx_set_void(parameters, "ViewToClipMatrix", clip.data());
         }
         // Mark the output with a sentinel (NaN) the backend has to overwrite everywhere.
+        if (outputR11)
+        {
+            std::vector<uint32_t> sentinel(static_cast<size_t>(ow) * oh, 0x7fffffffu);
+            uploader.upload(output, ow, oh, outputFormat, sentinel.data(), 4,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        else
         {
             std::vector<uint16_t> sentinel(static_cast<size_t>(ow) * oh * 4, 0x7e00u);
-            uploader.upload(output, ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, sentinel.data(), 8,
+            uploader.upload(output, ow, oh, outputFormat, sentinel.data(), 8,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         const auto start = std::chrono::steady_clock::now();
@@ -840,11 +955,24 @@ int main(int argc, char** argv)
         for (UINT y = 0; y < oh; ++y)
             for (UINT x = 0; x < ow; ++x)
             {
-                const uint16_t* texel = reinterpret_cast<const uint16_t*>(readMapped + outputFootprint.Offset +
-                                                                          y * outputFootprint.Footprint.RowPitch) + x * 4;
                 const size_t i = static_cast<size_t>(y) * ow + x;
-                const V3 value{from_half(texel[0]), from_half(texel[1]), from_half(texel[2])};
-                if (texel[0] == 0x7e00u && texel[1] == 0x7e00u && texel[2] == 0x7e00u)
+                V3 value;
+                bool sentinel = false;
+                if (outputR11)
+                {
+                    const uint32_t word = *reinterpret_cast<const uint32_t*>(readMapped + outputFootprint.Offset +
+                                                                             y * outputFootprint.Footprint.RowPitch + x * 4);
+                    sentinel = word == 0x7fffffffu;
+                    value = unpack_r11_11_10(word);
+                }
+                else
+                {
+                    const uint16_t* texel = reinterpret_cast<const uint16_t*>(readMapped + outputFootprint.Offset +
+                                                                              y * outputFootprint.Footprint.RowPitch) + x * 4;
+                    value = {from_half(texel[0]), from_half(texel[1]), from_half(texel[2])};
+                    sentinel = texel[0] == 0x7e00u && texel[1] == 0x7e00u && texel[2] == 0x7e00u;
+                }
+                if (sentinel)
                 {
                     ++unwritten;
                     continue;

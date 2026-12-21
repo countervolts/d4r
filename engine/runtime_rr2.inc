@@ -14,10 +14,10 @@ namespace {
 // R2DownP: the downsample kernel NGX runs instead of R2Down when the game passes DLSSD.ColorBeforeParticles
 // (rr2_downsample_kernel_static_hdr); optional in a model
 // R2Gather: encoder 0's feature gather as a pass of its own, before R2Enc0 (engine/rr/gen_rr2_enc0.py --split); optional
-constexpr unsigned R2Network = 16, R2Post = 16, R2Down = 17, R2Pooled = 18, R2DownP = 19, R2Gather = 20, R2Stages = 21;
+constexpr unsigned R2Network = 16, R2Post = 16, R2Down = 17, R2Pooled = 18, R2DownP = 19, R2Gather = 20, R2Post32 = 21, R2Stages = 22;
 constexpr unsigned R2Enc0 = 0, R2Enc5 = 5, R2Dec0B = 15;
 constexpr const char* R2Names[R2Stages] = {"enc0", "enc1", "enc2", "enc3", "enc4", "enc5", "dec4_0", "dec4_1", "dec3_0", "dec3_1",
-                                           "dec2_0", "dec2_1", "dec1_0", "dec1_1", "dec0_0", "dec0_1", "post", "down", "pooled", "downp", "enc0g"};
+                                           "dec2_0", "dec2_1", "dec1_0", "dec1_1", "dec0_0", "dec0_1", "post", "down", "pooled", "downp", "enc0g", "post32"};
 constexpr int R2Level[R2Network] = {0, 1, 2, 3, 4, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0};
 constexpr uint32_t R2ArenaUnits = 3152;
 // The window shift of a network stage (x | y << 16, argument 80): it alternates every frame
@@ -62,6 +62,7 @@ struct R2Model {
     Pipeline exposureOne;         // both exposure passes in one (exposure_f2.spv, 64-bit atomics); else null
     bool particles = false;       // the model has R2DownP
     bool gather = false;          // the model has R2Gather
+    bool post32 = false;          // optional rr2_post_kernel_3_2 (post32) for output/render < 4/3 (DLAA and near-native)
     bool gfx11 = false;           // "arithmetic gfx11" (RDNA3: f16 matrices, engine/rr/rr_gfx11.glsl)
     bool gfx10 = false;           // "arithmetic gfx10" (RDNA2: software CM on v_dot2_f32_f16, engine/rr/rr_gfx10.glsl)
     // AMD's own Windows driver (LLPC) crashes on preset F's encoder 0 and decoder 0 kernel 1 shaders (the translated
@@ -193,7 +194,8 @@ struct R2Model {
             if (!seen[stage]) throw std::runtime_error("rr.txt: incomplete Ray Reconstruction preset F model");
         particles = seen[R2DownP];
         gather = seen[R2Gather] && stages[R2Gather].record != 0 && stages[R2Enc0].args.size() >= 8;
-        for (unsigned stage : {R2DownP, R2Gather})
+        post32 = seen[R2Post32];
+        for (unsigned stage : {R2DownP, R2Gather, R2Post32})
             if (!seen[stage]) blob(stages[stage].weights, stages[stage].pending, std::vector<char>(16));
         blob(aux, auxPending, read(directory + "/enc0-aux.bin"));
         traceStage(directory + "/exposure_f0.spv");
@@ -219,6 +221,7 @@ struct R2Engine {
     uint32_t rw, rh, ow, oh, w0, h0;
     uint32_t iw, ih, cw, ch, qw, qh;          // the intermediate (1.5x output), its half and quarter
     uint32_t nx, ny, maxW, maxH;              // output tiles and the largest tile rectangle (with its overlap)
+    bool post32 = false;                      // use rr2_post_kernel_3_2 for this geometry
     uint64_t unit, tileB;                     // arena unit; where a tile slot's second region starts in it
     uint64_t tileBytes = 0;                   // a tile slot's bytes
     std::vector<uint64_t> slotAt;             // each tile slot's place in the arena buffer
@@ -349,7 +352,7 @@ struct R2Engine {
             if (surface) switch (offset) {
                 case 176: return T(rec); case 184: return T(ka); case 192: return T(kb); case 200: return T(kc);
             }
-        } else if (stage == R2Post) {
+        } else if (stage == R2Post || stage == R2Post32) {
             if (!surface) switch (offset) {
                 case 24: return T(ka); case 32: return T(kb, true); case 40: return T(kc); case 48: return T(hist[par ^ 1], true);
                 case 56: return T(feat[par]); case 64: return T(mv[0]); case 72: return T(mv[1], true);
@@ -378,6 +381,7 @@ struct R2Engine {
         : d(device), model(m), rw(renderWidth), rh(renderHeight), ow(outputWidth), oh(outputHeight) {
         w0 = (rw + 31) & ~31u; h0 = (rh + 31) & ~31u;
         iw = (ow * 3 + 1) / 2; ih = (oh * 3 + 1) / 2;
+        post32 = model.post32 && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh);
         cw = iw / 2; ch = ih / 2; qw = (cw + 1) / 2; qh = (ch + 1) / 2;
         // tiles: columns of at most 720 and rows of at most 1620 intermediate pixels, 4 pixels of overlap inside
         nx = (iw + 719) / 720; ny = (ih + 1619) / 1620;
@@ -499,7 +503,7 @@ struct R2Engine {
             if (records[i]) blocks[i].resize(std::max<size_t>(blocks[i].size(), 108));   // argument 104: the phases' records
             paramAt[i] = place(blocks[i].size());
         }
-        postBlocks.assign(tiles, model.stages[R2Post].args); downBlocks.assign(tiles, model.stages[R2Down].args);
+        postBlocks.assign(tiles, model.stages[post32 ? R2Post32 : R2Post].args); downBlocks.assign(tiles, model.stages[R2Down].args);
         if (model.particles) downPBlocks.assign(tiles, model.stages[R2DownP].args);
         for (size_t i = 0; i < tiles; ++i) {
             postAt.push_back(place(postBlocks[i].size())); downAt.push_back(place(downBlocks[i].size()));
@@ -624,7 +628,8 @@ struct R2Engine {
     // a stage's descriptor set: parameter block, weights, arena, textures, surfaces, further buffers
     VkDescriptorSet stageSet(Bindings& b, unsigned pass, VkDeviceSize param, uint32_t par, VkImageView output) {
         const auto& st = model.stages[pass];
-        const unsigned stage = pass == R2Gather ? R2Enc0 : pass;   // the gather pass has encoder 0's bindings
+        // the gather pass has encoder 0's bindings; post32 has post's
+        const unsigned stage = pass == R2Gather ? R2Enc0 : pass == R2Post32 ? R2Post : pass;
         VkDescriptorSet set = descriptorSet(d.handle, b.pool, st.pipeline.descriptors);
         bindRange(d.handle, set, 0, paramAll, param);
         bindBuffer(d.handle, set, 1, st.weights);
@@ -732,7 +737,8 @@ struct R2Engine {
             uint32_t bufs = 8, tex = 4, surf = 4, sets = 3;
             for (unsigned stage = 0; stage < R2Network; ++stage) { count(stage, 2, bufs, tex, surf); sets += 2; }
             if (model.gather) { count(R2Gather, 2, bufs, tex, surf); sets += 2; }
-            count(R2Post, 2 * tiles, bufs, tex, surf); count(R2Down, tiles, bufs, tex, surf); count(R2Pooled, 1, bufs, tex, surf);
+            const unsigned postStage = post32 ? R2Post32 : R2Post;
+            count(postStage, 2 * tiles, bufs, tex, surf); count(R2Down, tiles, bufs, tex, surf); count(R2Pooled, 1, bufs, tex, surf);
             if (images.colorBeforeParticles) count(R2DownP, 2 * tiles, bufs, tex, surf);
             sets += 5 * tiles + 1;
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bufs}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, tex},
@@ -749,7 +755,7 @@ struct R2Engine {
             if (model.gather)
                 for (uint32_t par = 0; par < 2; ++par) b.gather[par] = stageSet(b, R2Gather, paramAt[R2Enc0], par, output);
             for (uint32_t i = 0; i < tiles; ++i) {
-                b.post.push_back({stageSet(b, R2Post, postAt[i], 0, output), stageSet(b, R2Post, postAt[i], 1, output)});
+                b.post.push_back({stageSet(b, postStage, postAt[i], 0, output), stageSet(b, postStage, postAt[i], 1, output)});
                 b.down.push_back(stageSet(b, R2Down, downAt[i], 0, output));
                 if (images.colorBeforeParticles)
                     b.downP.push_back({stageSet(b, R2DownP, downPAt[i], 0, output), stageSet(b, R2DownP, downPAt[i], 1, output)});
@@ -935,7 +941,7 @@ struct R2Engine {
                     if (serial) step();
                 }
             for (size_t i = g * tileGroup; i < std::min(tiles, (g + 1) * tileGroup); ++i) {
-                if (!noPost) dispatch(cb, model.stages[R2Post].pipeline, b.post[i][cur], (maxW + 15) / 16, (maxH + 31) / 32);
+                if (!noPost) dispatch(cb, model.stages[post32 ? R2Post32 : R2Post].pipeline, b.post[i][cur], (maxW + 15) / 16, (maxH + 31) / 32);
                 if (serial) step();
             }
             if (g < groups) step();

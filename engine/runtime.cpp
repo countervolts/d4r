@@ -326,6 +326,7 @@ struct Model::Impl {
     std::array<std::array<uint32_t, 108>, KLayers> offsets{};
     std::array<Pipeline, KLayers> network;
     bool adaptiveSplit = false;      // marker dot2_split_adaptive.bin: enc3/dec3 split phases are retuned (model marker)
+    bool pairMergeSplit = false;     // marker dot2_split_pairmerge.bin: split phase 7 merges two windows per workgroup
     // layer_dot2_split.comp: a layer as up to seven dispatches (<layer>_dot2_s1..s7.spv; <layer>_dot2_split.bin holds
     // each phase's z group count, 0 for none), used when the model folder has it (D4R_ENGINE_K_SPLIT=0 ignores it):
     // the same results over many more workgroups, for the deep layers' few windows
@@ -400,6 +401,10 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
         const auto marker = read(directory + "/dot2_split_adaptive.bin");
         m.adaptiveSplit = marker.size() == 8 && !std::memcmp(marker.data(), "D4RSPL01", 8);
     }
+    if (m.dot2 && exists(directory + "/dot2_split_pairmerge.bin")) {
+        const auto marker = read(directory + "/dot2_split_pairmerge.bin");
+        m.pairMergeSplit = marker.size() == 8 && !std::memcmp(marker.data(), "D4RSP02", 8);
+    }
     const auto b = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, s = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     for (unsigned i = 0; i < KLayers; ++i) {
         std::string spv = directory + "/" + Names[i] + (m.dot2 ? "_dot2.spv" : llpcTiles ? "_llpc.spv" : ".spv");
@@ -452,10 +457,14 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
                                                                   : std::vector<VkDescriptorType>{b,t,t,t,t,t,b};
     const std::vector<VkDescriptorType> outTypes = m.planarHistory ? std::vector<VkDescriptorType>{b,t,t,t,t,t,s,s,s,s,b,b,t,t,s,s}
                                                                    : std::vector<VkDescriptorType>{b,t,t,t,t,t,s,s,s,s,b,b};
-    m.input.create(device, directory + "/input_k.spv", inTypes, stageWave, cache, 0, nullptr, true);
     // Older packages retain their existing stage. New accuracy packages provide a separate shader for each
     // final-store format; the fast paths continue to load exactly their original files.
     m.accuracyStages = accuracy && exists(directory + "/output_k_accuracy.spv");
+    // The RDNA2 dot2 package also carries *_dot2 stages with its history/head/input-tile optimisations; the
+    // cooperative-matrix route loads the architecture-independent stages (upstream code).
+    const std::string inputSpv = m.dot2 && !m.accuracyStages && exists(directory + "/input_k_dot2.spv")
+                                     ? directory + "/input_k_dot2.spv" : directory + "/input_k.spv";
+    m.input.create(device, inputSpv, inTypes, stageWave, cache, 0, nullptr, true);
     // [DLSS] LinearLighting (D4R_ENGINE_K_LINEAR_LIGHTING = 50 or 100): the fast HDR stages built with LIN_BLEND
     // (output_k*_lin50.spv, _lin100.spv) blend and resolve that share of the luma in linear light. A model folder
     // without them (LDR, older packages) keeps its own stages.
@@ -472,9 +481,16 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     m.linearLighting = !m.accuracyStages && !linSuffix.empty() && exists(directory + "/output_k" + linSuffix + ".spv")
                            ? (linear >= 75 ? 100 : 50) : 0;
     const auto outputFile = [&](const char* name) {
+        std::string file;
         if (m.linearLighting && exists(directory + "/" + name + linSuffix + ".spv"))
-            return directory + "/" + name + linSuffix + ".spv";
-        return directory + "/" + name + (m.accuracyStages ? "_accuracy.spv" : ".spv");
+            file = directory + "/" + name + linSuffix + ".spv";
+        else
+            file = directory + "/" + name + (m.accuracyStages ? "_accuracy.spv" : ".spv");
+        if (m.dot2 && !m.accuracyStages) {
+            const std::string dot2 = file.substr(0, file.size() - 4) + "_dot2.spv";
+            if (exists(dot2)) return dot2;
+        }
+        return file;
     };
     // A package whose native layers include the compact-head dec0 gets the output stages for it as well.
     m.head32 = !m.accuracyStages && exists(directory + "/hip/dltss_pwin_dec0_layer_h32.hsaco");
@@ -926,7 +942,8 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
                 if (!e.model.phaseZ[i][k]) continue;
                 if (!first) memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                dispatch(cb, ph[k], e.phaseSets[i], groups[i][0], groups[i][1], false, e.model.phaseZ[i][k]);
+                const uint32_t gx = k == 6 && e.model.pairMergeSplit ? (groups[i][0] + 1u) / 2u : groups[i][0];
+                dispatch(cb, ph[k], e.phaseSets[i], gx, groups[i][1], false, e.model.phaseZ[i][k]);
                 first = false;
             }
         } else

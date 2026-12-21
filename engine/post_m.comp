@@ -62,6 +62,12 @@ p;
 #ifndef PRESET_L
 #define PRESET_L 0
 #endif
+// D4R_L_DOT2: preset L's dot2 stages (RDNA2) take the relaxed post math (log2/exp2 compression and expansion,
+// binary16 weight/accumulation path, no precise qualifiers); matrix, wide and D3D12 L keep upstream math. The dot2 L
+// package is intentionally not bit-identical to the matrix route.
+#ifndef D4R_L_DOT2
+#define D4R_L_DOT2 0
+#endif
 #if defined(D4R_HLSL) && !defined(M_EXACT)
 #define M_EXACT 0
 #endif
@@ -173,7 +179,7 @@ const float PACK = 1.0;
 #else
 vec3 compress(vec3 v)
 {
-#ifdef M_AMD_POST_MATH
+#if defined(M_AMD_POST_MATH) || (PRESET_L && D4R_L_DOT2)
     return log2(max(fma(v, vec3(100.0), vec3(1.0)), vec3(1e-4))) * (0.30103 * 0.36);
 #else
     precise vec3 mapped = fma(v, vec3(100.0), vec3(1.0));
@@ -184,7 +190,7 @@ vec3 compress(vec3 v)
 }
 vec3 expand(vec3 v)
 {
-#ifdef M_AMD_POST_MATH
+#if defined(M_AMD_POST_MATH) || (PRESET_L && D4R_L_DOT2)
     return (exp2(clamp(v, 1e-4, 3.0) * (L10 / 0.36)) - 1.0) * (1.0 / 100.0);
 #else
     precise vec3 scaled = clamp(v, 1e-4, 3.0) * (1.0 / 0.36);
@@ -257,8 +263,12 @@ void main()
 #if LDR
             const f16vec4 v0 = f16vec4(vec4(l, m.x));
 #else
+#if PRESET_L && D4R_L_DOT2
+            const vec3 compressed = log2(l) * (0.30103 * 0.36);
+#else
             precise vec3 log10 = log2(l) * 0.30103;
             precise vec3 compressed = log10 * 0.36;
+#endif
             const f16vec4 v0 = f16vec4(vec4(compressed, m.x));
 #endif
             const int tslot = (te / TILE_W) * TILE_S + (te % TILE_W);
@@ -268,8 +278,12 @@ void main()
 #if LDR
             tile0[te] = packTile(f16vec4(vec4(l, m.x)));
 #else
+#if PRESET_L && D4R_L_DOT2
+            const vec3 compressed = log2(l) * (0.30103 * 0.36);
+#else
             precise vec3 log10 = log2(l) * 0.30103;
             precise vec3 compressed = log10 * 0.36;
+#endif
             tile0[te] = packTile(f16vec4(vec4(compressed, m.x)));
 #endif
             tile1[te] = packTile(f16vec4(m.y, m.z, g.x, g.y));
@@ -289,6 +303,9 @@ void main()
     f16vec4 a0[2] = {f16vec4(0.0), f16vec4(0.0)}, a1[2] = {f16vec4(0.0), f16vec4(0.0)};
     f16vec2 a2 = f16vec2(0.0);
     float W[2] = {0.0, 0.0};
+#if PRESET_L && D4R_L_DOT2 && !defined(D4R_HLSL)
+    f16vec2 W16 = f16vec2(0.0);
+#endif
 #if D4R_AMD_DXC
 #define PACKED_ACC 1
     // the accumulators as words of binary16 pairs, from the tile's words: the same operations (AMD's D3D12 compiler
@@ -329,10 +346,12 @@ void main()
                 const vec2 dyf = vec2(dy), dxf = vec2(float(dx));
                 const f16vec2 e = f16vec2(d4rRne16(d4rRne16(vec2(d4rRne16(float(sq) * float(t2.y))) + d4rRne16(d4rRne16(dyf * dyf) * float(t2.z))) +
                                                    d4rRne16(d4rRne16(dxf * dyf) * float(t2.w))));
+#elif PRESET_L && D4R_L_DOT2
+                f16vec2 e = (f16vec2(sq * t2.y) + (dy * dy) * t2.z) + (dx * dy) * t2.w;
 #else
                 precise f16vec2 e = (f16vec2(sq * t2.y) + (dy * dy) * t2.z) + (dx * dy) * t2.w;
 #endif
-#if D4R_AMD_DXC && !M_EXACT
+#if (D4R_AMD_DXC || (PRESET_L && D4R_L_DOT2)) && !M_EXACT
                 // the relaxed build takes the weights in binary16 (v_exp_f16) and sums them as such
                 const f16vec2 wh = exp2(e);
                 const float16_t wh0 = wh.x, wh1 = wh.y;
@@ -341,7 +360,11 @@ void main()
                 const float w0 = exp2(float(e.x)), w1 = exp2(float(e.y));
                 const float16_t wh0 = float16_t(w0), wh1 = float16_t(w1);
 #endif
+#if PRESET_L && D4R_L_DOT2 && !defined(D4R_HLSL)
+                W16 += wh;
+#else
                 W[0] += w0; W[1] += w1;
+#endif
 #if PACKED_ACC
                 const uint tw[4] = {w01.x, w01.y, w01.z, w01.w};
                 [[unroll]] for (int c = 0; c < 4; ++c)
@@ -358,6 +381,9 @@ void main()
             }
         }
     }
+#if PRESET_L && D4R_L_DOT2 && !defined(D4R_HLSL)
+    if (inside0) { W[0] = float(W16.x); W[1] = float(W16.y); }
+#endif
 #if PACKED_ACC
     [[unroll]] for (int r = 0; r < 2; ++r)
     {

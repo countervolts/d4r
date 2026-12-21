@@ -2,7 +2,9 @@
 import importlib.util
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +37,27 @@ class KLayoutTests(unittest.TestCase):
     def test_the_installer_passes_the_gpu_target(self):
         builder = (ROOT / 'packaging/build_engine_models.py').read_text()
         self.assertIn("'--gpu-arch', arch", builder)
+
+
+class KInt8EnvTests(unittest.TestCase):
+    def test_standalone_qk_is_rejected_before_compiling(self):
+        """K_I8_QK builds on the int8 QKV/WO package; standalone K_I8_QK=1 must fail with a clear message."""
+        base = {k: v for k, v in __import__('os').environ.items()
+                if not k.startswith(('K_DEFS_', 'K_I8_', 'K_DOT2_', 'K_HIST_'))}
+        with tempfile.TemporaryDirectory() as temporary:
+            command = [sys.executable, str(ROOT / 'engine/compile_k.py'),
+                       str(Path(temporary) / 'missing-model'), str(Path(temporary) / 'missing-lut.bin'),
+                       str(Path(temporary) / 'out')]
+            for flags in (dict(K_I8_QK='1'), dict(K_I8_QK='1', K_I8_QKV='1'), dict(K_I8_QK='1', K_I8_WO='1')):
+                with self.subTest(flags=flags):
+                    result = subprocess.run(command, env=dict(base, **flags), capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('K_I8_QK=1 requires K_I8_QKV=1 and K_I8_WO=1', result.stderr)
+            # The supported combined configuration passes the guard and reaches model loading.
+            result = subprocess.run(command, env=dict(base, K_I8_QKV='1', K_I8_WO='1', K_I8_QK='1'),
+                                    capture_output=True, text=True)
+            self.assertNotIn('K_I8_QK=1 requires', result.stderr)
+            self.assertIn('missing-model', result.stderr)
 
 
 class WindowsLlvmPatchTests(unittest.TestCase):

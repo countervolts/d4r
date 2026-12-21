@@ -248,6 +248,7 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
 RModel::~RModel() = default;
 bool RModel::uploadRecorded() const { return impl->uploaded; }
 uint32_t RModel::preset() const { return impl->preset; }
+bool RModel::hasPost32() const { return impl->v2 && impl->v2->post32; }
 void RModel::recordUpload(VkCommandBuffer cb) {
     auto& m = *impl;
     if (m.uploaded) throw std::runtime_error("model upload already recorded");
