@@ -63,8 +63,22 @@ RrBackend rr_backend()
 
 const char* rr_backend_name(RrBackend backend)
 {
-    return backend == RrBackend::Fsr ? "FSR Ray Regeneration" : backend == RrBackend::Dlss ? "DLSS Ray Reconstruction"
-                                                                                           : "invalid";
+    switch (backend)
+    {
+    case RrBackend::Fsr: return "FSR Ray Regeneration";
+    case RrBackend::Dlss: return "DLSS Ray Reconstruction";
+    default: return "invalid";
+    }
+}
+
+const char* rr_backend_key(RrBackend backend)
+{
+    switch (backend)
+    {
+    case RrBackend::Fsr: return "fsr";
+    case RrBackend::Dlss: return "dlss";
+    default: return "invalid";
+    }
 }
 
 static std::wstring fsr_rr_dll_path()

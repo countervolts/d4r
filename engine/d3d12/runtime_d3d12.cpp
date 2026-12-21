@@ -367,7 +367,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     m.output.create(device, shader(outName), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, outName.c_str());
     if (fileExists(directory + "/" + outRgb10Name + ".dxil"))
         m.outputRgb10.create(device, shader(outRgb10Name), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, outRgb10Name.c_str());
-    if (m.compactHead && fileExists(directory + "/" + outName + "_h40.dxil")) {
+    if ((m.compactHead || m.dec0TokOut) && fileExists(directory + "/" + outName + "_h40.dxil")) {
         m.outputH40.create(device, shader(outName + "_h40"), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, (outName + "_h40").c_str());
         if (fileExists(directory + "/" + outRgb10Name + "_h40.dxil"))
             m.outputRgb10H40.create(device, shader(outRgb10Name + "_h40"), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, (outRgb10Name + "_h40").c_str());
@@ -423,7 +423,7 @@ bool Model::hasDirectOrigins() const { return impl->data.hasDirectOrigins; }
 unsigned Model::linearLighting() const { return impl->linearLighting; }
 bool Model::dxilNetwork() const { return impl->dxilNetwork; }
 bool Model::compactHead() const { return impl->compactHead; }
-bool Model::externalHead() const { return !impl->compactHead || bool(impl->outputH40); }
+bool Model::externalHead() const { return (!impl->compactHead && !impl->dec0TokOut) || bool(impl->outputH40); }
 void Model::recordUpload(ID3D12GraphicsCommandList* list) {
     auto& m = *impl;
     if (m.uploaded) throw std::runtime_error("model upload already recorded");
@@ -496,7 +496,7 @@ struct Engine::Impl {
     bool external = false, frontDone = false;
     // the output stage for this engine's head: the external network's 40 values of a compact-head package
     const Pipeline& outputStage(bool rgb10) const {
-        if (external && model.compactHead) return rgb10 ? model.outputRgb10H40 : model.outputH40;
+        if (external && (model.compactHead || model.dec0TokOut)) return rgb10 ? model.outputRgb10H40 : model.outputH40;
         return rgb10 ? model.outputRgb10 : model.output;
     }
     ID3D12Resource* externalTokens = nullptr;   // the caller's (an external network's), in COMMON, never transitioned
@@ -660,8 +660,8 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
     validateKShape(shape);
     if (external) {
         if (!external->tokens || !external->head) throw std::runtime_error("an external network needs its tokens and head resources");
-        if (model.impl->compactHead && !model.impl->outputH40)
-            throw std::runtime_error("D4RCBV09 compact-head output_k.dxil is incompatible with 40-channel external HIP networks "
+        if ((model.impl->compactHead || model.impl->dec0TokOut) && !model.impl->outputH40)
+            throw std::runtime_error("output_k.dxil (compact-head / D4R_NO_TOKOUT) is incompatible with 40-channel external HIP networks "
                                      "(the package has no output_k_h40.dxil: rebuild it with the current compile_k.py)");
         e.external = true; e.externalTokens = external->tokens; e.externalHead = external->head;
     } else if (!model.impl->dxilNetwork) {

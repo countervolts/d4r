@@ -23,7 +23,11 @@ float16_t e4m3Value(uint c)
 // four codes (bytes of a word, low first) as two binary16 pairs: (b0, b1) and (b2, b3)
 uvec2 e4m3Unpack4(uint w)
 {
+#if defined(D4R_FP8_DOT2)
+    const uint lo = (w & 0xffu) | (w << 8), hi = ((w >> 16) & 0xffu) | ((w >> 8) & 0xff0000u);
+#else
     const uint lo = (w & 0xffu) | ((w & 0xff00u) << 8), hi = ((w >> 16) & 0xffu) | ((w >> 8) & 0xff0000u);
+#endif
     const uint s = 0x00800080u, m = 0x007f007fu;
     return uvec2(packFloat2x16(unpackFloat2x16(((lo & s) << 8) | ((lo & m) << 7)) * f16vec2(256.0)),
                  packFloat2x16(unpackFloat2x16(((hi & s) << 8) | ((hi & m) << 7)) * f16vec2(256.0)));
@@ -60,7 +64,11 @@ uint e4m3PackF32(float a, float b) { return packHalf2x16(vec2(e4m3GridF32(a), e4
 uint e4m3CodesHalf2(uint v)
 {
     const u16vec2 h = unpack16(packFloat2x16(unpackFloat2x16(v) * f16vec2(0.00390625))) >> 7;
+#if defined(D4R_FP8_DOT2)
+    const u16vec2 c = (h & u16vec2(0xfe7f)) | ((h >> 1) & u16vec2(0x0180));
+#else
     const u16vec2 c = (h & u16vec2(0x7f)) | ((h >> 1) & u16vec2(0x80));
+#endif
     return uint(c.x) | (uint(c.y) << 8);
 }
 // v rounded to binary16 on the hardware conversion, where a binary16 clamp keeps RADV from folding the f32 -> f16 -> f32
@@ -75,6 +83,10 @@ uint q8x4(vec4 v, float inv)
 {
     const uint a = packFloat2x16(f16vec2(fma(v.x, inv, 1536.0), fma(v.z, inv, 1536.0)));
     const uint b = packFloat2x16(f16vec2(fma(v.y, inv, 1536.0), fma(v.w, inv, 1536.0)));
+#if defined(D4R_FP8_DOT2)
+    return (a & 0x00FF00FFu) | ((b << 8) & 0xFF00FF00u);
+#else
     return (a & 0x00FF00FFu) | ((b & 0x00FF00FFu) << 8);
+#endif
 }
 #endif

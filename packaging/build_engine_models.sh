@@ -5,7 +5,7 @@
 # usage: bash d4r/tools/build-engine-models.sh [--rr-only | --sr-only] [--exact] [D4R_FOLDER]
 #        bash d4r/tools/build-engine-models.sh --find-proton      prints the Proton it would use (or nothing)
 #        bash d4r/tools/build-engine-models.sh --list-sr-models   prints the Super Resolution models it builds here
-#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-gfx11-fast)   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
+#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-gfx11-fast, rr-f-gfx10, rr-f-gfx10-fast)   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
 #   Super Resolution    engine/e, f, k, k-ldr, l, l-ldr, m, m-ldr
 #                       NVIDIA's DLSS keeps these weights packed in nvngx_dlss.dll; they are read where NGX unpacks
 #                       them: the bundled D3D12 test app renders one frame per model through this d4r folder under
@@ -18,18 +18,117 @@
 set -euo pipefail
 
 fail() { printf 'build-engine-models: %s\n' "$*" >&2; exit 1; }
-DO_RR=1 DO_SR=1 FIND_PROTON=0 LIST_SR=0
+
+# BEGIN RR build environment
+# Every Ray Reconstruction compiler variable read by compile_rr2.py, rr2_pack.py, gen_rr2_enc0.py,
+# widen_weights.py, ptx2rr.py and build_native_model.py/.sh. Every build command prepends RR_ENV_CLEAR,
+# which removes all of them from the inherited environment (and any other D4R_RR_*, D4R_RR2_* or
+# D4R_PTX2RR_* variable) before applying only that recipe's explicit values, so a developer shell or
+# unrelated environment cannot change a model.
+RR_COMPILER_VARS=(
+  D4R_RR_ANY_KERNELS D4R_RR_DLL D4R_RR_MODEL_FRAME D4R_RR_FUSE D4R_RR_MIX
+  D4R_RR_GFX11 D4R_RR_GFX10 D4R_RR_ULTRA D4R_RR_RELAXED D4R_RR_LLPC_SAT
+  D4R_RR_GFX10_RELAXED D4R_RR_GFX10_DP4A D4R_RR_GFX10_INT8 D4R_RR_GFX10_INT8_STAGES
+  D4R_RR_POST_3_2 D4R_RR_G10_WIDE_XT D4R_RR_G10_WIDE_KVS D4R_RR_G10_PACK
+  D4R_RR_G10_INT8_GRP8 D4R_RR_G10_MLP_PAIR D4R_RR_G10_TOKL D4R_RR_G10_TOKLW
+  D4R_RR_G10_TOKLW_PARTS D4R_RR_G10_RV_OPAQUE D4R_RR_G10_DFENCE
+  D4R_RR_G10_MLPSPLIT D4R_RR_G10_ACC16 D4R_RR_G10_QK16 D4R_RR_G10_INT8_WOFOLD
+  D4R_RR_G11_WIDE D4R_RR_G11_XT_HOIST D4R_RR_G11_WIDE_XT D4R_RR_G11_WIDE_KVS
+  D4R_RR_G11_CODES D4R_RR_G11_CODE1 D4R_RR_G11_XA_SHUFFLE D4R_RR_G11_1W
+  D4R_RR_G11_QKV_ROLLED D4R_RR_G11_KPAD D4R_RR_G11_VPAD
+  D4R_RR2_QK16 D4R_RR2_VO D4R_RR2_KMERGE D4R_RR2_BANDS D4R_RR2_BANDS_N
+  D4R_RR2_G11_CODE2 D4R_RR2_MLPK D4R_RR2_MLPCAL D4R_RR2_HEADS D4R_RR2_HEADCAL
+  D4R_RR2_XF12 D4R_RR2_ONE_WAVE_ENC0 D4R_RR2_ONE_WAVE_DEC0_1 D4R_RR2_PHASES
+  D4R_RR2_PHASED D4R_RR2_TAIL_WAVES D4R_RR2_ENC0_TAIL_WAVES D4R_RR2_GROUP
+  D4R_RR2_POOLED D4R_RR2_UNGUARDED D4R_RR2_SPLIT D4R_RR2_WPOS D4R_RR2_WU
+  D4R_RR2_BLOCK_DIR D4R_PTX2RR_NO_PAIR D4R_SPIRV_OPT
+)
+RR_ENV_CLEAR=()
+for _rr_name in "${RR_COMPILER_VARS[@]}"; do RR_ENV_CLEAR+=(-u "$_rr_name"); done
+for _rr_name in $(compgen -e); do
+  case "$_rr_name" in
+    D4R_RR_*|D4R_RR2_*|D4R_PTX2RR_*) RR_ENV_CLEAR+=(-u "$_rr_name") ;;
+  esac
+done
+unset _rr_name
+# Parse the builder options before building the recipes: --exact selects NVIDIA's roundings for every model that has
+# an exact variant, independent of the caller's environment (RR_ENV_CLEAR removes inherited RR compiler variables
+# from every Ray Reconstruction compiler invocation below).
+DO_RR=1 DO_SR=1 FIND_PROTON=0 LIST_SR=0 RR_EXACT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --rr-only) DO_SR=0; shift ;;
     --sr-only) DO_RR=0; shift ;;
-    --exact) export D4R_RR_RELAXED=0 D4R_RR2_POOLED=rgba32f M_EXACT=1; shift ;;
+    --exact) RR_EXACT=1; export M_EXACT=1; shift ;;
     --find-proton) FIND_PROTON=1; shift ;;
     --list-sr-models) LIST_SR=1; shift ;;
-    -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) break ;;
   esac
 done
+# Ray Reconstruction arithmetic selected by --exact (never by an exported D4R_RR_* variable): D/E and F's fp8 model
+# use upstream's exact settings (D4R_RR_RELAXED=0, D4R_RR2_POOLED=rgba32f) instead of the default D4R_RR_RELAXED=3.
+if (( RR_EXACT )); then
+  RR_DE_ARITH=(D4R_RR_RELAXED=0 D4R_RR2_POOLED=rgba32f)
+  RR_F_FP8_ARITH=(D4R_RR_RELAXED=0 D4R_RR2_POOLED=rgba32f)
+else
+  RR_DE_ARITH=(D4R_RR_RELAXED=3)
+  RR_F_FP8_ARITH=(D4R_RR_RELAXED=3)
+fi
+# F's fp8 model: the upstream default arithmetic (D4R_RR_RELAXED=3), or both exact switches with --exact; no
+# RDNA3/RDNA2 switches.
+RR_F_FP8_FLAGS=(
+  D4R_RR_GFX11=0 D4R_RR_GFX10=0 D4R_RR_ULTRA=0 "${RR_F_FP8_ARITH[@]}"
+  D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=0
+  D4R_RR_G10_QK16= D4R_RR_G10_ACC16= D4R_RR_G10_MLPSPLIT=
+  D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
+)
+# F's exact RDNA3 model (always exact, unchanged by --exact).
+RR_F_GFX11_FLAGS=(
+  D4R_RR_GFX11=1 D4R_RR_GFX10=0 D4R_RR_ULTRA=0 D4R_RR_RELAXED=0
+  D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=0
+  D4R_RR_G10_QK16= D4R_RR_G10_ACC16= D4R_RR_G10_MLPSPLIT=
+  D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
+)
+# F's exact RDNA2 model (always exact, unchanged by --exact): every int8 / approximate knob explicitly off or empty.
+# Exact stage defaults (PACK, WIDE_XT/KVS, ...) come from compile_rr2.py after rr_env has cleared the caller's values.
+RR_F_GFX10_FLAGS=(
+  D4R_RR_GFX10=1 D4R_RR_GFX11=0 D4R_RR_ULTRA=0 D4R_RR_RELAXED=0
+  D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=0
+  D4R_RR_G10_QK16= D4R_RR_G10_ACC16= D4R_RR_G10_MLPSPLIT=
+  D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
+)
+# Faster RDNA3 model ([RayReconstruction] Speed = fast): this GPU's own arithmetic (D4R_RR_ULTRA=1). Fast by
+# definition, so --exact leaves this recipe unchanged.
+RR_F_GFX11_FAST_FLAGS=(
+  D4R_RR_GFX11=1 D4R_RR_GFX10=0 D4R_RR_ULTRA=1 D4R_RR_RELAXED=2
+  D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=0
+  D4R_RR_G10_QK16= D4R_RR_G10_ACC16= D4R_RR_G10_MLPSPLIT=
+  D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
+)
+# Speed = fast on RDNA2's Vulkan engine route: the no-prune int8 DP4A fast model. Its arithmetic is the
+# D4R_RR_GFX10=1 + D4R_RR_GFX10_INT8=1 build with the reference QK16/ACC16 stage lists and the default
+# stage lists spelled out below; knobs not part of this recipe stay cleared by RR_ENV_CLEAR. Fast by definition,
+# so --exact keeps this reference recipe unchanged.
+RR_F_GFX10_FAST_FLAGS=(
+  D4R_RR_GFX10=1 D4R_RR_GFX11=0 D4R_RR_ULTRA=0 D4R_RR_RELAXED=0
+  D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=1
+  D4R_RR_GFX10_INT8_STAGES=all D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
+  D4R_RR_G10_QK16="enc0 dec0_0 dec0_1"
+  D4R_RR_G10_ACC16="enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1"
+  D4R_RR_G10_MLPSPLIT= D4R_RR_G10_PACK= D4R_RR_G10_INT8_GRP8= D4R_RR_G10_MLP_PAIR=
+  D4R_RR_G10_INT8_WOFOLD="enc0 dec0_0 dec0_1"
+  D4R_RR_G10_WIDE_XT="dec0_0 enc2 dec2_1"
+  D4R_RR_G10_WIDE_KVS="enc0 dec0_0 dec4_0 dec4_1 dec3_0 dec3_1"
+  D4R_RR_G10_TOKL="enc0 dec0_0 dec0_1"
+  D4R_RR_G10_TOKLW="enc1 dec1_0 dec1_1 enc2:mlp dec2_0:mlp dec2_1:mlp"
+  D4R_RR_G10_TOKLW_PARTS="qk mlp"
+  D4R_RR_G10_RV_OPAQUE="enc1 enc2 enc3 dec3_0 dec3_1 dec2_1 dec1_0 dec1_1"
+  D4R_RR_G10_DFENCE="enc1 enc2 enc3 enc4 enc5 dec4_0 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1"
+  D4R_RR2_ENC0_TAIL_WAVES=2 D4R_RR2_TAIL_WAVES=2 D4R_RR2_POOLED=rgb10_a2
+  D4R_RR2_UNGUARDED=0 D4R_RR2_SPLIT=1 D4R_RR2_GROUP=1 D4R_RR2_WPOS=0 D4R_RR2_WU=0
+)
+# END RR build environment
 find_proton() {
   # a Proton for the test frames: D4R_PROTON, else GE-Proton11-3 (the tested one), else the newest GE-Proton, else
   # the newest other Proton in Steam's compatibility tools or libraries (most Proton versions run d4r fine)
@@ -164,8 +263,8 @@ if (( DO_RR )); then
     for arithmetic in fp8 gfx11; do
       l=$(tr DE de <<< "$p"); name="rr-$l"; gfx11=0
       if [[ "$arithmetic" == gfx11 ]]; then name+="-gfx11"; gfx11=1; fi
-      run "$name.log" env D4R_RR_GFX11="$gfx11" bash "$KIT/engine/rr/build_native_model.sh" \
-        --dll "$DLL" "$p" "$WORK/$name"
+      run "$name.log" env "${RR_ENV_CLEAR[@]}" "${RR_DE_ARITH[@]}" D4R_RR_GFX11="$gfx11" D4R_RR_GFX10=0 D4R_RR_ULTRA=0 \
+        bash "$KIT/engine/rr/build_native_model.sh" --dll "$DLL" "$p" "$WORK/$name"
       extra=()
       # RDNA 3: the prebuilt HIP network stages (d4r/kernels/rr-hip, run through vkhip), when built for this layout
       hip_set="$RUNTIME/kernels/rr-hip/$(gpu_arch)/$name"
@@ -182,16 +281,23 @@ if (( DO_RR )); then
   done
   run ptx-f.log python3 "$KIT/kernels/tools/extract_dlss_ptx.py" "$DLL" "$WORK/ptx-f"
   for arithmetic in fp8 gfx11 gfx10; do   # F as well: RDNA3 takes rr-f-gfx11, RDNA2 takes rr-f-gfx10 (v_dot2 software CM)
-    name=rr-f; flags=(D4R_RR_ULTRA=0)
-    if [[ "$arithmetic" == gfx11 ]]; then name+=-gfx11; flags+=(D4R_RR_GFX11=1); fi
-    if [[ "$arithmetic" == gfx10 ]]; then name+=-gfx10; flags+=(D4R_RR_GFX10=1); fi
-    run "$name.log" env "${flags[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
+    name=rr-f
+    if [[ "$arithmetic" == fp8 ]]; then flags=("${RR_F_FP8_FLAGS[@]}")
+    elif [[ "$arithmetic" == gfx11 ]]; then name+=-gfx11; flags=("${RR_F_GFX11_FLAGS[@]}")
+    else name+=-gfx10; flags=("${RR_F_GFX10_FLAGS[@]}"); fi
+    run "$name.log" env "${RR_ENV_CLEAR[@]}" "${flags[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
     place "$name" "$WORK/$name" $(model_files "$WORK/$name") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
   done
   # [RayReconstruction] Speed = fast: F's RDNA3 model in this GPU's own arithmetic (compile_rr2.py D4R_RR_ULTRA=1, not bit-exact)
-  run rr-f-gfx11-fast.log env D4R_RR_GFX11=1 D4R_RR_ULTRA=1 python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx11-fast" --ptx-dir "$WORK/ptx-f"
+  run rr-f-gfx11-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX11_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx11-fast" --ptx-dir "$WORK/ptx-f"
   place rr-f-gfx11-fast "$WORK/rr-f-gfx11-fast" $(model_files "$WORK/rr-f-gfx11-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
-  rm -rf -- "$RUNTIME/engine/rr-f-gfx11-fastest"   # the trimmed model of 2026-12-16 was dropped: Speed = fastest is fast
+  # [RayReconstruction] Speed = fast on RDNA2's Vulkan engine route: the no-prune int8 DP4A fast model
+  # (compile_rr2.py D4R_RR_GFX10=1 D4R_RR_GFX10_INT8=1 with the reference QK16/ACC16 stage lists; not bit-exact;
+  # native D3D12 only knows rr-f-gfx11-fast). No calibration or prune data is needed; the omitted prune-based
+  # fastest preset is not source-reproducible. No host-dependent post-processing (e.g. spirv-opt) is run on it.
+  run rr-f-gfx10-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX10_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx10-fast" --ptx-dir "$WORK/ptx-f"
+  place rr-f-gfx10-fast "$WORK/rr-f-gfx10-fast" $(model_files "$WORK/rr-f-gfx10-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
+  rm -rf -- "$RUNTIME/engine/rr-f-gfx10-fastest" "$RUNTIME/engine/rr-f-gfx11-fastest"   # the trimmed model of 2026-12-16 was dropped: Speed = fastest is fast
 fi
 
 if (( DO_SR )); then

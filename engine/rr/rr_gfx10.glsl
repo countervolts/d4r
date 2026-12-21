@@ -20,11 +20,6 @@
 struct G10F8 { float e[8]; };
 struct G10H8 { float16_t e[8]; };
 struct G10M { uint d[8]; };
-#if defined(RR_G10_INT8)
-// RDNA2 opt-in int8 DP4A operands (engine/rr/rr2_pack.py q8_tiles): 16 int8 values in four words and their
-// per-row (A) / per-column (B) full-K float scale.
-struct G10Q8M { uint q[4]; float s; };
-#endif
 
 #define ACC G10F8
 #define HAC G10H8
@@ -110,26 +105,5 @@ G10F8 coopMatMulAdd(G10M a, G10M b, G10F8 c)
 }
 #endif
 #undef G10_ROW
-#if defined(RR_G10_INT8)
-// One K32 step (two 16-deep tiles) of an int8 product with full-K per-row/column scales: int32 sums of four
-// v_dot4_i32_i8_dpp per tile and output row, one f32 dequantisation and add per output element.
-G10F8 g10_q8_madd2(G10Q8M a0, G10Q8M b0, G10Q8M a1, G10Q8M b1, G10F8 c, int zacc)
-{
-    G10F8 o = c;
-#define G10_Q8_ROW(I) { int sum_ = zacc; \
-    [[unroll]] for (int d_ = 0; d_ < 4; ++d_) { \
-        const uint av0 = swizzleInvocationsMaskedAMD(a0.q[d_], uvec3(0x18u, (I), 0u)); \
-        sum_ += dotPacked4x8EXT(int(av0), int(b0.q[d_])); \
-        const uint av1 = swizzleInvocationsMaskedAMD(a1.q[d_], uvec3(0x18u, (I), 0u)); \
-        sum_ += dotPacked4x8EXT(int(av1), int(b1.q[d_])); \
-    } \
-    const uint sa_ = swizzleInvocationsMaskedAMD(floatBitsToUint(a0.s), uvec3(0x18u, (I), 0u)); \
-    o.e[I] = fma(float(sum_), uintBitsToFloat(sa_) * b0.s, c.e[I]); }
-    G10_Q8_ROW(0) G10_Q8_ROW(1) G10_Q8_ROW(2) G10_Q8_ROW(3)
-    G10_Q8_ROW(4) G10_Q8_ROW(5) G10_Q8_ROW(6) G10_Q8_ROW(7)
-    return o;
-}
-#undef G10_Q8_ROW
-#endif
 
 #endif

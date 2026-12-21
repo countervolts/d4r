@@ -57,12 +57,13 @@
 //                       unaffected.)
 //   D4R_RR_ENABLE=1/0    Ask for Ray Reconstruction / forbid it. Unset (auto) offers it
 //                       exactly when the denoiser loaded and initialised.
-//   D4R_RR_BACKEND=dlss|fsr Which denoiser serves Ray Reconstruction: NVIDIA's (dlss, the default)
-//                       or AMD's FSR Ray Regeneration 1.2 followed by Super Sampling (fsr; see
-//                       d4r_fsr_rr_backend.inl). D4R_FSR_RR_DLL: the AMD denoiser DLL (default:
-//                       amd_fidelityfx_denoiser_dx12.dll in the d4r folder).
+//   D4R_RR_BACKEND=dlss|fsr Which denoiser serves Ray Reconstruction: NVIDIA's (dlss, the
+//                       default) or AMD's FSR Ray Regeneration 1.2 followed by Super Sampling (fsr;
+//                       d4r_fsr_rr_backend.inl). A DLSSD Render Presets Override of PRESET A (raw
+//                       RayReconstruction preset 1) is sanitized to Default for DLSS RR. D4R_FSR_RR_DLL:
+//                       AMD denoiser DLL.
 //   D4R_RR_SWITCHABLE=1  Prepare both backends at NGX init; D4R_RR_BACKEND is read again at every
-//                       feature creation, so a host can switch between them while the game runs.
+//                       feature creation, so a host can switch while the game runs.
 //   D4R_RR_PRESET       Force the Ray Reconstruction render preset
 //                       (NVSDK_NGX_RayReconstruction_Hint_Render_Preset: 4 = D, 5 = E, 6 = F).
 //                       Independent of D4R_DLSS_PRESET, which only affects Super Sampling.
@@ -612,34 +613,48 @@ static bool native_vk_rr_package()
     return false;
 }
 
+static bool dlss_rr_available()
+{
+    if (!rr_enabled())
+        return false;
+    if (g.nativeD3d12Only)
+        return native_engine_rr_present(6) || native_engine_rr_present(4) || native_engine_rr_present(5);
+    if (g.nativeVulkan)
+        return native_vk_rr_package();
+    const DenoiserCapability capability = denoiser_capability();
+    return g.ngxInitialized && g.denoiser.cudaCapable && capability.known && capability.available != 0;
+}
+
+static bool rr_backend_available(RrBackend backend)
+{
+    if (!rr_enabled() || backend == RrBackend::Invalid)
+        return false;
+    if (backend == RrBackend::Fsr)
+        return g.ngxInitialized && fsr_rr_ready();
+    return dlss_rr_available();
+}
+
 static bool ray_reconstruction_available()
 {
-    const RrBackend backend = rr_backend();
-    if (g.nativeD3d12Only && backend == RrBackend::Dlss) return rr_enabled() && (native_engine_rr_present(6) || native_engine_rr_present(4) || native_engine_rr_present(5));
-    if (g.nativeVulkan && backend == RrBackend::Dlss) return rr_enabled() && native_vk_rr_package();
-    if (backend == RrBackend::Fsr)
-        return rr_enabled() && g.ngxInitialized && fsr_rr_ready();
-    const DenoiserCapability capability = denoiser_capability();
-    return backend == RrBackend::Dlss && rr_enabled() && g.ngxInitialized && g.denoiser.cudaCapable &&
-           capability.known && capability.available != 0;
+    return rr_backend_available(rr_backend());
 }
 
 // Why the route is not on offer, for the log and for the capability answer.
 
-static const char* rr_denial_reason()
+static const char* rr_denial_reason_for(RrBackend backend)
 {
     if (!rr_enabled())
         return "disabled by D4R_RR_ENABLE=0";
-    if (g.nativeD3d12Only && rr_backend() == RrBackend::Dlss) return ray_reconstruction_available() ? "available (native D3D12 RR D/E/F)" : "no native RR D/E/F package";
-    if (g.nativeVulkan && rr_backend() == RrBackend::Dlss)
-        return ray_reconstruction_available() ? "available (native Vulkan engine RR D/E/F)"
-                                              : "the native Vulkan frontend needs the engine and an RR D/E/F package (engine\\rr-f)";
-    if (rr_backend() == RrBackend::Invalid)
+    if (backend == RrBackend::Invalid)
         return "D4R_RR_BACKEND must be dlss or fsr";
     if (!g.ngxInitialized)
-        return "the NGX core is not initialised (Super Sampling, which every backend needs)";
-    if (rr_backend() == RrBackend::Fsr)
+        return "the NGX core is not initialised (Super Sampling, which both backends need)";
+    if (backend == RrBackend::Fsr)
         return fsr_rr_ready() ? "available (FSR Ray Regeneration)" : fsr_rr_denial_reason();
+    if (g.nativeD3d12Only) return dlss_rr_available() ? "available (native D3D12 RR D/E/F)" : "no native RR D/E/F package";
+    if (g.nativeVulkan)
+        return dlss_rr_available() ? "available (native Vulkan engine RR D/E/F)"
+                                   : "the native Vulkan frontend needs the engine and an RR D/E/F package (engine\\rr-f)";
     if (!g.denoiser.cudaCapable)
         return g.denoiserAttempted ? "nvngx_dlssd.dll has no NVSDK_NGX_CUDA_* entry points (needs a 3.10.7 build)"
                                    : "no nvngx_dlssd.dll was found next to this DLL";
@@ -654,6 +669,11 @@ static const char* rr_denial_reason()
         return text;
     }
     return "available";
+}
+
+static const char* rr_denial_reason()
+{
+    return rr_denial_reason_for(rr_backend());
 }
 
 // Discovery is legal before NGX Init; use the same pinned worker for both entry points.
@@ -756,14 +776,14 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
         g.initRefCount = 1;
         logf("native D3D12 initialized on game device %p (lazy load); K HDR=%d LDR=%d, M HDR=%d LDR=%d, L HDR=%d LDR=%d, RR D=%d E=%d F=%d; no CUDA/NGX runtime",
              device, hdr, ldr, presetML[0][0], presetML[0][1], presetML[1][0], presetML[1][1], rrD, rrE, rrF);
-        // FSR RR (Backend = fsr, or D4R_RR_SWITCHABLE=1 from OptiScaler's denoiser switch): its runtime is only looked for
-        // here, and this route returns before the CUDA route's preparation below
+        // FSR RR (Backend = fsr or D4R_RR_SWITCHABLE=1): its runtime is only looked for here, and this route
+        // returns before the CUDA route's preparation below.
         if (rr_enabled() && (env_string("D4R_RR_SWITCHABLE") == "1" || rr_backend() == RrBackend::Fsr))
         {
             fsr_rr_prepare_runtime();
             logf("Ray Reconstruction (native D3D12): %s, now %s: %s",
-                 env_string("D4R_RR_SWITCHABLE") == "1" ? "switchable backends" : "requested backend fsr",
-                 rr_backend() == RrBackend::Fsr ? "fsr" : "dlss", rr_denial_reason());
+                 env_string("D4R_RR_SWITCHABLE") == "1" ? "switchable backends" : "requested backend",
+                 rr_backend_key(rr_backend()), rr_denial_reason());
         }
         return NGX_SUCCESS;
     }
@@ -914,7 +934,7 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
     // anything; this only looks for the library and checks it is a build that can serve
     // Ray Reconstruction. Its own NVSDK_NGX_CUDA_Init is a stub that always fails, so
     // calling it would report "unavailable" for a denoiser that is in fact working.
-    // D4R_RR_SWITCHABLE=1 (set by a host that switches the backend while the game runs, e.g. m4r's OptiScaler menu
+    // D4R_RR_SWITCHABLE=1 (set by a host that switches the backend while the game runs, e.g. OptiScaler's menu
     // through D4R_RR_BACKEND before it recreates the feature): both backends are prepared now, since each one's
     // runtime is only looked for here.
     const bool rrSwitchable = env_string("D4R_RR_SWITCHABLE") == "1";
@@ -923,8 +943,7 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
         if (result == NGX_SUCCESS)
             fsr_rr_prepare_runtime();
         load_denoiser_library();
-        logf("Ray Reconstruction: switchable backends, now %s: %s", rr_backend() == RrBackend::Fsr ? "fsr" : "dlss",
-             rr_denial_reason());
+        logf("Ray Reconstruction: switchable backends, now %s: %s", rr_backend_key(rr_backend()), rr_denial_reason());
     }
     else if (rr_enabled() && rr_backend() == RrBackend::Fsr)
     {
@@ -936,8 +955,7 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
     else if (rr_enabled())
     {
         load_denoiser_library();
-        logf("Ray Reconstruction: requested backend %s: %s",
-             rr_backend() == RrBackend::Dlss ? "dlss" : "invalid (D4R_RR_BACKEND)", rr_denial_reason());
+        logf("Ray Reconstruction: requested backend %s: %s", rr_backend_key(rr_backend()), rr_denial_reason());
     }
     else
         logf("Ray Reconstruction: disabled by D4R_RR_ENABLE=0");
@@ -1147,8 +1165,8 @@ static NgxResult fill_capabilities(void* parameters)
         // Backend = fsr: the core's account of nvngx_dlssd.dll does not apply (that library is
         // not used, and need not exist). Availability is this process's FSR Ray Regeneration
         // provider plus Super Sampling. Without nvngx_dlssd.dll the core offers no DLSSD helper
-        // callbacks; feature 13's optimal render sizes are Super Sampling's (same parameter
-        // names, same quality modes), so its callbacks answer them.
+        // callbacks; feature 13's optimal render sizes are Super Sampling's (same parameter names,
+        // same quality modes), so its callbacks answer them.
         if (rr_enabled() && rr_backend() == RrBackend::Fsr)
         {
             const bool ready = ray_reconstruction_available();
@@ -1333,7 +1351,8 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_GetFeatureRequirements(void* adapter, const
         // feature 13's acceptance is decided later from ray_reconstruction_available().
         if (ensure_workers_started() != NGX_SUCCESS || (g.core == nullptr && !load_libraries()))
             return NGX_FAIL_PLATFORM_ERROR;
-        if (feature == NGX_FEATURE_RAY_RECONSTRUCTION && rr_backend() == RrBackend::Dlss)
+        if (feature == NGX_FEATURE_RAY_RECONSTRUCTION &&
+            rr_backend() == RrBackend::Dlss)
             load_denoiser_library();
     }
     // Before Init there is no device to ask AMD's runtime about: the FSR backend is offered when its DLL is in
@@ -1341,7 +1360,7 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_GetFeatureRequirements(void* adapter, const
     const bool supported = feature == NGX_FEATURE_SUPER_SAMPLING ? true
                            : g.ngxInitialized                    ? ray_reconstruction_available()
                            : rr_backend() == RrBackend::Fsr      ? fsr_rr_present()
-                                                                 : g.denoiser.cudaCapable;
+                           : g.denoiser.cudaCapable;
     if (!supported)
     {
         requirement->FeatureSupported = 1; // not supported
@@ -1349,7 +1368,7 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_GetFeatureRequirements(void* adapter, const
             logf("Ray Reconstruction is not supported: %s",
                  g.ngxInitialized                 ? rr_denial_reason()
                  : rr_backend() == RrBackend::Fsr ? "backend fsr: amd_fidelityfx_denoiser_dx12.dll is missing"
-                                                  : "no CUDA-capable DLSS-Denoiser for pre-Init discovery");
+                                                   : "no CUDA-capable DLSS-Denoiser for pre-Init discovery");
         return NGX_SUCCESS;
     }
     // supported (NVSDK_NGX_FeatureSupportResult bitfield). No minimum architecture, as on the native route:
@@ -1562,8 +1581,8 @@ static NgxResult create_feature(unsigned int featureId, void* parameters, NgxHan
     return create_feature_locked(featureId, parameters, handle, nativeVulkan);
 }
 
-// The API lock and g.mutex are held. The FSR Ray Regeneration backend creates its internal Super Sampling
-// feature through here as well, without taking either lock again.
+// The API lock and g.mutex are held. The FSR Ray Regeneration backend creates its internal Super Sampling feature
+// through here as well, without taking either lock again.
 
 static NgxResult create_feature_locked(unsigned int featureId, void* parameters, NgxHandle** handle,
                                        bool nativeVulkan)
@@ -1612,43 +1631,23 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
         logf("NVSDK_NGX_D3D12_CreateFeature(feature=%u) unsupported", featureId);
         return NGX_FAIL_FEATURE_NOT_SUPPORTED;
     }
-    // The plugin's FSR RR choice that cannot start falls back to DLSS RR here (d4r_plugin_rr_fallback)
-    if (rayReconstruction && rr_enabled())
-        d4r_plugin_rr_fallback();
-    if (rayReconstruction && rr_backend() == RrBackend::Dlss)
-    {
-        // A game may create feature 13 without ever asking for capabilities, so the core's
-        // account of the denoiser is fetched here if it has not been already.
-        g.worker.call([] { refresh_denoiser_capability(); return 0; });
-    }
-    if (rayReconstruction && !ray_reconstruction_available())
-    {
-        logf("NVSDK_NGX_D3D12_CreateFeature(feature=%u) unavailable: %s", featureId, rr_denial_reason());
-        return NGX_FAIL_FEATURE_NOT_SUPPORTED;
-    }
     if (parameters == nullptr || handle == nullptr)
     {
         logf("NVSDK_NGX_D3D12_CreateFeature(feature=%u): no parameters or handle", featureId);
         return NGX_FAIL_INVALID_PARAMETER;
     }
-    auto* feature = new Feature();
-    feature->nativeVulkan = nativeVulkan;
-    feature->nativeD3d12 = nativeD3d12;
-    feature->width = get_uint_or(parameters, "Width", 0);
-    feature->height = get_uint_or(parameters, "Height", 0);
-    feature->outWidth = get_uint_or(parameters, "OutWidth", 0);
-    feature->outHeight = get_uint_or(parameters, "OutHeight", 0);
+    // Creation values are read before the availability decision so they can populate the feature after the backend
+    // check. Raw Ray Reconstruction PRESET A (OptiScaler's DLSSD Render Presets Override uses raw preset 1) is not a
+    // DLSS RR preset and is sanitized to Default below; it does not choose a backend.
+    const unsigned int createWidth = get_uint_or(parameters, "Width", 0);
+    const unsigned int createHeight = get_uint_or(parameters, "Height", 0);
+    const unsigned int createOutWidth = get_uint_or(parameters, "OutWidth", 0);
+    const unsigned int createOutHeight = get_uint_or(parameters, "OutHeight", 0);
     const int quality = get_int_or(parameters, "PerfQualityValue", 0);
     const int flags = get_int_or(parameters, "DLSS.Feature.Create.Flags", 0);
-    feature->quality = quality;
-    feature->flags = flags;
     const int subrects = get_int_or(parameters, "DLSS.Enable.Output.Subrects", 0);
-    feature->outputSubrects = subrects;
-    // The render preset is chosen by two independent knobs. D4R_DLSS_PRESET forces the
-    // Super Sampling model (NVSDK_NGX_DLSS_Hint_Render_Preset, e.g. 5 = E) and touches only
-    // Super Sampling features; D4R_RR_PRESET forces the Ray Reconstruction model
-    // (NVSDK_NGX_RayReconstruction_Hint_Render_Preset, D = 4, E = 5, F = 6) and touches only
-    // Ray Reconstruction features. Neither one silently becomes the other.
+    // Render preset names. D4R_DLSS_PRESET forces Super Sampling (e.g. 5 = E, 13 = M); D4R_RR_PRESET forces Ray
+    // Reconstruction (D = 4, E = 5, F = 6). The two knobs never leak into each other.
     static const char* const kSuperSamplingPresets[] = {
         "DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
         "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance",
@@ -1658,32 +1657,74 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
         "RayReconstruction.Hint.Render.Preset.Balanced", "RayReconstruction.Hint.Render.Preset.Performance",
         "RayReconstruction.Hint.Render.Preset.UltraPerformance", "RayReconstruction.Hint.Render.Preset.UltraQuality"};
     const char* const* presetNames = rayReconstruction ? kRayReconstructionPresets : kSuperSamplingPresets;
+    unsigned int rawPresets[6];
+    bool rawAnyPresetA = false;
+    for (int index = 0; index < 6; ++index)
+    {
+        rawPresets[index] = get_uint_or(parameters, presetNames[index], 0);
+        rawAnyPresetA = rawAnyPresetA || rawPresets[index] == 1;
+    }
+
+    // The plugin's FSR choice that cannot start falls back to DLSS RR here (d4r_plugin_rr_fallback).
+    if (rayReconstruction && rr_enabled())
+        d4r_plugin_rr_fallback();
+    const RrBackend selectedBackend = rr_backend();
+    if (rayReconstruction && selectedBackend == RrBackend::Dlss)
+    {
+        // A game may create feature 13 without ever asking for capabilities, so the core's
+        // account of the denoiser is fetched here if it has not been already.
+        g.worker.call([] { refresh_denoiser_capability(); return 0; });
+    }
+    if (rayReconstruction && !rr_backend_available(selectedBackend))
+    {
+        logf("NVSDK_NGX_D3D12_CreateFeature(feature=%u) unavailable: %s", featureId,
+             rr_denial_reason_for(selectedBackend));
+        return NGX_FAIL_FEATURE_NOT_SUPPORTED;
+    }
+    auto* feature = new Feature();
+    feature->nativeVulkan = nativeVulkan;
+    feature->nativeD3d12 = nativeD3d12;
+    feature->width = createWidth;
+    feature->height = createHeight;
+    feature->outWidth = createOutWidth;
+    feature->outHeight = createOutHeight;
+    feature->quality = quality;
+    feature->flags = flags;
+    feature->outputSubrects = subrects;
     unsigned int presets[6];
     for (int index = 0; index < 6; ++index)
-        presets[index] = get_uint_or(parameters, presetNames[index], 0);
+        presets[index] = rawPresets[index];
     const std::string forced = env_string(d4r_render_preset_variable(rayReconstruction));
     const auto presetOverride = d4r_parse_render_preset_override(forced.c_str());
-    // Flagged, retired or unknown values count as Default, both for spotting OptiScaler's change and in what is followed
-    if (presetOverride.enabled)
-        d4r_sanitize_presets(presets, rayReconstruction);
-    const bool followed = presetOverride.enabled && optiscaler_chose_presets(rayReconstruction, presets, flags);
-    if (followed)
     {
-        logf("DLSS model: OptiScaler's preset override [DLAA=%u Quality=%u Balanced=%u Performance=%u "
-             "UltraPerformance=%u UltraQuality=%u] wins over %s=%s (which still fills Default slots)",
-             presets[0], presets[1], presets[2], presets[3], presets[4], presets[5],
-             d4r_render_preset_variable(rayReconstruction), forced.c_str());
-        d4r_apply_followed_presets(presets, presetOverride);
-    }
-    else if (presetOverride.enabled)
-    {
-        const unsigned int value = presetOverride.value;
-        const char* model = value == 5 ? "E" : value == 11 ? "K" : value == 12 ? "L" : value == 13 ? "M" : "custom";
-        logf("DLSS model override: D4R_DLSS_PRESET=%s (model %s) overrides game presets "
-             "[DLAA=%u Quality=%u Balanced=%u Performance=%u UltraPerformance=%u UltraQuality=%u]; "
-             "using preset=%u for all quality modes",
-             forced.c_str(), model, presets[0], presets[1], presets[2], presets[3], presets[4], presets[5], value);
-        presetOverride.apply(presets);
+        if (rayReconstruction && rawAnyPresetA)
+        {
+            // Raw PRESET A is not a DLSS RR preset and must never reach the NVIDIA denoiser; it becomes Default.
+            // Normal d4r/OptiScaler overrides still apply after.
+            d4r_sanitize_presets(presets, true);
+        }
+        // Flagged, retired or unknown values count as Default, both for spotting OptiScaler's change and in what is followed
+        if (presetOverride.enabled)
+            d4r_sanitize_presets(presets, rayReconstruction);
+        const bool followed = presetOverride.enabled && optiscaler_chose_presets(rayReconstruction, presets, flags);
+        if (followed)
+        {
+            logf("DLSS model: OptiScaler's preset override [DLAA=%u Quality=%u Balanced=%u Performance=%u "
+                 "UltraPerformance=%u UltraQuality=%u] wins over %s=%s (which still fills Default slots)",
+                 presets[0], presets[1], presets[2], presets[3], presets[4], presets[5],
+                 d4r_render_preset_variable(rayReconstruction), forced.c_str());
+            d4r_apply_followed_presets(presets, presetOverride);
+        }
+        else if (presetOverride.enabled)
+        {
+            const unsigned int value = presetOverride.value;
+            const char* model = value == 5 ? "E" : value == 11 ? "K" : value == 12 ? "L" : value == 13 ? "M" : "custom";
+            logf("DLSS model override: D4R_DLSS_PRESET=%s (model %s) overrides game presets "
+                 "[DLAA=%u Quality=%u Balanced=%u Performance=%u UltraPerformance=%u UltraQuality=%u]; "
+                 "using preset=%u for all quality modes",
+                 forced.c_str(), model, presets[0], presets[1], presets[2], presets[3], presets[4], presets[5], value);
+            presetOverride.apply(presets);
+        }
     }
     // NGX runs the preset of the feature's quality mode.
     feature->preset = presets[d4r_preset_slot(quality)];
@@ -1815,9 +1856,12 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
     // harness on a loaded machine. A feature the engine refuses pays that at its first frame instead. The native
     // Vulkan frontend's engine (D4R_VULKAN_ENGINE, Super Sampling only) does the same; its staging path creates the
     // CUDA feature at the first frame it takes.
-    const bool fsrBackend = rayReconstruction && rr_backend() == RrBackend::Fsr;
-    feature->cudaCreationDeferred = nativeVulkan ? engine_requested() && env_uint("D4R_VULKAN_ENGINE", 1) != 0
-                                                 : nativeD3d12 || (!fsrBackend && engine_requested());
+    const bool fsrBackend = rayReconstruction && selectedBackend == RrBackend::Fsr;
+    // Backend = fsr has no CUDA denoiser feature to create, deferred or otherwise: fsr_rr_create owns the feature.
+    feature->cudaCreationDeferred =
+        !fsrBackend &&
+        (nativeVulkan ? engine_requested() && env_uint("D4R_VULKAN_ENGINE", 1) != 0
+                      : nativeD3d12 || engine_requested());
     // Backend = fsr: no CUDA denoiser feature at all; AMD's denoiser and an internal Super Sampling feature.
     const NgxResult result = fsrBackend                      ? fsr_rr_create(*feature, parameters)
                              : feature->cudaCreationDeferred ? NGX_SUCCESS
@@ -2164,17 +2208,19 @@ NgxResult evaluate_unlocked(ID3D12GraphicsCommandList* list, const NgxHandle* ha
         return fsr_rr_evaluate(*feature, list, color, depth, motion, output, exposure, parameters, p, frame);
 
     feature->engineFrameSkipped = false;
+    feature->engineUnsupportedFrame = false;
     if (engine_requested() && engine_evaluate(*feature, list, color, depth, motion, output, exposure, parameters, p, frame))
     {
         ++feature->engineFrames;
         return NGX_SUCCESS;
     }
-    if (feature->nativeD3d12 && feature->engineFrameSkipped)
+    if (feature->engineFrameSkipped)
     {
         // A frame whose textures are smaller than their rectangles (Spider-Man 2 passes a 4x4 placeholder motion
         // texture while its pause menu is open, issues #66 and #73) is a frame the game does not show an upscale of.
         // Reporting a failure makes OptiScaler print "Upscaler failed to run!" for every such frame; the feature is
         // fine and its history restarts on the next recorded frame, so report success and leave the output as is.
+        // On vkd3d-proton too: such a frame used to start the CUDA fallback synchronously on the game thread.
         return NGX_SUCCESS;
     }
     if (feature->nativeD3d12)
@@ -2186,12 +2232,42 @@ NgxResult evaluate_unlocked(ID3D12GraphicsCommandList* list, const NgxHandle* ha
                  feature->handle.Id, frame, feature->engineMisses, feature->engineFrames);
         return NGX_FAIL_FEATURE_NOT_SUPPORTED;
     }
+    if (feature->engineUnsupportedFrame)
+    {
+        // e.g. preset F below 4/3 scaling (DLAA) without rr2_post_kernel_3_2: refuse this frame instead of
+        // creating the CUDA fallback, which crashes/fails on RDNA2/ZLUDA. A later frame with a supported render
+        // size can still use the engine (engineRefused was not set).
+        if (++feature->engineMisses <= 3 || feature->engineMisses % 600 == 0)
+            logf("engine backend feature %u: frame %u was refused without a CUDA fallback (%u refused so far; %u "
+                 "engine frames); the game keeps its own output for it",
+                 feature->handle.Id, frame, feature->engineMisses, feature->engineFrames);
+        return NGX_FAIL_FEATURE_NOT_SUPPORTED;
+    }
 
+    if (feature->cudaCreationDeferred && feature->owner != nullptr)
+    {
+        // A backend's internal feature (FSR RR's Super Sampling): creating its CUDA feature here would compile NGX's
+        // kernels inside the outer feature's evaluation, on the game thread (minutes for M on a cold ZLUDA cache).
+        // Refuse the frame; the outer backend reports it.
+        if (++feature->engineMisses <= 3 || feature->engineMisses % 600 == 0)
+            logf("engine backend: internal feature %u: frame %u not recorded by the engine and internal features have "
+                 "no CUDA fallback (%u so far; %u recorded)",
+                 feature->handle.Id, frame, feature->engineMisses, feature->engineFrames);
+        return NGX_FAIL_FEATURE_NOT_SUPPORTED;
+    }
+    if (feature->cudaCreationDeferred && feature->cudaFallbackFailed)
+        return NGX_FAIL_FEATURE_NOT_SUPPORTED;   // logged once below: do not stall every frame on a failed creation
     if (feature->cudaCreationDeferred)
     {
         logf("engine backend: creating CUDA fallback for feature %u at frame %u", feature->handle.Id, frame);
         const NgxResult created = create_cuda_feature(*feature);
-        if (created != NGX_SUCCESS) return created;
+        if (created != NGX_SUCCESS)
+        {
+            feature->cudaFallbackFailed = true;
+            logf("engine backend: the CUDA fallback for feature %u could not be created (0x%x); its frames are refused "
+                 "from now on instead of retrying the creation every frame", feature->handle.Id, unsigned(created));
+            return created;
+        }
         p.reset = 1; // the freshly created CUDA feature has none of the Vulkan engine's history
         logf("engine backend: CUDA fallback initialized; temporal history reset");
     }
@@ -3257,8 +3333,9 @@ void plugin_draw_tab(void*)
                             "FSR RR: AMD FSR Ray Regeneration, then DLSS Super Resolution.\n"
                             "Applies at once; Save INI keeps it ([Plugin.d4r] Denoiser).");
 
-        // Speed ([RayReconstruction] Speed, D4R_RR_SPEED): preset F on RDNA3 only; the shim falls back to the next
-        // slower model when a folder is missing.
+        // Speed ([RayReconstruction] Speed, D4R_RR_SPEED): preset F on RDNA3, and on RDNA2's Vulkan engine route
+        // (native Windows D3D12 only has RDNA3's fast model); the shim falls back to the exact model when the fast
+        // folder is missing.
         if (rrNow() == 0)
         {
             static const char* speedNames[] = {"Exact", "Fast"};
@@ -3277,9 +3354,11 @@ void plugin_draw_tab(void*)
                 plugin_reinit();
             }
             if (OPTI_API_HAS(&api, ItemTooltip))
-                api.ItemTooltip("DLSS RR preset F on RDNA3.\n\n"
+                api.ItemTooltip("DLSS RR preset F on RDNA3, and on RDNA2's Vulkan engine route.\n\n"
                                 "Exact: NVIDIA's arithmetic, bit-identical.\n"
-                                "Fast: the same network with this GPU's rounding, about 30% faster, near-identical.\n"
+                                "Fast: an approximate model (engine/rr-f-gfx11-fast on RDNA3; "
+                                "rr-f-gfx10-fast, the no-prune int8 DP4A fast model, on RDNA2, Vulkan "
+                                "engine route only: the native Windows D3D12 route has only RDNA3's fast model).\n"
                                 "Fast needs its model from install.sh; otherwise Exact.\n"
                                 "Save INI keeps it ([Plugin.d4r] Speed).");
         }
@@ -3349,7 +3428,7 @@ void plugin_draw_tab(void*)
         api.Section("Status & About");
     if (OPTI_API_HAS(&api, TextDisabled))
     {
-        char status[256];
+        char status[320];
         std::snprintf(status, sizeof(status), "Models: K=%d M=%d L=%d | RR D=%d E=%d F=%d FSR=%d (%s)",
                       native_engine_package_present(false) || native_engine_package_present(true) ? 1 : 0,
                       native_engine_m_present(false, false) || native_engine_m_present(true, false) ? 1 : 0,
@@ -3365,20 +3444,25 @@ void plugin_draw_tab(void*)
 }
 } // namespace
 
-// FSR RR picked with the plugin (D4R_RR_SWITCHABLE=1) but not ready: Ray Reconstruction goes back to DLSS RR instead
-// of failing every feature creation. Returns true when it fell back.
+// FSR RR picked with the plugin (D4R_RR_SWITCHABLE=1) but not ready: Ray Reconstruction goes back to DLSS RR
+// instead of failing every feature creation. Returns true when it fell back.
 bool d4r_plugin_rr_fallback()
 {
-    if (env_string("D4R_RR_SWITCHABLE") != "1" || rr_backend() != RrBackend::Fsr)
+    if (env_string("D4R_RR_SWITCHABLE") != "1")
         return false;
-    if (fsr_rr_ready() && !g.nativeD3d12Only)
-        return false;
-    logf("Ray Reconstruction: FSR RR %s; using DLSS RR",
-         g.nativeD3d12Only ? "conversion passes require vkd3d-proton (unavailable on native Windows D3D12)"
-                           : fsr_rr_denial_reason());
-    plugin_set_env("D4R_RR_BACKEND", "dlss");
-    g_rrFellBack = true;
-    return true;
+    const RrBackend backend = rr_backend();
+    if (backend == RrBackend::Fsr)
+    {
+        if (fsr_rr_ready() && !g.nativeD3d12Only)
+            return false;
+        logf("Ray Reconstruction: FSR RR %s; using DLSS RR",
+             g.nativeD3d12Only ? "conversion passes require vkd3d-proton (unavailable on native Windows D3D12)"
+                               : fsr_rr_denial_reason());
+        plugin_set_env("D4R_RR_BACKEND", "dlss");
+        g_rrFellBack = true;
+        return true;
+    }
+    return false;
 }
 
 D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)

@@ -156,6 +156,9 @@ cp "$ROOT/fg/dlssg/tools/dlssg_setup.py" "$FG/tools/"
 cp "$ROOT"/fg/dlssg/translator/*.py "$ROOT/fg/dlssg/translator/rt.glsl" "$FG/translator/"
 # the DXIL route (the host's default): build_hlsl.py's runtime, which fg_install.py converts the kernels against
 cp "$ROOT"/fg/dlssg/translator/*.hlsl "$ROOT"/fg/dlssg/translator/*.hlsli "$ROOT/engine/d3d12/ags_wmma.hlsli" "$FG/translator/"
+# rdna4_opt.py's hand-written kernel replacements (NVX_HLSL_FAST=1 on RDNA 4, #88)
+mkdir -p "$FG/translator/overrides"
+cp "$ROOT"/fg/dlssg/translator/overrides/*.hlsl "$FG/translator/overrides/"
 cp "$ROOT"/fg/dlssg/t1/*.py "$FG/t1/"
 cp "$ROOT/fg/dlssg/LICENSE" "$STAGE/d4r/licenses/dlssg-LICENSE.txt"
 cp "$D4R_SPIRV_TOOLS_LICENSE" "$STAGE/d4r/licenses/SPIRV-Tools-LICENSE.txt"

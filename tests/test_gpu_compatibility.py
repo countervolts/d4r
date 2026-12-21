@@ -117,6 +117,35 @@ int main() {
 }
 ''', cxx=True)
 
+    def test_rr_fast_model_folder_follows_gpu_arithmetic(self):
+        self.compile_run(r'''
+#include "d4r_engine_compat.h"
+#include <cassert>
+#include <cwchar>
+int main() {
+    assert(std::wcscmp(d4r_rr_model_folder(2, true, false), L"\\engine\\rr-f") == 0);
+    assert(std::wcscmp(d4r_rr_model_folder(2, false, false), L"\\engine\\rr-f") == 0);
+    assert(std::wcscmp(d4r_rr_model_folder(6, false, false), L"\\engine\\rr-f-gfx10-fast") == 0);
+    assert(std::wcscmp(d4r_rr_model_folder(6, true, false), L"\\engine\\rr-f-gfx11-fast") == 0);
+    assert(std::wcscmp(d4r_rr_model_folder(6, true, true), L"\\engine\\rr-f-gfx11-fast") == 0);
+}
+''', cxx=True)
+
+    def test_rr_post_3_2_ratio_threshold_matches_ngx(self):
+        self.compile_run(r'''
+#include "d4r_engine_compat.h"
+#include <cassert>
+int main() {
+    // DLAA/native and anything below 4/3 scaling needs rr2_post_kernel_3_2
+    assert(d4r_rr_needs_post_3_2(1280, 720, 1280, 720));
+    assert(d4r_rr_needs_post_3_2(1920, 1080, 1456, 820));
+    assert(!d4r_rr_needs_post_3_2(1920, 1080, 1440, 810));   // 4/3 exactly: rr2_post_kernel
+    assert(d4r_rr_needs_post_3_2(1920, 1080, 1441, 810));    // one axis below 4/3
+    assert(!d4r_rr_needs_post_3_2(1920, 1080, 960, 540));    // 2x upscaling: rr2_post_kernel
+    assert(!d4r_rr_needs_post_3_2(1920, 1080, 853, 480));
+}
+''', cxx=True)
+
     def test_existing_context_is_preserved_and_bootstrap_binds_each_thread(self):
         text = (ROOT / 'tools/wine_nvcuda_bridge.c').read_text()
         ensure = text[text.index('static void ensure_context(void)'):text.index('/* D4R_NGX_STREAM_PRIORITY')]

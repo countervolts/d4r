@@ -1162,6 +1162,15 @@ UINT g_srvInc = 32, g_smpInc = 16;
 
 void STDMETHODCALLTYPE hCreateSrv(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
+    D3D12_SHADER_RESOURCE_VIEW_DESC fixed{};
+    if (t_fg && desc && r && desc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        if (rd.Format == DXGI_FORMAT_R10G10B10A2_UNORM || rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            fixed = *desc;
+            fixed.Format = rd.Format;
+            desc = &fixed;
+        }
+    }
     o_createSrv(d, r, desc, h);
     if (!t_fg) return;
     ViewRec v;
@@ -1174,6 +1183,15 @@ void STDMETHODCALLTYPE hCreateSrv(ID3D12Device* d, ID3D12Resource* r, const D3D1
 void STDMETHODCALLTYPE hCreateUav(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* c, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC fixed{};
+    if (t_fg && desc && r && desc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        if (rd.Format == DXGI_FORMAT_R10G10B10A2_UNORM || rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            fixed = *desc;
+            fixed.Format = rd.Format;
+            desc = &fixed;
+        }
+    }
     o_createUav(d, r, c, desc, h);
     if (!t_fg) return;
     ViewRec v;
@@ -1379,6 +1397,48 @@ HRESULT STDMETHODCALLTYPE pCommitted(ID3D12Device* dv, const D3D12_HEAP_PROPERTI
     return hr;
 }
 
+// ---- P1: lossless internal full-res RGBA16F copy downgrade (R10G10B10A2_UNORM / R8G8B8A8_UNORM)
+std::atomic<unsigned> g_copyFmtMode{0};
+std::atomic<unsigned> g_copyFmtW{0}, g_copyFmtH{0};
+std::atomic<unsigned> g_copyFmtTarget{0};
+std::atomic<bool> g_copyFmtDowngradedAny{false};
+std::atomic<bool> g_copyFmtWarnedMismatch{false};
+
+DXGI_FORMAT copyFmtMatch(unsigned fmt)
+{
+    switch ((DXGI_FORMAT)fmt) {
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+bool maybeRewriteCopyDesc(const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_DESC& out, const char* how,
+                          D3D12_HEAP_TYPE heapType, const D3D12_CLEAR_VALUE* cv)
+{
+    if (!t_fg || !d || d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
+    if (d->Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
+    unsigned fw = g_copyFmtW.load(std::memory_order_relaxed);
+    unsigned fh = g_copyFmtH.load(std::memory_order_relaxed);
+    if (!fw || d->Width != fw || d->Height != fh) return false;
+    unsigned mode = g_copyFmtMode.load(std::memory_order_relaxed);
+    unsigned tgt = g_copyFmtTarget.load(std::memory_order_relaxed);
+    bool eligible = heapType == D3D12_HEAP_TYPE_DEFAULT &&
+                    d->MipLevels == 1 && d->DepthOrArraySize == 1 && d->SampleDesc.Count == 1 &&
+                    (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                    !(d->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) &&
+                    !cv;
+    bool rewrite = eligible && mode != 0 && tgt != 0;
+    logf("copyFmt[%s]: %llux%u fmt 10 flags 0x%x cv=%d eligible=%d mode=%u -> %s (fmt %u)", how,
+         (unsigned long long)d->Width, d->Height, (unsigned)d->Flags, cv ? 1 : 0, eligible ? 1 : 0, mode,
+         rewrite ? "REWRITE" : "keep", rewrite ? tgt : 10u);
+    if (!rewrite) return false;
+    out = *d;
+    out.Format = (DXGI_FORMAT)tgt;
+    g_copyFmtDowngradedAny.store(true, std::memory_order_relaxed);
+    return true;
+}
+
 HRESULT STDMETHODCALLTYPE pCommittedImpl(ID3D12Device* dv, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS f,
                                          const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES st,
                                          const D3D12_CLEAR_VALUE* cv, REFIID riid, void** ppv)
@@ -1387,6 +1447,9 @@ HRESULT STDMETHODCALLTYPE pCommittedImpl(ID3D12Device* dv, const D3D12_HEAP_PROP
                                            const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*,
                                            REFIID, void**);
     auto orig = (Fn)o_committed;
+    D3D12_RESOURCE_DESC mod{};
+    if (hp && maybeRewriteCopyDesc(d, mod, "committed", hp->Type, cv))
+        return orig(dv, hp, f, &mod, st, cv, riid, ppv);
     if (t_fg == 0 || g_ptrHeapOff || !hp || hp->Type != D3D12_HEAP_TYPE_DEFAULT || !d ||
         d->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || (f & ~(D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES |
                                                                      D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)) || !ppv)
@@ -1509,7 +1572,9 @@ HRESULT STDMETHODCALLTYPE pCommitted1(ID3D12Device* dv, const D3D12_HEAP_PROPERT
     if (!ps && inPtrHeap(hp, f, d)) return pCommitted(dv, hp, f, d, st, cv, riid, ppv);
     using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
                                            D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
-    HRESULT hr = ((Fn)o_committed1)(dv, hp, f, d, st, cv, ps, riid, ppv);
+    D3D12_RESOURCE_DESC mod{};
+    const D3D12_RESOURCE_DESC* useD = (hp && maybeRewriteCopyDesc(d, mod, "committed1", hp->Type, cv)) ? &mod : d;
+    HRESULT hr = ((Fn)o_committed1)(dv, hp, f, useD, st, cv, ps, riid, ppv);
     noteBuffer(hr, riid, ppv, d, "committed1", hp ? (int)hp->Type : -1, (unsigned)f, __builtin_return_address(0));
     return hr;
 }
@@ -1520,7 +1585,14 @@ HRESULT STDMETHODCALLTYPE pCommitted2(ID3D12Device* dv, const D3D12_HEAP_PROPERT
     if (!ps && inPtrHeap(hp, f, d)) return pCommitted(dv, hp, f, d, st, cv, riid, ppv);
     using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
                                            D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
-    HRESULT hr = ((Fn)o_committed2)(dv, hp, f, d, st, cv, ps, riid, ppv);
+    struct Desc1Stub { D3D12_RESOURCE_DESC base; UINT mipRegion[3]; };
+    Desc1Stub mod1{};
+    const D3D12_RESOURCE_DESC* useD = d;
+    if (hp && maybeRewriteCopyDesc(d, mod1.base, "committed2", hp->Type, cv)) {
+        if (d) memcpy(mod1.mipRegion, (const uint8_t*)d + sizeof(D3D12_RESOURCE_DESC), sizeof(mod1.mipRegion));
+        useD = &mod1.base;
+    }
+    HRESULT hr = ((Fn)o_committed2)(dv, hp, f, useD, st, cv, ps, riid, ppv);
     noteBuffer(hr, riid, ppv, d, "committed2", hp ? (int)hp->Type : -1, (unsigned)f, __builtin_return_address(0));
     return hr;
 }
@@ -1532,7 +1604,14 @@ HRESULT STDMETHODCALLTYPE pCommitted3(ID3D12Device* dv, const D3D12_HEAP_PROPERT
     if (!ps && !nc && inPtrHeap(hp, f, d)) return pCommitted(dv, hp, f, d, D3D12_RESOURCE_STATE_COMMON, cv, riid, ppv);
     using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
                                            int, const D3D12_CLEAR_VALUE*, void*, UINT, const void*, REFIID, void**);
-    HRESULT hr = ((Fn)o_committed3)(dv, hp, f, d, layout, cv, ps, nc, cf, riid, ppv);
+    struct Desc1Stub { D3D12_RESOURCE_DESC base; UINT mipRegion[3]; };
+    Desc1Stub mod1{};
+    const D3D12_RESOURCE_DESC* useD = d;
+    if (hp && !nc && maybeRewriteCopyDesc(d, mod1.base, "committed3", hp->Type, cv)) {
+        if (d) memcpy(mod1.mipRegion, (const uint8_t*)d + sizeof(D3D12_RESOURCE_DESC), sizeof(mod1.mipRegion));
+        useD = &mod1.base;
+    }
+    HRESULT hr = ((Fn)o_committed3)(dv, hp, f, useD, layout, cv, ps, nc, cf, riid, ppv);
     noteBuffer(hr, riid, ppv, d, "committed3", hp ? (int)hp->Type : -1, (unsigned)f, __builtin_return_address(0));
     return hr;
 }
@@ -1543,10 +1622,12 @@ HRESULT STDMETHODCALLTYPE pPlaced(ID3D12Device* dv, ID3D12Heap* heap, UINT64 off
 {
     using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*,
                                            D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
-    HRESULT hr = ((Fn)o_placed)(dv, heap, offset, d, st, cv, riid, ppv);
-    if (t_inCommitted) return hr;
     D3D12_HEAP_DESC hd{};
     if (heap) hd = heap->GetDesc();
+    D3D12_RESOURCE_DESC mod{};
+    const D3D12_RESOURCE_DESC* useD = (!t_inCommitted && maybeRewriteCopyDesc(d, mod, "placed", hd.Properties.Type, cv)) ? &mod : d;
+    HRESULT hr = ((Fn)o_placed)(dv, heap, offset, useD, st, cv, riid, ppv);
+    if (t_inCommitted) return hr;
     noteBuffer(hr, riid, ppv, d, "placed", (int)hd.Properties.Type, (unsigned)hd.Flags, __builtin_return_address(0));
     return hr;
 }
@@ -4240,6 +4321,13 @@ void configure(const Config& config)
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (config.ptrHeapMB >= 32 && config.ptrHeapMB <= 1024)
         g_ptrHeapBytes = (uint64_t)config.ptrHeapMB << 20;
+    g_copyFmtMode.store(config.copyFmt, std::memory_order_relaxed);
+    if (config.copyFmt == 24 || config.copyFmt == 28)
+        g_copyFmtTarget.store(config.copyFmt, std::memory_order_relaxed);
+    else
+        g_copyFmtTarget.store(0, std::memory_order_relaxed);
+    if (config.copyFmt)
+        logf("copyFmt: mode=%u (initial target fmt %u)", config.copyFmt, g_copyFmtTarget.load(std::memory_order_relaxed));
     logf("cubin executor configured: cache %s, texture-unit filtering %d, fp32 accumulation %d, groups %d, ptrHeap %llu MB",
          g_cache.c_str(), (int)config.texHw, (int)config.accFast, (int)config.groups,
          (unsigned long long)(g_ptrHeapBytes >> 20));
@@ -4284,6 +4372,44 @@ FgScope::~FgScope()
         std::lock_guard<std::recursive_mutex> l(g_lock);
         static uint64_t saved = 0;
         if (g.launchCount - saved > 5000) { saved = g.launchCount; savePipelineCache(); }
+    }
+}
+
+void setCopyFmtExtent(unsigned w, unsigned h, unsigned backbufFmtHint)
+{
+    g_copyFmtW.store(w, std::memory_order_relaxed);
+    g_copyFmtH.store(h, std::memory_order_relaxed);
+    g_copyFmtDowngradedAny.store(false, std::memory_order_relaxed);
+    g_copyFmtWarnedMismatch.store(false, std::memory_order_relaxed);
+    unsigned mode = g_copyFmtMode.load(std::memory_order_relaxed);
+    if (mode == 1) {
+        DXGI_FORMAT m = copyFmtMatch(backbufFmtHint);
+        g_copyFmtTarget.store((unsigned)m, std::memory_order_relaxed);
+        logf("copyFmt: feature %ux%u hint fmt %u -> target fmt %u", w, h, backbufFmtHint, (unsigned)m);
+    } else if (mode == 24 || mode == 28) {
+        g_copyFmtTarget.store(mode, std::memory_order_relaxed);
+        logf("copyFmt: feature %ux%u forced target fmt %u", w, h, mode);
+    }
+}
+
+void noteEvalColorFormats(unsigned backbufFmt, unsigned hudlessFmt)
+{
+    unsigned mode = g_copyFmtMode.load(std::memory_order_relaxed);
+    if (!mode) return;
+    if (mode == 1 && !g_copyFmtDowngradedAny.load(std::memory_order_relaxed)) {
+        DXGI_FORMAT m = copyFmtMatch(backbufFmt);
+        if (m != DXGI_FORMAT_UNKNOWN && hudlessFmt != 0 && hudlessFmt != (unsigned)m)
+            m = DXGI_FORMAT_UNKNOWN;
+        unsigned prev = g_copyFmtTarget.exchange((unsigned)m, std::memory_order_relaxed);
+        if (prev != (unsigned)m)
+            logf("copyFmt: eval color fmt %u hudless %u -> target fmt %u", backbufFmt, hudlessFmt, (unsigned)m);
+    } else if (g_copyFmtDowngradedAny.load(std::memory_order_relaxed) && !g_copyFmtWarnedMismatch.load(std::memory_order_relaxed)) {
+        unsigned tgt = g_copyFmtTarget.load(std::memory_order_relaxed);
+        if ((backbufFmt && backbufFmt != tgt) || (hudlessFmt && hudlessFmt != tgt)) {
+            g_copyFmtWarnedMismatch.store(true, std::memory_order_relaxed);
+            logf("WARNING copyFmt: downgraded internal copies to fmt %u, but eval sees backbuf=%u hudless=%u",
+                 tgt, backbufFmt, hudlessFmt);
+        }
     }
 }
 

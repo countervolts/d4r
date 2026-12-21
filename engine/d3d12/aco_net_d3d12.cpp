@@ -177,7 +177,7 @@ void kShift(int role, uint32_t frame, int32_t& sx, int32_t& sy) {
 uint64_t alignUp(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 struct Module { std::string name; std::vector<uint8_t> hsaco; vkhip::Module m; ComPtr<ID3D12Resource> data; uint64_t dataVa = 0; };
-struct Node { int mod = 0; std::string kernel; uint32_t gx = 1, gy = 1, bx = 32, by = 1, bz = 1; LayerParamsK p{}; ID3D12PipelineState* pso = nullptr; uint64_t kernarg = 0; };
+struct Node { int mod = 0; std::string kernel; uint32_t gx = 1, gy = 1, bx = 32, by = 1, bz = 1; LayerParamsK p{}; ID3D12PipelineState* pso = nullptr; uint64_t kernarg = 0; ID3D12Resource* barrierRes[2] = {nullptr, nullptr}; bool globalBarrier = false; };
 
 uint32_t global32(const Module& m, const char* name, uint32_t fallback) {
     auto it = m.m.globals.find(name);
@@ -295,6 +295,10 @@ AcoNetworkDx::AcoNetworkDx(ID3D12Device* device, const std::string& directory, u
 
     n.begin();
     // code objects, weights and the modules' data images
+    const char* accEnv = std::getenv("D4R_PREFER_ACCURACY");
+    const bool useAccDir = accEnv && accEnv[0] != '\0' && std::strcmp(accEnv, "0") != 0 &&
+                           GetFileAttributesA((directory + "/hip-accuracy/dltss_pwin_enc0_layer.hsaco").c_str()) != INVALID_FILE_ATTRIBUTES;
+    const std::string hipSubdir = useAccDir ? "/hip-accuracy/" : "/hip/";
     n.modules.resize(KLayers);
     std::vector<uint64_t> weightsVa(KLayers);
     std::vector<ComPtr<ID3D12Resource>> weights(KLayers);
@@ -305,7 +309,7 @@ AcoNetworkDx::AcoNetworkDx(ID3D12Device* device, const std::string& directory, u
         if (at > file.size() || bytes > file.size() - at) throw std::runtime_error("d3daco: invalid hipnet.bin layer");
         if (std::strcmp(name, (std::string("dltss_pwin_") + KPlan[i].name + "_layer").c_str())) throw std::runtime_error(std::string("d3daco: unexpected K layer order: ") + name);
         Module& md = n.modules[i]; md.name = name;
-        md.hsaco = slurp(directory + "/hip/" + name + ".hsaco");
+        md.hsaco = slurp(directory + hipSubdir + name + ".hsaco");
         if (!md.m.parse(md.hsaco)) throw std::runtime_error("d3daco: " + md.name + ": " + md.m.error);
         if (!pal::isGfx11Or12(md.m.mach)) throw std::runtime_error("d3daco: " + md.name + " is not built for RDNA3/RDNA4 (gfx11/gfx12)");
         const uint64_t dataBytes = std::max<uint64_t>(md.m.dataHi - md.m.dataLo, 256);
@@ -316,12 +320,13 @@ AcoNetworkDx::AcoNetworkDx(ID3D12Device* device, const std::string& directory, u
     }
     // activations: as engine/hip_net.cpp (encoders keep their out24 merged and a full-size copy; dec0 writes the head)
     std::vector<uint64_t> act(KLayers, 0), full(5, 0);
-    auto allocate = [&](uint64_t bytes) { auto b = n.deviceBuffer(bytes); n.buffers.push_back(b); return b->GetGPUVirtualAddress(); };
+    std::vector<ID3D12Resource*> actRes(KLayers, nullptr), fullRes(5, nullptr);
+    auto allocate = [&](uint64_t bytes, ID3D12Resource** outRes) { auto b = n.deviceBuffer(bytes); *outRes = b.Get(); n.buffers.push_back(b); return b->GetGPUVirtualAddress(); };
     for (uint32_t i = 0; i < KLayers; ++i) {
         const auto& p = KPlan[i]; const uint32_t w = tw / p.divisor, h = th / p.divisor;
         const uint32_t ow = i < 5 ? tw / (2 * p.divisor) : w, oh = i < 5 ? th / (2 * p.divisor) : h;
-        if (i + 1 != KLayers) act[i] = allocate(uint64_t(ow) * oh * p.out24ch * 2);
-        if (i < 5) full[i] = allocate(uint64_t(w) * h * p.c * 2);
+        if (i + 1 != KLayers) act[i] = allocate(uint64_t(ow) * oh * p.out24ch * 2, &actRes[i]);
+        if (i < 5) full[i] = allocate(uint64_t(w) * h * p.c * 2, &fullRes[i]);
     }
     const uint64_t tokensVa = n.tokens->GetGPUVirtualAddress(), headVa = n.head->GetGPUVirtualAddress();
     std::vector<LayerParamsK> base(KLayers);
@@ -350,18 +355,21 @@ AcoNetworkDx::AcoNetworkDx(ID3D12Device* device, const std::string& directory, u
             std::vector<std::string> posts;
             for (int j = 1; j <= 8; ++j) { const std::string t = md.name + "_post" + std::to_string(j); if (!md.m.kernels.count(t)) break; posts.push_back(t); }
             if (!posts.empty()) {
-                Node nd; nd.mod = int(i); nd.kernel = md.name; nd.p = params; nd.gx = gridX; nd.gy = gridY ? gridY : 1; nd.bz = blockZ; n.phase[phase].push_back(nd);
+                Node nd; nd.mod = int(i); nd.kernel = md.name; nd.p = params; nd.gx = gridX; nd.gy = gridY ? gridY : 1; nd.bz = blockZ; nd.globalBarrier = true; n.phase[phase].push_back(nd);
                 for (size_t j = 0; j < posts.size(); ++j) {
                     const std::string suffix = "_post" + std::to_string(j + 1);
                     Node ps; ps.mod = int(i); ps.kernel = posts[j]; ps.p = params;
                     ps.gx = global32(md, ("d4r" + suffix + "_grid_x").c_str(), 0); ps.gy = global32(md, ("d4r" + suffix + "_grid_y").c_str(), 0);
                     if (!ps.gx) ps.gx = gridX; if (!ps.gy) ps.gy = 1;
                     ps.bx = global32(md, ("d4r" + suffix + "_block_x").c_str(), 32); ps.by = global32(md, ("d4r" + suffix + "_block_y").c_str(), 1); ps.bz = global32(md, ("d4r" + suffix + "_block_z").c_str(), 1);
+                    ps.globalBarrier = true;
                     n.phase[phase].push_back(ps);
                 }
             } else {
                 Node nd; nd.mod = int(i); nd.kernel = md.name; nd.p = params;
                 nd.gx = trim ? trimmed[0][i] : uint32_t(params.W + params.sx + 7) / 8; nd.gy = trim ? trimmed[1][i] : uint32_t(params.H + params.sy + 7) / 8; nd.bz = blockZ;
+                nd.barrierRes[0] = (i + 1 == KLayers) ? n.head.Get() : actRes[i];
+                nd.barrierRes[1] = (i < 5) ? fullRes[i] : nullptr;
                 n.phase[phase].push_back(nd);
             }
         }
@@ -423,14 +431,23 @@ void AcoNetworkDx::record(ID3D12GraphicsCommandList* list) {
     const auto& nodes = n.phase[n.frame % Phases];
     ++n.frame;
     list->SetComputeRootSignature(n.rootSignature.Get());
-    D3D12_RESOURCE_BARRIER all{}; all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;   // pResource null: every UAV access
-    list->ResourceBarrier(1, &all);                       // the front's token writes
+    D3D12_RESOURCE_BARRIER entry{}; entry.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; entry.UAV.pResource = n.tokens.Get();
+    list->ResourceBarrier(1, &entry);                     // the front's token writes
     ID3D12PipelineState* last = nullptr;
     for (const auto& nd : nodes) {
         if (nd.pso != last) { list->SetPipelineState(nd.pso); last = nd.pso; }
         list->SetComputeRootUnorderedAccessView(0, nd.kernarg);
         list->Dispatch(nd.gx, nd.gy, 1);
-        list->ResourceBarrier(1, &all);
+        if (nd.globalBarrier) {
+            D3D12_RESOURCE_BARRIER all{}; all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            list->ResourceBarrier(1, &all);
+        } else {
+            D3D12_RESOURCE_BARRIER ub[2]{};
+            UINT nb = 0;
+            if (nd.barrierRes[0]) { ub[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub[nb++].UAV.pResource = nd.barrierRes[0]; }
+            if (nd.barrierRes[1]) { ub[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub[nb++].UAV.pResource = nd.barrierRes[1]; }
+            if (nb) list->ResourceBarrier(nb, ub);
+        }
     }
 }
 } // namespace d4r::dx

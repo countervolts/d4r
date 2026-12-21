@@ -300,6 +300,14 @@ void setupCubin(const std::wstring& dir)
     // Ghost of Tsushima 2026-11-16: clean at 2x-6x once glsl2hlsl.py kept the scatter kernels' 64-bit sentinel 64-bit.
     c.dxil = !_wcsicmp(iniString(L"Route", L"dxil").c_str(), L"dxil");
     c.ptrHeapMB = iniUInt(L"PtrHeapMB", 0);   // #83: peak use measured 96 MB (Lite) / 136 MB (full) at 4K 4x
+    {
+        // [Host] CopyFmt (#88): the output-size RGBA16F copies in the backbuffer's own 10- or 8-bit format (opt-in)
+        std::wstring cf = iniString(L"CopyFmt", L"0");
+        if (!_wcsicmp(cf.c_str(), L"auto") || cf == L"1") c.copyFmt = 1;
+        else if (!_wcsicmp(cf.c_str(), L"r10a2") || cf == L"24") c.copyFmt = 24;
+        else if (!_wcsicmp(cf.c_str(), L"rgba8") || cf == L"28") c.copyFmt = 28;
+        else c.copyFmt = 0;
+    }
     std::wstring dxc = dir + L"dxc\\dxc.exe";
     if (GetFileAttributesW(dxc.c_str()) == INVALID_FILE_ATTRIBUTES)
         dxc = dir + L"..\\..\\tools\\models\\bin\\dxc.exe";   // the release: d4r\tools\models\bin
@@ -860,7 +868,14 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
         NgxHandle* inner = nullptr;
         NgxResult r;
         {
-            if (g_cubin) cux::newFeature();
+            unsigned w = 0, hh = 0, bfmt = 0;
+            if (params) {
+                ms::getU(params, "DLSSG.Width", &w);
+                ms::getU(params, "DLSSG.Height", &hh);
+                if (failed(ms::getU(params, "DLSSG.BackbufferFormat", &bfmt)))
+                    ms::getU(params, "BackbufferFormat", &bfmt);
+            }
+            if (g_cubin) { cux::newFeature(); cux::setCopyFmtExtent(w, hh, bfmt); }
             cux::FgScope scope;
             r = f ? f(list, feature, params, &inner) : kFail;
         }
@@ -1328,6 +1343,15 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
         if (!g_timer.tried) g_timer.init(static_cast<ID3D12Device*>(g_device));
         timed = g_timer.ok;
         if (timed) g_timer.before(cl, n);
+    }
+    if (params && g_cubin) {
+        ID3D12Resource* bb = nullptr;
+        ID3D12Resource* hl = nullptr;
+        unsigned bf = 0, hf = 0;
+        if (!failed(ms::getD3D12(params, "DLSSG.Backbuffer", &bb)) && bb) bf = (unsigned)bb->GetDesc().Format;
+        if (!failed(ms::getD3D12(params, "DLSSG.HUDLess", &hl)) && hl) hf = (unsigned)hl->GetDesc().Format;
+        if (!bf) ms::getU(params, "DLSSG.BackbufferFormat", &bf);
+        cux::noteEvalColorFormats(bf, hf);
     }
     NgxResult r;
     {

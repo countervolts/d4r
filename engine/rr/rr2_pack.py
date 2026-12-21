@@ -16,55 +16,81 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from enc1_ref import inter  # noqa: E402
 from enc1_pack import a_tiles, b_tiles, cubic_table, act_table  # noqa: E402
-from rr2_ref import STAGES, EXPAND, dll_weights  # noqa: E402
-from rrmath import e4m3  # noqa: E402
+from rr2_ref import STAGES, EXPAND, dll_weights, find_tables  # noqa: E402
 
 
-def q8_tiles(a, kind):
-    """RDNA2 int8 DP4A copy of an A/B weight tensor a (K x N FP8 codes in slot order).
-    Each 16x16 tile is 80 uint32 words: 64 int8 words (16 rows x 4 words, four consecutive k per word)
-    followed by 16 float32 per-column full-K scales (duplicated in every k tile). Layout A: [mt][kt];
-    layout B: [kt][nt]."""
-    k, n = a.shape
+def _q8_pack_float(v, group=1):
+    k, n = v.shape
     if k % 16 or n % 16:
-        raise SystemExit(f'q8_tiles: tensor shape {a.shape} is not 16-tile aligned')
-    v = e4m3(a).astype(np.float32)
-    scale = np.max(np.abs(v), axis=0) / np.float32(127.0)
-    inv = np.where(scale > 0, np.float32(1.0) / scale, np.float32(0.0)).astype(np.float32)
+        raise SystemExit(f'q8_tiles: tensor shape {v.shape} is not 16-tile aligned')
+    if group > 1:
+        if n % group:
+            raise SystemExit(f'q8_tiles: n {n} not a multiple of group {group}')
+        mxg = np.max(np.abs(v).reshape(k, n // group, group), axis=(0, 2))
+        mx = np.repeat(mxg, group)
+    else:
+        mx = np.max(np.abs(v), axis=0)
+    scale = (mx / np.float32(127.0)).astype(np.float32)
+    inv = np.where(mx > 0, np.float32(127.0) / mx, np.float32(0.0)).astype(np.float32)
     q = np.clip(np.rint(v * inv[None, :]), -127, 127).astype(np.int8)
-    kt_n, nt_n = k // 16, n // 16
-    out = np.zeros((kt_n, nt_n, 80), np.uint32)
-    # vectorised packing: q (K, N) -> per k tile [kt][N][4 words]
-    qk = q.reshape(kt_n, 16, n).transpose(0, 2, 1)  # [kt][n][16 k]
-    qw = qk.reshape(kt_n, n, 4, 4).astype(np.uint8)  # [kt][n][word][4 bytes]
-    words = (qw[..., 0].astype(np.uint32) | (qw[..., 1].astype(np.uint32) << 8) |
-             (qw[..., 2].astype(np.uint32) << 16) | (qw[..., 3].astype(np.uint32) << 24))
-    # words [kt][n][4]
-    if kind == 'A':
-        # tiles [mt][kt], tile rows are n within nt; data row r -> words[kt][nt*16+r]
-        for mt in range(nt_n):
-            for kt in range(kt_n):
-                tile = out[kt, mt]
-                tile[:64] = words[kt, mt * 16:(mt + 1) * 16].reshape(-1)
-                tile[64:] = scale[mt * 16:(mt + 1) * 16].view(np.uint32)
+    qu = q.view(np.uint8)
+    kt, nt = k // 16, n // 16
+    qr = qu.reshape(kt, 4, 4, nt, 16).transpose(3, 0, 4, 1, 2)   # [nt][kt][n_in][k_word][byte]
+    qw = (qr[..., 0].astype(np.uint32) | (qr[..., 1].astype(np.uint32) << 8) |
+          (qr[..., 2].astype(np.uint32) << 16) | (qr[..., 3].astype(np.uint32) << 24))
+    words = qw.reshape(nt, kt * 16 * 4)
+    sb = scale.astype('<f4').view(np.uint32).reshape(nt, 16)
+    block = 16 + kt * 64
+    out = np.zeros((nt, block), np.uint32)
+    out[:, :16] = sb
+    out[:, 16:16 + kt * 64] = words
+    return out.reshape(-1).astype('<u4').tobytes()
+
+def q8_tiles(a, group=1):
+    """RDNA2 int8 DP4A copy of an A/B weight tensor a (K x N e4m3 codes in slot order).  Per output column n over
+    full K: float scale, signed int8 values (group 8: one scale per 8 output columns, matching the eight elements of
+    a lane's accumulator half so the dequant needs one multiply per lane).  Layout: [n_tile][16 float32
+    scales][kt][16 rows (n%16) x 4 word of 4 consecutive K bytes], so one output tile's 16 scales are contiguous and
+    each 16-deep K tile is 64 words (16 rows of 4 packed words).  Returned as little-endian uint32 bytes."""
+    from rrmath import e4m3
+    return _q8_pack_float(e4m3(a).astype(np.float32), group)
+
+def q8_tiles_f(v, group=1):
+    return _q8_pack_float(np.asarray(v, np.float32), group)
+
+
+def qk_rank_env():
+    """D4R_RR_G10_QK16: the stages whose attention scores keep the top 16 of 32 query/key directions per head"""
+    return set(os.environ.get('D4R_RR_G10_QK16', '').split()) if os.environ.get('D4R_RR_GFX10_INT8') == '1' else set()
+
+
+def qk_low_rank(dll, stage, r=16):
+    """Opt-in lossy (D4R_RR_G10_QK16): each head's scores are q.q with q = Wqk x, i.e. x^T (Wqk^T Wqk) x. Replace
+    Wqk (32 x C, binary16 in the DLL image) by its rank-r part S_r V_r^T, which gives the same scores up to the dropped
+    singular values, and put the r rows at the natural outputs that land in k-order slots 0..r-1 (inter(32)), so the
+    shader computes and multiplies only the first r query channels (rr2_q8.comp RR_G10_QK16). The other rows are 0."""
+    if stage in EXPAND:
+        c, _, nh, _ = EXPAND[stage]
     else:
-        # tiles [kt][nt], data rows are n within nt
-        for kt in range(kt_n):
-            for nt in range(nt_n):
-                tile = out[kt, nt]
-                tile[:64] = words[kt, nt * 16:(nt + 1) * 16].reshape(-1)
-                tile[64:] = scale[nt * 16:(nt + 1) * 16].view(np.uint32)
-    # A layout order [mt][kt]; B layout order [kt][nt]
-    if kind == 'A':
-        arr = out.transpose(1, 0, 2).reshape(-1)
-    else:
-        arr = out.reshape(-1)
-    return arr.astype('<u4').tobytes()
+        c, _, _, nh, _ = STAGES[stage]
+    off = find_tables(bytes(dll))[stage] + nh * 8192
+    a = np.frombuffer(bytes(dll[off:off + 2 * nh * 32 * c]), np.float16).astype(np.float64).reshape(nh, 32, c)
+    slots = inter(32)[:r]
+    for h in range(nh):
+        _, sv, vt = np.linalg.svd(a[h], full_matrices=False)
+        n = np.zeros((32, c))
+        n[slots] = sv[:r, None] * vt[:r]
+        a[h] = n
+    dll[off:off + 2 * nh * 32 * c] = a.astype(np.float16).tobytes()
+    return dll
 
 
 def main():
     stage, dll, out_bin, out_h = sys.argv[1:5]
-    w = dll_weights(open(dll, 'rb').read(), stage)
+    image = bytearray(open(dll, 'rb').read())
+    if stage in qk_rank_env():
+        image = qk_low_rank(image, stage)
+    w = dll_weights(bytes(image), stage)
     # ultra (compile_rr2.py D4R_RR2_QK16): queries / keys of rank 16. The scores are q . q^T with q = x . Wqk, so
     # Wqk = U S V^T gives the same scores from x . U S; its first 16 columns go to the head's first channel tile
     # (slots 0 - 15), the rest are zero and rr2_m.comp RR2_QK16 skips them
@@ -208,26 +234,61 @@ def main():
     # every binary16 vector and position bias also as float32 ("_f"), for the shaders' f32 accumulators: the same
     # values without a conversion per element (a bias table as 16 x 16 tiles [key tile][query tile], each column-major:
     # one accumulator's elements per lane are contiguous)
+    int8_stages = set(os.environ.get('D4R_RR_GFX10_INT8_STAGES', 'all').split())
+    int8_stage = os.environ.get('D4R_RR_GFX10_INT8') == '1' and ('all' in int8_stages or stage in int8_stages)
     f = {}
     for name, (kd, a) in e.items():
         f[name] = (kd, a)
         if kd == 'H' and name.startswith('bias'):
             t = np.asarray(a, np.float32).reshape(4, 16, 4, 16).transpose(0, 2, 3, 1)   # [kt][qt][query][key]
-            if os.environ.get('D4R_RR_GFX10') == '1':
+            if os.environ.get('D4R_RR_GFX10') == '1' and not int8_stage:
                 # gfx10's both-scaled K32 arithmetic enters the accumulator at 2^-16 (rr_gfx11_k32.glsl): store the
-                # copy pre-scaled (a power of two, exact) and skip the multiply on every element load
+                # copy pre-scaled (a power of two, exact) and skip the multiply on every element load.  The int8
+                # shader (rr2_q8.comp) uses the unscaled table directly.
                 t = (t * np.float32(2.0 ** -16)).astype(np.float32)
             f[name + '_f'] = ('F', t)
         elif kd == 'H':
             f[name + '_f'] = ('F', np.asarray(a, np.float32))
     e = f
-    int8_stages = set(os.environ.get('D4R_RR_GFX10_INT8_STAGES', 'dec1_1 dec2_1').split())
-    if os.environ.get('D4R_RR_GFX10_INT8') == '1' and ('all' in int8_stages or stage in int8_stages):
+    if int8_stage:
+        from rrmath import e4m3
+        m_over = {}
+        wofold = set(os.environ.get('D4R_RR_G10_INT8_WOFOLD', 'enc0 dec0_0 dec0_1').split())
+        grp8 = set(os.environ.get('D4R_RR_G10_INT8_GRP8', '').split())
+        pair8 = set(os.environ.get('D4R_RR_G10_MLP_PAIR', '').split())
+        pair_on = 'all' in pair8 or stage in pair8
+        fold_on = C == 32 and ('all' in wofold or stage in wofold)
+        grp_on = 'all' in grp8 or stage in grp8
+        if fold_on:
+            # C == 32 stages: fold each head's V and out-projection weights into one square C x C map (Wv Wo) so the
+            # int8 kernel computes P (x Wv Wo) directly in its PV-shaped product and drops O quantisation/projection.
+            for h in range(NH):
+                wvf = e4m3(e[f'wv{h}'][1].astype(np.uint8)).astype(np.float32)
+                wof = e4m3(e[f'wo{h}'][1].astype(np.uint8)).astype(np.float32)
+                m_over[f'q_wv{h}'] = q8_tiles_f(wvf @ wof, 1)
         q = {}
+        ewd_keep = list(range(34)) + [36, 37, 40, 41, 44, 45, 48, 49, 52]   # 43 live embedding feature rows
         for name, (kd, a) in e.items():
             if kd in ('A', 'B') and name != 'wh':
-                q['q_' + name] = ('Q', q8_tiles(a, kd))
-        q['qz'] = ('F', np.zeros(1, np.float32))
+                if ('q_' + name) in m_over:
+                    q['q_' + name] = ('Q', m_over['q_' + name])
+                else:
+                    if name.startswith('ewd'):
+                        # KIND 4 embedding: compact the 43 live K rows to 48 rows (3 K tiles), matching rr2_q8.comp
+                        live = np.zeros(a.shape[0], bool)
+                        live[ewd_keep] = True
+                        if np.any(a[~live]):
+                            raise SystemExit(f'{stage}: {name} has nonzero embedding rows outside the compacted layout')
+                        ac = np.zeros((48, a.shape[1]), dtype=a.dtype)
+                        ac[:len(ewd_keep)] = a[ewd_keep]
+                        a = ac
+                    q['q_' + name] = ('Q', q8_tiles(a, 8 if (kd == 'A' and grp_on) else 1))
+        if pair_on:
+            if NB % 2 or NB < 2:
+                raise SystemExit(f'{stage}: MLP_PAIR needs an even NB (got {NB})')
+            for pr in range(0, NB, 2):
+                ap = np.vstack([e[f'wu{pr}'][1], e[f'wu{pr + 1}'][1]])
+                e[f'q_wup{pr // 2}'] = ('Q', q8_tiles(ap, 8 if grp_on else 1))
         e = dict(e)
         e.update(q)
     blob, defines = bytearray(), []
@@ -250,7 +311,6 @@ def main():
         else:
             blob += np.ascontiguousarray(a, np.float16).tobytes()
         if kd == 'Q':
-            # word offset into the weight buffer for the int8 weight loader (rr_gfx11_k32.glsl LDA8/LDB8)
             defines.append(f'#define W_{name.upper()} {off // 4}u   // Q {len(a)}')
         else:
             defines.append(f'#define W_{name.upper()} {off}u   // {kd} {a.shape}')

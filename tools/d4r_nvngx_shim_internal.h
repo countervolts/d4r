@@ -1135,7 +1135,7 @@ struct DenoiserCapability
 void refresh_denoiser_capability();
 // [RayReconstruction] Backend (D4R_RR_BACKEND). Each backend has its own readiness: FSR Ray
 // Regeneration needs AMD's DLL, a provider for the game's device and Super Sampling, not
-// nvngx_dlssd.dll; DLSS Ray Reconstruction needs the CUDA denoiser. See d4r_fsr_rr_backend.inl.
+// nvngx_dlssd.dll; DLSS Ray Reconstruction needs the CUDA denoiser.
 enum class RrBackend
 {
     Dlss,
@@ -1144,6 +1144,7 @@ enum class RrBackend
 };
 RrBackend rr_backend();
 const char* rr_backend_name(RrBackend backend);
+const char* rr_backend_key(RrBackend backend);
 bool fsr_rr_ready();
 bool fsr_rr_present();
 const char* fsr_rr_denial_reason();
@@ -1768,6 +1769,7 @@ struct Feature
     int cudaFlags = 0; // flags the NGX CUDA feature currently exists with (worker only; live native MV clears MVLowRes)
     std::array<unsigned int, 6> creationPresets{};
     bool cudaCreationDeferred = false;
+    bool cudaFallbackFailed = false;   // a deferred CUDA fallback failed to create: not retried every frame
     unsigned int preset = 0;
     // DLSS.Enable.Output.Subrects as the caller set it at creation: it decides whether the
     // Output.Subrect origins are read at all, so a replay must create the feature the same way.
@@ -1940,6 +1942,10 @@ struct Feature
     double engineNetWaitEmaUs = 0.0; // worker only: smoothed launch-to-completion wait, for adaptive polling
     void* engineNet = nullptr;
     bool engineRefused = false;
+    // game thread: this frame's geometry needs something the engine route does not implement (preset F below 4/3
+    // scaling without rr2_post_kernel_3_2); refuse the frame without trying the CUDA fallback
+    bool engineUnsupportedFrame = false;
+    bool engineUnsupportedWarned = false; // the unsupported-geometry warning was logged once
     bool rrCompileWarned = false; // the "CUDA backend has no preset F" warning was logged for the compile frames
     float engineJitter[2] = {0, 0}; // of the previous engine frame
     // Serializes picking the slot to present (game thread) against picking
@@ -2519,7 +2525,8 @@ struct EngineBackendE
 // Ray Reconstruction models (engine/compile_rr.py; preset F: engine/compile_rr2.py; presets A - C, the CNN of
 // nvngx_dlssd.dll 310.3: engine/compile_rr_cnn.py): one per preset, engine\rr-d, rr-e, rr-f, rr-a, rr-b and rr-c next
 // to this DLL, or D4R_ENGINE_MODEL_RR_D_DIR / _E_DIR / _F_DIR / _A_DIR / _B_DIR / _C_DIR. Slots: 0 D, 1 E, 2 F, 3 A,
-// 4 B, 5 C, 6 F at [RayReconstruction] Speed = fast (engine\rr-f-gfx11-fast, RDNA3).
+// 4 B, 5 C, 6 F at [RayReconstruction] Speed = fast on the Vulkan engine route (engine\rr-f-gfx11-fast on RDNA3,
+// rr-f-gfx10-fast on RDNA2; the native Windows D3D12 route only knows rr-f-gfx11-fast).
 struct EngineBackendR
 {
     // The model's pipelines take minutes to compile on a cold shader cache, so each preset's model loads on a thread

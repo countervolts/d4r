@@ -158,8 +158,8 @@ void readback(ID3D12GraphicsCommandList *list, Texture &texture, ID3D12Resource 
 
 } // namespace
 
-// m4r capture replay (env D4R_FSR_PROBE_CAPTURE=<dir>, D4R_FSR_PROBE_FIRST=<id>, D4R_FSR_PROBE_COUNT=<n>, cycled): frames
-// recorded by m4r's M4R_DUMP_RR (rr-N.txt + rr-N-<name>.raw); colour must be RGBA16F (format 97), depth R32F, motion RG16F (UV,
+// capture replay (env D4R_FSR_PROBE_CAPTURE=<dir>, D4R_FSR_PROBE_FIRST=<id>, D4R_FSR_PROBE_COUNT=<n>, cycled): frames
+// from an external RR capture (rr-N.txt + rr-N-<name>.raw); colour must be RGBA16F (format 97), depth R32F, motion RG16F (UV,
 // scaled by mvscale), an optional R32G32 exposure (x = exposure). The last 6 outputs are written as out-NNN.rgba16f.
 struct CapFrame { std::string dir; uint32_t id = 0; float jx = 0, jy = 0, msx = 1, msy = 1, pre = 1; int rev = 0; bool exposure = false; };
 static bool cap_read(const std::string& dir, uint32_t id, CapFrame& m, uint32_t& rw, uint32_t& rh, uint32_t& ow, uint32_t& oh)

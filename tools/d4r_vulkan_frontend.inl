@@ -1104,7 +1104,7 @@ static bool native_vk_engine_rr(NativeVkFeature& owner, VkCommandBuffer cmd, voi
     }
     d4r::RModel* const model = g_engineR.models[slot].get();
     if (modelState != 2 || model == nullptr)
-        return refuse(slot == 1 ? "no preset E model (engine\\rr-e)" : slot == 2 ? "no preset F model (engine\\rr-f)" :
+        return refuse(slot == 1 ? "no preset E model (engine\\rr-e)" : (slot == 2 || slot == 6) ? "no preset F model" :
                       slot >= 3 ? "no preset A - C model (engine\\rr-a, rr-b, rr-c)" : "no preset D model (engine\\rr-d)");
     // NVSDK_NGX_DLSS_Feature_Flags: IsHDR 1, MVLowRes 2, MVJittered 4, DepthInverted 8.
     if ((feature.flags & 0x3) != 0x3)
@@ -1117,8 +1117,8 @@ static bool native_vk_engine_rr(NativeVkFeature& owner, VkCommandBuffer cmd, voi
     if (!params.auxMatrixSet[0] || !params.auxMatrixSet[1])
         return refuse("the camera matrices are missing");
     const uint32_t rw = params.renderWidth, rh = params.renderHeight;
-    // NGX runs another output filter below 4/3 scaling (rr2_post_kernel_3_2), which the preset F model does not have
-    if (slot == 2 && (3ull * feature.outWidth < 4ull * rw || 3ull * feature.outHeight < 4ull * rh))
+    // NGX runs another output filter below 4/3 scaling (rr2_post_kernel_3_2); a model with post32.spv has it
+    if ((slot == 2 || slot == 6) && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, rw, rh) && !model->hasPost32())
         return refuse("preset F below 4/3 scaling uses an output filter the engine does not have (rr2_post_kernel_3_2)");
     for (const auto& origin : params.auxSubrect)
         if (origin[0] != 0 || origin[1] != 0)
@@ -1141,9 +1141,9 @@ static bool native_vk_engine_rr(NativeVkFeature& owner, VkCommandBuffer cmd, voi
     // DLSS.Roughness.Mode 1 (packed): the roughness is the normals' w; preset F follows the mode also when a
     // roughness texture is bound, D and E use the bound texture (as engine_evaluate_rr)
     const bool roughnessPacked = params.auxScalar[AuxRoughnessMode] == 1 &&
-        (slot == 2 || resource("GBuffer.Roughness") == nullptr);
+        (slot == 2 || slot == 6 || resource("GBuffer.Roughness") == nullptr);
     d4r::GameFrameR game;
-    game.profile = engine_stage_profile(frame, slot == 2 ? "RR_F" : slot == 1 ? "RR_E" : "RR_D");
+    game.profile = engine_stage_profile(frame, slot == 2 || slot == 6 ? "RR_F" : slot == 1 ? "RR_E" : "RR_D");
     const NgxVkResource* const normals = resource("GBuffer.Normals");
     struct Input { const NgxVkResource* resource; d4r::GameImage* image; bool required; };
     const Input inputs[] = {

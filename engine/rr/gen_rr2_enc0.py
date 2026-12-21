@@ -121,14 +121,18 @@ def tail_inputs(pre, tail):
     return [pre[i] for i in sorted(lines)], saved
 
 
-def split_layout(xf_word, pre, tail, f16vars):
+def split_layout(xf_word, pre, tail, f16vars, compact=False):
     """(recomputed statements, saved names, the record's words, the GLSL locating a window's record)"""
     recomputed, saved = tail_inputs(pre, tail)
     for v in saved:
         if not (v in f16vars or re.fullmatch(r'r\d+', v)):
             raise SystemExit(f'the tail reads {v} from the gather: not a 16- or 32-bit register')
     # ultra D4R_RR2_XF12: 12-word token rows and the saved binary16 values two to a word
-    record = (768 + 32 * ((len(saved) + 1) // 2)) if XF12 else 1024 + 32 * len(saved)
+    xt_words = 14 if compact else 16
+    if compact:
+        record = 64 * xt_words + 32 * len(saved)
+    else:
+        record = (768 + 32 * ((len(saved) + 1) // 2)) if XF12 else 1024 + 32 * len(saved)
     # the records' rows of windows lie in up to three ranges of the arena (the runtime's choice, where the network's
     # regions are dead during encoder 0): words XF_WORD, +2, +4 their byte addresses, +1 and +3 the first two's rows
     where = (f'    const uint rr2_gx = (param.w[0] + (param.w[20] & 0xffffu) + 7u) / 8u;\n'
@@ -141,7 +145,7 @@ def split_layout(xf_word, pre, tail, f16vars):
     return recomputed, saved, record, where
 
 
-def gather_pass(xf_word, head, decls, pre, tail, first, f16vars):
+def gather_pass(xf_word, head, decls, pre, tail, first, f16vars, compact=False):
     """Encoder 0 as two passes (--split gather | block): the translated gather in NVIDIA's own 32-thread groups, which
     writes each window's record to the arena, and the native block with the translated tail in 128-thread groups.
     One shader holding both runs the gather on one of the block's four waves while the other three wait, which
@@ -149,7 +153,7 @@ def gather_pass(xf_word, head, decls, pre, tail, first, f16vars):
     The record: 1024 words of A fragments ([token slot][64 FP8 feature slots], as the block's XF), then per lane the
     gather's values the tail reads. Its address: the byte address of row y's range (parameter words XF_WORD to
     XF_WORD + 4) + 4 * RECORD * (y' * (W / 8 + 1) + x), y' the row within its range."""
-    recomputed, saved, record, where = split_layout(xf_word, pre, tail, f16vars)
+    recomputed, saved, record, where = split_layout(xf_word, pre, tail, f16vars, compact)
     var = lambda r: r.lstrip('%')
     store = ['    if (rr2_valid) {   // the first product\'s A fragments: lane 4g + t, register q -> row, 4 k',
              '        const uint l_ = gl_SubgroupInvocationID, g_ = l_ >> 2u, t_ = l_ & 3u;']
@@ -159,16 +163,27 @@ def gather_pass(xf_word, head, decls, pre, tail, first, f16vars):
             continue
         seen.add((i, s))
         for q, r in enumerate(mm_[3]):
-            if XF12 and s == 1:
+            woff = (32 * s + 16 * (q >> 1)) // 4
+            if compact:
+                stride = 14
+                if woff == 12:
+                    store.append(f'        if (t_ < 2u) rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * {stride}u + {woff}u + t_] = RR2_RECW({var(r)});')
+                else:
+                    store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * {stride}u + {woff}u + t_] = RR2_RECW({var(r)});')
+            elif XF12 and s == 1:
                 # features 48 + 4t + (0, 1) (bytes 0, 1 of word 12 + t) to slots 34 + 4t + (0, 1) (bytes 2, 3 of word
                 # 8 + t): those slots' embedding weights are zero, as are those of 50 + 4t + (0, 1), which are dropped
                 if q >> 1:
                     continue
                 hi = var(mm_[3][q + 2])
                 store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * {XROW}u + 8u + t_] = RR2_RECW(({var(r)} & 0xffffu) | ({hi} << 16u));')
-                continue
-            store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * {XROW}u + {(32 * s + 16 * (q >> 1)) // 4}u + t_] = RR2_RECW({var(r)});')
-    if XF12:
+            else:
+                store.append(f'        rr2_arena.w[rr2_rec + rr2_uninter({16 * i + 8 * (q & 1)}u + g_) * {XROW}u + {woff}u + t_] = RR2_RECW({var(r)});')
+    if compact:
+        for n, v in enumerate(saved):
+            bits = f'uint(float16BitsToUint16({v}))' if v in f16vars else v
+            store.append(f'        rr2_arena.w[rr2_rec + {64 * 14}u + {len(saved)}u * l_ + {n}u] = {bits};')
+    elif XF12:
         if not all(v in f16vars for v in saved):
             raise SystemExit('D4R_RR2_XF12: the saved values must all be binary16')
         nw = (len(saved) + 1) // 2
@@ -274,10 +289,12 @@ def main():
             raise SystemExit(f'the tail needs {name}, which the cut region computes: {line.strip()}')
         keep.append('    ' + line)
 
+    block_arg = sys.argv[sys.argv.index('--block') + 1] if '--block' in sys.argv else ('rr2_w.comp' if one_wave else 'rr2_m.comp')
+    compact = block_arg == 'rr2_q8.comp'
     split = sys.argv[sys.argv.index('--split') + 1] if '--split' in sys.argv else None
     xf_word = int(sys.argv[sys.argv.index('--xf-word') + 1]) if split else 0
     if split == 'gather':
-        text, record = gather_pass(xf_word, '\n'.join(g[:m]), body[:nd], pre, tail, first, f16vars_of(body[:nd]))
+        text, record = gather_pass(xf_word, '\n'.join(g[:m]), body[:nd], pre, tail, first, f16vars_of(body[:nd]), compact)
         Path(out).write_text(text)
         Path(out).with_suffix('.record').write_text(str(record))
         return
@@ -313,10 +330,16 @@ def main():
     # the native block's source, without its #version line (this shader has its own)
     # D4R_RR2_BLOCK_DIR: where rr2_m.comp comes from (compile_rr2.py's ultra build: engine/rr/ultra)
     here = Path(__file__).resolve().parent
-    block = ((here / 'rr2_w.comp') if one_wave else (Path(os.environ.get('D4R_RR2_BLOCK_DIR') or here) / 'rr2_m.comp')).read_text().split('\n', 1)[1]
+    block_dir = Path(os.environ.get('D4R_RR2_BLOCK_DIR') or here)
+    block = ((here / 'rr2_w.comp') if one_wave else (block_dir / block_arg)).read_text().split('\n', 1)[1]
+    TW = int(sys.argv[sys.argv.index('--tail-waves') + 1]) if '--tail-waves' in sys.argv else 1
+    STORE = re.compile(r'^\s*(?!if\b|for\b|while\b|switch\b|return\b)[A-Za-z_]\w*\(')
     if split == 'block':   # the second pass: the block on the gather pass's record, then the tail on wave 0
-        recomputed, saved, record, where = split_layout(xf_word, pre, tail, f16vars)
-        if XF12:
+        recomputed, saved, record, where = split_layout(xf_word, pre, tail, f16vars, compact)
+        if compact:
+            restore = ['            ' + (f'{v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + {64 * 14}u + {len(saved)}u * l_ + {n}u]));' if v in f16vars
+                                      else f'{v} = arena.w[rr2_rec + {64 * 14}u + {len(saved)}u * l_ + {n}u];') for n, v in enumerate(saved)]
+        elif XF12:
             nw = (len(saved) + 1) // 2
             restore = [f'            {v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + {XBASE}u + {nw}u * l_ + {n // 2}u] >> {16 * (n & 1)}u));'
                        for n, v in enumerate(saved)]
@@ -324,14 +347,34 @@ def main():
           restore = ['            ' + (f'{v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u]));' if v in f16vars
                                      else f'{v} = arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u];') for n, v in enumerate(saved)]
         load[2:2] = restore
+        hdv = ('uint HDV(uint row, uint col) { return col < 4u ? uint(float16BitsToUint16(HD[row * 4u + col])) : 0u; }\n\n'
+               if TW > 1 else
+               'uint HDV(uint row, uint col) { return col < 4u ? uint(float16BitsToUint16(HD[gl_SubgroupID * 256u + row * 4u + col])) : 0u; }\n\n')
+        if TW > 1:
+            stores_ = [i for i, l in enumerate(tail) if STORE.match(l)]
+            if len(stores_) % TW:
+                raise SystemExit(f'--tail-waves {TW}: {len(stores_)} stores do not split evenly')
+            def tail_part_(w):
+                mine = set(stores_[w * len(stores_) // TW:(w + 1) * len(stores_) // TW])
+                return [l for i, l in enumerate(tail) if i not in stores_ or i in mine]
+            tail_block = ''.join(
+                f'    if (rr2_valid && gl_SubgroupID == {w}u) {{\n' +
+                "    // the gather's index arithmetic the tail reads\n" + '\n'.join(recomputed) + '\n' +
+                '\n'.join(load + keep) + '\n' + '\n'.join(tail_part_(w)) + '\n    }\n'
+                for w in range(TW))
+            valid = f'gl_SubgroupID < {TW}u && gl_WorkGroupID.x < rr2_gx'
+        else:
+            tail_block = ('    if (rr2_valid) {\n' +
+                "    // the gather's index arithmetic the tail reads\n" + '\n'.join(recomputed) + '\n' +
+                '\n'.join(load + keep) + '\n' + '\n'.join(tail) + '\n    }\n')
+            valid = 'gl_SubgroupID < 1u && gl_WorkGroupID.x < rr2_gx'
         text = (
-            head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n#define RR2_XF_ARENA 1\n' + ('#define RR2_XF12 1\n' if XF12 else '') +
-            block + '\nuint HDV(uint row, uint col) { return col < 4u ? uint(float16BitsToUint16(HD[gl_SubgroupID * 256u + row * 4u + col])) : 0u; }\n\n'
+            head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n#define RR2_XF_ARENA 1\n' +
+            ('#define RR2_XF12 1\n' if XF12 else '') + ('#define RR2_XF14 1\n' if compact else '') +
+            block + '\n' + hdv +
             'void main()\n{\n' + '\n'.join(body[:nd]) + '\n' + where +
-            '    const bool rr2_valid = gl_SubgroupID < 1u && gl_WorkGroupID.x < rr2_gx;\n'
-            '    rr2_xf = rr2_rec;\n    rr2_block();\n    barrier();\n    if (rr2_valid) {\n' +
-            '    // the gather\'s index arithmetic the tail reads\n' + '\n'.join(recomputed) + '\n' +
-            '\n'.join(load + keep) + '\n' + '\n'.join(tail) + '\n    }\n}\n')
+            f'    const bool rr2_valid = {valid};\n'
+            '    rr2_xf = rr2_rec;\n    rr2_block();\n    barrier();\n' + tail_block + '}\n')
         # The block's windows in the reverse of the gather's dispatch order: the records the gather wrote last are
         # the ones still in the GPU's last-level cache when the block starts (the records are larger than it), and
         # reading them first keeps the rest from being evicted before it is read. Each window's work is the same;
@@ -349,11 +392,9 @@ def main():
     # Each wave runs its own copy of the tail with only the N-th part of its stores (in order: the first pixel's,
     # then the second's); the compiler drops what a copy's stores do not need. Every stored value comes from the
     # same instructions on the same values as on one wave, so the outputs are the same.
-    TW = int(sys.argv[sys.argv.index('--tail-waves') + 1]) if '--tail-waves' in sys.argv else 1
     if TW > 1 and not (dec and G == 1 and not one_wave):
         raise SystemExit('--tail-waves is for dec0_1 with one window per workgroup, on the four-wave block')
     wx = (lambda t: t) if one_wave or TW > 1 else (lambda t: t.replace('gl_WorkGroupID.x', f'({G}u * gl_WorkGroupID.x + gl_SubgroupID)'))
-    STORE = re.compile(r'^\s*(?!if\b|for\b|while\b|switch\b|return\b)[A-Za-z_]\w*\(')
     stores = [i for i, l in enumerate(tail) if STORE.match(l)]
     if TW > 1 and len(stores) % TW:
         raise SystemExit(f'--tail-waves {TW}: {len(stores)} stores do not split evenly')
