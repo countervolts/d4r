@@ -329,7 +329,7 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
 
     def test_exact_option_leaves_fixed_and_fast_recipes_unchanged(self):
         hostile = self.hostile_environment()
-        for flags_name in ("RR_F_GFX11_FLAGS", "RR_F_GFX10_FLAGS",
+        for flags_name in ("RR_F_GFX11_FLAGS", "RR_F_GFX10_FLAGS", "RR_F_FAST_FLAGS",
                            "RR_F_GFX11_FAST_FLAGS", "RR_F_GFX10_FAST_FLAGS"):
             with self.subTest(recipe=flags_name):
                 default = self.probe(flags_name, hostile)
@@ -355,6 +355,31 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
         self.assertTrue(gfx11_fast["GFX11"])
         self.assertTrue(gfx11_fast["ULTRA"])
         self.assertEqual(gfx11_fast["RELAXED"], 2)
+
+    def test_rdna4_fast_recipe_uses_the_fp8_fast_profile_only(self):
+        result = self.probe("RR_F_FAST_FLAGS", self.hostile_environment())
+        self.assertFalse(result["GFX10"])
+        self.assertFalse(result["GFX11"])
+        self.assertFalse(result["ULTRA"])   # ULTRA names the RDNA3 build
+        self.assertEqual(result["RELAXED"], 3)
+        levers = ("-DRR2_QK16", "-DRR2_VO", "-DRR2_CUBIC_ALU", "-DRR2_NO_SOFTMAX_DIV")
+        for lever in levers[:2]:
+            self.assertEqual({s for s, defs in result["DEFS"].items() if lever in defs},
+                             {"enc0", "dec0_0", "dec0_1"}, lever)
+        for lever in levers[2:]:
+            self.assertIn(lever, result["DEFS"]["enc3"])
+        standard = self.probe("RR_F_FP8_FLAGS", self.hostile_environment())
+        for stage, defs in standard["DEFS"].items():
+            for lever in levers:
+                self.assertNotIn(lever, defs, stage)
+
+    def test_rdna4_fast_model_is_built_and_listed_everywhere(self):
+        builder = (ROOT / "packaging/build_engine_models.sh").read_text()
+        self.assertRegex(builder, r'"\$\{RR_F_FAST_FLAGS\[@\]\}" python3 "\$KIT/engine/compile_rr2\.py"[^\n]*/rr-f-fast"')
+        self.assertRegex(builder, r"place rr-f-fast ")
+        for path in ("install.sh", "packaging/model_tools.py", "scripts/d4r_config.py",
+                     "tools/d4r_nvngx_shim_config.cpp", "tools/d4r_engine_compat.h"):
+            self.assertRegex((ROOT / path).read_text(), r"\brr-f-fast\b", path)
 
     def test_exact_gfx10_recipe_ignores_hostile_environment(self):
         result = self.probe("RR_F_GFX10_FLAGS", self.hostile_environment())

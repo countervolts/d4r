@@ -2525,8 +2525,8 @@ struct EngineBackendE
 // Ray Reconstruction models (engine/compile_rr.py; preset F: engine/compile_rr2.py; presets A - C, the CNN of
 // nvngx_dlssd.dll 310.3: engine/compile_rr_cnn.py): one per preset, engine\rr-d, rr-e, rr-f, rr-a, rr-b and rr-c next
 // to this DLL, or D4R_ENGINE_MODEL_RR_D_DIR / _E_DIR / _F_DIR / _A_DIR / _B_DIR / _C_DIR. Slots: 0 D, 1 E, 2 F, 3 A,
-// 4 B, 5 C, 6 F at [RayReconstruction] Speed = fast on the Vulkan engine route (engine\rr-f-gfx11-fast on RDNA3,
-// rr-f-gfx10-fast on RDNA2; the native Windows D3D12 route only knows rr-f-gfx11-fast).
+// 4 B, 5 C, 6 F at [RayReconstruction] Speed = fast on the Vulkan engine route (engine\rr-f-fast on RDNA4,
+// rr-f-gfx11-fast on RDNA3, rr-f-gfx10-fast on RDNA2; the native Windows D3D12 route only knows rr-f-gfx11-fast).
 struct EngineBackendR
 {
     // The model's pipelines take minutes to compile on a cold shader cache, so each preset's model loads on a thread

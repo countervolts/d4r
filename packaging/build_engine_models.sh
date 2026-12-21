@@ -6,7 +6,7 @@
 #        bash d4r/tools/build-engine-models.sh --find-proton      prints the Proton it would use (or nothing)
 #        bash d4r/tools/build-engine-models.sh --list-sr-models   prints the Super Resolution models it builds here
 #        bash d4r/tools/build-engine-models.sh --gpu-arch         prints the GPU target (gfx1201; for install.sh's cache)
-#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-gfx11-fast, rr-f-gfx10, rr-f-gfx10-fast)   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
+#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-fast, rr-f-gfx11-fast, rr-f-gfx10, rr-f-gfx10-fast)   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
 #   Super Resolution    engine/e, f, k, k-ldr, l, l-ldr, m, m-ldr
 #                       NVIDIA's DLSS keeps these weights packed in nvngx_dlss.dll; they are read where NGX unpacks
 #                       them: the bundled D3D12 test app renders one frame per model through this d4r folder under
@@ -96,6 +96,14 @@ RR_F_GFX11_FLAGS=(
 # Exact stage defaults (PACK, WIDE_XT/KVS, ...) come from compile_rr2.py after rr_env has cleared the caller's values.
 RR_F_GFX10_FLAGS=(
   D4R_RR_GFX10=1 D4R_RR_GFX11=0 D4R_RR_ULTRA=0 D4R_RR_RELAXED=0
+  D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=0
+  D4R_RR_G10_QK16= D4R_RR_G10_ACC16= D4R_RR_G10_MLPSPLIT=
+  D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
+)
+# Faster RDNA4 model (Speed = fast): the fp8 model with D4R_RR_ULTRA=1's RDNA4 profile (engine/rr/README.md "RDNA4
+# fast"). Fast by definition, so --exact leaves this recipe unchanged.
+RR_F_FAST_FLAGS=(
+  D4R_RR_GFX11=0 D4R_RR_GFX10=0 D4R_RR_ULTRA=1 D4R_RR_RELAXED=3
   D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=0
   D4R_RR_G10_QK16= D4R_RR_G10_ACC16= D4R_RR_G10_MLPSPLIT=
   D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
@@ -291,6 +299,9 @@ if (( DO_RR )); then
     run "$name.log" env "${RR_ENV_CLEAR[@]}" "${flags[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
     place "$name" "$WORK/$name" $(model_files "$WORK/$name") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
   done
+  # [RayReconstruction] Speed = fast on RDNA4: F's fp8 model with the RDNA4 fast profile (not bit-exact)
+  run rr-f-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-fast" --ptx-dir "$WORK/ptx-f"
+  place rr-f-fast "$WORK/rr-f-fast" $(model_files "$WORK/rr-f-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
   # [RayReconstruction] Speed = fast: F's RDNA3 model in this GPU's own arithmetic (compile_rr2.py D4R_RR_ULTRA=1, not bit-exact)
   run rr-f-gfx11-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX11_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx11-fast" --ptx-dir "$WORK/ptx-f"
   place rr-f-gfx11-fast "$WORK/rr-f-gfx11-fast" $(model_files "$WORK/rr-f-gfx11-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv

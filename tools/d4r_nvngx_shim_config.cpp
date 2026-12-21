@@ -390,10 +390,9 @@ void load_portable_config()
     else if (!rrBackend.empty() && rrBackend != "auto")
         g_portable.notes.push_back("d4r.ini: [RayReconstruction] Backend must be dlss or fsr, not '" +
                                    rrBackend + "'; using dlss");
-    // Speed (preset F on RDNA3, and on RDNA2's Vulkan engine route): exact (the default: NVIDIA's arithmetic,
-    // bit-identical to the CUDA path), fast (engine\rr-f-gfx11-fast on RDNA3, rr-f-gfx10-fast on RDNA2 on the Vulkan
-    // engine route only: the no-prune int8 DP4A fast model; the native Windows D3D12 route knows only
-    // rr-f-gfx11-fast and runs RDNA2 exact); ultra and fastest are old names for fast.
+    // Speed (preset F): exact (the default: the standard model), fast (on the Vulkan engine route engine\rr-f-fast on
+    // RDNA4, rr-f-gfx11-fast on RDNA3 and rr-f-gfx10-fast on RDNA2; the native Windows D3D12 route knows only
+    // rr-f-gfx11-fast and runs the others exact); ultra and fastest are old names for fast.
     // engine/rr/README.md "Ultra". A missing folder falls back to exact.
     std::string rrSpeed = ascii_lower(ini_value(ini, "rayreconstruction", "Speed"));
     if (rrSpeed == "ultra" || rrSpeed == "fastest")
@@ -521,7 +520,7 @@ void load_portable_config()
         bool on = false;
         if (enabled.empty() || enabled == "auto")
         {
-            for (const wchar_t* model : {L"k", L"k-ldr", L"m", L"m-ldr", L"l", L"l-ldr", L"rr-d", L"rr-e", L"rr-f", L"rr-d-gfx11", L"rr-e-gfx11", L"rr-f-gfx11", L"rr-f-gfx11-fast", L"rr-f-gfx10", L"rr-f-gfx10-fast"})
+            for (const wchar_t* model : {L"k", L"k-ldr", L"m", L"m-ldr", L"l", L"l-ldr", L"rr-d", L"rr-e", L"rr-f", L"rr-f-fast", L"rr-d-gfx11", L"rr-e-gfx11", L"rr-f-gfx11", L"rr-f-gfx11-fast", L"rr-f-gfx10", L"rr-f-gfx10-fast"})
             {
                 const DWORD attributes = GetFileAttributesW((dir + L"\\engine\\" + model).c_str());
                 if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))

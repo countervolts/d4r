@@ -3371,7 +3371,7 @@ void plugin_draw_tab(void*)
                             "FSR RR: AMD FSR Ray Regeneration, then DLSS Super Resolution.\n"
                             "Applies at once; Save INI keeps it ([Plugin.d4r] Denoiser).");
 
-        // Speed ([RayReconstruction] Speed, D4R_RR_SPEED): preset F on RDNA3, and on RDNA2's Vulkan engine route
+        // Speed ([RayReconstruction] Speed, D4R_RR_SPEED): preset F on the Vulkan engine route, and RDNA3's D3D12 one
         // (native Windows D3D12 only has RDNA3's fast model); the shim falls back to the exact model when the fast
         // folder is missing.
         if (rrNow() == 0)
@@ -3392,11 +3392,11 @@ void plugin_draw_tab(void*)
                 plugin_reinit();
             }
             if (OPTI_API_HAS(&api, ItemTooltip))
-                api.ItemTooltip("DLSS RR preset F on RDNA3, and on RDNA2's Vulkan engine route.\n\n"
-                                "Exact: NVIDIA's arithmetic, bit-identical.\n"
-                                "Fast: an approximate model (engine/rr-f-gfx11-fast on RDNA3; "
-                                "rr-f-gfx10-fast, the no-prune int8 DP4A fast model, on RDNA2, Vulkan "
-                                "engine route only: the native Windows D3D12 route has only RDNA3's fast model).\n"
+                api.ItemTooltip("DLSS RR preset F, on the Vulkan engine route or (RDNA3) native Windows D3D12.\n\n"
+                                "Exact: the standard model.\n"
+                                "Fast: an approximate model (engine/rr-f-fast on RDNA4, "
+                                "rr-f-gfx11-fast on RDNA3, rr-f-gfx10-fast on RDNA2; the native "
+                                "Windows D3D12 route has only RDNA3's).\n"
                                 "Fast needs its model from install.sh; otherwise Exact.\n"
                                 "Save INI keeps it ([Plugin.d4r] Speed).");
         }

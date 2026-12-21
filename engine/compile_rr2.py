@@ -91,6 +91,11 @@ GFX11 = os.environ.get('D4R_RR_GFX11') == '1' or GFX10
 # parts without their guards, and the operand layouts below (weight position copy, wide K/V, hoisted and shuffled
 # operands). Not bit-exact: engine/rr/README.md "Ultra". Each default below is the profile's; the env still overrides.
 ULTRA = GFX11 and not GFX10 and os.environ.get('D4R_RR_ULTRA') == '1'
+# D4R_RR_ULTRA=1 without D4R_RR_GFX11: the RDNA4 fast profile ([RayReconstruction] Speed = fast, engine/rr-f-fast):
+# rank-16 QK + folded Wv*Wo on the C = 32 outer stages (enc0, dec0_0, dec0_1), 12-word gather records + 4-band
+# gather/enc0 overlap, and ALU cubic softmax across all stages. Not bit-exact; each lever can still be overridden.
+FAST_RDNA4 = (not GFX11) and os.environ.get('D4R_RR_ULTRA') == '1'
+FAST_ANY = ULTRA or FAST_RDNA4
 _U_KVS = 'enc0 enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'
 _U_XS = 'enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0'
 # the ultra build's rr2_m.comp and rr2_g1.glsl (the RDNA3 operand layouts of 2026-12-14 and the relaxed attention) live in
@@ -99,20 +104,25 @@ RRSRC = HERE / 'rr' / 'ultra' if ULTRA else HERE / 'rr'
 RRINC = ([f'-I{HERE / "rr" / "ultra"}'] if ULTRA else []) + [f'-I{HERE / "rr"}']
 if ULTRA:
     os.environ['D4R_RR2_BLOCK_DIR'] = str(RRSRC)   # (engine/rr/gen_rr2_enc0.py's block for the hybrid stages)
-# ultra: rank-16 queries / keys in these stages (their Wqk have 99% of their energy in 16 dimensions; rr2_pack.py
-# rotates the weights, rr2_m.comp RR2_QK16 skips the other half). rr2_pack.py reads the same variable.
-if ULTRA:
+# ultra / RDNA4 fast: rank-16 queries / keys in these stages (their Wqk have 98.5-99.6% of their energy in 16
+# dimensions; rr2_pack.py rotates the weights, rr2_w.comp / rr2_m.comp RR2_QK16 skips the other half).
+if FAST_ANY:
     os.environ.setdefault('D4R_RR2_QK16', 'enc0 dec0_0 dec0_1')
-QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if ULTRA else set()
-# ultra: encoder 0's gather and block dispatched in bands of window rows ("bN" stage option, runtime_rr2.inc;
-# gen_rr2_enc0.py reads D4R_RR2_BANDS=1 too: the block's grid from its parameters)
-BANDS = int(os.environ.get('D4R_RR2_BANDS_N', '4')) if ULTRA and os.environ.get('D4R_RR2_BANDS', '1') != '0' else 0
-# ultra: the C = 32 stages' value and out-projections folded into one matrix per head (rr2_pack.py D4R_RR2_VO: Wv Wo,
-# exact in the binary16 position copy; rr2_m.comp RR2_VO adds P V' straight into the attention sum)
-if ULTRA:
+QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if FAST_ANY else set()
+# ultra / RDNA4 fast: encoder 0's gather and block dispatched in bands of window rows ("bN" stage option,
+# runtime_rr2.inc; gen_rr2_enc0.py reads D4R_RR2_BANDS=1 too: the block's grid from its parameters)
+BANDS = int(os.environ.get('D4R_RR2_BANDS_N', '4')) if FAST_ANY and os.environ.get('D4R_RR2_BANDS', '1') != '0' else 0
+# ultra / RDNA4 fast: the C = 32 stages' value and out-projections folded into one matrix per head (rr2_pack.py
+# D4R_RR2_VO: Wv Wo; rr2_w.comp / rr2_m.comp RR2_VO adds P V' straight into the attention sum)
+if FAST_ANY:
     os.environ.setdefault('D4R_RR2_VO', 'enc0 dec0_0 dec0_1')
-VO = set(os.environ.get('D4R_RR2_VO', '').split()) if ULTRA else set()
-# ultra: keys merged in vertical pairs in these C = 32 stages (rr2_m.comp RR2_KMERGE)
+VO = set(os.environ.get('D4R_RR2_VO', '').split()) if FAST_ANY else set()
+# RDNA4 fast: ALU cubic softmax polynomial in f16vec2 instead of global LUT gathers (rr_exact.glsl cubic2_alu;
+# skipped on dec1_0 where it raises VGPR pressure), and deferred softmax reciprocal (RR2_NO_SOFTMAX_DIV: keeps
+# unnormalized softmax numerators in FP8's normal range and saves per-element divides).
+CUBIC_ALU = (not GFX11) and os.environ.get('D4R_RR2_CUBIC_ALU', '1' if FAST_RDNA4 else '0') == '1'
+NO_SOFTMAX_DIV = (not GFX11) and os.environ.get('D4R_RR2_NO_SOFTMAX_DIV', '1' if FAST_RDNA4 else '0') == '1'
+# ultra: keys merged in vertical pairs in these C = 32 stages (ultra/rr2_m.comp RR2_KMERGE)
 KMERGE = set(os.environ.get('D4R_RR2_KMERGE', '').split()) if ULTRA else set()
 GFX11_DEFS = (['-DRR_GFX11', '-DRR_G11_FAST'] +
               (['-DRR2_G11_CODE2'] if os.environ.get('D4R_RR2_G11_CODE2', '0') == '1' else []) +
@@ -262,8 +272,10 @@ def gfx11_defs(stage, allow_int8=True):
         (['-DRR_G11_QKV_ROLLED'] if GFX11 and os.environ.get('D4R_RR_G11_QKV_ROLLED') == '1' else []) + \
         ([f'-DRR_G11_KPAD={os.environ["D4R_RR_G11_KPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_KPAD') else []) + \
         ([f'-DRR_G11_VPAD={os.environ["D4R_RR_G11_VPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_VPAD') else []) + \
-        (['-DRR2_QK16'] if ULTRA and stage in QK16 else []) + \
-        (['-DRR2_VO'] if ULTRA and stage in VO else []) + \
+        (['-DRR2_QK16'] if FAST_ANY and stage in QK16 else []) + \
+        (['-DRR2_VO'] if FAST_ANY and stage in VO else []) + \
+        (['-DRR2_CUBIC_ALU'] if CUBIC_ALU and stage != 'dec1_0' else []) + \
+        (['-DRR2_NO_SOFTMAX_DIV'] if NO_SOFTMAX_DIV else []) + \
         (['-DRR2_KMERGE'] if ULTRA and stage in KMERGE else []) + \
         (['-DRR_G10_P1LOOP', '-DRR_G10_P1PVLOOP', '-DRR_G10_WSTORE'] if GFX10 else []) + \
         (['-DRR_G10_MERGE_LOOP'] if GFX10 and stage in G10_MERGE_LOOP else []) + \
