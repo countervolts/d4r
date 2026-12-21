@@ -277,7 +277,10 @@ class Builder:
         """Ray Reconstruction model NAME from nvngx_dlssd.dll alone, with its D3D12 shaders"""
         dll, engine, out = self.runtime / 'nvngx_dlssd.dll', self.kit / 'engine', self.work / name
         gfx11 = name in RR_GFX11_MODELS
-        previous = os.environ.get('D4R_RR_GFX11'), os.environ.get('D4R_RR_ULTRA')
+        # a D4R_RR_* / D4R_RR2_* / D4R_PTX2RR_* variable left in the user's environment must not change the model
+        # (build-engine-models.sh clears them the same way)
+        previous = {k: v for k, v in os.environ.items() if k.startswith(('D4R_RR_', 'D4R_RR2_', 'D4R_PTX2RR_'))}
+        for variable in previous: del os.environ[variable]
         os.environ['D4R_RR_GFX11'] = '1' if gfx11 else '0'
         os.environ['D4R_RR_ULTRA'] = '1' if name in RR_FAST_MODELS else '0'
         try:
@@ -289,9 +292,8 @@ class Builder:
                 self.python(f'{name}.log', engine / 'rr' / 'build_native_model.py', '--dll', dll,
                             name.removesuffix('-gfx11')[-1].upper(), out)
         finally:
-            for variable, value in zip(('D4R_RR_GFX11', 'D4R_RR_ULTRA'), previous):
-                if value is None: os.environ.pop(variable, None)
-                else: os.environ[variable] = value
+            for variable in ('D4R_RR_GFX11', 'D4R_RR_ULTRA'): os.environ.pop(variable, None)
+            os.environ.update(previous)
         self.python(f'{name}-d3d12.log', engine / 'compile_rr_dxil.py', out)
         if name in RR_FAST_MODELS and not self.exact_decoders(out):
             print(f'  {name}: skipped (no rr-f-gfx11 to take its decoders from); Speed = fast runs exact')
