@@ -96,7 +96,8 @@ class OptiScalerConfigTests(unittest.TestCase):
             (repo / 'scripts').mkdir(parents=True)
             for name in ('package_release.sh', 'configure_optiscaler.py', 'stage_optiscaler.py', 'check_glibc_compat.sh',
                          'check_redistributable.py', 'private_d3d12_core.py', 'stage_engine_kit.sh',
-                         'stage_native_kernels.sh', 'pe_add_import.py'):
+                         'stage_native_kernels.sh', 'pe_add_import.py',
+                         'patch_optiscaler_tls.py'):
                 shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
             shutil.copytree(ROOT / 'packaging', repo / 'packaging')
             for name in ('LICENSE', 'NOTICE'):
