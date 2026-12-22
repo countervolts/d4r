@@ -1,0 +1,157 @@
+#version 460
+// d4r engine, preset M: the stages around the network for RDNA4, a 64-lane wave per block of 4x4 tokens (8x8 render
+// pixels), a pixel a lane. STAGE 0 is enc0_m.comp (the features and their embedding), STAGE 1 dec0_m.comp (the
+// expansion of the last tokens and the reconstruction's per-pixel inputs); their bindings and parameters. The same
+// formulas in f32 without NVIDIA's binary16 roundings between the products (gather64.glsl): layer_m64.comp's M_FAST.
+// The matrices are re-tiled by the runtime (runtime_m.inc tileFront) as layer_m64.comp's are, 256 bytes [n16][k16] a
+// tile, so that a lane's part of an operand is one word; the embedding's without the rows of the slots that are always
+// zero (80 of 128 left). Lanes and matrix elements: layer_m64.comp.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#ifndef PLANES
+#define PLANES 0
+#endif
+layout(local_size_x = 64) in;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define A8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define FOR(i, n) [[unroll]] for (uint i = 0u; i < uint(n); ++i)
+#define EL(i) [[unroll]] for (int i = 0; i < 4; ++i)
+#if STAGE == 0
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 size, shift, tok;
+    vec2 jitter, prevJitter;
+    vec2 mvScale, mvOffs;
+    vec2 rnd2hi, hi2rnd;
+    vec2 hiSize;
+    float changeScale, changeGain;
+    uint depthFlag, reset, frame;
+    float expo, expoPrev;
+    float halfInvX, halfInvY, renderInvX, renderInvY;
+    uint displayMv;
+    ivec2 mvMax;
+    vec2 mvPix;
+} p;
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 2) uniform sampler2D motionTex;
+layout(set = 0, binding = 3) uniform sampler2D depthTex;
+layout(set = 0, binding = 4) uniform sampler2D prevMvTex;
+layout(set = 0, binding = 5) uniform sampler2D halfTex;
+layout(set = 0, binding = 6) uniform sampler2D featTex;
+layout(set = 0, binding = 7, rg16f) uniform writeonly image2D mvAOut;
+layout(set = 0, binding = 8, rg16f) uniform writeonly image2D mvBOut;
+layout(set = 0, binding = 9, rg16f) uniform writeonly image2D mvCOut;
+layout(set = 0, binding = 10, std430) readonly buffer W8 { fe4m3vec4 w[]; } w8;        // [5][4] tiles
+layout(set = 0, binding = 11, std430) readonly buffer W16 { f16vec4 w[]; } w16;        // the bias, 16 equal rows of 64
+layout(set = 0, binding = 12, std430) readonly buffer Noise { uint16_t n[]; } noise;
+layout(set = 0, binding = 13, std430) writeonly buffer Out { fe4m3vec4 a[]; } outb;    // the tokens, 64 channels
+#define ENC0_DISPLAY_MV 1
+#define EP p
+#define KT 5u
+#define NT 4u
+#include "gather64.glsl"
+shared uint FE[16 * 20];        // the 16 tokens' 4 x 20 features
+#else
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 size;
+    int tokW; uint reset;
+    vec2 rndOffs, rnd2hi, hiSize, histOffs;
+    float sigma, rho;
+    vec2 renderInv;
+} p;
+layout(set = 0, binding = 1) uniform sampler2D motionTex;
+layout(set = 0, binding = 2) uniform sampler2D featTex;
+layout(set = 0, binding = 3, rgba8_snorm) uniform writeonly image2D featOut;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D gateOut;
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D mixOut;
+#include "head64.glsl"
+layout(set = 0, binding = 7, std430) readonly buffer Tokens { fe4m3vec4 a[]; } tok;
+layout(set = 0, binding = 8, std430) readonly buffer W8 { fe4m3vec4 w[]; } w8;         // [4][5] tiles
+layout(set = 0, binding = 9, std430) readonly buffer W16 { f16vec4 w[]; } w16;         // the bias, 16 equal rows of 80
+#define KT 4u
+#define NT 5u
+shared uint EO[16 * 20];        // the 16 tokens' 4 x 20 values, FP8
+#endif
+
+fe4m3vec2 fp8Sat(vec2 v) { fe4m3vec2 t; saturatedConvertEXT(t, v); return t; }
+uint word8(vec4 v) { return uint(pack16(floate4m3BitsToUintEXT(fp8Sat(v.xy)))) | (uint(pack16(floate4m3BitsToUintEXT(fp8Sat(v.zw)))) << 16); }
+
+void main()
+{
+    const uint lane = gl_LocalInvocationID.x, g = lane >> 4, col = lane & 15u, cq = ((g & 1u) << 1) | (g >> 1);     // cq: the lane's word of a tile's four
+    const uint px = lane & 7u, py = lane >> 3, slot = (((py >> 1) * 4u + (px >> 1)) * 4u + (py & 1u) * 2u + (px & 1u)) * 5u;
+    B8 b[KT];
+#if STAGE == 0
+    const ivec2 block = 8 * ivec2(gl_WorkGroupID.xy) - p.shift;
+    {
+        uint o[5];
+        gather64(block + ivec2(px, py), o);
+        FOR(k, 5) FE[slot + k] = o[k];
+    }
+    memoryBarrierShared(); barrier();
+    FOR(k, KT) { const fe4m3vec4 v = uintBitsToFloate4m3EXT(unpack8(FE[col * 20u + 4u * k + cq])); EL(i) b[k][i] = v[i]; }
+    const ivec2 t = (block >> 1) + ivec2(int(col & 3u), int(col >> 2));
+    const bool ok = t.x >= 0 && t.y >= 0 && t.x < p.tok.x && t.y < p.tok.y;
+    const uint token = uint(t.y * p.tok.x + t.x);
+#else
+    const uvec2 t = 4u * gl_WorkGroupID.xy + uvec2(col & 3u, col >> 2);
+    const uint token = t.y * uint(p.tokW) + t.x;
+    FOR(k, KT)
+    {
+#if PLANES
+        const fe4m3vec4 v = tok.a[((k >> 1) * 16u * gl_NumWorkGroups.x * gl_NumWorkGroups.y + token) * 8u + 4u * (k & 1u) + cq];
+#else
+        const fe4m3vec4 v = tok.a[token * 16u + 4u * k + cq];
+#endif
+        EL(i) b[k][i] = v[i];
+    }
+#endif
+    FOR(n, NT)
+    {
+        ACC y;
+        { const f16vec4 v = w16.w[4u * n + cq]; EL(i) y[i] = float(v[i]); }
+        FOR(k, KT)
+        {
+            const fe4m3vec4 v = w8.w[(col * 4u + cq) + 64u * (k * NT + n)];
+            A8 a; EL(i) a[i] = v[i];
+            y = coopMatMulAdd(a, b[k], y);
+        }
+#if STAGE == 0
+        const vec4 v = clamp(vec4(y[0], y[1], y[2], y[3]), vec4(-6.2831855), vec4(6.2831855));
+#if PLANES
+        if (ok) outb.a[((n >> 1) * uint(p.tok.x * p.tok.y) + token) * 8u + 4u * (n & 1u) + cq] = fe4m3vec4(fp8Sat(v.xy), fp8Sat(v.zw));
+#else
+        if (ok) outb.a[token * 16u + 4u * n + cq] = fe4m3vec4(fp8Sat(v.xy), fp8Sat(v.zw));
+#endif
+#else
+        EO[col * 20u + 4u * n + cq] = word8(vec4(y[0], y[1], y[2], y[3]));
+#endif
+    }
+#if STAGE == 1
+    memoryBarrierShared(); barrier();
+    const ivec2 at = 8 * ivec2(gl_WorkGroupID.xy) + ivec2(px, py);
+    if (at.x >= p.size.x || at.y >= p.size.y) return;
+#define V4(k) vec4(uintBitsToFloate4m3EXT(unpack8(EO[slot + k])))
+    const vec4 v0 = V4(0u), v1 = V4(1u), v2 = V4(2u), v3 = V4(3u), v4 = V4(4u);
+    // values: 0, 1, 10 gates; 2..5 feature; 6..9 its blend; 11..13 mix; 14, 15, 16 covariance
+    const float K = 1.442695;
+    const vec3 gates = 1.0 / (exp2(vec3(v0.xy, v2.z) * -K) + 1.0), m = vec3(v2.w, v3.xy), ex = exp2((m - max(max(m.x, m.y), m.z)) * K);
+    const vec2 mix2 = ex.xy * (1.0 / (ex.x + ex.y + ex.z)), dev = inversesqrt(exp2(v3.zw * -K) + 1.0);
+    STORE_HEAD(at, gates, mix2, dev, 1.0 / (exp2(v4.x * (p.rho * -2.0 * K)) + 1.0))
+    // the recurrent feature: the new value and its reprojected history
+    const vec2 f = fma(vec2(at) + 0.5 - p.rndOffs, p.rnd2hi, texelFetch(motionTex, at, 0).xy), ih = 2.0 / p.hiSize, size = vec2(p.size);
+    vec4 hist = textureLod(featTex, clamp(fma(f, size / p.hiSize, p.histOffs) * p.renderInv, 0.5 * p.renderInv, (size - 0.5) * p.renderInv), 0.0);
+    if (p.reset != 0u || !(max(abs(fma(f.x, ih.x, -1.0)), abs(fma(f.y, ih.y, -1.0))) <= 1.0)) hist = vec4(0.0);
+    const vec4 now = fma(1.0 / (exp2(vec4(v0.zw, v1.xy) * (2.0 * K)) + 1.0), vec4(-2.0), vec4(1.0));
+    const vec4 gate = 1.0 / (exp2(vec4(v1.zw, v2.xy) * -K) + 1.0);
+    imageStore(featOut, at, fma(now - hist, gate, hist));
+#endif
+}

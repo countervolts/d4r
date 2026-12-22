@@ -84,6 +84,30 @@ int main() {
             ini.write_text('[Engine]\nExperimentalVkHip=invalid\n')
             self.assertEqual(subprocess.run(command,env=env,capture_output=True).returncode,2)
 
+    def test_m_and_l_are_exact_unless_asked_for_speed(self):
+        for name in ('packaging/d4r.ini', 'config/d4r.ini.default'):
+            config = configparser.ConfigParser(inline_comment_prefixes=(';',))
+            config.read(ROOT / name)
+            self.assertEqual(config['DLSS']['Speed'], 'exact')
+            self.assertFalse(config.getboolean('Kernels', 'PreferAccuracy'))
+        with tempfile.TemporaryDirectory() as directory:
+            ini = Path(directory) / 'd4r.ini'
+            env = {k: v for k, v in os.environ.items() if not k.startswith('D4R_')}
+            command = ['python3', str(ROOT / 'scripts/d4r_config.py'), '--config', str(ini)]
+            for text, want in (('', None), ('Speed = auto\n', None), ('Speed = exact\n', '0'), ('Speed = Fast\n', '1')):
+                ini.write_text('[DLSS]\n' + text)
+                out = subprocess.run(command, env=env, text=True, capture_output=True, check=True).stdout
+                if want is None:
+                    self.assertNotIn('D4R_ENGINE_M_FAST', out)
+                else:
+                    self.assertIn(f'export D4R_ENGINE_M_FAST={want}\n', out)
+            ini.write_text('[DLSS]\nSpeed = invalid\n')
+            self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 2)
+        # the engine: only on request, and never with PreferAccuracy
+        runtime = (ROOT / 'engine/runtime_m.inc').read_text()
+        self.assertIn('m.fast = m.wave64 && set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY");', runtime)
+        self.assertIn('portable_set("D4R_ENGINE_M_FAST", speed == "fast" ? "1" : "0");', shim_source(ROOT))
+
     def test_profile_log_interval_validation_and_environment_precedence(self):
         with tempfile.TemporaryDirectory() as temporary:
             ini = Path(temporary) / 'd4r.ini'

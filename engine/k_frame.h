@@ -131,7 +131,8 @@ void validateKShape(const Shape& shape);
 // A replay case (d4r-k and the D3D12 runner; test_frame.py and prepare_frames.py write them): one declaration per
 // line. "output W H" or "shape FILE"; "history COLOR LUMA FEATURE" (seed images); "image ID FILE W H CHANNELS BITS"
 // (raw float texels, ids in order); "frame INPUT OUTPUT WINDOWS COLOR MOTION DEPTH" (captured parameter blocks) or
-// "frame_auto COLOR MOTION DEPTH EXPOSURE RATIO SCALE RESET JX JY MSX MSY MOX MOY SHARPNESS" (makeKFrameParams).
+// "frame_auto COLOR MOTION DEPTH EXPOSURE RATIO SCALE RESET JX JY MSX MSY MOX MOY SHARPNESS
+// [display-motion] [regular-depth]" (makeKFrameParams).
 struct KCaseImage { std::string file; uint32_t w = 0, h = 0; int channels = 0, bits = 0; };
 struct KCaseFrame {
     InputParams input{}; OutputParams output{};

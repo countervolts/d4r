@@ -370,6 +370,11 @@ KCase loadKCase(const std::string& file) {
               >> settings.jitter[0] >> settings.jitter[1] >> settings.motionScale[0] >> settings.motionScale[1]
               >> settings.motionOffset[0] >> settings.motionOffset[1] >> settings.sharpness;
             if (!s || f.color >= result.images.size() || reset > 1) throw std::runtime_error("malformed standard frame declaration");
+            // optional: "display-motion" (the motion image has the output's size) and "regular-depth"
+            for (std::string option; s >> option;)
+                if (option == "display-motion") settings.displayMotion = true;
+                else if (option == "regular-depth") settings.depthInverted = false;
+                else throw std::runtime_error("unknown frame option " + option);
             settings.renderWidth = result.images[f.color].w; settings.renderHeight = result.images[f.color].h; settings.reset = reset != 0;
             auto params = makeKFrameParams(result.shape, settings);
             f.input = params.input; f.output = params.output; f.windows = result.shape.layers; f.autoWindows = true;

@@ -87,6 +87,13 @@ def main(argv):
         else:
             fail(f"[DLSS] Model {model!r}: use one of {', '.join(list(PRESETS) + list(MODEL_ALIASES))} or a preset number")
 
+    # Speed: exact (default) | fast: M and L on the engine on RDNA4 without NVIDIA's 16-bit roundings
+    dlss_speed = get("DLSS", "Speed")
+    if dlss_speed is not None and dlss_speed.lower() not in ("auto", "default"):
+        if dlss_speed.lower() not in ("exact", "fast"):
+            fail(f"[DLSS] Speed {dlss_speed!r}: use exact or fast")
+        env["D4R_ENGINE_M_FAST"] = "1" if dlss_speed.lower() == "fast" else "0"
+
     if flag("OptiScaler", "FollowPresets") is False:
         env["D4R_FOLLOW_OPTISCALER"] = "0"
     if flag("OptiScaler", "Fsr4") is False:

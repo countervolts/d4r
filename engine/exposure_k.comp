@@ -140,6 +140,29 @@ void main()
     const ivec2 base = ivec2(gl_WorkGroupID.xy) * 32 + ivec2(t & 7u, t >> 3) * 4;
     const ivec2 grid = p.sampleSize;
     float sum = 0.0;
+#ifndef D4R_HLSL
+    // The sixteen texels are fetched before any of them is used: fetched in the sum's loop (below, the D3D12 build's),
+    // each waited for the previous one. The same terms in the same order; one past the grid's edge fetches the grid's
+    // last texel and adds +0.
+    ivec2 from[4];
+    for (int k = 0; k < 4; ++k)
+        from[k] = p.origin + ivec2(floor(fma(vec2(min(base + k, grid - 1)) / vec2(grid - 1), vec2(p.size - 1), vec2(0.5))));
+    vec3 tx[16];
+    for (int k = 0; k < 16; ++k) tx[k] = texelFetch(colorTex, ivec2(from[k & 3].x, from[k >> 2].y), 0).rgb;
+    for (int k = 0; k < 16; ++k)
+    {
+        const vec3 c = tx[k];
+        const bool inside = base.x + (k & 3) < grid.x && base.y + (k >> 2) < grid.y;
+#if LOG_MEAN
+        precise const float luma = p.scale * fma(c.b, 0.25, fma(c.r, 0.25, 0.5 * c.g));
+        if (inside && luma > 0.0 && !isinf(luma))
+            sum += (log2(luma + 1e-6) * uintBitsToFloat(0x3F317218u)) * p.invCount;
+#else
+        const float luma = p.scale * (0.25 * c.r + 0.5 * c.g + 0.25 * c.b);
+        sum += inside ? p.invCount * min(max(luma, 0.0), 10000.0) : 0.0;
+#endif
+    }
+#else
     for (int y = 0; y < 4; ++y)
         for (int x = 0; x < 4; ++x)
         {
@@ -166,6 +189,7 @@ void main()
             sum += p.invCount * min(max(luma, 0.0), 10000.0);
 #endif
         }
+#endif
     part[t] = sum;
     barrier();
     if (t == 0u)

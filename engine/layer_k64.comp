@@ -9,7 +9,8 @@
 //     weights_w64.bin (compile_k.py wave64_weights)
 //   - a lane holds four elements of a 16x16 matrix instead of eight: the elementwise work takes half the instructions
 //   - position-only attention with 32 channels (enc0, dec0) multiplies by Wv Wo in one step (K_WVO)
-//   - the head (dec0) is the compact one, the 32 channels per token the output stage reads (engine/vkhip/head32.h)
+//   - the head (dec0) is the sixteen values per token that the output stage takes of it, and is folded into the MLP's
+//     second matrices (compile_k.py head16)
 //   - the activation is f32, which both of the SIMD's vector units run at once
 // Otherwise the same products in the same order; the f32 sums over a token (its norm and its softmax) add their terms in
 // another order. The output is as far from NVIDIA's as layer.comp's (engine/README.md). Defines as layer.comp's.
@@ -149,16 +150,17 @@ void main()
 #if POSATTN
             FOR(kt, 4) P[kt] = tileB(wb.w[tb + (wv * 256u + kt * 4u)]);
 #else
-            f16vec4 e[4];
+            vec4 e[4];
             vec4 sum = vec4(0.0);
             FOR(kt, 4) {
                 ACC s = acc4(wb.w[tb + (wv * 256u + kt * 4u)]);
                 PROD(s, K[kt][0], Q[wv][0], K[kt][1], Q[wv][1])
-                e[kt] = softmax_exp(half4(s));
-                sum += vec4(e[kt]);
+                EL(i) e[kt][i] = s[i];
+                e[kt] = softmax_exp(e[kt]);
+                sum += e[kt];
             }
-            const float16_t rc = float16_t(1.0 / float(float16_t(colSum(sum))));
-            FOR(kt, 4) P[kt] = tileB(e[kt] * rc);
+            const float rc = 1.0 / colSum(sum);
+            FOR(kt, 4) P[kt] = tileB(f16vec4(e[kt] * rc));
 #endif
             MB O[2];
             FOR(c, 2) {
@@ -175,17 +177,31 @@ void main()
     // ------------------------------------------------------------ MLP on the stream (gain folded into fc1), added to it
     MB m[4][C / 16];
     {
+#if !HEAD
         f16vec4 b2[C / 16];
         FOR(nt, NT) b2[nt] = wb.w[(p.o[3] + cb) / 4u + 4u * nt];
+#endif
         FOR(wv, 4) FOR(nt, NT) {
             precise f16vec4 y = half4(acc[wv][nt]) + x0[wv][nt];
-            precise f16vec4 z = y + b2[nt];
             m[wv][nt] = tileB(y);
+#if !HEAD
+            precise f16vec4 z = y + b2[nt];
             acc[wv][nt] = acc4(z);
+#endif
         }
     }
+#if HEAD
+    // this block's output is only read by the head: its sixteen sums start with the stream's part, and the MLP adds its own
+    ACC ho[4];
+    {
+        const uint rw = RW(p.o[106], 16u);
+        const ACC b = bias(p.o[107], 0u);
+        FOR(wv, 4) ho[wv] = b;
+        FOR(kt, NT) { MA w = tileA(TW(rw, 16u, kt, 0u)); FOR(wv, 4) ho[wv] = coopMatMulAdd(w, m[wv][kt], ho[wv]); }
+    }
+#endif
     [[dont_unroll]] for (uint br = 0u; br < UC / 8u; ++br) {
-        const uint ob1 = p.o[45u + 3u * br], rw1 = RW(p.o[44u + 3u * br], 32u), rw2 = RW(p.o[46u + 3u * br], UC);
+        const uint ob1 = p.o[45u + 3u * br], rw1 = RW(p.o[44u + 3u * br], 32u), rw2 = RW(p.o[46u + 3u * br], HEAD != 0 ? 16u : UC);
         MB g[4][2];
         FOR(c, 2) {
             const ACC b = bias(ob1, c);
@@ -197,28 +213,22 @@ void main()
             }
             FOR(wv, 4) g[wv][c] = gelu(a[wv]);
         }
+#if HEAD
+        { MA w0 = tileA(TW(rw2, 16u, 0u, 0u)), w1 = tileA(TW(rw2, 16u, 1u, 0u)); FOR(wv, 4) PROD(ho[wv], w0, g[wv][0], w1, g[wv][1]) }
+#else
         FOR(nt, NT) {
             MA w0 = tileA(TW(rw2, UC, 0u, nt)), w1 = tileA(TW(rw2, UC, 1u, nt));
             FOR(wv, 4) PROD(acc[wv][nt], w0, g[wv][0], w1, g[wv][1])
         }
+#endif
     }
 
     // ------------------------------------------------------------ outputs
 #define OUTV const bool inside = ty >= 0 && ty < p.Hh && tx >= 0 && tx < p.W; const uint dst = uint(ty * p.W + tx);
 #if HEAD
-    {
-        const uint rw = RW(p.o[106], 32u);
-        ACC ho[4][2];
-        FOR(nt, 2) { const ACC b = bias(p.o[107], nt); FOR(wv, 4) ho[wv][nt] = b; }
-        FOR(wv, 4) FOR(kt, NT) m[wv][kt] = tileB(half4(acc[wv][kt]));
-        FOR(nt, 2) FOR(kt, NT) {
-            MA w = tileA(TW(rw, 32u, kt, nt));
-            FOR(wv, 4) ho[wv][nt] = coopMatMulAdd(w, m[wv][kt], ho[wv][nt]);
-        }
-        FOR(wv, 4) {
-            TOK(wv) OUTV
-            if (inside) FOR(nt, 2) out0.a[dst * 8u + cb / 4u + 4u * nt] = half4(ho[wv][nt]);
-        }
+    FOR(wv, 4) {
+        TOK(wv) OUTV
+        if (inside) out0.a[dst * 4u + cb / 4u] = half4(ho[wv]);
     }
 #else
     FOR(wv, 4) {

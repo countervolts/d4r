@@ -96,6 +96,13 @@ ULTRA = GFX11 and not GFX10 and os.environ.get('D4R_RR_ULTRA') == '1'
 # gather/enc0 overlap, and ALU cubic softmax across all stages. Not bit-exact; each lever can still be overridden.
 FAST_RDNA4 = (not GFX11) and os.environ.get('D4R_RR_ULTRA') == '1'
 FAST_ANY = ULTRA or FAST_RDNA4
+# D4R_RR2_FOLD: the rank-16 QK and the folded Wv*Wo below also in the default RDNA4 build for Linux (its 64-lane shaders'
+# arithmetic is not the exact one either, LEAN_DEFS); D4R_RR2_LEAN=0 or D4R_RR2_FOLD=0 leaves them out. rr2_pack.py reads it.
+_plain = (not GFX11 and int(os.environ.get('D4R_RR_RELAXED', '3') or 0) >= 3 and sys.platform != 'win32' and
+          os.environ.get('D4R_RR2_LEAN', '1') != '0' and os.environ.get('D4R_RR2_WAVE64', '1') == '1' and
+          os.environ.get('D4R_RR_FUSE') != '1' and os.environ.get('D4R_RR_MIX') != '1')
+FOLD = FAST_ANY or (_plain and os.environ.get('D4R_RR2_FOLD', '1') != '0')
+os.environ['D4R_RR2_FOLD'] = '1' if FOLD else '0'
 _U_KVS = 'enc0 enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'
 _U_XS = 'enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0'
 # engine/rr/ultra holds the RDNA3 forms of rr2_m.comp and rr2_g1.glsl: the operand layouts of 2026-12-14, and the relaxed
@@ -110,21 +117,21 @@ RRINC = ([f'-I{HERE / "rr" / "ultra"}'] if LAYOUT else []) + [f'-I{HERE / "rr"}'
 os.environ['D4R_RR2_LAYOUT'] = '1' if LAYOUT else '0'   # (engine/rr/gen_rr2_enc0.py and rr2_pack.py: encoder 0's record)
 if LAYOUT:
     os.environ['D4R_RR2_BLOCK_DIR'] = str(RRSRC)   # (engine/rr/gen_rr2_enc0.py's block for the hybrid stages)
-# ultra / RDNA4 fast: rank-16 queries / keys in these stages (their Wqk have 98.5-99.6% of their energy in 16
+# FOLD: rank-16 queries / keys in these stages (their Wqk have 98.5-99.6% of their energy in 16
 # dimensions; rr2_pack.py rotates the weights, rr2_w.comp / rr2_m.comp RR2_QK16 skips the other half).
-if FAST_ANY:
+if FOLD:
     os.environ.setdefault('D4R_RR2_QK16', 'enc0 dec0_0 dec0_1')
-QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if FAST_ANY else set()
+QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if FOLD else set()
 # ultra / RDNA4 fast: encoder 0's gather and block dispatched in bands of window rows ("bN" stage option,
 # runtime_rr2.inc; gen_rr2_enc0.py reads D4R_RR2_BANDS=1 too: the block's grid from its parameters)
 # Both D4R_RR2_BANDS and the 12-word gather records (D4R_RR2_XF12) leave the values as they are: the exact RDNA3 build
 # (LAYOUT) and the default RDNA4 one for Vulkan (D4R_RR_RELAXED=3) have them too. Set below, once RELAXED is known.
 BANDS = 0
-# ultra / RDNA4 fast: the C = 32 stages' value and out-projections folded into one matrix per head (rr2_pack.py
+# FOLD: the C = 32 stages' value and out-projections folded into one matrix per head (rr2_pack.py
 # D4R_RR2_VO: Wv Wo; rr2_w.comp / rr2_m.comp RR2_VO adds P V' straight into the attention sum)
-if FAST_ANY:
+if FOLD:
     os.environ.setdefault('D4R_RR2_VO', 'enc0 dec0_0 dec0_1')
-VO = set(os.environ.get('D4R_RR2_VO', '').split()) if FAST_ANY else set()
+VO = set(os.environ.get('D4R_RR2_VO', '').split()) if FOLD else set()
 # RDNA4 fast: ALU cubic softmax polynomial in f16vec2 instead of global LUT gathers (rr_exact.glsl cubic2_alu;
 # skipped on dec1_0 where it raises VGPR pressure), and deferred softmax reciprocal (RR2_NO_SOFTMAX_DIV: keeps
 # unnormalized softmax numerators in FP8's normal range and saves per-element divides).
@@ -288,8 +295,8 @@ def gfx11_defs(stage, allow_int8=True):
         (['-DRR_G11_QKV_ROLLED'] if GFX11 and os.environ.get('D4R_RR_G11_QKV_ROLLED') == '1' else []) + \
         ([f'-DRR_G11_KPAD={os.environ["D4R_RR_G11_KPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_KPAD') else []) + \
         ([f'-DRR_G11_VPAD={os.environ["D4R_RR_G11_VPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_VPAD') else []) + \
-        (['-DRR2_QK16'] if FAST_ANY and stage in QK16 else []) + \
-        (['-DRR2_VO'] if FAST_ANY and stage in VO else []) + \
+        (['-DRR2_QK16'] if stage in QK16 else []) + \
+        (['-DRR2_VO'] if stage in VO else []) + \
         (['-DRR2_CUBIC_ALU'] if CUBIC_ALU and stage != 'dec1_0' else []) + \
         (['-DRR2_NO_SOFTMAX_DIV'] if NO_SOFTMAX_DIV else []) + \
         (['-DRR2_KMERGE'] if ULTRA and stage in KMERGE else []) + \
@@ -352,8 +359,19 @@ WAVE64 = ({s: ('rr2_x.comp', []) for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', '
 if RELAXED < 3 or GFX11 or FUSE_DEFS or os.environ.get('D4R_RR_MIX') == '1' or \
         os.environ.get('D4R_RR2_WAVE64', '0' if sys.platform == 'win32' else '1') != '1':
     WAVE64 = {}
+# ... with the activation and the softmax in f32 and the symmetric score tiles computed once (w64_math.glsl, rr2_x.comp and
+# rr2_w.comp RR2_LEAN); D4R_RR2_LEAN=0: the arithmetic of the 32-lane shaders, byte-identical to them
+LEAN_DEFS = ['-DRR2_LEAN'] if os.environ.get('D4R_RR2_LEAN', '1') != '0' else []
 # the native downsampler (rr2_down_opt.comp) instead of the translated one
 NATIVE_DOWN = RELAXED >= 3 and not GFX11 and sys.platform != 'win32' and os.environ.get('D4R_RR2_NATIVE_DOWN', '1') != '0'
+# ... and, with the lean arithmetic, the native output filter and downsampler for a 64-lane wave (rr2_post64.comp,
+# rr2_down64.comp)
+NATIVE_POST = NATIVE_DOWN and bool(WAVE64) and bool(LEAN_DEFS) and os.environ.get('D4R_RR2_NATIVE_POST', '1') != '0'
+# the bindings it was written for (with others, e.g. D4R_RR2_POOLED=rgba32f, the translated filter stays)
+POST_BINDINGS = ('binding = 3) uniform sampler2D T24;', 'binding = 4) uniform sampler2D T32;', 'binding = 5) uniform sampler2D T40;',
+                 'binding = 6) uniform sampler2D T48;', 'binding = 7) uniform sampler2D T56;', 'binding = 8) uniform sampler2D T64;',
+                 'binding = 9) uniform sampler2D T72;', 'binding = 10, rgba16f) uniform writeonly image2D S96;',
+                 'binding = 11, rgb10_a2) uniform writeonly image2D S120;', 'binding = 12, std430) buffer XBuf16 ')
 # The deep stages that can also run split over several workgroups per window (rr2_m.comp RR2_PHASE 1 - 4, KIND 0 and 3):
 # <stage>_p1.spv ... _p4.spv and a "phases" line in rr.txt; the runtime uses them for a stage with fewer windows than
 # the GPU has compute units (enc5 at 1280x720) and the single shader otherwise. D4R_RR2_PHASES=0 builds none.
@@ -530,7 +548,7 @@ def main():
                                    check=True, stdout=subprocess.DEVNULL)
             if stage in WAVE64:   # before the stage's own line, for the runtime to know it when it creates the pipeline
                 src, extra = WAVE64[stage]
-                glsl(capped, [*defs, *extra, f'-I{work}', *RRINC, str(HERE / 'rr' / src)], out / f'{stage}_w64.spv')
+                glsl(capped, [*defs, *extra, *LEAN_DEFS, f'-I{work}', *RRINC, str(HERE / 'rr' / src)], out / f'{stage}_w64.spv')
                 lines.append(f'wave64 {stage} {stage}_w64.spv')
             if launch is None:
                 (out / f'{stage}.args').write_bytes(blocks[stage])
@@ -608,8 +626,16 @@ def main():
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'gen_rr2_enc0.py'), str(find_module(a.ptx_dir, kernel)),
                                 str(generated), str(work / f'{stage}_x.comp'), *hybrid_args, *how, '--wave64'],
                                check=True, stdout=subprocess.DEVNULL)
-                glsl(capped, [*defs, f'-I{work}', *RRINC, str(work / f'{stage}_x.comp')], out / f'{stage}_w64.spv')
-                lines.append(f'wave64 {stage} {stage}_w64.spv')
+                glsl(capped, [*defs, *LEAN_DEFS, f'-I{work}', *RRINC, str(work / f'{stage}_x.comp')], out / f'{stage}_w64.spv')
+                # and with the code around the block written for the same wave (rr2_gather64.glsl, rr2_tail64.glsl): encoder 0
+                # then needs no gather pass
+                merged = (split or stage == 'dec0_1') and LEAN_DEFS and os.environ.get('D4R_RR2_MERGED', '1') != '0'
+                if merged:
+                    subprocess.run([sys.executable, str(HERE / 'rr' / 'gen_rr2_enc0.py'), str(find_module(a.ptx_dir, kernel)),
+                                    str(generated), str(work / f'{stage}_a.comp'), '--one-wave', '--merged',
+                                    *(['--dec0_1'] if stage == 'dec0_1' else [])], check=True, stdout=subprocess.DEVNULL)
+                    glsl(capped, [*defs, *LEAN_DEFS, f'-I{work}', *RRINC, str(work / f'{stage}_a.comp')], out / f'{stage}_a64.spv')
+                lines.append(f'wave64 {stage} {stage}_w64.spv' + (f' {stage}_a64.spv' if merged else ''))
             if not UNGUARDED and G10_RELAX_LEVEL < 2 and not gather:   # (rr2_gather10.glsl does not rely on exact conversions)
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
                                check=True, stdout=subprocess.DEVNULL)
@@ -617,7 +643,16 @@ def main():
             # the RDNA2 int8 model's and the default RDNA4 one's downsampler is the native GLSL equivalent (the same
             # images; RX 9070 XT, 1920x1080 -> 3840x2160: the output passes 1.28 -> 1.14 ms); the generated json above
             # still supplies the argument/surface/buffer metadata and the manifest line stays the ptx2rr.py one
-            src = HERE / 'rr' / 'rr2_down_opt.comp' if stage == 'down' and (G10_INT8 or NATIVE_DOWN) else generated
+            src = generated
+            if stage == 'down' and (G10_INT8 or NATIVE_DOWN):
+                src = HERE / 'rr' / ('rr2_down64.comp' if NATIVE_POST else 'rr2_down_opt.comp')
+            if stage == 'post' and NATIVE_POST:
+                text = generated.read_text()
+                if 'S120, int' in text and all(b in text for b in POST_BINDINGS):
+                    src = HERE / 'rr' / 'rr2_post64.comp'
+                else:
+                    print('compile_rr2.py: the output filter has other bindings than rr2_post64.comp; keeping the translated one',
+                          file=sys.stderr)
             if stage == 'post' and G10_LEAN:
                 from rr_lean_post import lean_post
                 src = out / 'post.lean.comp'

@@ -1,0 +1,201 @@
+#version 460
+// Preset F's output filter for RDNA4 (compile_rr2.py NATIVE_POST): the same filter as the translated rr2_post_kernel, written
+// for a 64-lane wave. One lane does two output pixels, one above the other, of the intermediate image (1.5 times the output):
+//   - the network's colour and three features at the pixel: 4 x 4 input texels, each with its own Gaussian (three
+//     coefficients a texel), the two pixels' exponents and sums in f32 (v_fma_mix_f32, both halves of the wave in one cycle);
+//   - the history at up to four motion vectors, in the order of their weights until these reach 0.9 (Catmull-Rom, 5 taps);
+//   - the two blends of both (one is the next frame's history, the other the picture), and the half size history.
+// The radiance curve is log2(1 + 100 x) * CURVE; the colours in between are kept as L = 100 x, so that decoding is
+// exp2(y / CURVE) - 1 and a change of exposure is one factor. The images differ from the translated kernel's by its binary16
+// roundings and by the 1/256 steps of its Catmull-Rom table.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_quad : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer ParamBlock { uint w[]; } param;
+layout(set = 0, binding = 2, std430) buffer Arena16 { uint16_t h[]; } arena16;
+layout(set = 0, binding = 2, std430) buffer Arena32 { uint w[]; } arena;
+layout(set = 0, binding = 3) uniform sampler2D FEAT;      // the network's three features
+layout(set = 0, binding = 4) uniform sampler2D MVW;       // the four motion vectors' weights
+layout(set = 0, binding = 5) uniform sampler2D KERNEL;    // the texels' Gaussians
+layout(set = 0, binding = 6) uniform sampler2D HIST;
+layout(set = 0, binding = 7) uniform sampler2D MV03;      // motion vectors 0 and 3
+layout(set = 0, binding = 8) uniform sampler2D MV2;
+layout(set = 0, binding = 9) uniform sampler2D MV1;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D HIST_OUT;
+layout(set = 0, binding = 11, rgb10_a2) uniform writeonly image2D HALF_OUT;
+layout(set = 0, binding = 12, std430) readonly buffer Exposure { float e[4]; } expo;
+#define PI(o) int(param.w[(o) >> 2])
+#define PF(o) uintBitsToFloat(param.w[(o) >> 2])
+
+const float CURVE = 0.30103000998497009 * 0.36000001430511475;   // log2 -> log10, times 0.36
+const float UNCURVE = 3.3219280948873622 / 0.36000001430511475;
+const float LOW = 9.9999997473787516e-05, HIGH = 3.0;             // the curve's range
+const float EPS = 1.0000000133514320e-10;
+// 21 rows of 12 texels: x colour r g, y colour b and feature 0, z features 1 and 2, w the Gaussian's x^2 and y^2; and its xy
+shared uvec4 TEX[252];
+shared float XY[252];
+
+uint pack2(vec2 v) { return packFloat2x16(f16vec2(v)); }   // (packHalf2x16 may round toward zero)
+float curve(float l) { return log2(max(1.0 + l, LOW)) * CURVE; }
+vec3 curve3(vec3 l) { return vec3(curve(l.x), curve(l.y), curve(l.z)); }
+// The history's binary16 store: RADV's truncates an f32, the kernel rounds it first. Without the half place added here half
+// of the values are one place low, every frame anew: the picture settled 0.0005 darker (of a tone-mapped 0..1).
+vec4 half4(vec3 v) { return vec4(uintBitsToFloat(floatBitsToUint(v) + 0x1000u), 0.0); }
+vec3 uncurve3(vec3 y, float n)   // y * n, limited to [LOW, HIGH] -> L
+{
+    return exp2(clamp(y * (n * UNCURVE), vec3(LOW * UNCURVE), vec3(HIGH * UNCURVE))) - 1.0;
+}
+// an integer fetch outside the image is zero (constant 0: the image load does that itself, engine/runtime_rr.inc)
+layout(constant_id = 0) const bool RR_ROBUST_IMAGES = false;
+vec4 fetch0(sampler2D t, ivec2 c)
+{
+    if (RR_ROBUST_IMAGES) return texelFetch(t, c, 0);   // (w: see MV03's use)
+    return any(greaterThanEqual(uvec2(c), uvec2(textureSize(t, 0)))) ? vec4(0.0) : texelFetch(t, c, 0);
+}
+
+struct Cand { float w; vec2 mv; };
+void order(inout Cand a, inout Cand b)   // the larger weight first
+{
+    const bool s = a.w < b.w;
+    const Cand t = a;
+    a.w = s ? b.w : a.w; a.mv.x = s ? b.mv.x : a.mv.x; a.mv.y = s ? b.mv.y : a.mv.y;
+    b.w = s ? t.w : b.w; b.mv.x = s ? t.mv.x : b.mv.x; b.mv.y = s ? t.mv.y : b.mv.y;
+}
+
+// The history at p (in pixels), times w. Catmull-Rom with the middle taps of both axes merged, without the four corners. The
+// merged tap's place is w2 / (w1 + w2) = f - 0.465 f (1 - f) (1 - 2 f) within 0.0012 texel (the sampler has steps of 1 / 256).
+vec3 history(vec2 p, float w, vec2 mid, vec2 inv, vec3 cur, float scale)
+{
+    const vec2 far = abs(p - mid) - mid;   // mid < 0: no history
+    const vec2 q = floor(p - 0.5) + 0.5;
+    const vec2 f = p - q, g = 1.0 - f, fg = -0.5 * f * g;
+    const vec2 w0 = fg * g, w3 = fg * f, wm = 1.0 - fg;   // (w0 + w3 = fg)
+    const vec2 mv_ = q * inv, at = fma(fma(fg, 0.93 - 1.86 * f, f), inv, mv_), a0 = mv_ - inv, a3 = fma(vec2(2.0), inv, mv_);
+    const float n = w / fma(wm.y, -wm.x, wm.x + wm.y);   // the five weights' sum
+    const float nx = n * wm.y, ny = n * wm.x;
+    vec3 r = textureLod(HIST, at, 0.0).rgb * (nx * wm.x);
+    r = fma(textureLod(HIST, vec2(a0.x, at.y), 0.0).rgb, vec3(nx * w0.x), r);
+    r = fma(textureLod(HIST, vec2(at.x, a0.y), 0.0).rgb, vec3(ny * w0.y), r);
+    r = fma(textureLod(HIST, vec2(at.x, a3.y), 0.0).rgb, vec3(ny * w3.y), r);
+    r = fma(textureLod(HIST, vec2(a3.x, at.y), 0.0).rgb, vec3(nx * w3.x), r);
+    [[branch]] if (max(far.x, far.y) > 0.0) r = curve3(cur * scale) * w;   // the picture itself, at the history's exposure
+    return r;
+}
+
+// One pixel: out1 the new history (L), out2 the picture (encoded)
+void blend(ivec2 px, vec2 src, vec2 invIn, float ws, vec3 col, vec3 feat, out vec3 out1, out vec3 out2)
+{
+    const float e0 = expo.e[0], e1 = expo.e[1], e2 = expo.e[2];
+    const float n = 1.0 / max(ws, EPS);
+    const vec3 cur = uncurve3(col, n);
+    const ivec2 at = ivec2(floor(src));
+    const vec2 uv = src * invIn;
+    const vec4 mvw = textureLod(MVW, uv, 0.0), m03 = fetch0(MV03, at);
+    Cand c0 = Cand(mvw.x, m03.xy), c1 = Cand(mvw.y, textureLod(MV1, uv, 0.0).xy), c2 = Cand(mvw.z, fetch0(MV2, at).xy),
+         c3 = Cand(mvw.w, m03.zw);
+    order(c0, c1); order(c2, c3); order(c0, c2); order(c1, c3); order(c1, c2);
+    const float w0 = clamp(c0.w, 0.0, 1.0), w1 = clamp(c1.w, 0.0, 1.0), w2 = clamp(c2.w, 0.0, 1.0), w3 = clamp(c3.w, 0.0, 1.0);
+    const float wn = 1.0 / max(w0 + w1 + w2 + w3, EPS);
+    const vec2 mid = (param.w[52] & 0xffu) != 0u ? vec2(-1.0) : 0.5 * vec2(PI(148), PI(152));
+    const vec2 inv = vec2(PF(160), PF(164)), p = vec2(px) + 0.5;
+    const float scale = e1 * e2;
+    float t = w0 * wn;
+    vec3 h = history(p + c0.mv, t, mid, inv, cur, scale);
+    [[branch]] if (t < 0.9) {
+        h += history(p + c1.mv, w1 * wn, mid, inv, cur, scale);
+        t += w1 * wn;
+        [[branch]] if (t < 0.9) {
+            h += history(p + c2.mv, w2 * wn, mid, inv, cur, scale);
+            t += w2 * wn;
+            [[branch]] if (t < 0.9) {
+                h += history(p + c3.mv, w3 * wn, mid, inv, cur, scale);
+                t += w3 * wn;
+            }
+        }
+    }
+    vec3 old = uncurve3(h, 1.0 / t) * (e0 / e1);
+    const float a = clamp(PF(128) * feat.x, 0.0, 1.0);
+    vec2 m = feat.yz * n;
+    m = fma(vec2(a), 1.0 - m, m);
+    const bool bad = isnan(old.x + old.y + old.z + m.x + m.y);   // then the picture alone
+    old = bad ? cur : old;
+    m = bad ? vec2(1.0) : m;
+    const vec3 d = cur - old;
+    out1 = fma(d, vec3(m.x), old);
+    out2 = curve3(fma(d, vec3(m.y), old));
+}
+
+void main()
+{
+    const uint id = gl_LocalInvocationIndex;
+    const ivec2 org = ivec2(PI(176), PI(180)), group = ivec2(gl_WorkGroupID.xy) * ivec2(16, 32);
+    const vec2 step_ = vec2(PF(132), PF(136)), jit = vec2(PF(140), PF(144)), invIn = vec2(PF(200), PF(204));
+    const ivec2 first = ivec2(step_ * vec2(org + group));   // the window's texel (2, 2)
+    if (id < 252u) {
+        const ivec2 at = clamp(first + ivec2(id % 12u, id / 12u) - 2, ivec2(0), ivec2(PI(168), PI(172)) - 1);
+        const uint a = (param.w[0] >> 2) + 2u * uint(PI(8) * at.y + at.x);
+        const f16vec2 rg = unpackFloat2x16(arena.w[a]), b_ = unpackFloat2x16(arena.w[a + 1u]);
+        const vec3 c = curve3(vec3(rg, b_.x) * 100.0), f = texelFetch(FEAT, at, 0).rgb, k = texelFetch(KERNEL, at, 0).rgb;
+        TEX[id] = uvec4(pack2(c.xy), pack2(vec2(c.z, f.x)), pack2(f.yz), pack2(k.xy * -0.72134751081466675));
+        XY[id] = k.z * -1.4426950216293335;
+    }
+    memoryBarrierShared(); barrier();
+
+    const ivec2 loc = group + ivec2(id % 16u, 2u * (id / 16u)), px0 = org + loc, px1 = px0 + ivec2(0, 1);
+    const vec2 s0 = fma(vec2(px0) + 0.5, step_, jit), s1 = vec2(s0.x, fma(float(px1.y) + 0.5, step_.y, jit.y));
+    const vec2 b0 = floor(s0 - 0.5);
+    const float dx0 = b0.x + 0.5 - s0.x;
+    const vec2 dy = b0.y + 0.5 - vec2(s0.y, s1.y);   // (the lower pixel uses the upper one's rows)
+    const uint tex0 = uint(12 * (int(b0.y) + 1 - first.y) + int(b0.x) + 1 - first.x);
+    vec3 col0 = vec3(0.0), col1 = vec3(0.0), feat0 = vec3(0.0), feat1 = vec3(0.0);
+    float ws0 = 0.0, ws1 = 0.0;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const float dx = dx0 + float(i - 1), dxx = dx * dx;
+        [[unroll]] for (int j = 0; j < 4; ++j) {
+            const uint t = tex0 + uint(12 * j + i);
+            const uvec4 v = TEX[t];
+            const float dy0 = dy.x + float(j - 1), dy1 = dy.y + float(j - 1);
+            const f16vec2 k = unpackFloat2x16(v.w), rg = unpackFloat2x16(v.x), bf = unpackFloat2x16(v.y), ff = unpackFloat2x16(v.z);
+            const float u = dx * XY[t], q = dxx * float(k.x);
+            const float g0 = exp2(fma(dy0, fma(dy0, float(k.y), u), q)), g1 = exp2(fma(dy1, fma(dy1, float(k.y), u), q));
+            ws0 += g0; ws1 += g1;
+            col0 = vec3(fma(float(rg.x), g0, col0.x), fma(float(rg.y), g0, col0.y), fma(float(bf.x), g0, col0.z));
+            col1 = vec3(fma(float(rg.x), g1, col1.x), fma(float(rg.y), g1, col1.y), fma(float(bf.x), g1, col1.z));
+            feat0 = vec3(fma(float(bf.y), g0, feat0.x), fma(float(ff.x), g0, feat0.y), fma(float(ff.y), g0, feat0.z));
+            feat1 = vec3(fma(float(bf.y), g1, feat1.x), fma(float(ff.x), g1, feat1.y), fma(float(ff.y), g1, feat1.z));
+        }
+    }
+
+    const ivec2 size = ivec2(PI(148), PI(152)), end = min(size, ivec2(PI(184), PI(188))), tile = ivec2(PI(192), PI(196));
+    const bool x_ = px0.x < end.x, in0 = x_ && px0.y < end.y, in1 = x_ && px1.y < end.y;
+    const uint rgAt = param.w[26] >> 2, bAt = param.w[28] >> 1;
+    vec3 sum = vec3(0.0);
+    float cnt = 0.0;
+    [[branch]] if (in0) {
+        vec3 h, o;
+        blend(px0, s0, invIn, ws0, col0, feat0, h, o);
+        imageStore(HIST_OUT, px0, half4(curve3(h)));
+        [[branch]] if (loc.x < tile.x && loc.y < tile.y) {
+            const uint a = uint(tile.x * loc.y + loc.x);
+            arena.w[rgAt + a] = pack2(o.xy); arena16.h[bAt + a] = float16BitsToUint16(float16_t(o.z));
+        }
+        sum = h; cnt = 1.0;
+    }
+    [[branch]] if (in1) {
+        vec3 h, o;
+        blend(px1, s1, invIn, ws1, col1, feat1, h, o);
+        imageStore(HIST_OUT, px1, half4(curve3(h)));
+        [[branch]] if (loc.x < tile.x && loc.y + 1 < tile.y) {
+            const uint a = uint(tile.x * (loc.y + 1) + loc.x);
+            arena.w[rgAt + a] = pack2(o.xy); arena16.h[bAt + a] = float16BitsToUint16(float16_t(o.z));
+        }
+        sum += h; cnt += 1.0;
+    }
+    // the half size history: the mean of 2 x 2 pixels of it
+    sum += subgroupQuadSwapHorizontal(sum); cnt += subgroupQuadSwapHorizontal(cnt);
+    [[branch]] if ((px0.x & 1) == 0 && cnt > 0.0 && all(lessThan(px0 >> 1, (size + 1) >> 1)))
+        imageStore(HALF_OUT, px0 >> 1, vec4(curve3(sum / cnt) * 0.40816324949264526, 1.0));
+}

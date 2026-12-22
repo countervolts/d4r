@@ -154,6 +154,9 @@ for STAGE in enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 
         cp "$TMP/rr2_$STAGE.hsaco" "$MODEL/hip/rr2_$STAGE.hsaco"
         continue
     fi
+    # the native blocks read the plain projections (the translated stages follow the model's own shader)
+    ! grep -qs -e '"-DRR2_VO"' "$MODEL/native-work/$STAGE/defs.json" ||
+        { echo "$STAGE has folded projections: build the F model with D4R_RR2_FOLD=0 for its native block" >&2; exit 2; }
     HS=2
     case "$STAGE" in enc3|enc5|dec4_0|dec3_0|dec3_1) HS=4 ;; dec0_0) HS=1 ;; esac
     HS="${D4R_RRVK_HS:-$HS}"

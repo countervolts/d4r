@@ -101,10 +101,12 @@ def main():
     if stage in qk_rank_env():
         image = qk_low_rank(image, stage)
     w = dll_weights(bytes(image), stage)
-    # ultra (compile_rr2.py D4R_RR2_QK16): queries / keys of rank 16. The scores are q . q^T with q = x . Wqk, so
+    # compile_rr2.py FOLD, set for ultra, the RDNA4 fast profile and the default RDNA4 build
+    fold = os.environ.get('D4R_RR2_FOLD', os.environ.get('D4R_RR_ULTRA', '0')) == '1'
+    # (D4R_RR2_QK16): queries / keys of rank 16. The scores are q . q^T with q = x . Wqk, so
     # Wqk = U S V^T gives the same scores from x . U S; its first 16 columns go to the head's first channel tile
     # (slots 0 - 15), the rest are zero and rr2_m.comp RR2_QK16 skips them
-    if os.environ.get('D4R_RR_ULTRA') == '1' and stage in os.environ.get('D4R_RR2_QK16', '').split():
+    if fold and stage in os.environ.get('D4R_RR2_QK16', '').split():
         i32 = inter(32)
         heads = []
         for m in w['wqk']:   # C (k order) x 32 FP8 codes
@@ -114,12 +116,12 @@ def main():
                 r[:, i32[j]] = u[:, j] * s[j]
             heads.append(q8(r))
         w['wqk'] = np.array(heads, w['wqk'].dtype)
-    # ultra (compile_rr2.py D4R_RR2_VO, C = 32 only): each head's value projection times its out-projection, one C x C
+    # (D4R_RR2_VO, C = 32 only): each head's value projection times its out-projection, one C x C
     # matrix in the value projection's place (V' = x Wv Wo, so P V' is the head's share of the attention sum). The
     # FP8 image gets its rounding; the exact product goes to the binary16 position copy (OUT.h.f16pos.npz, read by
     # widen_weights.py --pos)
     f16pos = {}
-    vo = os.environ.get('D4R_RR_ULTRA') == '1' and stage in os.environ.get('D4R_RR2_VO', '').split()
+    vo = fold and stage in os.environ.get('D4R_RR2_VO', '').split()
     if stage in EXPAND:
         C, CL, NH, NB = EXPAND[stage]
         kind, CM, guide = 2, 0, 0

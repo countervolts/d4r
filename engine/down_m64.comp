@@ -1,0 +1,87 @@
+#version 460
+// d4r engine, presets M and L: the downsample (down_m.comp) for RDNA4's fast set, on 64-lane waves. The same filter and
+// bindings, in f32 (a wave64 issues f32 minima, maxima and fused adds on both vector units) and with the work the
+// neighbouring outputs share done once: an invocation filters four columns of a source row, then two rows of an output
+// column. The codes are filtered as the integers they are; their scale goes into the range expansion's factor.
+// The workgroups are 64x8 output pixels where down_m.comp's are 8x64: a wave then reads four source rows instead of 32,
+// so a load touches an eighth of the cache lines.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#define OUTPUT_STORE_F32
+#include "output_store.glsl"
+#ifndef LDR
+#define LDR 0
+#endif
+#define BLOCK_X 64
+#define BLOCK_Y 8
+#define TILE_H (3 * BLOCK_Y / 2 + 4)     // source rows of the block
+layout(local_size_x = BLOCK_X, local_size_y = BLOCK_Y / 2) in;
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 srcSize;
+    ivec2 outOrigin;
+    ivec2 colOrigin, colSize;
+    vec2 out2rnd, rndOffs;
+    float expo;
+} p;
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 2, FINAL_OUTPUT_FORMAT) uniform writeonly FINAL_OUTPUT_IMAGE outImg;
+layout(set = 0, binding = 3, std430) readonly buffer Src { uint w[]; } src;
+shared float rows[TILE_H * BLOCK_X * 3];
+
+const float W0 = -0.041347627, W1 = 0.087289415, W2 = 0.6202144, W3 = 0.37212864, W4 = -0.038284853;
+// the five taps of an even output coordinate; an odd one takes them mirrored
+vec3 taps(vec3 a, vec3 b, vec3 c, vec3 d, vec3 e) { return fma(e, vec3(W4), fma(d, vec3(W3), fma(c, vec3(W2), fma(b, vec3(W1), a * W0)))); }
+vec3 unpack(uint w) { return vec3(float(w & 2047u), float((w >> 11) & 2047u), float(w >> 22)); }
+void main()
+{
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 base = ivec2(3 * BLOCK_X / 2, 3 * BLOCK_Y / 2) * ivec2(gl_WorkGroupID.xy) - 2;
+    const int item = lid.y * BLOCK_X + lid.x;
+    // (16 rows of 16 segments: every invocation has one)
+    {
+        const int seg = item & (BLOCK_X / 4 - 1), x0 = base.x + 6 * seg, row = clamp(base.y + item / (BLOCK_X / 4), 0, p.srcSize.y - 1) * p.srcSize.x;
+        vec3 t[10];
+        // away from the picture's sides the ten codes are one run
+        [[branch]] if (base.x >= 0 && base.x + 3 * BLOCK_X / 2 + 4 <= p.srcSize.x)
+        {
+            uint w[10];
+            [[unroll]] for (int k = 0; k < 10; ++k) w[k] = src.w[uint(row + x0) + uint(k)];
+            [[unroll]] for (int k = 0; k < 10; ++k) t[k] = unpack(w[k]);
+        }
+        else [[unroll]] for (int k = 0; k < 10; ++k) t[k] = unpack(src.w[row + clamp(x0 + k, 0, p.srcSize.x - 1)]);
+        // outputs centred on texels 2, 4, 5 and 7, each within the range of its taps
+        const vec3 a0 = min(t[3], t[4]), a1 = min(t[5], t[6]), a2 = min(a0, a1), b0 = max(t[3], t[4]), b1 = max(t[5], t[6]), b2 = max(b0, b1);
+        vec3 v[4];
+        v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), min(t[2], a0)), max(max(t[0], t[1]), max(t[2], b0)));
+        v[1] = clamp(taps(t[6], t[5], t[4], t[3], t[2]), min(t[2], a2), max(t[2], b2));
+        v[2] = clamp(taps(t[3], t[4], t[5], t[6], t[7]), min(t[7], a2), max(t[7], b2));
+        v[3] = clamp(taps(t[9], t[8], t[7], t[6], t[5]), min(min(t[7], t[8]), min(t[9], a1)), max(max(t[7], t[8]), max(t[9], b1)));
+        const uint at = uint(item) * 12u;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) { rows[at + 3u * q] = v[q].x; rows[at + 3u * q + 1u] = v[q].y; rows[at + 3u * q + 2u] = v[q].z; }
+    }
+    memoryBarrierShared(); barrier();
+    const ivec2 pix = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_X, BLOCK_Y) + ivec2(lid.x, 2 * lid.y);
+    if (3 * pix.x >= 2 * p.srcSize.x || 3 * pix.y >= 2 * p.srcSize.y) return;
+    const uint o = uint(3 * lid.y * BLOCK_X + lid.x) * 3u;
+    vec3 t[7];
+    [[unroll]] for (uint k = 0u; k < 7u; ++k) { const uint i = o + k * uint(3 * BLOCK_X); t[k] = vec3(rows[i], rows[i + 1u], rows[i + 2u]); }
+    const vec3 lo = min(min(t[2], t[3]), t[4]), hi = max(max(t[2], t[3]), t[4]);
+    vec3 v[2];
+    v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), lo), max(max(t[0], t[1]), hi));
+    v[1] = clamp(taps(t[6], t[5], t[4], t[3], t[2]), min(min(t[5], t[6]), lo), max(max(t[5], t[6]), hi));
+    [[unroll]] for (int r = 0; r < 2; ++r)
+    {
+        const ivec2 q = pix + ivec2(0, r);
+#if LDR
+        const vec3 lin = v[r] * vec3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
+#else
+        // code / (2047 or 1023) / PACK, the logarithm's inverse (10^(v / 0.36) - 1) / 100, the exposure
+        const float K = 3.3219281 / 0.36, inv = 0.01 / (p.expo == 0.0 ? 1.0 : p.expo);
+        const vec3 lin = fma(exp2(v[r] * vec3(0.0011968734906986356 * K, 0.0011968734906986356 * K, 0.002394916955381632 * K)), vec3(inv), vec3(-inv));
+#endif
+        const ivec2 c = clamp(ivec2(floor((vec2(q) + 0.5) * p.out2rnd + p.rndOffs)), ivec2(0), p.colSize - 1) + p.colOrigin;
+        if (3 * q.y < 2 * p.srcSize.y) imageStore(outImg, p.outOrigin + q, finalOutputValue(vec4(lin, texelFetch(colorTex, c, 0).a)));
+    }
+}

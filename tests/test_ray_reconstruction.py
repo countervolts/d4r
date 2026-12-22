@@ -368,10 +368,16 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
                              {"enc0", "dec0_0", "dec0_1"}, lever)
         for lever in levers[2:]:
             self.assertIn(lever, result["DEFS"]["enc3"])
+        # the standard model shares the rank-16 QK and the folded projections (compile_rr2.py FOLD), an --exact one nothing
         standard = self.probe("RR_F_FP8_FLAGS", self.hostile_environment())
-        for stage, defs in standard["DEFS"].items():
-            for lever in levers:
-                self.assertNotIn(lever, defs, stage)
+        for lever in levers[:2]:
+            self.assertEqual({s for s, defs in standard["DEFS"].items() if lever in defs},
+                             {"enc0", "dec0_0", "dec0_1"}, lever)
+        exact = self.probe("RR_F_FP8_FLAGS", self.hostile_environment(), args=("--exact",))
+        for result, absent in ((standard, levers[2:]), (exact, levers)):
+            for stage, defs in result["DEFS"].items():
+                for lever in absent:
+                    self.assertNotIn(lever, defs, stage)
 
     def test_rdna4_fast_model_is_built_and_listed_everywhere(self):
         builder = (ROOT / "packaging/build_engine_models.sh").read_text()

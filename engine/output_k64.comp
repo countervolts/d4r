@@ -1,0 +1,353 @@
+#version 460
+// d4r engine, preset K: the output stage (output_k.comp) for RDNA4, on 64-lane waves. The same algorithm, bindings and
+// history formats, with the arithmetic in f32, which both of the SIMD's vector units run at once (binary16 pairs take one
+// issue for half as many values), and fewer operations:
+//   - the four taps of the luma history's filter with one factor each, and its re-exposure in closed form
+//   - the kernel's twelve taps per sub-pixel without the search for the tap with the largest exponent: f32 weights do not
+//     vanish below 2^-12, so their normalised sum stands where the reference takes that one tap
+//   - the "bright" exchange between the pixels of a quad on the wave's masks
+// The filter's positions and the table's entries keep their half precision. compile_k.py writes the *_w64.spv stages from it.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_GOOGLE_include_directive : require
+#define OUTPUT_STORE_F32
+#include "output_store.glsl"
+#ifndef LDR
+#define LDR 0
+#endif
+#ifndef HIST_PLANAR
+#define HIST_PLANAR 0
+#endif
+// (0 .. 1: the share of the blend done in linear light, output_k.comp)
+#ifndef LIN_BLEND
+#define LIN_BLEND 0.0
+#endif
+// The network's head, by who wrote it. 0: the 64-lane layers' (compile_k.py head16), 16 values a token, four a 2x2 sub-block:
+// the kernel's two, the mean of the token feature's five and the blend's. A native network's: 1: the compact one, 32 values
+// (engine/vkhip/head32.h), 2: all 40.
+layout(constant_id = 8) const uint HEAD = 0u;
+const uint HEAD_S = HEAD == 0u ? 4u : HEAD == 1u ? 8u : 10u, HEAD_T = 4u * HEAD_S, HEAD_L = HEAD_S - 1u, HEAD_F = HEAD == 2u ? 3u : 2u;
+layout(local_size_x = 16, local_size_y = 16) in;             // a wave: 16 x 4 pixels, lane x + 16 y
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    vec2 out2rnd, rndOffs, near2rnd, sub2rnd, out2tok, mvScale, mvOffs, invOut, invOutValid;
+    ivec2 colOrigin, colMax, depOrigin, depMax, mvOrigin, mvMax, outOrigin, outSize;
+    int tokW, tokH;
+    uint flags;
+    float expo, expoRatio, sharp, minAlpha, alphaThr, lutScale, kA, kB, c184, c186;
+} p;
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 2) uniform sampler2D histTex;
+layout(set = 0, binding = 3) uniform sampler2D hiresTex;
+layout(set = 0, binding = 4) uniform sampler2D motionTex;
+layout(set = 0, binding = 5) uniform sampler2D depthTex;
+#if HIST_PLANAR
+layout(set = 0, binding = 6, rg16f) uniform writeonly image2D histOut;
+layout(set = 0, binding = 12) uniform sampler2D histCgTex;
+layout(set = 0, binding = 13) uniform sampler2D histATex;
+layout(set = 0, binding = 14, r16f) uniform writeonly image2D histCgOut;
+layout(set = 0, binding = 15, r16f) uniform writeonly image2D histAOut;
+#else
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D histOut;
+#endif
+layout(set = 0, binding = 7, r16ui) uniform writeonly uimage2D hiresOut;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D tokOut;
+layout(set = 0, binding = 9, FINAL_OUTPUT_FORMAT) uniform writeonly FINAL_OUTPUT_IMAGE finalOut;
+layout(set = 0, binding = 10, std430) readonly buffer Head { float16_t h[]; } head;
+layout(set = 0, binding = 11, std430) readonly buffer Lut { uvec4 e[]; } lut;
+shared f16vec4 tileC[576];     // compressed Y, Co, Cg and alpha of the footprint, 24 texels per row
+shared float tileY[576], tileD[576];
+
+const float KNEE = uintBitsToFloat(0x3F7FBE88u);             // the compressed luma of 1000
+#if LDR
+#define compress4(L) (L)
+#define expand4(v) (v)
+float expandK(float v) { return 1.0; }
+#else
+// L * compressK(L): Reinhard below 1000, logarithmic above; a wave without any luma that high takes the first alone
+float compressK(float L)
+{
+    [[branch]] if (subgroupAll(L < 1000.0)) return 1.0 / (L + 1.0);
+    return L < 1000.0 ? 1.0 / (L + 1.0) : (log2(fma(L, 9.0, 1.0)) * 0.077016353607177734 + uintBitsToFloat(0xBC4FAE29u)) / L;
+}
+float expandK(float v)
+{
+    [[branch]] if (subgroupAll(v < KNEE)) return 1.0 / (1.0 - v);
+    return v < KNEE ? 1.0 / (1.0 - v) : (exp2((v + uintBitsToFloat(0x3C4FAE29u)) * 12.984255313873291) - 1.0) / (9.0 * v);
+}
+vec4 compress4(vec4 L) { return L * vec4(compressK(L.x), compressK(L.y), compressK(L.z), compressK(L.w)); }
+vec4 expand4(vec4 v) { return v * vec4(expandK(v.x), expandK(v.y), expandK(v.z), expandK(v.w)); }
+#endif
+#if LDR
+vec4 linExpand(vec4 v) { const vec4 c = clamp(v, 0.0, 1.0); return c / (1.02 - c); }
+vec4 linCompress(vec4 L) { return (1.02 * L) / (1.0 + L); }
+#else
+#define linExpand expand4
+#define linCompress compress4
+#endif
+vec2 roundHalfAway(vec2 x) { return trunc(x + sign(x) * 0.5); }
+ivec2 clampOrigin(ivec2 v, ivec2 origin, ivec2 hi)      // origin for v <= 0, else min(v + origin, hi)
+{
+    return min(max(v, ivec2(0)) + origin, hi);
+}
+// the filter of one axis around a fraction t: sharpened Catmull-Rom taps, the middle two mixed with a bilinear pair
+vec4 axis(float t)
+{
+    const float t2 = t * t, t3 = t2 * t;
+    const float w0 = fma(t + t3, -0.5, t2), w1 = fma(t3, 1.5, fma(t2, -2.5, 1.0)), w3 = 0.5 * (t3 - t2);
+    const float mid = w1 / (1.0 - w0 - w3);
+    const float a0 = p.sharp * w0, a1 = fma(w1 - mid, p.sharp, mid), a3 = p.sharp * w3;
+    return vec4(a0, a1, 1.0 - a0 - a1 - a3, a3);
+}
+float pass4(float a, float b, float c, float d, vec4 w) { return fma(d, w.w, fma(c, w.z, fma(b, w.y, a * w.x))); }
+#define TI(y, x) (int((uint(y) & 63u) * 24u) + (x))
+
+void main()
+{
+    const uvec2 wg = gl_WorkGroupID.xy;
+    const ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    const vec2 pc = vec2(pix) + 0.5;
+    const bool displayMv = (p.flags & 4u) != 0u;
+
+    // ------------------------------------------------------------ 1. the block's footprint of the current frame
+    const ivec2 t0 = ivec2(roundHalfAway((vec2(wg * 16u) + 0.5) * p.out2rnd + p.rndOffs) - 4.0);
+    const ivec2 t1 = ivec2(roundHalfAway((vec2(wg * 16u + 15u) + 0.5) * p.out2rnd + p.rndOffs) + 4.0);
+    const int tw = t1.x - t0.x + 1, th = t1.y - t0.y + 1;
+    const float rtw = 1.0 / float(tw);
+    for (int i = int(gl_LocalInvocationIndex); i < tw * th; i += 256)
+    {
+        const uint qy = uint((float(i) + 0.5) * rtw) & 31u;          // i / tw, i % tw
+        const ivec2 t = ivec2(i - int(qy * (uint(tw) & 63u)), int(qy)), g = t + t0;
+        const int at = TI(t.y, t.x);
+        const vec4 c = texelFetch(colorTex, clampOrigin(g, p.colOrigin, p.colMax), 0);
+        const vec3 rgb = max(c.rgb, 0.0);
+        const float half_ = 0.25 * (rgb.r + rgb.b), L = p.expo * fma(rgb.g, 0.5, half_);
+#if LDR
+        const float k = p.expo, y = L;
+#else
+        const float kl = compressK(L), k = p.expo * kl, y = L * kl;
+#endif
+        tileC[at] = f16vec4(y, 0.5 * k * (rgb.r - rgb.b), k * fma(rgb.g, 0.5, -half_), c.a);
+        tileY[at] = y;
+        // larger = nearer: regular depth is negated
+        [[branch]] if (!displayMv)
+        {
+            const float depth = texelFetch(depthTex, clampOrigin(g, p.depOrigin, p.depMax), 0).r;
+            tileD[at] = (p.flags & 2u) != 0u ? -depth : depth;
+        }
+    }
+    memoryBarrierShared(); barrier();
+
+    // ------------------------------------------------------------ the network's outputs for this pixel's 2x2 sub-block
+    const uvec2 tku = uvec2(pix) >> 1u;
+    const uint hbase = (((tku.y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tku.x >> 1u)) * HEAD_T
+                     + ((tku.y & 1u) * 2u + (tku.x & 1u)) * HEAD_S;
+    const float x = clamp(0.5 * float(head.h[hbase + HEAD_L]), -3.0, 3.0), x2 = x * x;
+    const float sig = clamp(fma((x * (x2 + 27.0)) / fma(x2, 9.0, 27.0), 0.5, 0.5), 0.0, 1.0);
+
+    // ------------------------------------------------------------ 2. motion: the nearest diagonal depth neighbour's
+    ivec2 mvAt = pix;
+    [[branch]] if (!displayMv)
+    {
+        const ivec2 ni = ivec2(roundHalfAway(pc * p.near2rnd + p.rndOffs));
+        const int di = TI(ni.y - t0.y, ni.x - t0.x);
+        const float d0 = tileD[di], dmm = tileD[di - 25], dpp = tileD[di + 25], dpm = tileD[di - 23], dmp = tileD[di + 23];
+        ivec2 dsel = ivec2(0);
+        if (d0 + 0.001 * abs(d0) < 0.5 * max(dmm + dpp, dpm + dmp))
+        {
+            float m = d0;
+            if (dmm > m) { m = dmm; dsel = ivec2(-1, -1); }
+            if (dpm > m) { m = dpm; dsel = ivec2(1, -1); }
+            if (dmp > m) { m = dmp; dsel = ivec2(-1, 1); }
+            if (dpp > m) { dsel = ivec2(1, 1); }
+        }
+        mvAt = ni + dsel;
+    }
+    const vec2 mv = texelFetch(motionTex, clampOrigin(mvAt, p.mvOrigin, p.mvMax), 0).xy;
+    const vec2 q = pc + p.mvScale * (mv + p.mvOffs);                 // where this pixel was, in output pixels
+    const vec2 qv = q * p.invOutValid;
+    bool noHist = (p.flags & 1u) != 0u || any(notEqual(clamp(qv, 0.0, 1.0), qv));
+    const vec2 huv = q * p.invOut;
+#if HIST_PLANAR
+    const vec4 hist = vec4(textureLod(histTex, huv, 0.0).rg, textureLod(histCgTex, huv, 0.0).r, textureLod(histATex, huv, 0.0).r);
+#else
+    const vec4 hist = textureLod(histTex, huv, 0.0);
+#endif
+
+    // ------------------------------------------------------------ 3. the luma history at the four sub-pixels
+    vec4 Hq;
+    {
+        const vec2 h = q * 2.0 - 0.5, base = floor(h - 0.5) + 0.5, fr = h - base;
+        const vec4 cx = axis(fr.x), cy = axis(fr.y);
+        const vec2 ts = p.invOut * 0.5, a0 = ts * (base - 0.5), d = 2.0 * ts, a1 = a0 + d, a2 = a1 + d;
+        // 5x5 texels from nine gathers (x = (0,1), y = (1,1), z = (1,0), w = (0,0))
+        vec4 g00 = textureGather(hiresTex, a0, 0), g10 = textureGather(hiresTex, vec2(a1.x, a0.y), 0), g20 = textureGather(hiresTex, vec2(a2.x, a0.y), 0);
+        vec4 g01 = textureGather(hiresTex, vec2(a0.x, a1.y), 0), g11 = textureGather(hiresTex, a1, 0), g21 = textureGather(hiresTex, vec2(a2.x, a1.y), 0);
+        vec4 g02 = textureGather(hiresTex, vec2(a0.x, a2.y), 0), g12 = textureGather(hiresTex, vec2(a1.x, a2.y), 0), g22 = textureGather(hiresTex, a2, 0);
+        // stored luma of 0.99 and above is an encoding of [0.99, 1)
+        const vec4 gm = max(max(max(g00, g10), max(g01, g11)), max(max(g02, g12), max(g22, max(g20, g21))));
+        [[branch]] if (max(max(gm.x, gm.y), max(gm.z, gm.w)) >= 0.99)
+        {
+#define SOFT(g) g = min(g, fma(g, vec4(0.001), vec4(0.98901)));
+            SOFT(g00) SOFT(g10) SOFT(g20) SOFT(g01) SOFT(g11) SOFT(g21) SOFT(g02) SOFT(g12) SOFT(g22)
+        }
+        const float T[5][5] = float[5][5](float[5](g00.w, g00.z, g10.w, g10.z, g20.w), float[5](g00.x, g00.y, g10.x, g10.y, g20.x),
+                                          float[5](g01.w, g01.z, g11.w, g11.z, g21.w), float[5](g01.x, g01.y, g11.x, g11.y, g21.x),
+                                          float[5](g02.w, g02.z, g12.w, g12.z, g22.w));
+        float R[5][2], lo[3][2], hi[3][2];
+        [[unroll]] for (int r = 0; r < 5; ++r) [[unroll]] for (int c = 0; c < 2; ++c)
+            R[r][c] = pass4(T[r][c], T[r][c + 1], T[r][c + 2], T[r][c + 3], cx);
+        [[unroll]] for (int r = 0; r < 3; ++r) [[unroll]] for (int c = 0; c < 2; ++c)
+        {
+            lo[r][c] = min(T[r + 1][c + 1], T[r + 1][c + 2]); hi[r][c] = max(T[r + 1][c + 1], T[r + 1][c + 2]);
+        }
+        [[unroll]] for (int s = 0; s < 4; ++s)
+        {
+            const int sy = s >> 1, c = s & 1;
+            const float v = pass4(R[sy][c], R[sy + 1][c], R[sy + 2][c], R[sy + 3][c], cy);
+            Hq[s] = max(min(v, max(hi[sy][c], hi[sy + 1][c])), min(lo[sy][c], lo[sy + 1][c]));
+        }
+#if !LDR
+        // The history was compressed with last frame's exposure: v -> compress(ratio * expand(v)).
+        [[branch]] if (p.expoRatio != 1.0)
+        {
+            const vec4 den = fma(Hq, vec4(p.expoRatio - 1.0), vec4(1.0));
+            // (below 1000 before and after)
+            [[branch]] if (subgroupAll(all(lessThan(Hq * max(p.expoRatio, 1.0), KNEE * den)) && all(lessThan(Hq, vec4(KNEE)))))
+                Hq = Hq * p.expoRatio / den;
+            else Hq = compress4(p.expoRatio * expand4(Hq));
+        }
+#endif
+    }
+    noHist = noHist || !(abs(hist.r + hist.g + hist.b + Hq.x + Hq.y + Hq.z + Hq.w + sig) < uintBitsToFloat(0x7F800000u));
+    const float s1 = noHist ? 1.0 : sig, ha = noHist ? 1.0 : hist.a;
+    const float f343 = fma(s1, 1.0 - ha, ha), ss = s1 * s1, f344 = fma(ha, 1.0 - ss, ss);
+    Hq = noHist ? vec4(0.0) : Hq;
+    const vec3 hc = noHist ? vec3(0.0) : hist.rgb;
+
+    // ------------------------------------------------------------ the current colour, bilinear from the tile
+    const vec2 u = vec2(f16vec2(pc * p.out2rnd + p.rndOffs - vec2(t0)));
+    const vec2 uf0 = floor(u), uf = u - uf0, ug = 1.0 - uf;
+    const int ci = TI(int(uf0.y), int(uf0.x));
+    vec4 cur = vec4(tileC[ci]) * (ug.x * ug.y);
+    cur = fma(vec4(tileC[ci + 1]), vec4(uf.x * ug.y), cur);
+    cur = fma(vec4(tileC[ci + 24]), vec4(ug.x * uf.y), cur);
+    cur = fma(vec4(tileC[ci + 25]), vec4(uf.x * uf.y), cur);
+    // "bright" anywhere in the 2x2 pixels
+    uvec4 br = subgroupBallot(cur.x > 0.8);
+    br.xy |= (br.xy >> 16) | (br.xy << 16);
+    br.xy |= ((br.xy >> 1) & 0x55555555u) | ((br.xy & 0x55555555u) << 1);
+    const bool bright = subgroupInverseBallot(br);
+
+    // ------------------------------------------------------------ 4. the network's kernel on the current luma
+    const vec2 hm = vec2(f16vec2(head.h[hbase], head.h[hbase + 1u]));
+    const vec2 m = hm / (1.0 + abs(hm));
+    const ivec2 mi = ivec2(clamp(roundEven(m * p.lutScale) + 8.0, 0.0, 15.0));
+    const uint fl = (bright ? 1024u : 0u) | ((sig < 0.25 && f343 < 0.25) ? 512u : 0u) | (p.alphaThr > f343 ? 256u : 0u);
+    const uvec4 le = lut.e[(((p.flags >> 8) & 15u) << 11) | fl | uint(mi.x << 4) | uint(mi.y)];
+    const f16vec2 l0 = unpackFloat2x16(le.x), l1 = unpackFloat2x16(le.y);
+    const float e0 = float(l0.x), e1 = float(l0.y), e2 = float(l1.x), slope = float(l1.y);
+    const float e5 = float(unpackFloat2x16(le.z).y), e6 = float(unpackFloat2x16(le.w).x);
+    const bool alongX = (le.z & 0xffffu) == 0u;                      // rows of taps step in y, taps within a row in x
+    const vec2 sp0 = vec2(f16vec2(fma(vec2(pix * 2) + 0.5, p.sub2rnd, p.rndOffs) - vec2(t0)));
+    const vec2 sp1 = vec2(f16vec2(fma(vec2(pix * 2 + 1) + 0.5, p.sub2rnd, p.rndOffs) - vec2(t0)));
+    // the sub-pixels as (A0 B0, A0 B1, A1 B0, A1 B1), A across the rows of taps and B along them
+    const vec2 posA = alongX ? vec2(sp0.y, sp1.y) : vec2(sp0.x, sp1.x), posB = alongX ? vec2(sp0.x, sp1.x) : vec2(sp0.y, sp1.y);
+    const float cA = alongX ? u.y : u.x, cB = alongX ? u.x : u.y;
+    const uint stepB = alongX ? 1u : 24u, stepA = alongX ? 24u : 1u;
+    const float a0 = floor(cA) - 1.0;
+    // (a sharp kernel can leave every weight of a sub-pixel at zero: the bilinear luma then)
+    vec4 sumW = vec4(1e-30), sumY = vec4(cur.x * 1e-30);
+    // The outer two rows of a compact kernel weigh nothing: along its axis the exponent falls by eA a row's distance squared,
+    // and the nearest rows' taps lose at most e1 / 4 to their rounding, which the rows share unless the kernel is slanted
+    const float eA = e0 - e2 * e2 / (4.0 * e1), near = 1.0 - 0.5 * abs(posA.y - posA.x), fA = cA - a0 - 1.0;
+    const float least = 0.25 * (eA + e1 * min(4.0 * abs(slope), 1.0)) - 14.0, da0 = near + fA, da3 = near + 1.0 - fA;
+    const bool outer = subgroupAny(max(eA * da0 * da0, eA * da3 * da3) > least);
+    [[unroll]] for (int r = 0; r < 4; ++r)
+    [[branch]] if (outer || r == 1 || r == 2)
+    {
+        const float row = a0 + float(r);
+        const float bs = roundEven(fma(row - cA, slope, cB)) - 1.0;
+        const vec2 dA = row - posA, cross_ = dA * e2, square = dA * dA * e0;
+        const uint ti = (uint(int(row)) & 63u) * stepA + (uint(int(bs)) & 63u) * stepB;
+        const vec2 b0 = bs - posB;
+        [[unroll]] for (int j = 0; j < 3; ++j)
+        {
+            const vec2 db = b0 + float(j);
+            const vec4 w = exp2(fma(fma(vec4(e1), db.xyxy, cross_.xxyy), db.xyxy, square.xxyy));
+            const float y = tileY[ti + uint(j) * stepB];
+            sumW += w; sumY = fma(w, vec4(y), sumY);
+        }
+    }
+    vec4 F = sumY / sumW, conf;
+    // ------------------------------------------------------------ 5. blend
+    {
+        const vec2 dA = roundEven(posA) - posA;
+        const vec4 ln = fma(dA.xxyy, vec4(slope), posB.xyxy), dB = abs(roundEven(ln) - ln);
+        const float kA = alongX ? p.kB : p.kA, kB = alongX ? p.kA : p.kB;
+        const vec2 sA = fma(clamp(fma(abs(dA), vec2(kA), vec2(4.5)), 0.0, 1.0), vec2(e5), vec2(e6));
+        conf = clamp(fma(dB, vec4(kB), vec4(4.5)), 0.0, 1.0) * sA.xxyy;
+    }
+    { const vec2 f = alongX ? F.yz : F.zy, c = alongX ? conf.yz : conf.zy; F.yz = f; conf.yz = c; }
+    const float hv = f343, hv2 = fma(hv, 0.9, 0.1);
+    const float lo = (hv - p.c184) * p.c186, hi = (hv2 - p.c184) * p.c186;
+    const float avg = 0.25 * (conf.x + conf.y + conf.z + conf.w);
+    const float alphaC = clamp(fma(avg, hv2 - hi, hi), 0.0, 1.0);
+    const vec4 bl = clamp(fma(conf, vec4(hv - lo), vec4(lo)), 0.0, 1.0);
+    if (!(abs(cur.x + F.x + F.y + F.z + F.w) < uintBitsToFloat(0x7F800000u))) { cur.xyz = vec3(0.0); F = vec4(0.0); }
+    vec4 N = fma(bl, F - Hq, Hq);
+    float Nm;
+    [[branch]] if (LIN_BLEND > 0.0)
+    {
+        // that share of the blend and of the resolve below in linear light
+        const vec4 HL = linExpand(Hq), FL = linExpand(F);
+        vec4 NL = max(fma(bl, FL - HL, HL), 0.0);
+        const vec4 Nl = linCompress(NL);
+        if (LIN_BLEND < 1.0) NL = mix(linExpand(N), NL, LIN_BLEND);
+        N = mix(N, Nl, LIN_BLEND);
+        Nm = mix(0.25 * (N.x + N.y + N.z + N.w), linCompress(vec4(0.25 * (NL.x + NL.y + NL.z + NL.w))).x, LIN_BLEND);
+    }
+    else Nm = 0.25 * (N.x + N.y + N.z + N.w);
+    {
+        const u16vec4 b = float16BitsToUint16(f16vec4(max(N, fma(N, vec4(1000.0), vec4(-989.01)))));   // (the inverse of SOFT)
+        imageStore(hiresOut, pix * 2, uvec4(b.x)); imageStore(hiresOut, pix * 2 + ivec2(1, 0), uvec4(b.y));
+        imageStore(hiresOut, pix * 2 + ivec2(0, 1), uvec4(b.z)); imageStore(hiresOut, pix * 2 + ivec2(1, 1), uvec4(b.w));
+    }
+    const vec3 C = fma(hc, vec3(1.0 - alphaC), alphaC * cur.xyz);
+    const vec2 chroma = C.yz * (Nm / max(C.x, 1e-5));
+    {
+        // chroma limited so that the RGB it stands for stays non-negative
+        const float Y = max(Nm, 0.0);
+        const float lim = max(max(Y, 1e-5 - chroma.y), max(chroma.y - chroma.x, chroma.x + chroma.y) + 1e-5);
+        const vec2 c = chroma * (lim > Y ? Y / lim : 1.0);
+        const float a = clamp(max(f344 / (f344 + 1.0), p.minAlpha), 0.0, 1.0);
+#if HIST_PLANAR
+        imageStore(histOut, pix, vec4(Y, c.x, 0.0, 0.0)); imageStore(histCgOut, pix, vec4(c.y)); imageStore(histAOut, pix, vec4(a));
+#else
+        imageStore(histOut, pix, vec4(Y, c, a));
+#endif
+    }
+    if (all(lessThan(pix, p.outSize)))
+    {
+        const vec3 ycc = vec3(Nm, chroma) * (expandK(Nm) * (1.0 / p.expo));
+        const float t = ycc.x - ycc.z;
+        imageStore(finalOut, p.outOrigin + pix, finalOutputValue(vec4(t + ycc.y, ycc.x + ycc.z, t - ycc.y, cur.a)));
+    }
+
+    // ------------------------------------------------------------ the tokens' feature for the next frame's input stage
+    [[branch]] if (pix.x < p.tokW && pix.y < p.tokH)
+    {
+        const uint tb = uint(pix.y * p.tokW + pix.x) * HEAD_T + HEAD_F;
+        vec4 ms;
+        [[unroll]] for (uint s = 0u; s < 4u; ++s)
+        {
+            const uint o = tb + s * HEAD_S;
+            if (HEAD == 0u) ms[s] = float(head.h[o]);
+            else ms[s] = 0.2 * (float(head.h[o]) + float(head.h[o + 1u]) + float(head.h[o + 2u]) + float(head.h[o + 3u]) + float(head.h[o + 4u]));
+        }
+        imageStore(tokOut, pix, ms * inversesqrt(dot(ms, ms) + 1.0));
+    }
+}

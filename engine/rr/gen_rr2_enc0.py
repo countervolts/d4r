@@ -311,6 +311,20 @@ def main():
         Path(out).write_text(text)
         Path(out).with_suffix('.record').write_text(str(record))
         return
+    # --merged (RDNA4): nothing translated, the block in one 64-lane wave with what NVIDIA's kernel does around it written
+    # for that wave: encoder 0's gather and guide tail (rr2_gather64.glsl), dec0_1's tail (rr2_tail64.glsl)
+    if '--merged' in sys.argv:
+        here = Path(__file__).resolve().parent
+        text = (head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n'
+                + ('#define RR2_TAIL64 1\n' if dec else '#define RR2_XF_SHARED 1\n' + ('#define RR2_XF12 1\n' if XF12 else '')) +
+                (here / 'rr2_w.comp').read_text().split('\n', 1)[1] + '\n' +
+                (here / ('rr2_tail64.glsl' if dec else 'rr2_gather64.glsl')).read_text() + '\nvoid main()\n{\n' +
+                ('    rr2_block();\n    rr2_tail();\n}\n' if dec else
+                 '    rr2_gather(gl_WorkGroupID.xy);\n    barrier();\n    rr2_block();\n    barrier();\n    rr2_guide();\n}\n'))
+        text = text.replace('layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;',
+                            'layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;')
+        Path(out).write_text(text.replace('#define RR2_EMBED 1\n', '#define RR2_EMBED 1\n#define RR2_WAVE64 1\n#define RR2_TILE 1\n', 1))
+        return
     if dec:
         first = []
     store = ['    if (rr2_valid) {   // the first product\'s A fragments: lane 4g + t, register q -> row, 4 k',

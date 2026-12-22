@@ -43,6 +43,7 @@ RR_COMPILER_VARS=(
   D4R_RR2_XF12 D4R_RR2_ONE_WAVE_ENC0 D4R_RR2_ONE_WAVE_DEC0_1 D4R_RR2_PHASES
   D4R_RR2_PHASED D4R_RR2_TAIL_WAVES D4R_RR2_ENC0_TAIL_WAVES D4R_RR2_GROUP
   D4R_RR2_POOLED D4R_RR2_WAVE64 D4R_RR2_WAVE64_HYBRID D4R_RR2_NATIVE_DOWN D4R_RR_WAVE64 D4R_RR2_UNGUARDED
+  D4R_RR2_LEAN D4R_RR2_FOLD D4R_RR2_MERGED D4R_RR2_NATIVE_POST
   D4R_RR2_SPLIT D4R_RR2_WPOS D4R_RR2_WU
   D4R_RR2_BLOCK_DIR D4R_RR2_LAYOUT D4R_RR2_RADV D4R_PTX2RR_NO_PAIR D4R_SPIRV_OPT
 )
@@ -257,7 +258,7 @@ place() {   # place NAME DIR FILE...
 }
 model_files() {   # rr.txt and the files it names, for model directory $1
   echo rr.txt
-  awk '$1 == "stage" { print $3; if ($5 != "-") print $5; if ($6 ~ /\.args$/) print $6 } $1 == "template" || $1 == "wave64" { print $3 }
+  awk '$1 == "stage" { print $3; if ($5 != "-") print $5; if ($6 ~ /\.args$/) print $6 } $1 == "template" { print $3 } $1 == "wave64" { print $3; if (NF > 3) print $4 }
        $1 == "phases" || $1 == "phasesx" { print $3; print $4; print $5; print $6 } $1 == "phasesx" { print $10 }' "$1/rr.txt" | sort -u
 }
 run() {   # run LOG COMMAND...: the command's output in WORK/LOG, shown when it fails
@@ -419,7 +420,8 @@ if (( DO_SR )); then
     finish "$m"
     for v in "$m" "$m-ldr"; do
       # RDNA3: M's and L's native layers for vkhip, from the same uploads (docs/experimental-vkhip.md). Not on RDNA4:
-      # the Vulkan network gives NVIDIA's exact pixels there, the native layers about 45 dB from them.
+      # the Vulkan stages are closer to NVIDIA's pixels there (exact, or 50-60 dB with [DLSS] Speed = fast; the
+      # native layers about 45).
       # (the release's dataflow set when it has one: kernels/<target>-swin-hip, the same layers, which vkhip chains
       # without barriers)
       m_set="$RUNTIME/kernels/$arch"

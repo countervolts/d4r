@@ -93,17 +93,18 @@ void main()
     PROJ(p.o[6u + 5u * h], PROD(a[wv], asA(xn[wv][kt]), tileB(w0), asA(xn[wv][kt + 1u]), tileB(w1))) V[c][wv] = tileA(half4(a[wv])); PROJ_END
     FOR(wv, 4) {
         const uint tb = (otab + col * 64u + cb) / 4u;
-        f16vec4 e[4];
+        vec4 e[4];
         vec4 sum = vec4(0.0);
         FOR(kt, 4) {
             ACC s = acc4(wb.w[tb + (wv * 256u + kt * 4u)]);
             PROD(s, K[kt][0], Q[wv][0], K[kt][1], Q[wv][1])
-            e[kt] = softmax_exp(half4(s));
-            sum += vec4(e[kt]);
+            EL(i) e[kt][i] = s[i];
+            e[kt] = softmax_exp(e[kt]);
+            sum += e[kt];
         }
-        const float16_t rc = float16_t(1.0 / float(float16_t(colSum(sum))));
+        const float rc = 1.0 / colSum(sum);
         MB P[4];
-        FOR(kt, 4) P[kt] = tileB(e[kt] * rc);
+        FOR(kt, 4) P[kt] = tileB(f16vec4(e[kt] * rc));
         FOR(c, 2) {
             ACC o = ACC(0.0);
             PROD(o, V[c][0], P[0], V[c][1], P[1])

@@ -313,9 +313,6 @@ def fold_rdna2_weights(weights_path, index):
     def write(off, k, n, m):   # the matrix's first columns; the others are not read
         f = np.zeros((k, n)); f[:, :m.shape[1]] = m
         out[off:off + k * n] = f.astype(np.float16).ravel()
-    def head16(m):
-        return np.concatenate([np.stack([m[:, 10 * q], m[:, 10 * q + 1], 0.2 * m[:, 10 * q + 3:10 * q + 8].sum(1),
-                                         m[:, 10 * q + 9]], 1) for q in range(4)], 1)
     for name in RDNA2_F16_LAYERS:
         e = index[name]; c = e['C']
         for h in range(e['H']):
@@ -397,14 +394,22 @@ def d3d12_weight_tiles(index, weights, llpc=False, wvo_scaled=False):
     return packed.tobytes()
 
 
+# the output stage's stores (output_store.glsl): define, name
+OUTPUT_STORES = ((None, 'output_k'), ('OUTPUT_RGB10', 'output_k_rgb10'), ('OUTPUT_RGBA8', 'output_k_store_rgba8'),
+                 ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),
+                 ('OUTPUT_BGRA8', 'output_k_store_bgra8'), ('OUTPUT_E5B9G9R9', 'output_k_store_e5b9g9r9'))
 # The network for RDNA4 on RADV, for 64-lane waves: these layers have one wave per window and wait for each other's windows
 # instead of a barrier (layer_k64.comp, k_flow.glsl: <layer>_w64.spv). The three deepest have few windows and more channels
 # than one wave's registers hold: up to six dispatches of many groups per window (layer_k64_split.comp: <layer>_w64_s1.spv ...
 # and <layer>_w64_split.bin, the phases' group counts per window, 0: none).
 WAVE64_LAYERS = ('enc0', 'enc1', 'enc2', 'enc3', 'dec3', 'dec2', 'dec1', 'dec0')
-# dec0's head for the output stage: of the ten channels of each of a token's four sub-blocks the eight it reads
-# (engine/vkhip/head32.h: the same order)
-HEAD32 = [10 * block + c for block in range(4) for c in (0, 1, 3, 4, 5, 6, 7, 9)]
+
+
+def head16(m):
+    """dec0's head for the output stage, of the 48 columns of m: of the ten channels of each of a token's four sub-blocks 0, 1,
+    the mean of 3 .. 7 (all that the token feature takes of them) and 9"""
+    return np.concatenate([np.stack([m[:, 10 * q], m[:, 10 * q + 1], 0.2 * m[:, 10 * q + 3:10 * q + 8].sum(1), m[:, 10 * q + 9]], 1)
+                           for q in range(4)], 1)
 
 
 def wave64_split(output, name, e):
@@ -417,12 +422,27 @@ def wave64_split(output, name, e):
     (output / f'{name}_w64_split.bin').write_bytes(struct.pack('<7I', *groups))
 
 
+def wave64_stages(output, ldr, planar):
+    """The stages around that network for RDNA4 (input_k64.comp, output_k64.comp): input_k_w64.spv, with the colour tiled
+    input_k_w64t.spv, and beside every output stage <stage>_w64.spv"""
+    def build(source, name, *flags):
+        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *(['-DHIST_PLANAR=1'] if planar else []),
+                        *(['-DLDR=1'] if ldr else []), *flags, str(HERE / source), '-o', str(output / f'{name}_w64{"t" if "-DCTILE=1" in flags else ""}.spv')],
+                       check=True)
+    build('input_k64.comp', 'input_k')
+    build('input_k64.comp', 'input_k', '-DCTILE=1')
+    for blend, suffix in ((None, ''), *(() if ldr else (('0.5', '_lin50'), ('1.0', '_lin100')))):
+        for define, store in OUTPUT_STORES:
+            build('output_k64.comp', store + suffix, *([f'-D{define}=1'] if define else []), *([f'-DLIN_BLEND={blend}'] if blend else []))
+
+
 def wave64_weights(index, weights):
     """weights_w64.bin's tensors: d3d12_weight_tiles(llpc=True), except in the places of
     - enc0's and dec0's output projections: Wv Wo (C x C) as binary16. Their attention is a constant matrix P, so
       P (X Wv) Wo = P (X (Wv Wo)) takes half the products; about 85 dB from the two-step form, as far as that is from
       the reference with exact sums
-    - dec0's head: the 32 channels of HEAD32, C x 32"""
+    - dec0's head: the sixteen values of head16, C x 16. The head is linear, so the MLP's second matrices take it in
+      (W2 W_H, 32 x 16) and its bias takes b2 W_H: the block's output itself is never formed"""
     source = np.frombuffer(weights, dtype='<f2')
     packed = np.frombuffer(d3d12_weight_tiles(index, weights, llpc=True), dtype='<f2').copy()
     def tiles(w):
@@ -440,8 +460,11 @@ def wave64_weights(index, weights):
             packed[o:o + c * c] = tiles(wvo)
     e = index['dec0']
     c, w, b = e['C'], e['head_w'], e['head_b']
-    packed[w:w + c * 32] = tiles(source[w:w + c * 48].reshape(c, 48)[:, HEAD32])
-    packed[b:b + 32] = source[b:b + 48][HEAD32]
+    head, bias = (head16(source[o:o + k * 48].reshape(k, 48).astype(np.float64)) for o, k in ((w, c), (b, 1)))
+    packed[w:w + c * 16] = tiles(head.astype(np.float16))
+    for o in e['w2']:
+        packed[o:o + 32 * 16] = tiles((source[o:o + 32 * c].reshape(32, c).astype(np.float64) @ head).astype(np.float16))
+    packed[b:b + 16] = (bias + source[e['b2']:e['b2'] + c].astype(np.float64) @ head).astype(np.float16).ravel()
     return packed.tobytes()
 
 
@@ -929,14 +952,15 @@ def main():
                             str(HERE / 'layer.comp'), '-o', str(a.output / (name + '_llpc.spv'))], check=True)
     # (not from weights packed for the v_dot2 network: --rdna2 and K_I8_*)
     if os.name != 'nt' and not (a.rdna2 or i8_qkv or i8_wo or i8_mlp) and all(e.get('fold_gains', True) for e in index.values()):
-        # RDNA4 on RADV (runtime.cpp MatrixRdna4): the layers for a 64-lane wave and their weights
-        (a.output / 'weights_w64.bin').write_bytes(b'D4RW6401' + wave64_weights(index, (a.output / 'weights.bin').read_bytes()))
+        # RDNA4 on RADV (runtime.cpp MatrixRdna4): the layers for a 64-lane wave, their weights and the stages around them
+        (a.output / 'weights_w64.bin').write_bytes(b'D4RW6402' + wave64_weights(index, (a.output / 'weights.bin').read_bytes()))
         for name, e in index.items():
             if name in WAVE64_LAYERS:
                 subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, []),
                                 str(HERE / 'layer_k64.comp'), '-o', str(a.output / (name + '_w64.spv'))], check=True)
             else:
                 wave64_split(a.output, name, e)
+        wave64_stages(a.output, a.ldr, bool(HIST))
     if a.hip:
         package_hip(a.output, a.hip, a.capture, a.hip_accuracy)
     files = sorted(a.output.glob('*.bin')) + sorted(a.output.glob('*.spv')) + sorted(a.output.glob('*.dxil'))
