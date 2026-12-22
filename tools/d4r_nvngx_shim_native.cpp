@@ -128,6 +128,12 @@ void init_engine_vulkan()
     logf("engine backend: robustImageAccess2 %s", g_vk.robustImages ? "enabled" : "not enabled");
 }
 
+// K's network shaders for this GPU: f16 matrices (RDNA3, RDNA4, which has FP8 ones too) or v_dot2 (RDNA2)
+static d4r::KNetwork engine_k_network()
+{
+    return !g_vk.matrixF16 ? d4r::KNetwork::Dot2 : g_vk.float8 ? d4r::KNetwork::MatrixRdna4 : d4r::KNetwork::Matrix;
+}
+
 void init_engine_backend()
 {
     // SetEnvironmentVariable (d4r.ini) does not reach the C runtime's getenv
@@ -147,7 +153,7 @@ void init_engine_backend()
     {
         // without the f16 matrix tuple (RDNA2) the network runs layer_dot2.comp's shaders
         g_engine.model = std::make_unique<d4r::Model>(g_vk.physical, g_vk.device, path, VK_NULL_HANDLE,
-                                                      g_vk.matrixF16 ? d4r::KNetwork::Matrix : d4r::KNetwork::Dot2,
+                                                      engine_k_network(),
                                                       env_uint("D4R_PREFER_ACCURACY", 0) != 0);
         g_engine.directory = path;
     }
@@ -179,7 +185,7 @@ void init_engine_backend_ldr()
     try
     {
         g_engine.modelLdr = std::make_unique<d4r::Model>(g_vk.physical, g_vk.device, path, VK_NULL_HANDLE,
-                                                         g_vk.matrixF16 ? d4r::KNetwork::Matrix : d4r::KNetwork::Dot2,
+                                                         engine_k_network(),
                                                          env_uint("D4R_PREFER_ACCURACY", 0) != 0);
         g_engine.directoryLdr = path;
         logf("engine backend: LDR model %s loaded", path.c_str());
@@ -1998,6 +2004,16 @@ std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& dire
 // Preset K's eleven native layers on vkhip (D4RHIP, compile_k.py --hip) for a feature with this output size, or null
 // (logged) when the adapter, the model or the injection cannot run them. Both Vulkan frontends use it: vkd3d-proton's
 // adapter and the native Vulkan frontend (d4r_vulkan_frontend.inl).
+// Whether K's network runs on vkhip, where vkhip is available. On RDNA4 the engine's own network (layer_k64.comp,
+// layer_k64_split.comp) is the faster one: RX 9070 XT, RADV, whole frame, 1080p -> 4K 2.00 against vkhip's 2.19 ms,
+// 960p -> 1440p 0.99 against 1.03, 720p -> 1080p 0.62 for both. Their distance from NVIDIA's output is the same.
+// [Kernels] PreferAccuracy needs vkhip's accuracy layers, and D4R_ENGINE_K_NETWORK=vkhip keeps vkhip.
+bool engine_k_wants_vkhip(const d4r::Model& model)
+{
+    return !model.wave64Network() || env_uint("D4R_PREFER_ACCURACY", 0) != 0 ||
+           env_string("D4R_ENGINE_K_NETWORK") == "vkhip";
+}
+
 
 std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& directory, uint32_t outWidth,
                                                               uint32_t outHeight, size_t tokenBytes, size_t headBytes,

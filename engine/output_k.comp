@@ -1393,6 +1393,15 @@ void main()
                 for (int s = 0; s < 4; ++s) { const float L = p.expoRatio * (Hq[s] * expandK(Hq[s])); Hq[s] = L * compressK(L); }
         }
 #else
+#if !defined(D4R_HLSL) && !defined(D4R_ACCURACY) && !D4R_K_OUT_LEAN
+        // expandK and compressK of the four sub-pixels with one wave test each: the same operations per value
+        const bool low = subgroupAll(all(lessThan(Hq, vec4(uintBitsToFloat(0x3F7FBE88u)))));
+        vec4 L4;
+        if (low) L4 = p.expoRatio * (Hq * (vec4(1.0) / (vec4(1.0) - Hq)));
+        if (low && subgroupAll(all(lessThan(L4, vec4(1000.0)))))
+            Hq = L4 * (vec4(1.0) / (L4 + vec4(1.0)));
+        else
+#endif
 #ifdef D4R_HLSL
         [[unroll]]
 #endif
@@ -1487,6 +1496,12 @@ void main()
 #if !(defined(D4R_HLSL) && D4R_FILTER_F32)
     const f16vec4 subX = f16vec4(sp0.x, sp1.x, sp0.x, sp1.x), subY = f16vec4(sp0.y, sp0.y, sp1.y, sp1.y);
     const f16vec4 subA = alongX ? subY : subX, subB = alongX ? subX : subY;
+#if K_PACKED_YMAX && !defined(D4R_HLSL) && !D4R_K_OUT_LEAN
+    // each axis has two distinct positions, so the taps' distances and squares are computed once per position: the
+    // loop's sub-pixels are (A0 B0, A0 B1, A1 B0, A1 B1), which is their order when the taps run along x
+#define K_TAP_PAIRS 1
+    const f16vec2 posA = alongX ? f16vec2(sp0.y, sp1.y) : f16vec2(sp0.x, sp1.x), posB = alongX ? f16vec2(sp0.x, sp1.x) : f16vec2(sp0.y, sp1.y);
+#endif
 #endif
     const float16_t cA = alongX ? u.y : u.x, cB = alongX ? u.x : u.y;
     const int stepB = alongX ? 1 : 24, stepA = alongX ? 24 : 1;
@@ -1571,10 +1586,17 @@ void main()
     for (int r = 0; r < 4; ++r)
     {
         const int bs = int(roundEven(float(line))) - 1;
+#ifdef K_TAP_PAIRS
+        const f16vec2 dA = float16_t(a0 + r) - posA, crossA = dA * e2, squareA = (dA * dA) * e0;
+        f16vec2 db = float16_t(bs) - posB;
+        const f16vec4 cross = crossA.xxyy;
+        f16vec4 lin = fma(db.xyxy, cross, squareA.xxyy);
+#else
         const f16vec4 dA = float16_t(a0 + r) - subA;
         f16vec4 db = float16_t(bs) - subB;
         const f16vec4 cross = dA * e2;
         f16vec4 lin = fma(db, cross, (dA * dA) * e0);
+#endif
         #ifdef D4R_ACCURACY
         const int ti = (a0 + r) * stepA + bs * stepB;
 #else
@@ -1583,7 +1605,12 @@ void main()
         for (int j = 0; j < 3; ++j)
         {
             // Keep the rounded exponent in f16 through exp2; avoids f16/f32 conversions.
+#ifdef K_TAP_PAIRS
+            const f16vec2 squareB = db * db;
+            const f16vec4 E = fma(squareB.xyxy, f16vec4(e1), lin);
+#else
             const f16vec4 E = fma(db * db, f16vec4(e1), lin);
+#endif
             const f16vec4 w = exp2(E), Y = f16vec4(loadTileCY(ti + TJ(j, stepB)));
 #if defined(D4R_HLSL) && D4R_FILTER_ACCUM_F32
             sumY = fma(vec4(w), vec4(Y), sumY);
@@ -1642,6 +1669,9 @@ void main()
     yMax = f16vec4(unpackFloat2x16(yMaxP.x), unpackFloat2x16(yMaxP.y));
 #endif
     F = mix(F, vec4(yMax), lessThan(eMax, f16vec4(-12.0)));
+#ifdef K_TAP_PAIRS
+    F = alongX ? F : F.xzyw;
+#endif
 #endif
 #endif
 #endif

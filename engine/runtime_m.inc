@@ -80,6 +80,13 @@ struct MModel::Impl {
     std::string matrixFile(const std::string& dir, const std::string& stem) const {
         return llpc && matrixLlpc ? dir + "/" + stem + "_llpc.spv" : dir + "/" + stem + ".spv";
     }
+    // the exact FP8 build's layers for a 64-lane wave (layer_m64.comp, <stem>_w64.spv): the same values, faster on RDNA4.
+    // They read the activation's table, the last 64 KiB of the FP8 weights, through a binding of their own.
+    static constexpr VkDeviceSize GeluTable = 65536;
+    bool wave64 = false;
+    std::string layerFile(const std::string& dir, const std::string& stem) const {
+        return wave64 ? dir + "/" + stem + "_w64.spv" : matrixFile(dir, stem);
+    }
     bool matrixLlpc = false;             // AMD's Windows driver and the model has every matrix stage's _llpc.spv
     bool wide = false;                   // f16 matrices, no FP8 (RDNA3): plain f16 weights, and only the stages around a vkhip network
     // the matrices' buffer and the byte offset of the FP8 matrix at o in it
@@ -149,9 +156,10 @@ struct MModel::Impl {
             const std::string variant = dot2 ? "_dot2" : "";
             const VkDevice dev = device.handle;
             for (unsigned i = 0; i < MLayers; ++i) {
-                const std::string file = dot2 ? dot2File(directory, MShader[i] + variant) : matrixFile(directory, MShader[i]);
+                const std::string file = dot2 ? dot2File(directory, MShader[i] + variant) : layerFile(directory, MShader[i]);
                 traceStage(file);
-                network[i].create(dev, file, {b,b,b,b,b,b,b}, 32, cache, rdna2.pipelineFlags());
+                std::vector<VkDescriptorType> types(wave64 ? 8 : 7, b);
+                network[i].create(dev, file, types, wave64 ? 64 : 32, cache, rdna2.pipelineFlags());
             }
             if (dot2)
                 for (unsigned i = 0; i < 2; ++i)
@@ -177,8 +185,9 @@ struct MModel::Impl {
             const VkDevice dev = device.handle;
             if (!front.merge.empty()) { traceStage(front.merge); mergeL.create(dev, front.merge, {b,b,b,b,b}, 32, cache, rdna2.pipelineFlags()); }
             if (!front.features.empty()) { traceStage(front.features); inputFeatures.create(dev, front.features, front.inTypes, 32, cache); }
-            traceStage(front.input); input.create(dev, front.input, front.inTypes, 32, cache, rdna2.pipelineFlags());
-            traceStage(front.expand); expand.create(dev, front.expand, front.exTypes, 32, cache, rdna2.pipelineFlags());
+            const uint32_t wave = presetL && wave64 ? 64 : 32;
+            traceStage(front.input); input.create(dev, front.input, front.inTypes, wave, cache, rdna2.pipelineFlags());
+            traceStage(front.expand); expand.create(dev, front.expand, front.exTypes, wave, cache, rdna2.pipelineFlags());
         });
     }
     // the patch merge that writes the external network's token buffer in NGX's plane layout (preset L's dot2
@@ -324,7 +333,17 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     m.directory = directory; m.cache = cache;
     // preset L's input stage merges its pixel-resolution output into the network's tokens as a stage of its own
     // layer_m.comp's L stages: bindings 0-6 of a layer, then the stage's own (layer_m.comp KIND 3 and 4)
-    const std::vector<VkDescriptorType> lIn{b,b,b,b,b,b,b,b,t,t,t,t,t,t,s,s,s,b}, lEx{b,b,b,b,b,b,b,b,s,s,s,s};
+    std::vector<VkDescriptorType> lIn{b,b,b,b,b,b,b,b,t,t,t,t,t,t,s,s,s,b}, lEx{b,b,b,b,b,b,b,b,s,s,s,s};
+    if (!m.dot2 && !m.wide && !m.llpc && n8 > Impl::GeluTable && wave64Matrices(physical)) {
+        // D4R_ENGINE_M_LAYER_WAVE=32: the 32-lane layers all the same
+        const char* wave = std::getenv("D4R_ENGINE_M_LAYER_WAVE");
+        m.wave64 = !wave || std::strcmp(wave, "32");
+        for (unsigned i = 0; i < MLayers; ++i) m.wave64 = m.wave64 && exists(directory + "/" + MShader[i] + "_w64.spv");
+        if (m.presetL)
+            for (const char* stem : {"enc0_l", "dec0_l", "enc0_l_planes", "dec0_l_planes"})
+                m.wave64 = m.wave64 && exists(directory + "/" + stem + "_w64.spv");
+        if (m.wave64) { lIn.push_back(b); lEx.push_back(b); }   // the activation's table
+    }
     const std::string in = m.presetL ? "enc0_l" : "enc0_m", ex = m.presetL ? "dec0_l" : "dec0_m", po = m.presetL ? "post_l" : "post_m";
     auto inTypes = m.presetL ? lIn : std::vector<VkDescriptorType>{b,t,t,t,t,t,t,s,s,s,b,b,b,b};
     const bool splitFeatures = m.presetL && !m.dot2 && exists(directory + "/enc_features_l.spv");
@@ -332,8 +351,11 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     const auto exTypes = m.presetL ? lEx : std::vector<VkDescriptorType>{b,t,t,s,s,s,s,b,b,b};
     m.front.merge = m.dot2 && m.presetL ? directory + "/merge_l_dot2.spv" : "";
     m.front.features = splitFeatures ? directory + "/enc_features_l.spv" : "";
-    m.front.input = m.dot2 ? m.dot2File(directory, in + variant) : m.matrixFile(directory, in);
-    m.front.expand = m.dot2 ? m.dot2File(directory, ex + variant) : m.matrixFile(directory, ex);
+    // preset L's input and expansion stages are layers as well; M's are stages of their own
+    const auto stageFile = [&](const std::string& stem) { return m.presetL ? m.layerFile(directory, stem) : m.matrixFile(directory, stem); };
+    const uint32_t stageWave = m.presetL && m.wave64 ? 64 : 32;
+    m.front.input = m.dot2 ? m.dot2File(directory, in + variant) : stageFile(in);
+    m.front.expand = m.dot2 ? m.dot2File(directory, ex + variant) : stageFile(ex);
     // LLPC rejects the v_dot2 stages' capability at module creation and crashes on the matrix ones: refuse here,
     // naming the files, rather than in the driver
     if (m.llpc && m.dot2 && !llpcDot2(physical, directory))
@@ -355,12 +377,12 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
             m.expandPlanes.create(device, directory + "/" + ex + "_planes_wide.spv", exTypes, 32, cache);
         }
     } else if ((m.planes = !m.rdna2.foldedOuter && exists(directory + "/" + in + "_planes" + variant + ".spv") && exists(directory + "/" + ex + "_planes" + variant + ".spv"))) {
-        const std::string inPlanes = m.dot2 ? directory + "/" + in + "_planes" + variant + ".spv" : m.matrixFile(directory, in + "_planes");
-        const std::string exPlanes = m.dot2 ? directory + "/" + ex + "_planes" + variant + ".spv" : m.matrixFile(directory, ex + "_planes");
+        const std::string inPlanes = m.dot2 ? directory + "/" + in + "_planes" + variant + ".spv" : stageFile(in + "_planes");
+        const std::string exPlanes = m.dot2 ? directory + "/" + ex + "_planes" + variant + ".spv" : stageFile(ex + "_planes");
         traceStage(inPlanes);
-        m.inputPlanes.create(device, inPlanes, inTypes, 32, cache);
+        m.inputPlanes.create(device, inPlanes, inTypes, stageWave, cache);
         traceStage(exPlanes);
-        m.expandPlanes.create(device, exPlanes, exTypes, 32, cache);
+        m.expandPlanes.create(device, exPlanes, exTypes, stageWave, cache);
         if (m.dot2 && m.presetL && exists(directory + "/merge_l_dot2_planes.spv"))
             m.front.mergePlanes = directory + "/merge_l_dot2_planes.spv";
     }
@@ -583,7 +605,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     for (auto& t : e.hist) t.create(d, e.hw, e.hh, VK_FORMAT_R16G16B16A16_SFLOAT);
     // The native formatted RGB10 history has RGBA32F backing. UNORM filtering differs by up to three ulps.
     for (auto& t : e.half) t.create(d, e.hw / 2, e.hh / 2, model.impl->halfRgb10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R32G32B32A32_SFLOAT);
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 176}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 72}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48}};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 72}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 48}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 28; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
     VKCHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &e.pool));
@@ -606,6 +628,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         auto set = e.layerSets[i] = descriptorSet(dev, e.pool, m.network[i].descriptors);
         bindBuffer(dev, set, 0, e.layerP[i]); bindRange(dev, set, 1, m.weights(), m.weightsAt(m.layers[i][0])); bindRange(dev, set, 2, m.w16, m.layers[i][1]);
         bindBuffer(dev, set, 3, *in[i]); bindBuffer(dev, set, 4, *skip[i]); bindBuffer(dev, set, 5, *out[i]); bindBuffer(dev, set, 6, *merged[i]);
+        if (m.wave64) bindRange(dev, set, 7, m.w8, m.w8.size - MModel::Impl::GeluTable);
         if (m.dot2 && i < 2) {
             // the merge reads the layer's parameter block, weights and block output
             auto ms = e.mergeSets[i] = descriptorSet(dev, e.pool, m.mergeDot2[i].descriptors);
@@ -642,11 +665,13 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
             bindImage(dev, s0, 14, e.mvA[i].view); bindImage(dev, s0, 15, e.mvB.view); bindImage(dev, s0, 16, e.mvC.view);
             bindRange(dev, s0, 17, m.w16, m.dither16);
             if (m.inputFeatures.handle) bindBuffer(dev, s0, 18, e.preparedFeatures);
+            else if (m.wave64) bindRange(dev, s0, 18, m.w8, m.w8.size - MModel::Impl::GeluTable);
             auto s1 = e.dec0Sets[i] = descriptorSet(dev, e.pool, (external ? m.expandPlanes : m.expand).descriptors);
             bindBuffer(dev, s1, 0, e.dec0LP); bindRange(dev, s1, 1, m.weights(), m.weightsAt(m.lDec0[0])); bindRange(dev, s1, 2, m.w16, m.lDec0[1]);
             bindBuffer(dev, s1, 3, e.dec1Out); bindBuffer(dev, s1, 4, e.skipL); bindBuffer(dev, s1, 5, e.dummy); bindBuffer(dev, s1, 6, e.dummy);
             bindBuffer(dev, s1, 7, e.dec0P);
             bindImage(dev, s1, 8, e.feat[i].view); bindImage(dev, s1, 9, e.gates.view); bindImage(dev, s1, 10, e.mix.view); bindImage(dev, s1, 11, e.cov.view);
+            if (m.wave64) bindRange(dev, s1, 12, m.w8, m.w8.size - MModel::Impl::GeluTable);
         } else {
         auto s0 = e.enc0Sets[i] = descriptorSet(dev, e.pool, (external ? m.inputPlanes : m.input).descriptors);
         bindBuffer(dev, s0, 0, e.enc0P);

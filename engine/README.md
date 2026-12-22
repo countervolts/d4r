@@ -1196,6 +1196,39 @@ All four output frames per preset matched byte for byte at both sizes and on a m
 sequence. Run `D4R_RUN_GPU_TESTS=1 python3 tests/test_m_exact_fp8.py` to check the activation table and
 compare the optimized encoder with the original shader on synthetic weights.
 
+### One 64-lane wave per window (RDNA4, 2026-12-22)
+
+On RDNA4 under RADV the networks of K, M and L run one 64-lane wave per 8x8-token window instead of several 32-lane
+ones (`layer_k64.comp`, `layer_m64.comp`; Ray Reconstruction: [rr/README.md](rr/README.md)). The window's tokens and
+matrices stay in registers, every weight tile is loaded once per window, and the f32 and conversion instructions issue
+on both vector units. Other GPUs and drivers keep the previous shaders, as does a model built before this change.
+
+- **M and L** return the same bytes as before (`M_EXACT=1`).
+- **K** also drops the barriers between most layers (`k_flow.glsl`): a window waits for the at most 3x3 windows that
+  wrote its tokens. The frames are the same as with the barriers. Every layer then needs an output buffer of its own:
+  105 MB of activations instead of 59 at 4K, 49 instead of 28 at 1440p. `D4R_ENGINE_K_CHAIN=0` restores the barriers
+  and the memory.
+- **K's deepest layers** (enc4, dec5, dec4) have too few windows to fill the GPU, so `layer_k64_split.comp` spreads
+  each window over several workgroups.
+- K's frames differ from the 32-lane network's by rounding (80 - 90 dB), as vkhip's do.
+  `D4R_ENGINE_K_LAYER_WAVE=32` runs the 32-lane network.
+- `D4R_ENGINE_PROFILE=1` puts K's barriers back, so that its stages can be timed: their sum exceeds the real frame.
+
+Median GPU milliseconds of the whole frame, RX 9070 XT (gfx1201, RADV, Mesa 26.3.2), synthetic scene, interleaved runs.
+K's "before" is vkhip, which it ran on until now:
+
+| Preset | 1080p -> 4K | 960p -> 1440p | 720p -> 1080p |
+|---|---:|---:|---:|
+| K | 2.18 -> 1.99 | 1.03 -> 0.99 | 0.62 -> 0.61 |
+| M | 3.61 -> 3.06 | 2.58 -> 2.14 | 1.47 -> 1.20 |
+| L | 5.76 -> 4.29 | 3.98 -> 3.07 | 2.26 -> 1.74 |
+
+Through the shim (`d3d12_dlss_harness` under Proton, models from the installer's builder, 1080p -> 4K, 10th percentile
+of five interleaved runs; other work shared the GPU): K 2.21 -> 2.10 ms with the barriers the profiler puts back,
+M 4.34 -> 3.68, L 6.62 -> 5.07. M's and L's frames are byte-identical there too; K's are 54.0 dB from NVIDIA's kernels,
+vkhip's 53.9. No game has been measured yet. `python3 -m unittest tests.test_wave64_layers` checks K's waits against the window
+trimming for every shift at output sizes from 256 to 8192.
+
 ### Defaults on 2026-10-14
 
 At that point each model builder made the fastest build measured above unless told otherwise. The shim ran
@@ -1796,6 +1829,8 @@ Not useful:
 | `capture.py`, `prepare_k.py` | Capture decoding and complete-frame reference case preparation |
 | `prepare_frames.py` | Ordinary raw HDR frame preparation without NGX parameter blocks |
 | `input_k.comp`, `layer.comp`, `output_k.comp` | Own input, fused network, and reconstruction shaders |
+| `layer_k64.comp`, `layer_k64_split.comp`, `k64.glsl`, `k_flow.glsl` | Preset K's network for 64-lane waves (RDNA4 on RADV): whole windows, the deepest layers in phases, shared matrix helpers, the waits that replace the barriers |
+| `layer_m64.comp` | Presets M and L: `layer_m.comp`'s exact build for 64-lane waves (RDNA4 on RADV) |
 | `layer_m_rdna2.comp`, `merge_m_rdna2.comp`, `layer_l_rdna2.comp`, `k_offsets.glsl`, `rr/rr2_gather10.glsl`, `rr/rr_lean_post.py` | The installer's faster RDNA2 build of K, L, M and RR F fast ([docs/rdna2-speedups.md](../docs/rdna2-speedups.md)) |
 | `layer_dot2.comp` | Preset K's network without cooperative matrices (RDNA2), `<layer>_dot2.spv` |
 | `layer_m_dot2.comp`, `merge_m_dot2.comp`, `fp8_soft.glsl` | Preset M's network and the encoders' patch merges without cooperative matrices or FP8 (RDNA2): v_dot2 and v_dot4 (int8 MLP and patch merges), FP8 in binary16 and integer arithmetic |

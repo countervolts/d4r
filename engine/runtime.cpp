@@ -107,14 +107,33 @@ struct LightBarriers {
     ~LightBarriers() { lightBarriers = before; }
     LightBarriers(const LightBarriers&) = delete;
 };
-using LayerParams = KLayerParams;
+// a compute pipeline can require this subgroup size
+bool subgroupSizeSupported(VkPhysicalDevice physical, uint32_t size) {
+    VkPhysicalDeviceSubgroupSizeControlProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
+    vkGetPhysicalDeviceProperties2(physical, &props);
+    return subgroup.minSubgroupSize <= size && size <= subgroup.maxSubgroupSize &&
+           (subgroup.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+}
+// The shaders for a 64-lane wave (layer_m64.comp, layer_k64.comp, rr/rr2_x.comp, rr/swin_x.comp) address a matrix's
+// elements by hand, in RADV's lane order for RDNA4. The caller knows the GPU to be one: it runs FP8 matrices.
+bool wave64Matrices(VkPhysicalDevice physical) {
+    return driverId(physical) == VK_DRIVER_ID_MESA_RADV && subgroupSizeSupported(physical, 64);
+}
+// k_flow.glsl's KFlow: how a layer's windows wait for the previous layer's where no barrier separates the two (zero: they do
+// not). inAt / outAt: the first flag word of the previous layer and of this one; gx, gy, sx, sy: the previous layer's
+// window grid and shift; mode: its tokens are twice as fine (1, a patch merge) or half (2, a patch expand)
+struct KLayerFlow { uint32_t inAt, outAt, gx, gy; int32_t sx, sy, mode, pad; };
+constexpr uint32_t KFlagStride = 8;     // words per flag
+struct LayerParams { KLayerParams layer; KLayerFlow flow; };   // the shaders without the wait read `layer` only
+static_assert(offsetof(LayerParams, flow) == 448 && sizeof(LayerParams) == 480);
 constexpr const auto& Names = KLayerNames;
 constexpr const auto& Channels = KChannels;
 struct Device {
     VkDevice handle;
     VkPhysicalDeviceMemoryProperties memory;
     VkPhysicalDeviceProperties properties;
-    bool coopmat = false;
+    bool coopmat = false, float8 = false;
     Device(VkPhysicalDevice physical, VkDevice device) : handle(device) {
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
         vkGetPhysicalDeviceProperties(physical, &properties);
@@ -125,6 +144,9 @@ struct Device {
         VKCHECK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, extensions.data()));
         coopmat = std::any_of(extensions.begin(), extensions.end(), [](const auto& extension) {
             return std::strcmp(extension.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+        });
+        float8 = std::any_of(extensions.begin(), extensions.end(), [](const auto& extension) {
+            return std::strcmp(extension.extensionName, "VK_EXT_shader_float8") == 0;
         });
         if (const char* force = std::getenv("D4R_RR_TEST_NO_COOPMAT"))
             if (std::strcmp(force, "1") == 0) coopmat = false;
@@ -500,7 +522,8 @@ struct Model::Impl {
     std::array<Pipeline, 2> exposure;
     bool uploaded = false, hasExposure = false, hasDirectOrigins = false, hasRegularDepth = false, hasDisplayMotion = false,
          hasGameExposure = false, hasRatioTables = false, accuracyStages = false, dot2 = false, planarHistory = false,
-         head32 = false;   // the fast output stages also exist for the compact head (Pipeline::head32)
+         head32 = false,   // the fast output stages also exist for the compact head (Pipeline::head32)
+         wave64 = false;   // the network runs the layers for a 64-lane wave (<layer>_w64.spv), whose head is the compact one
     unsigned linearLighting = 0;   // percent of the K reconstruction's blend done in linear light (output_k.comp LIN_BLEND)
     Impl(VkPhysicalDevice physical, VkDevice dev) : device(physical, dev) {}
 };
@@ -515,7 +538,8 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
 #ifdef D4R_ENGINE_VK_TABLE
     if (network == KNetwork::Auto) network = KNetwork::Matrix;
 #else
-    if (network == KNetwork::Auto) network = m.device.coopmat ? KNetwork::Matrix : KNetwork::Dot2;
+    if (network == KNetwork::Auto)
+        network = !m.device.coopmat ? KNetwork::Dot2 : m.device.float8 ? KNetwork::MatrixRdna4 : KNetwork::Matrix;
 #endif
     m.dot2 = network == KNetwork::Dot2;
     // An int8 QKV/output-projection K package is only supported by the Vulkan dot2 (no cooperative matrices) network.
@@ -537,11 +561,23 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     bool llpcTiles = !m.dot2 && driverId(physical) == VK_DRIVER_ID_AMD_PROPRIETARY &&
                      !std::getenv("D4R_ENGINE_K_ROW_MAJOR_WEIGHTS");
     for (unsigned i = 0; i < KLayers && llpcTiles; ++i) llpcTiles = exists(directory + "/" + Names[i] + "_llpc.spv");
-    if (llpcTiles && exists(directory + "/weights_llpc.bin")) {
-        auto tiles = read(directory + "/weights_llpc.bin");
-        llpcTiles = tiles.size() == weights.size() + 8 && !std::memcmp(tiles.data(), "D4RWTL01", 8);
+    // RDNA4 on RADV: the network for 64-lane waves where the model has it (layer_k64.comp, <layer>_w64.spv; the deepest
+    // layers as layer_k64_split.comp's phases, <layer>_w64_split.bin), on weights_w64.bin (compile_k.py wave64_weights).
+    // Its dec0 writes the compact head. D4R_ENGINE_K_LAYER_WAVE=32: the 32-lane layers; the accuracy setting takes those too.
+    const char* layerWave = std::getenv("D4R_ENGINE_K_LAYER_WAVE");
+    m.wave64 = network == KNetwork::MatrixRdna4 && !accuracy && wave64Matrices(physical) &&
+               !(layerWave && !std::strcmp(layerWave, "32")) && exists(directory + "/weights_w64.bin");
+    const auto whole = [&](unsigned i) { return exists(directory + "/" + Names[i] + "_w64.spv"); };
+    for (unsigned i = 0; i < KLayers && m.wave64; ++i)
+        m.wave64 = whole(i) || exists(directory + "/" + Names[i] + "_w64_split.bin");
+    const std::string tileFile = directory + (m.wave64 ? "/weights_w64.bin" : "/weights_llpc.bin");
+    llpcTiles = llpcTiles || m.wave64;
+    if (llpcTiles && exists(tileFile)) {
+        auto tiles = read(tileFile);
+        llpcTiles = tiles.size() == weights.size() + 8 && !std::memcmp(tiles.data(), m.wave64 ? "D4RW6401" : "D4RWTL01", 8);
         if (llpcTiles) std::memcpy(weights.data(), tiles.data() + 8, weights.size());
     } else llpcTiles = false;
+    m.wave64 = m.wave64 && llpcTiles;
     if (weights.size() > m.device.properties.limits.maxStorageBufferRange)
         throw std::runtime_error("model weights exceed the device's storage buffer range");
     m.weights.create(m.device, weights.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -557,6 +593,26 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     }
     const auto b = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, s = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     for (unsigned i = 0; i < KLayers; ++i) {
+        // a layer in phases: <set>plit.bin has their z group counts, <set>1.spv ... <set>7.spv their shaders
+        const auto loadPhases = [&](const std::string& set, uint32_t subgroup) {
+            const auto zb = read(set + "plit.bin");
+            bool all = zb.size() == sizeof(m.phaseZ[i]);
+            if (all) std::memcpy(m.phaseZ[i].data(), zb.data(), zb.size());
+            // all seven zero: the layer runs whole (a folder can turn an earlier split off this way)
+            all = all && std::any_of(m.phaseZ[i].begin(), m.phaseZ[i].end(), [](uint32_t z) { return z != 0; });
+            for (unsigned ph = 0; all && ph < 7; ++ph)
+                all = !m.phaseZ[i][ph] || exists(set + std::to_string(ph + 1) + ".spv");
+            for (unsigned ph = 0; all && ph < 7; ++ph)
+                if (m.phaseZ[i][ph]) m.phases[i][ph].create(device, set + std::to_string(ph + 1) + ".spv", {b,b,b,b,b,b,b}, subgroup, cache, layerFlags);
+            m.split[i] = all;
+            return all;
+        };
+        if (m.wave64) {
+            if (whole(i)) m.network[i].create(device, directory + "/" + Names[i] + "_w64.spv", {b,b,b,b,b,b,b}, 64, cache);
+            else if (!loadPhases(directory + "/" + Names[i] + "_w64_s", 64))
+                throw std::runtime_error("incomplete wave64 network: " + directory + "/" + Names[i]);
+            continue;
+        }
         std::string spv = directory + "/" + Names[i] + (m.dot2 ? "_dot2.spv" : llpcTiles ? "_llpc.spv" : ".spv");
         // AMD's Windows driver (LLPC) rejects the v_dot2 layers' capability 6912: their _dot2_llpc.spv there
         const std::string llpc = directory + "/" + Names[i] + "_dot2_llpc.spv";
@@ -566,25 +622,15 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
                                      "): rebuild it with the current compile_k.py");
         m.network[i].create(device, spv, {b,b,b,b,b,b}, 32, cache, layerFlags);
         const char* splitEnv = std::getenv("D4R_ENGINE_K_SPLIT");
-        const std::string base = directory + "/" + Names[i] + "_dot2_s", zFile = directory + "/" + Names[i] + "_dot2_split.bin";
+        const std::string set = directory + "/" + Names[i] + "_dot2_s";
         // enc3 and dec3 have enough windows on RDNA2 (20-30 at 720p, 40-54 at 1080p) that the whole layer beats
         // the split phases' global scratch traffic; run them whole unless D4R_ENGINE_K_SPLIT=1 forces split.
         const bool forceSplit = splitEnv && !std::strcmp(splitEnv, "1");
         // not on AMD's Windows driver: the split phases use the same v_dot2 products its LLPC rejects (no _llpc build
         // of them), so the layer runs whole there, as its _dot2_llpc.spv
-        if (m.dot2 && !(splitEnv && !std::strcmp(splitEnv, "0")) && (forceSplit || (i != 3 && i != 7) || m.adaptiveSplit) && exists(zFile) &&
-            driverId(physical) != VK_DRIVER_ID_AMD_PROPRIETARY) {
-            const auto zb = read(zFile);
-            bool all = zb.size() == sizeof(m.phaseZ[i]);
-            if (all) std::memcpy(m.phaseZ[i].data(), zb.data(), zb.size());
-            // all seven zero: the layer runs whole (a folder can turn an earlier split off this way)
-            all = all && std::any_of(m.phaseZ[i].begin(), m.phaseZ[i].end(), [](uint32_t z) { return z != 0; });
-            for (unsigned ph = 0; all && ph < 7; ++ph)
-                all = !m.phaseZ[i][ph] || exists(base + std::to_string(ph + 1) + ".spv");
-            for (unsigned ph = 0; all && ph < 7; ++ph)
-                if (m.phaseZ[i][ph]) m.phases[i][ph].create(device, base + std::to_string(ph + 1) + ".spv", {b,b,b,b,b,b,b}, 32, cache, layerFlags);
-            m.split[i] = all;
-        }
+        if (m.dot2 && !(splitEnv && !std::strcmp(splitEnv, "0")) && (forceSplit || (i != 3 && i != 7) || m.adaptiveSplit) &&
+            exists(set + "plit.bin") && driverId(physical) != VK_DRIVER_ID_AMD_PROPRIETARY)
+            loadPhases(set, 32);
     }
     // The stages around the network run as wave64 (D4R_ENGINE_K_STAGE_WAVE=32|64 forces one size; the outputs are
     // identical). Without cooperative matrices (RDNA2, which issues wave64 in two passes) the input stage and the
@@ -642,8 +688,8 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
         }
         return file;
     };
-    // A package whose native layers include the compact-head dec0 gets the output stages for it as well.
-    m.head32 = !m.accuracyStages && exists(directory + "/hip/dltss_pwin_dec0_layer_h32.hsaco");
+    // A package whose dec0 writes the compact head (native layers, the 64-lane ones) gets the output stages for it as well.
+    m.head32 = !m.accuracyStages && (m.wave64 || exists(directory + "/hip/dltss_pwin_dec0_layer_h32.hsaco"));
     m.output.create(device, outputFile("output_k"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
     if (exists(outputFile("output_k_rgb10")))
         m.outputRgb10.create(device, outputFile("output_k_rgb10"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
@@ -672,6 +718,7 @@ bool Model::hasRatioTables() const { return impl->hasRatioTables; }
 bool Model::hasAccuracyStages() const { return impl->accuracyStages; }
 bool Model::hasPlanarHistory() const { return impl->planarHistory; }
 bool Model::hasCompactHead() const { return impl->head32; }
+bool Model::wave64Network() const { return impl->wave64; }
 unsigned Model::linearLighting() const { return impl->linearLighting; }
 bool Model::hasRgb10Output() const { return impl->outputRgb10.handle != VK_NULL_HANDLE; }
 bool Model::hasDirectOutput(VkFormat format) const { return impl->outputFor(format) != nullptr; }
@@ -730,9 +777,20 @@ struct Engine::Impl {
     Overlap bands;
     Buffer main2, scratch2;
     Buffer& activation(unsigned layer) {   // layer i's input (its output is layer i + 1's)
+        if (chain) return layer == 0 ? main[0] : layer == KLayers ? main[1] : between[layer - 1];
         if (!overlap) return main[layer % 2];
         return layer % 3 == 2 ? main2 : main[layer % 3];
     }
+    // the wave64 network's schedule (k_flow.glsl): a buffer per layer boundary instead of the two of `main`, which keep the
+    // tokens and the head, and the windows' completion flags (word 0: the epoch they carry, new every frame)
+    std::array<Buffer, KLayers - 1> between;
+    Buffer flags;
+    std::array<VkDeviceSize, KLayers> flagsAt{};        // each layer's first word in `flags`
+    bool chain = false, flagsNew = false;               // chain: no barriers between the layers
+    uint32_t epoch = 0;
+    // layer i starts on the previous layer's flags, without a barrier (a split layer's phases have barriers)
+    bool chained(unsigned i) const { return chain && i > 0 && !runSplit[i - 1] && !runSplit[i]; }
+    KLayerFlow layerFlow(unsigned i) const;
     std::array<VkDescriptorSet, 2> inputSets{}, outputSets{};
     VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
     unsigned previous = 0;
@@ -740,7 +798,7 @@ struct Engine::Impl {
     const Pipeline* finalStore = nullptr; // setFrame: the final-store pipeline for the frame's output
     bool f16Inputs = false;  // the frame's colour and motion are exact in binary16: the stages without the conversion
     bool external = false;   // the caller owns the token and head buffers; the layers run outside
-    bool compactHead = false; // ExternalNetwork::compactHead
+    bool compactHead = false; // ExternalNetwork::compactHead, or the 64-lane layers' (Model wave64)
     bool trim = true;        // only the windows the results depend on (kLayerGroups)
     bool frontDone = false;  // recordFront has run and recordBack is due
     // Recorded into each frame's command buffer, so a frame still queued on the GPU keeps its own values.
@@ -764,6 +822,19 @@ struct Engine::Impl {
         if (linear) vkDestroySampler(dev, linear, nullptr);
     }
 };
+// how layer i's windows wait for the previous layer's and signal their own, with the frame's window shifts
+KLayerFlow Engine::Impl::layerFlow(unsigned i) const {
+    KLayerFlow flow{};
+    if (i + 1 < KLayers && chained(i + 1)) flow.outAt = uint32_t(flagsAt[i]);
+    if (chained(i)) {
+        const auto& from = shape.layers[i - 1];
+        flow.inAt = uint32_t(flagsAt[i - 1]);
+        flow.gx = uint32_t(from.w + from.sx + 7) / 8; flow.gy = uint32_t(from.h + from.sy + 7) / 8;
+        flow.sx = from.sx; flow.sy = from.sy;
+        flow.mode = i <= 5 ? 1 : 2;     // the encoders' merged output, the decoders' half-size input
+    }
+    return flow;
+}
 Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external) : impl(std::make_unique<Impl>(*model.impl, shape)) {
     auto& e = *impl; const auto& d = e.model.device;
     auto dev = d.handle;
@@ -776,7 +847,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         const bool noSplit = splitEnv && !std::strcmp(splitEnv, "0");
         const bool forceSplit = splitEnv && !std::strcmp(splitEnv, "1");
         for (unsigned i = 0; i < KLayers; ++i) {
-            bool on = e.model.split[i] && !noSplit;
+            bool on = e.model.split[i] && (e.model.wave64 || !noSplit);   // (the wave64 network has no whole shader for them)
             if (on && (i == 3 || i == 7)) {
                 if (forceSplit) on = true;
                 else if (!e.model.adaptiveSplit) on = false;
@@ -794,7 +865,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
     }
     e.external = external != nullptr;
     e.overlap = e.model.rdna2.overlap && !e.external;
-    e.compactHead = external && external->compactHead;
+    e.compactHead = external ? external->compactHead : e.model.wave64;
     if (e.compactHead && !e.model.head32) throw std::runtime_error("the network writes the compact head but the model has no output stage for it");
     if (const char* trim = std::getenv("D4R_ENGINE_K_TRIM")) e.trim = std::strcmp(trim, "0") != 0;
     if (e.external && (!external->tokens || !external->head)) throw std::runtime_error("external network without its buffers");
@@ -808,7 +879,28 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
     e.inParams.create(d, sizeof(InputParams), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     e.outParams.create(d, sizeof(OutputParams), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (!e.external) e.dummy.create(d, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    const auto capacity = kActivationBytes(shape);
+    auto capacity = kActivationBytes(shape);
+    if (e.model.wave64 && !e.external) {
+        const char* chainEnv = std::getenv("D4R_ENGINE_K_CHAIN");   // 0: a barrier after every layer
+        e.chain = !chainEnv || std::strcmp(chainEnv, "0") != 0;
+        VkDeviceSize words = KFlagStride;
+        for (unsigned i = 0; i + 1 < KLayers; ++i) {   // every shift a frame may use
+            const auto& ls = shape.layers[i];
+            e.flagsAt[i] = words;
+            words += VkDeviceSize((ls.w + 7 + 7) / 8) * ((ls.h + 7 + 7) / 8) * KFlagStride;
+        }
+        e.flags.create(d, words * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        e.flagsNew = true;
+        if (e.chain) {
+            capacity = {kLayerInputBytes(shape, 0), kLayerInputBytes(shape, KLayers)};
+            for (unsigned i = 0; i + 1 < KLayers; ++i) {
+                const VkDeviceSize bytes = kLayerInputBytes(shape, i + 1);
+                if (bytes > d.properties.limits.maxStorageBufferRange) throw std::runtime_error("activation buffer exceeds device range");
+                e.between[i].create(d, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                e.activations += e.between[i].size;
+            }
+        }
+    }
     for (unsigned i = 0; i < 2; ++i) {
         if (e.external) { // the caller's buffers: main[0] holds the tokens, main[1] the head the final store reads
             e.main[i].handle = i ? external->head : external->tokens;
@@ -835,14 +927,16 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
     VKCHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &e.pool));
     for (unsigned i = 0; i < KLayers && !e.external; ++i) {
         e.layerParams[i].create(d, sizeof(LayerParams), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-        LayerParams params{shape.layers[i], e.model.offsets[i]};
+        LayerParams params{{shape.layers[i], e.model.offsets[i]}, e.layerFlow(i)};
         std::memcpy(e.layerParams[i].mapped, &params, sizeof(params));
+        if (!e.model.network[i].handle) continue;    // a layer in phases only (below)
         auto set = e.layerSets[i] = descriptorSet(dev, e.pool, e.model.network[i].descriptors);
         bindBuffer(dev, set, 0, e.layerParams[i]); bindBuffer(dev, set, 1, e.model.weights);
         bindBuffer(dev, set, 2, e.activation(i));
         bindBuffer(dev, set, 3, i >= 6 ? e.skip[10 - i] : e.dummy);
         bindBuffer(dev, set, 4, e.activation(i + 1));
         bindBuffer(dev, set, 5, i < 5 ? e.skip[i] : e.dummy);
+        if (e.model.wave64) bindBuffer(dev, set, 6, e.flags);   // k_flow.glsl
     }
     // the split layers' scratch (layer_dot2_split.comp), binary16, every window of the shifted grid: y, hidden, x0
     // (C, 4C, C per token), Q K V (3 x 32 per head and token), attention outputs (32 per head)
@@ -1075,8 +1169,20 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     vkCmdUpdateBuffer(cb, e.outParams.handle, 0, sizeof(OutputParams), &e.output);
     if (e.exposureOn) vkCmdUpdateBuffer(cb, e.exposureParams.handle, 0, sizeof(ExposureParams), &e.exposure);
     if (e.windowsChanged) {
-        for (unsigned i = 0; i < KLayers; ++i) vkCmdUpdateBuffer(cb, e.layerParams[i].handle, 0, sizeof(LayerShape), &e.shape.layers[i]);
+        for (unsigned i = 0; i < KLayers; ++i) {
+            vkCmdUpdateBuffer(cb, e.layerParams[i].handle, 0, sizeof(LayerShape), &e.shape.layers[i]);
+            if (e.chain) {
+                const KLayerFlow flow = e.layerFlow(i);
+                vkCmdUpdateBuffer(cb, e.layerParams[i].handle, offsetof(LayerParams, flow), sizeof(flow), &flow);
+            }
+        }
         e.windowsChanged = false;
+    }
+    if (e.chain) {
+        // the flags the windows set this frame carry its epoch (never 0, their initial value)
+        if (e.flagsNew) { vkCmdFillBuffer(cb, e.flags.handle, 4, VK_WHOLE_SIZE, 0); e.flagsNew = false; }
+        e.epoch = e.epoch == 0xFFFFFFFFu ? 1u : e.epoch + 1u;
+        vkCmdUpdateBuffer(cb, e.flags.handle, 0, 4, &e.epoch);
     }
     if (e.reset) {
         VkClearColorValue zero{}; VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -1097,9 +1203,10 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     mark(2);
     auto base = e.shape.layers[0];
     // one stage: a dispatch, or with Rdna2Tuning::overlap two bands that wait for what they read themselves
-    const auto stage = [&](const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t y, uint32_t z, Overlap::Rows rows, bool f16 = false) {
+    const auto stage = [&](const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t y, uint32_t z, Overlap::Rows rows, bool f16 = false,
+                           bool head32 = false) {   // (the compact head: the native and 64-lane layers, which never overlap)
         if (e.overlap) e.bands.stage(cb, f16 && p.f16Inputs ? p.f16Inputs : p.handle, p.layout, set, x, y, z, rows);
-        else dispatch(cb, p, set, x, y, f16, z);
+        else dispatch(cb, p, set, x, y, f16, z, head32);
     };
     const auto layerBarrier = [&](VkAccessFlags src, VkAccessFlags dst) {
         if (!e.overlap) memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, src, dst);
@@ -1111,7 +1218,8 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     const auto groups = kLayerGroups(e.shape, e.trim);
     const unsigned layers = kRecordedLayers();
     for (unsigned i = 0; i < layers; ++i) {
-        layerBarrier(readWrite, readWrite);
+        // chained layers overlap on their windows' flags: only timing them needs the barriers
+        if (!e.chained(i) || profiler.mark) layerBarrier(readWrite, readWrite);
         const double token = 1u << (i <= 5 ? i : 10 - i);   // image rows per token
         const Overlap::Rows rows{8 * token, e.shape.layers[i].sy * token};
         if (e.runSplit[i] && e.scratch.handle) {
@@ -1131,7 +1239,7 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     }
     layerBarrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     // (the network's grid is a quarter of the output: 16 output rows are four of its rows, and the stage filters past them)
-    stage(*e.finalStore, e.outputSets[e.previous], (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, 1, {4, 0, 4}, e.f16Inputs);
+    stage(*e.finalStore, e.outputSets[e.previous], (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, 1, {4, 0, 4}, e.f16Inputs, e.compactHead);
     if (e.overlap) e.bands.finish(cb);
     mark(4 + KLayers);
     memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,

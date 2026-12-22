@@ -1561,9 +1561,10 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
                 // front and back, when the model has them (compile_k.py --hip); otherwise the engine's Vulkan network
                 const size_t tokenBytes = static_cast<size_t>(d4r::Engine::networkTokenBytes(feature.outWidth, feature.outHeight));
                 const size_t headBytes = static_cast<size_t>(d4r::Engine::networkHeadBytes(feature.outWidth, feature.outHeight));
-                state.kVkHip = create_engine_vkhip_k(ldr ? g_engine.directoryLdr : g_engine.directory, feature.outWidth,
-                                                     feature.outHeight, tokenBytes, headBytes, false, false, 0, 0,
-                                                     model->hasCompactHead());
+                if (engine_k_wants_vkhip(*model))
+                    state.kVkHip = create_engine_vkhip_k(ldr ? g_engine.directoryLdr : g_engine.directory, feature.outWidth,
+                                                         feature.outHeight, tokenBytes, headBytes, false, false, 0, 0,
+                                                         model->hasCompactHead());
                 const d4r::ExternalNetwork external = state.kVkHip ?
                     d4r::ExternalNetwork{state.kVkHip->tokens(), state.kVkHip->head(), state.kVkHip->compactHead()} : d4r::ExternalNetwork{};
                 state.k = std::make_unique<d4r::GameUpscaler>(*model, g_vk.physical, g_vk.device, feature.outWidth,

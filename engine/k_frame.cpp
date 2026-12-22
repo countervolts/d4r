@@ -31,14 +31,15 @@ std::vector<char> readFile(const std::string& file) {
 
 bool fileExists(const std::string& file) { return bool(std::ifstream(file, std::ios::binary)); }
 
+uint64_t kLayerInputBytes(const Shape& shape, unsigned layer) {
+    if (layer == 0) return uint64_t(shape.layers[0].w) * shape.layers[0].h * 16 * 2;
+    const unsigned i = layer - 1;   // the layer that writes it
+    const auto& ls = shape.layers[i];
+    return uint64_t(ls.w) * ls.h * (i < 5 ? KMerged[i] / 4 : i == 10 ? 40 : KChannels[i]) * 2;
+}
 std::array<uint64_t, 2> kActivationBytes(const Shape& shape) {
-    auto base = shape.layers[0];
-    std::array<uint64_t, 2> capacity{uint64_t(base.w) * base.h * 16 * 2, 16};
-    for (unsigned i = 0; i < KLayers; ++i) {
-        const auto& ls = shape.layers[i];
-        uint64_t bytes = uint64_t(ls.w) * ls.h * (i < 5 ? KMerged[i] / 4 : i == 10 ? 40 : KChannels[i]) * 2;
-        capacity[(i + 1) % 2] = std::max(capacity[(i + 1) % 2], bytes);
-    }
+    std::array<uint64_t, 2> capacity{0, 16};
+    for (unsigned i = 0; i <= KLayers; ++i) capacity[i % 2] = std::max(capacity[i % 2], kLayerInputBytes(shape, i));
     return capacity;
 }
 uint64_t kSkipBytes(const Shape& shape, unsigned encoder) {
