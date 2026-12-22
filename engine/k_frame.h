@@ -106,6 +106,7 @@ std::array<std::array<uint32_t, 2>, KLayers> kLayerGroups(const Shape& shape, bo
 unsigned kRecordedLayers();
 // Bytes of the two alternating activation buffers and of each encoder's skip buffer, for a shape.
 std::array<uint64_t, 2> kActivationBytes(const Shape& shape);
+uint64_t kLayerInputBytes(const Shape& shape, unsigned layer); // KLayers: the last layer's output
 uint64_t kSkipBytes(const Shape& shape, unsigned encoder);
 // A model package (compile_k.py): offsets.bin, weights.bin and lut.bin, validated, plus the shader revision marker.
 // With dot2, every matrix W[K][N] is interleaved in pairs of rows for layer_dot2.comp (the Vulkan RDNA2 network).

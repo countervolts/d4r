@@ -271,6 +271,7 @@ std::unique_ptr<vkhip::RRStages> create_engine_rr_vkhip(const std::string& direc
 std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& directory, uint32_t renderWidth, uint32_t renderHeight, uint64_t bufferBytes);
 // presetM: M's or L's layers (presetL: with L's native input and expansion stages) at the frame's render size
 // (KNetwork::createM: the RDNA3 "wide" models) instead of K's at the output size
+bool engine_k_wants_vkhip(const d4r::Model& model);
 std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& directory, uint32_t outWidth, uint32_t outHeight,
                                                        size_t tokenBytes, size_t headBytes, bool presetM = false,
                                                        bool presetL = false, uint32_t renderWidth = 0, uint32_t renderHeight = 0,

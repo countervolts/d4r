@@ -1,0 +1,170 @@
+#version 460
+// layer_k64.comp's block (preset K, RDNA4) as up to six dispatches, for the deepest layers: their few windows (dec5 has 4 at
+// 1920x1080 and 12 at 3840x2160) leave most of the GPU idle as one workgroup each, while every other layer waits for them.
+// Each phase spreads a window's work over several workgroups of one 64-lane wave, which hold all 64 tokens; layer_k64.comp's
+// products in its order. Per window (compile_k.py wave64_split has the group counts):
+//   PHASE 1 (decoders): expand + skip -> x0                  a group per 16 channels
+//   PHASE 2: normalise, Q K V, attention -> O                a group per head
+//   PHASE 3: O x Wo, summed over the heads, + x0 -> y        a group per 16 channels
+//   PHASE 4: MLP hidden channels -> g                        a group per branch of 32
+//   PHASE 5: y + b2 + g x W2 -> the output                   a group per 16 channels
+//   PHASE 6 (encoders): the patch merge                      a group per 16 merged channels
+// Scratch (binding 6), in 16x16 tiles of one f16vec4 per lane: x0 [C / 16][token slice], O [head][slice][2],
+// y [C / 16][slice], g [C / 8][slice][2] per window. The runtime puts a barrier after every phase.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#if POSATTN || EMBED || HEAD
+#error layer_k64_split.comp: the deep layers only (no position-only attention, embedding or head)
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Pb { int W; int Hh; int sx; int sy; uint o[108]; } p;
+layout(set = 0, binding = 1, std430) readonly buffer Wb { f16vec4 w[]; } wb;
+layout(set = 0, binding = 2, std430) readonly buffer Ib { f16vec4 a[]; } inb;
+layout(set = 0, binding = 3, std430) readonly buffer Sb { f16vec4 a[]; } skb;
+layout(set = 0, binding = 4, std430) buffer O0 { f16vec4 a[]; } out0;
+layout(set = 0, binding = 5, std430) buffer O1 { f16vec4 a[]; } out1;
+layout(set = 0, binding = 6, std430) buffer Tb { f16vec4 a[]; } scratch;
+#include "k64.glsl"
+#if PHASE == 1
+shared f16vec4 SM[4 * 64];       // one channel tile of the 4 expanded sub-tokens of 16 tokens
+#endif
+const uint T_X0 = 0u, T_O = T_X0 + 4u * NT, T_Y = T_O + 8u * uint(NH), T_G = T_Y + 4u * NT, TILES = T_G + UC;
+uint base;                       // this lane's element of the window's first tile
+#define SCR(t) scratch.a[base + 64u * (t)]
+#if KIND == 2
+#define X0(nt, wv) SCR(T_X0 + 4u * (nt) + (wv))
+#else
+#define X0(nt, wv) inb.a[src[wv] + 4u * (nt)]
+#endif
+
+void main()
+{
+    const uint lane = gl_SubgroupInvocationID, z = gl_WorkGroupID.z;
+    col = lane & 15u; cb = ((lane & 16u) >> 1u) | ((lane & 32u) >> 3u);
+    const int X0_ = 8 * int(gl_WorkGroupID.x) - p.sx, Y0_ = 8 * int(gl_WorkGroupID.y) - p.sy;
+    base = (gl_WorkGroupID.y * uint((p.W + p.sx + 7) / 8) + gl_WorkGroupID.x) * TILES * 64u + lane;
+    // slice wv of the window: this lane's token 16 wv + col
+#define TOK(wv) const uint tok = 16u * (wv) + col; const int ty = Y0_ + int(tok >> 3), tx = X0_ + int(tok & 7u);
+    uint src[4];                 // the slices' tokens in the input (decoders: the skip input)
+    FOR(wv, 4) { TOK(wv) src[wv] = (uint(mirror(ty, p.Hh) * p.W + mirror(tx, p.W)) * UC + cb) / 4u; }
+
+#if PHASE == 1
+    const int W2 = p.W / 2, H2 = p.Hh / 2;
+    const uint from = (uint(mirror(tdiv2(Y0_) + int(col >> 2), H2) * W2 + mirror(tdiv2(X0_) + int(col & 3u), W2)) * uint(XC) + cb) / 4u;
+    const uint rw = RW(p.o[104], 4u * UC);
+    MB lo[XC / 16];
+    FOR(kt, XC / 16) lo[kt] = tileB(inb.a[from + 4u * kt]);
+    FOR(mt, 4) {                 // the expanded channels mt C + c are channel c of the mt-th token of each 2x2 patch
+        const uint n = mt * NT + z;
+        ACC a = bias(p.o[105], n);
+        FOR(kt, XC / 16) a = coopMatMulAdd(tileA(TW(rw, 4u * UC, kt, n)), lo[kt], a);
+        SM[mt * 64u + 4u * col + cb / 4u] = half4(a);
+    }
+    WAVE_SYNC
+    FOR(wv, 4) {
+        TOK(wv)
+        const uint ly = (tok >> 3) >> 1, lx = (tok & 7u) >> 1, q = ((tok >> 3) & 1u) * 2u + (tok & 1u);
+        X0(z, wv) = SM[q * 64u + 4u * (ly * 4u + lx) + cb / 4u] + skb.a[src[wv] + 4u * z];
+    }
+#elif PHASE == 2
+    const uint h = z, otab = p.o[7u + 5u * h];
+    MB xn[4][C / 16];
+    FOR(wv, 4) {
+        f16vec4 x[C / 16];
+        vec4 s4 = vec4(0.0);
+        FOR(nt, NT) { x[nt] = X0(nt, wv); const vec4 f = vec4(x[nt]); s4 += f * f; }
+        const float16_t r = float16_t(inversesqrt(float(float16_t(colSum(s4)))));
+        FOR(nt, NT) xn[wv][nt] = tileB(x[nt] * r);
+    }
+    MA V[2][4], K[4][2];
+    MB Q[4][2];
+#define PROJ(off, CHAIN) { const uint rw = RW(off, 32u); FOR(c, 2) { \
+        ACC a[4]; FOR(wv, 4) a[wv] = ACC(0.0); \
+        [[unroll]] for (uint kt = 0u; kt < NT; kt += 2u) { const f16vec4 w0 = TW(rw, 32u, kt, c), w1 = TW(rw, 32u, kt + 1u, c); FOR(wv, 4) CHAIN } \
+        FOR(wv, 4) {
+#define PROJ_END } } }
+    PROJ(p.o[4u + 5u * h], PROD(a[wv], tileA(w0), xn[wv][kt], tileA(w1), xn[wv][kt + 1u])) Q[wv][c] = tileB(half4(a[wv])); PROJ_END
+    PROJ(p.o[5u + 5u * h], PROD(a[wv], tileA(w0), xn[wv][kt], tileA(w1), xn[wv][kt + 1u])) K[wv][c] = tileA(half4(a[wv])); PROJ_END
+    PROJ(p.o[6u + 5u * h], PROD(a[wv], asA(xn[wv][kt]), tileB(w0), asA(xn[wv][kt + 1u]), tileB(w1))) V[c][wv] = tileA(half4(a[wv])); PROJ_END
+    FOR(wv, 4) {
+        const uint tb = (otab + col * 64u + cb) / 4u;
+        f16vec4 e[4];
+        vec4 sum = vec4(0.0);
+        FOR(kt, 4) {
+            ACC s = acc4(wb.w[tb + (wv * 256u + kt * 4u)]);
+            PROD(s, K[kt][0], Q[wv][0], K[kt][1], Q[wv][1])
+            e[kt] = softmax_exp(half4(s));
+            sum += vec4(e[kt]);
+        }
+        const float16_t rc = float16_t(1.0 / float(float16_t(colSum(sum))));
+        MB P[4];
+        FOR(kt, 4) P[kt] = tileB(e[kt] * rc);
+        FOR(c, 2) {
+            ACC o = ACC(0.0);
+            PROD(o, V[c][0], P[0], V[c][1], P[1])
+            PROD(o, V[c][2], P[2], V[c][3], P[3])
+            SCR(T_O + 8u * h + 2u * wv + c) = half4(o);
+        }
+    }
+#elif PHASE == 3
+    ACC acc[4];
+    { const ACC b = bias(p.o[1], z); FOR(wv, 4) acc[wv] = b; }
+    FOR(h, NH) {
+        const uint rw = RW(p.o[8u + 5u * h], UC);
+        const MA w0 = tileA(TW(rw, UC, 0u, z)), w1 = tileA(TW(rw, UC, 1u, z));
+        FOR(wv, 4) PROD(acc[wv], w0, tileB(SCR(T_O + 8u * h + 2u * wv)), w1, tileB(SCR(T_O + 8u * h + 2u * wv + 1u)))
+    }
+    FOR(wv, 4) SCR(T_Y + 4u * z + wv) = half4(acc[wv]) + X0(z, wv);
+#elif PHASE == 4
+    MB m[4][C / 16];
+    FOR(nt, NT) FOR(wv, 4) m[wv][nt] = tileB(SCR(T_Y + 4u * nt + wv));
+    const uint rw = RW(p.o[44u + 3u * z], 32u);
+    FOR(c, 2) {
+        const ACC b1 = bias(p.o[45u + 3u * z], c);
+        ACC a[4];
+        FOR(wv, 4) a[wv] = b1;
+        [[unroll]] for (uint kt = 0u; kt < NT; kt += 2u) {
+            const MA w0 = tileA(TW(rw, 32u, kt, c)), w1 = tileA(TW(rw, 32u, kt + 1u, c));
+            FOR(wv, 4) PROD(a[wv], w0, m[wv][kt], w1, m[wv][kt + 1u])
+        }
+        FOR(wv, 4) { const MB g = gelu(a[wv]); f16vec4 v; EL(i) v[i] = g[i]; SCR(T_G + 8u * z + 2u * wv + c) = v; }
+    }
+#elif PHASE == 5
+    ACC acc[4];
+    {
+        const f16vec4 b2 = wb.w[(p.o[3] + cb) / 4u + 4u * z];
+        FOR(wv, 4) { precise const f16vec4 v = SCR(T_Y + 4u * z + wv) + b2; acc[wv] = acc4(v); }
+    }
+    [[dont_unroll]] for (uint br = 0u; br < UC / 8u; ++br) {
+        const uint rw = RW(p.o[46u + 3u * br], UC);
+        const MA w0 = tileA(TW(rw, UC, 0u, z)), w1 = tileA(TW(rw, UC, 1u, z));
+        FOR(wv, 4) PROD(acc[wv], w0, tileB(SCR(T_G + 8u * br + 2u * wv)), w1, tileB(SCR(T_G + 8u * br + 2u * wv + 1u)))
+    }
+    FOR(wv, 4) {
+        TOK(wv)
+        const uint at = uint(ty * p.W + tx) * (UC / 4u) + cb / 4u + 4u * z;
+        if (ty >= 0 && ty < p.Hh && tx >= 0 && tx < p.W)
+#if KIND == 1
+            out1.a[at] = half4(acc[wv]);
+#else
+            out0.a[at] = half4(acc[wv]);
+#endif
+    }
+#elif PHASE == 6
+    // the 16 merged tokens of the window: channel mt C + c is channel c of the mt-th token of the 2x2 patch
+    const int ym = tdiv2(Y0_) + int(col >> 2), xm = tdiv2(X0_) + int(col & 3u);
+    const bool inside = ym >= 0 && ym < p.Hh / 2 && xm >= 0 && xm < p.W / 2;
+    const uint rw = RW(p.o[104], uint(MERGE_N));
+    ACC mg = bias(p.o[105], z);
+    FOR(mt, 4) {
+        const uint at = inside ? uint((2 * ym + int(mt >> 1)) * p.W + 2 * xm + int(mt & 1u)) * (UC / 4u) + cb / 4u : 0u;
+        FOR(nt, NT) mg = coopMatMulAdd(tileA(TW(rw, uint(MERGE_N), mt * NT + nt, z)), tileB(out1.a[at + 4u * nt]), mg);
+    }
+    if (inside && 16u * z + cb < uint(XC)) out0.a[(uint(ym * (p.W / 2) + xm) * uint(XC) + cb) / 4u + 4u * z] = half4(mg);
+#endif
+}

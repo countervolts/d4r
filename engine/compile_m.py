@@ -127,6 +127,13 @@ def compile_fp8_layers(output, ldr=None):
         if exact_fp8:
             subprocess.run([sys.executable, str(HERE / 'rr/spv_exact_convert.py'), str(spv)],
                            check=True, stdout=subprocess.DEVNULL)
+            # the same layer for a 64-lane wave (layer_m64.comp): the same values, faster on RDNA4; the runtime takes
+            # these when the model has them all
+            wave64 = output / (stem + '_w64.spv')
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags,
+                            str(HERE / 'layer_m64.comp'), '-o', str(wave64)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([sys.executable, str(HERE / 'rr/spv_exact_convert.py'), str(wave64)],
+                           check=True, stdout=subprocess.DEVNULL)
 
     for name, stem in SHADERS.items():
         layer(name, stem, ['-DTEXL=1'] + FAST_WPW)

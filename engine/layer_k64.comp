@@ -1,0 +1,258 @@
+#version 460
+// layer.comp (preset K's Swin block, one 8x8-token window) for RDNA4, with one 64-lane wave per window where layer.comp
+// uses four 32-lane ones:
+//   - tokens, queries, keys, values, scores and the residual stream stay in the wave's registers. Shared memory (17 -
+//     40 KiB per window there, which left room for a few windows per compute unit) holds only what moves between
+//     tokens: a decoder's expanded patches, an encoder's 2x2 groups
+//   - the products run transposed (D^T = W^T X^T), so a result is the next product's B operand in place, and every
+//     weight tile is read once per window, four elements per lane in one load, from the transposed 16x16 tiles of
+//     weights_w64.bin (compile_k.py wave64_weights)
+//   - a lane holds four elements of a 16x16 matrix instead of eight: the elementwise work takes half the instructions
+//   - position-only attention with 32 channels (enc0, dec0) multiplies by Wv Wo in one step (K_WVO)
+//   - the head (dec0) is the compact one, the 32 channels per token the output stage reads (engine/vkhip/head32.h)
+//   - the activation is f32, which both of the SIMD's vector units run at once
+// Otherwise the same products in the same order; the f32 sums over a token (its norm and its softmax) add their terms in
+// another order. The output is as far from NVIDIA's as layer.comp's (engine/README.md). Defines as layer.comp's.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#ifndef FOLD_GAINS
+#define FOLD_GAINS 1
+#endif
+#if !FOLD_GAINS
+#error layer_k64.comp reads weights with the gains folded in
+#endif
+layout(local_size_x = 64) in;
+#include "k_flow.glsl"
+#include "k64.glsl"
+#define K_WVO (POSATTN && C == 32)   // Wo's place in the weights holds Wv Wo
+#if KIND == 2 || KIND == 1
+shared f16vec4 SM[16 * C];       // 16 low-resolution or merged tokens x 4C channels
+#endif
+
+void main()
+{
+    const uint lane = gl_SubgroupInvocationID;
+    col = lane & 15u; cb = ((lane & 16u) >> 1u) | ((lane & 32u) >> 3u);
+    const int X0 = 8 * int(gl_WorkGroupID.x) - p.sx, Y0 = 8 * int(gl_WorkGroupID.y) - p.sy;
+    flowWait();
+    // slice wv of the window: this lane's token 16 wv + col
+#define TOK(wv) const uint tok = 16u * (wv) + col; const int ty = Y0 + int(tok >> 3), tx = X0 + int(tok & 7u);
+    f16vec4 x0[4][C / 16];                           // the block's input, added back at the MLP
+    ACC acc[4][C / 16];                              // the residual stream
+    MB xn[4][C / 16];                                // the normalised input
+#if KIND == 2
+    {
+        // 16 low-resolution tokens expanded to the window's 64: expanded row mt * C + c is channel c of the mt-th token
+        // of each 2x2 patch
+        const int W2 = p.W / 2, H2 = p.Hh / 2;
+        const uint src = (uint(mirror(tdiv2(Y0) + int(col >> 2), H2) * W2 + mirror(tdiv2(X0) + int(col & 3u), W2)) * uint(XC) + cb) / 4u;
+        MB lo[XC / 16];
+        FOR(kt, XC / 16) lo[kt] = tileB(inb.a[src + 4u * kt]);
+        const uint rw = RW(p.o[104], 4u * UC);
+        FOR(nt, 4u * NT) {
+            ACC a = bias(p.o[105], nt);
+            FOR(kt, XC / 16) a = coopMatMulAdd(tileA(TW(rw, 4u * UC, kt, nt)), lo[kt], a);
+            SM[col * UC + cb / 4u + 4u * nt] = half4(a);
+        }
+        WAVE_SYNC
+        FOR(wv, 4) {
+            TOK(wv)
+            const uint ly = (tok >> 3) >> 1, lx = (tok & 7u) >> 1, q = ((tok >> 3) & 1u) * 2u + (tok & 1u);
+            const uint at = (ly * 4u + lx) * UC + q * (UC / 4u) + cb / 4u;
+            const uint sk = (uint(mirror(ty, p.Hh) * p.W + mirror(tx, p.W)) * UC + cb) / 4u;
+            FOR(nt, NT) x0[wv][nt] = SM[at + 4u * nt] + skb.a[sk + 4u * nt];
+        }
+        WAVE_SYNC
+    }
+#elif EMBED
+    {
+        MA w[C / 16];
+        const uint rw = RW(p.o[106], UC);
+        FOR(nt, NT) w[nt] = tileA(TW(rw, UC, 0u, nt));
+        FOR(wv, 4) {
+            TOK(wv)
+            MB f = tileB(inb.a[(uint(mirror(ty, p.Hh) * p.W + mirror(tx, p.W)) * 16u + cb) / 4u]);
+            FOR(nt, NT) x0[wv][nt] = max(half4(coopMatMulAdd(w[nt], f, bias(p.o[107], nt))), f16vec4(0.0));
+        }
+    }
+#else
+    FOR(wv, 4) {
+        TOK(wv)
+        const uint src = (uint(mirror(ty, p.Hh) * p.W + mirror(tx, p.W)) * UC + cb) / 4u;
+        FOR(nt, NT) x0[wv][nt] = inb.a[src + 4u * nt];
+    }
+#endif
+    {
+        ACC bo[C / 16];                              // the output projection's bias
+        FOR(nt, NT) bo[nt] = bias(p.o[1], nt);
+        FOR(wv, 4) {
+            vec4 s4 = vec4(0.0);
+            FOR(nt, NT) { const vec4 f = vec4(x0[wv][nt]); s4 += f * f; acc[wv][nt] = bo[nt]; }
+            const float16_t r = float16_t(inversesqrt(float(float16_t(colSum(s4)))));
+            FOR(nt, NT) xn[wv][nt] = tileB(x0[wv][nt] * r);
+        }
+    }
+
+    // ------------------------------------------------------------ attention
+    [[dont_unroll]] for (uint h = 0u; h < uint(NH); ++h) {
+        const uint otab = p.o[7u + 5u * h], owo = p.o[8u + 5u * h];
+#if K_WVO
+        MA V[C / 16][4];                             // (X Wv Wo)^T: [channel tile][token slice]
+#else
+        MA V[2][4];                                  // V^T: [channel tile][token slice]
+#endif
+#if !POSATTN
+        MA K[4][2];
+        MB Q[4][2];
+#endif
+        // K rows of weights against every token slice, two at a time
+#define PROJ(off, CHAIN) { const uint rw = RW(off, 32u); FOR(c, 2) { \
+            ACC a[4]; FOR(wv, 4) a[wv] = ACC(0.0); \
+            [[unroll]] for (uint kt = 0u; kt < NT; kt += 2u) { const f16vec4 w0 = TW(rw, 32u, kt, c), w1 = TW(rw, 32u, kt + 1u, c); FOR(wv, 4) CHAIN } \
+            FOR(wv, 4) {
+#define PROJ_END } } }
+#if !POSATTN
+        PROJ(p.o[4u + 5u * h], PROD(a[wv], tileA(w0), xn[wv][kt], tileA(w1), xn[wv][kt + 1u])) Q[wv][c] = tileB(half4(a[wv])); PROJ_END
+        PROJ(p.o[5u + 5u * h], PROD(a[wv], tileA(w0), xn[wv][kt], tileA(w1), xn[wv][kt + 1u])) K[wv][c] = tileA(half4(a[wv])); PROJ_END
+#endif
+#if K_WVO
+        // position-only attention: P (X Wv) Wo = P (X (Wv Wo)), the C x C product being in Wo's place in the weights
+        FOR(c, NT) {
+            const uint rw = RW(owo, UC);
+            ACC a[4];
+            FOR(wv, 4) a[wv] = ACC(0.0);
+            [[unroll]] for (uint kt = 0u; kt < NT; kt += 2u) {
+                const f16vec4 w0 = TW(rw, UC, kt, c), w1 = TW(rw, UC, kt + 1u, c);
+                FOR(wv, 4) PROD(a[wv], asA(xn[wv][kt]), tileB(w0), asA(xn[wv][kt + 1u]), tileB(w1))
+            }
+            FOR(wv, 4) V[c][wv] = tileA(half4(a[wv]));
+        }
+        FOR(wv, 4) {
+            const uint tb = (otab + col * 64u + cb) / 4u;
+            MB P[4];
+            FOR(kt, 4) P[kt] = tileB(wb.w[tb + (wv * 256u + kt * 4u)]);
+            FOR(c, NT) { PROD(acc[wv][c], V[c][0], P[0], V[c][1], P[1]) PROD(acc[wv][c], V[c][2], P[2], V[c][3], P[3]) }
+        }
+#else
+        PROJ(p.o[6u + 5u * h], PROD(a[wv], asA(xn[wv][kt]), tileB(w0), asA(xn[wv][kt + 1u]), tileB(w1))) V[c][wv] = tileA(half4(a[wv])); PROJ_END
+        MA wo[2][C / 16];
+        { const uint rw = RW(owo, UC); FOR(ks, 2) FOR(nt, NT) wo[ks][nt] = tileA(TW(rw, UC, ks, nt)); }
+        FOR(wv, 4) {
+            // the slice's table rows (query 16 wv + col): the position biases, or the attention itself
+            const uint tb = (otab + col * 64u + cb) / 4u;
+            MB P[4];
+#if POSATTN
+            FOR(kt, 4) P[kt] = tileB(wb.w[tb + (wv * 256u + kt * 4u)]);
+#else
+            f16vec4 e[4];
+            vec4 sum = vec4(0.0);
+            FOR(kt, 4) {
+                ACC s = acc4(wb.w[tb + (wv * 256u + kt * 4u)]);
+                PROD(s, K[kt][0], Q[wv][0], K[kt][1], Q[wv][1])
+                e[kt] = softmax_exp(half4(s));
+                sum += vec4(e[kt]);
+            }
+            const float16_t rc = float16_t(1.0 / float(float16_t(colSum(sum))));
+            FOR(kt, 4) P[kt] = tileB(e[kt] * rc);
+#endif
+            MB O[2];
+            FOR(c, 2) {
+                ACC o = ACC(0.0);
+                PROD(o, V[c][0], P[0], V[c][1], P[1])
+                PROD(o, V[c][2], P[2], V[c][3], P[3])
+                O[c] = tileB(half4(o));
+            }
+            FOR(nt, NT) PROD(acc[wv][nt], wo[0][nt], O[0], wo[1][nt], O[1])
+        }
+#endif
+    }
+
+    // ------------------------------------------------------------ MLP on the stream (gain folded into fc1), added to it
+    MB m[4][C / 16];
+    {
+        f16vec4 b2[C / 16];
+        FOR(nt, NT) b2[nt] = wb.w[(p.o[3] + cb) / 4u + 4u * nt];
+        FOR(wv, 4) FOR(nt, NT) {
+            precise f16vec4 y = half4(acc[wv][nt]) + x0[wv][nt];
+            precise f16vec4 z = y + b2[nt];
+            m[wv][nt] = tileB(y);
+            acc[wv][nt] = acc4(z);
+        }
+    }
+    [[dont_unroll]] for (uint br = 0u; br < UC / 8u; ++br) {
+        const uint ob1 = p.o[45u + 3u * br], rw1 = RW(p.o[44u + 3u * br], 32u), rw2 = RW(p.o[46u + 3u * br], UC);
+        MB g[4][2];
+        FOR(c, 2) {
+            const ACC b = bias(ob1, c);
+            ACC a[4];
+            FOR(wv, 4) a[wv] = b;
+            [[unroll]] for (uint kt = 0u; kt < NT; kt += 2u) {
+                MA w0 = tileA(TW(rw1, 32u, kt, c)), w1 = tileA(TW(rw1, 32u, kt + 1u, c));
+                FOR(wv, 4) PROD(a[wv], w0, m[wv][kt], w1, m[wv][kt + 1u])
+            }
+            FOR(wv, 4) g[wv][c] = gelu(a[wv]);
+        }
+        FOR(nt, NT) {
+            MA w0 = tileA(TW(rw2, UC, 0u, nt)), w1 = tileA(TW(rw2, UC, 1u, nt));
+            FOR(wv, 4) PROD(acc[wv][nt], w0, g[wv][0], w1, g[wv][1])
+        }
+    }
+
+    // ------------------------------------------------------------ outputs
+#define OUTV const bool inside = ty >= 0 && ty < p.Hh && tx >= 0 && tx < p.W; const uint dst = uint(ty * p.W + tx);
+#if HEAD
+    {
+        const uint rw = RW(p.o[106], 32u);
+        ACC ho[4][2];
+        FOR(nt, 2) { const ACC b = bias(p.o[107], nt); FOR(wv, 4) ho[wv][nt] = b; }
+        FOR(wv, 4) FOR(kt, NT) m[wv][kt] = tileB(half4(acc[wv][kt]));
+        FOR(nt, 2) FOR(kt, NT) {
+            MA w = tileA(TW(rw, 32u, kt, nt));
+            FOR(wv, 4) ho[wv][nt] = coopMatMulAdd(w, m[wv][kt], ho[wv][nt]);
+        }
+        FOR(wv, 4) {
+            TOK(wv) OUTV
+            if (inside) FOR(nt, 2) out0.a[dst * 8u + cb / 4u + 4u * nt] = half4(ho[wv][nt]);
+        }
+    }
+#else
+    FOR(wv, 4) {
+        TOK(wv) OUTV
+        const uint at = dst * (UC / 4u) + cb / 4u;
+        FOR(nt, NT) {
+            const f16vec4 v = half4(acc[wv][nt]);
+#if KIND == 1
+            if (inside) out1.a[at + 4u * nt] = v;
+            // patch merge: token `row` of the 16 merged ones, sub-token mt
+            const uint lx = tok & 7u, ly = tok >> 3, row = 4u * (ly >> 1) + (lx >> 1), mt = 2u * (ly & 1u) + (lx & 1u);
+            SM[row * UC + mt * (UC / 4u) + cb / 4u + 4u * nt] = v;
+#else
+            if (inside) out0.a[at + 4u * nt] = v;
+#endif
+        }
+    }
+#endif
+#if KIND == 1
+    WAVE_SYNC
+    {
+        const uint MN = uint(MERGE_N), rw = RW(p.o[104], MN);
+        ACC mg[MERGE_N / 16];
+        FOR(nt, MN / 16u) mg[nt] = bias(p.o[105], nt);
+        FOR(kt, 4u * NT) {
+            MB g = tileB(SM[col * UC + cb / 4u + 4u * kt]);
+            FOR(nt, MN / 16u) mg[nt] = coopMatMulAdd(tileA(TW(rw, MN, kt, nt)), g, mg[nt]);
+        }
+        const int ym = tdiv2(Y0) + int(col >> 2), xm = tdiv2(X0) + int(col & 3u);
+        if (ym >= 0 && ym < p.Hh / 2 && xm >= 0 && xm < p.W / 2) {
+            const uint o = (uint(ym * (p.W / 2) + xm) * uint(XC) + cb) / 4u;
+            FOR(nt, MN / 16u) if (16u * nt + cb < uint(XC)) out0.a[o + 4u * nt] = half4(mg[nt]);
+        }
+    }
+#endif
+    flowSignal();
+}

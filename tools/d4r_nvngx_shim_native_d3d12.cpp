@@ -2029,7 +2029,8 @@ bool engine_evaluate(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Re
             const size_t headBytes = static_cast<size_t>(d4r::Engine::networkHeadBytes(feature.outWidth, feature.outHeight));
             const std::string& directory = ldr ? g_engine.directoryLdr : g_engine.directory;
             feature.engineHead32 = model->hasCompactHead();
-            const bool vkhip = create_engine_vkhip(feature, directory, tokenBytes, headBytes);
+            const bool vkhip = engine_k_wants_vkhip(*model) &&
+                               create_engine_vkhip(feature, directory, tokenBytes, headBytes);
             if (!vkhip && engine_k_native_rdna3())
                 return refuse("vkhip is unavailable, and [Engine] Enabled = auto keeps K on the native kernels on "
                               "RDNA3 (faster than the Vulkan network)");

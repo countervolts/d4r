@@ -47,7 +47,8 @@ struct ExternalNetwork { VkBuffer tokens = VK_NULL_HANDLE, head = VK_NULL_HANDLE
 // accumulation) or v_dot2_f32_f16 without them (layer_dot2.comp, the model's <layer>_dot2.spv: RDNA2). Auto takes
 // the matrices when the device exposes the extension (D4R_ENGINE_K_NETWORK=dot2|matrix overrides); a build with the
 // Vulkan table (the shim) cannot see the device's extensions, so there Auto means Matrix and the caller decides.
-enum class KNetwork { Auto, Matrix, Dot2 };
+// MatrixRdna4: Matrix on a GPU that has FP8 matrices as well
+enum class KNetwork { Auto, Matrix, MatrixRdna4, Dot2 };
 // Device must enable shaderInt16, shaderStorageImageExtendedFormats,
 // storageBuffer16BitAccess, shaderFloat16, subgroupSizeControl,
 // computeFullSubgroups and, for KNetwork::Matrix, VK_KHR_cooperative_matrix.
@@ -75,6 +76,7 @@ public:
     bool hasRgb10Output() const; // a packaged RGB10A2 final-store variant is available
     bool hasDirectOutput(VkFormat format) const; // the final store can write a borrowed output of this format
     bool dot2Network() const; // the network runs layer_dot2.comp (no cooperative matrices)
+    bool wave64Network() const; // the network runs layer_k64.comp, one 64-lane wave per window (KNetwork::MatrixRdna4 on RADV)
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
