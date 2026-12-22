@@ -71,11 +71,15 @@ struct MModel::Impl {
     std::array<uint32_t, 74> lEnc0{}, lDec0{};
     uint32_t enc0[3]{}, dec0[2]{}, dither = 0;
     float constants[5]{};
-    bool l = false, ldr = false, cbv = false, split = false, inputWmma = false, vectorIo = false, f16Expand = false, exact = false;
+    bool l = false, ldr = false, cbv = false, split = false, inputWmma = false, inputTiles = false, vectorIo = false, f16Expand = false, exact = false;
     std::array<Pipeline, MLayers> network;
     std::array<Pipeline, 2> merge, exposure, patch;
     Pipeline lPatch;
     Pipeline input, inputLBlock, expand, headL, post, postQuality, postCompact, down, downRgb10, downRgba8, downE5, mergeL;
+    // d3dhip: the stages beside the HIP network with its plane layout as their own tokens (optional, enc0_*_planes.dxil and
+    // dec0_*_planes.dxil), which saves the two copies below; L's are its whole input and expansion (endpoint_l.hlsl)
+    Pipeline frontPlanes, backPlanes;
+    bool direct = false;
     Pipeline planes;   // d3dhip: tokens / dec1 to and from the HIP network's plane layout (optional, m_planes.dxil)
 };
 std::string MModel::missingShaders(const std::string& directory, bool l) {
@@ -97,7 +101,10 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     const auto marker = readFile(directory + "/rdna3/d3d12_ml.bin");
     // D4RML007: D4RML006 as the exact RDNA 3 package (m_d3d12_build.py): binary16 conversions to nearest even on AGS,
     // so every pipeline binds the AGS intrinsic UAV, and M's expansion on f16 WMMA with binary16 weights
-    m.exact = marker.size() == 8 && !std::memcmp(marker.data(), "D4RML007", 8);
+    // D4RML008 (M): D4RML007 with the input stage's matrix in tiles, as the layers' matrices are (below)
+    m.inputTiles = marker.size() == 8 && !std::memcmp(marker.data(), "D4RML008", 8);
+    if (m.inputTiles && m.l) throw std::runtime_error("M input tile marker is invalid for L");
+    m.exact = m.inputTiles || (marker.size() == 8 && !std::memcmp(marker.data(), "D4RML007", 8));
     m.f16Expand = m.exact && !m.l;
     m.vectorIo = m.exact || (marker.size() == 8 && !std::memcmp(marker.data(), "D4RML006", 8));
     m.inputWmma = (m.vectorIo && !m.l) || (marker.size() == 8 && !std::memcmp(marker.data(), "D4RML005", 8));
@@ -128,6 +135,15 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
         if (mag >= 8) bits = (mag << 7) + (8u << 10);
         else if (mag) { unsigned e = 1; while (!((mag << e) & 8)) ++e; bits = (((mag << e) & 7) << 7) | ((9 - e) << 10); }
         widened[i] = uint16_t(sign | bits);
+    }
+    // D4RML008: the input matrix W[128][64] as 16x16 tiles, four to every 16 of the 128, an output's 16 k values contiguous:
+    // two loads a tile, where the driver gathers a transposed one in 16-bit loads and lane exchanges (enc0_m_wmma.hlsli)
+    if (m.inputTiles) {
+        const size_t at = m.enc0[0];
+        if (at + 128 * 64 > widened.size()) throw std::runtime_error("M input matrix out of range");
+        const std::vector<uint16_t> rows(widened.begin() + at, widened.begin() + at + 128 * 64);
+        for (unsigned k = 0; k < 128; ++k) for (unsigned n = 0; n < 64; ++n)
+            widened[at + (k / 16 * 4 + n / 16) * 256 + n % 16 * 16 + k % 16] = rows[size_t(k) * 64 + n];
     }
     // D4RML007: the expansion matrix W[64][80] (plain, row-major FP8) column-major as exact binary16 values, [80][64],
     // where widenM put its binary16 pairs: dec0_m.comp's f16 WMMA product loads a column's 16 k values in two loads
@@ -183,6 +199,15 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     if (m.l) m.mergeL.create(device, shader("merge_l"), mLayerBindings(true, m.cbv), true, m.cbv);
     if (fileExists(directory + "/rdna3/m_planes.dxil"))
         m.planes.create(device, shader("m_planes"), {rw(16), MR, {Bind::RwRaw}}, false, false, "m_planes");
+    const std::string front = "enc0" + suffix + "_planes", back = "dec0" + suffix + "_planes";
+    m.direct = m.planes && m.exact && fileExists(directory + "/rdna3/" + front + ".dxil") && fileExists(directory + "/rdna3/" + back + ".dxil");
+    if (m.direct) {
+        const Binding RwRaw{Bind::RwRaw};
+        m.frontPlanes.create(device, shader(front), m.l ? std::vector<Binding>{N, T, T, T, TL, TL, TL, MI, MI, MI, MR, MR, MR, MR, RwRaw, RwRaw} : mInputBindings(false, true),
+                             true, m.l, front.c_str());
+        m.backPlanes.create(device, shader(back), m.l ? std::vector<Binding>{N, MR, MR, MR, MR, N, N, rw(sizeof(MDec0Params)), MI, MI, MI, MI} : mExpandF16Bindings(),
+                            true, m.l, back.c_str());
+    }
 }
 MModel::~MModel() = default;
 bool MModel::hasExternalStages() const { return bool(impl->planes); }
@@ -206,7 +231,8 @@ struct GameUpscalerM::Impl {
     std::vector<MResource*> owned;
     // d3dhip (an external network): its shared token / head buffers, the conversions' parameters and sets, and the
     // front's frame for the back
-    bool external = false;
+    bool external = false, direct = false;   // direct: the model's stages for this layout, no conversions
+    UINT64 externalBytes = 0;
     MResource extTokens, extHead, planesToP, planesFromP;
     MSet toPlanes, fromPlanes;
     MGameFrame frontGame{};
@@ -377,7 +403,7 @@ GameUpscalerM::GameUpscalerM(MModel& model, uint32_t ow, uint32_t oh, uint32_t r
     const UINT64 bytes = UINT64(tokens) * 64;
     if (network->tokens->GetDesc().Width < bytes || network->head->GetDesc().Width < bytes)
         throw std::runtime_error("the external network's buffers are smaller than the token grid");
-    e.external = true;
+    e.external = true; e.direct = m.direct; e.externalBytes = bytes;
     e.extTokens.resource = network->tokens; e.extTokens.external = true;
     e.extHead.resource = network->head; e.extHead.external = true;
     e.allocate(e.planesToP, 16); e.allocate(e.planesFromP, 16);
@@ -408,13 +434,19 @@ GameUpscalerM::Impl::Cached& GameUpscalerM::Impl::bindings(const MGameFrame& fra
     auto& m = model;
     for (unsigned i = 0; i < 2; ++i) {
         const unsigned prev = 1 - i;
-        if (m.l) {
+        if (m.l && direct) {
+            b.input[i] = set(m.frontPlanes, {{&encLP}, color, motion, depth, {&mvA[prev]}, {&half[prev]}, {&feature[prev]}, {&mvA[i]}, {&mvB}, {&mvC},
+                                             {&m.matrixWeights, UINT64(m.lEnc0[0]) * 2}, {&m.vectors, m.lEnc0[1]}, {&m.vectors, m.dither}, {&inputP}, {&skipL}, {&extTokens, 0, externalBytes}});
+            b.expand[i] = set(m.backPlanes, {{&decLP}, {&m.matrixWeights, UINT64(m.lDec0[0]) * 2}, {&m.vectors, m.lDec0[1]}, {&extHead, 0, externalBytes}, {&skipL}, {}, {}, {&expandP},
+                                             {&feature[i]}, {&gates}, {&mix}, {&covariance}});
+        } else if (m.l) {
             b.input[i] = set(m.input, {{&inputP}, color, motion, depth, {&mvA[prev]}, {&half[prev]}, {&feature[prev]}, {&mvA[i]}, {&mvB}, {&mvC}, {&m.vectors, m.dither}, {&pixelFeatures}});
             b.expand[i] = set(m.headL, {{&expandP}, {&pixelHead}, {&feature[i]}, {&gates}, {&mix}, {&covariance}});
         } else {
-            b.input[i] = set(m.input, {{&inputP}, color, motion, depth, {&mvA[prev]}, {&half[prev]}, {&feature[prev]}, {&mvA[i]}, {&mvB}, {&mvC},
-                                     {m.inputWmma ? &m.matrixWeights : &m.dotWeights, UINT64(m.enc0[0]) * 2}, {&m.vectors, m.enc0[1]}, {&m.vectors, m.enc0[2]}, {&tokens}});
-            b.expand[i] = set(m.expand, {{&expandP}, {&mvA[i]}, {&feature[prev]}, {&feature[i]}, {&gates}, {&mix}, {&covariance}, {&dec1},
+            const UINT64 bytes = direct ? externalBytes : 0;
+            b.input[i] = set(direct ? m.frontPlanes : m.input, {{&inputP}, color, motion, depth, {&mvA[prev]}, {&half[prev]}, {&feature[prev]}, {&mvA[i]}, {&mvB}, {&mvC},
+                                     {m.inputWmma ? &m.matrixWeights : &m.dotWeights, UINT64(m.enc0[0]) * 2}, {&m.vectors, m.enc0[1]}, {&m.vectors, m.enc0[2]}, {direct ? &extTokens : &tokens, 0, bytes}});
+            b.expand[i] = set(direct ? m.backPlanes : m.expand, {{&expandP}, {&mvA[i]}, {&feature[prev]}, {&feature[i]}, {&gates}, {&mix}, {&covariance}, {direct ? &extHead : &dec1, 0, bytes},
                                         {&m.dotWeights, UINT64(m.dec0[0]) * 2}, {&m.vectors, m.dec0[1]}});
         }
         b.post[i] = set(m.post, {{&postP}, color, {&mix}, {&gates}, {&covariance}, {&history[prev]}, {&mvA[i]}, {&mvB}, {&mvC}, {&history[i]}, {&half[i]}, {&packed}, motion});
@@ -542,17 +574,19 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
     if (!m.ldr) { e.dispatch(list, b.exposure0, bx, by); e.dispatch(list, e.exposure1, 1, 1); }
     stamp(2);
     const UINT inputBlocks = m.l ? 1 : 2;
-    e.dispatch(list, b.input[e.current], ((gw + 9) / 8 + inputBlocks - 1) / inputBlocks, ((gh + 9) / 8 + inputBlocks - 1) / inputBlocks);
-    if (m.l) {
+    // direct L: the whole input stage on the same 8x8-pixel blocks, without the halo the separate block stage reads
+    const UINT inputReach = m.l && e.direct ? (2 ^ ((e.frame & 1) * 2)) + 7 : 9;
+    e.dispatch(list, b.input[e.current], ((gw + inputReach) / 8 + inputBlocks - 1) / inputBlocks, ((gh + 9) / 8 + inputBlocks - 1) / inputBlocks);
+    if (m.l && !e.direct) {
         e.dispatch(list, e.inputLBlock, (gw + (2 ^ ((e.frame & 1) * 2)) + 3) / 4, (gh + 5) / 4);
         e.dispatch(list, e.mergeL, (gw / 2 + 3) / 4, (gh / 2 + 3) / 4);
     }
     stamp(3);
     // an external network: the tokens into its plane-layout buffer, then the front ends
-    if (e.external) e.dispatch(list, e.toPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1);
+    if (e.external && !e.direct) e.dispatch(list, e.toPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1);
     }
     if (!back) return;
-    if (e.external) e.dispatch(list, e.fromPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1);
+    if (e.external) { if (!e.direct) e.dispatch(list, e.fromPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1); }
     else for (unsigned i = 0; i < MLayers; ++i) {
         const UINT w = gw / 2 / MScale[i], h = gh / 2 / MScale[i], sx = MShift[i] ^ ((e.frame & 1) * 2);
         if (m.split && i >= 8) e.dispatch(list, e.patchSets[i - 8], (w / 2 + 5) / 4, (h / 2 + 5) / 4);
@@ -560,7 +594,8 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
         if (i < 2) e.dispatch(list, e.mergeSets[i], (w / 2 + 3) / 4, (h / 2 + 3) / 4);
     }
     stamp(4);
-    if (m.l) {
+    if (m.l && e.direct) e.dispatch(list, b.expand[e.current], (rw + (e.frame & 1) * 2 + 7) / 8, (rh + 7) / 8);
+    else if (m.l) {
         if (m.split) e.dispatch(list, e.lPatchSet, (gw / 2 + 5) / 4, (gh / 2 + 5) / 4);
         e.dispatch(list, e.expandLBlock, (rw + (e.frame & 1) * 2 + 3) / 4, (rh + 3) / 4);
         e.dispatch(list, b.expand[e.current], (rw + 7) / 8, (rh + 7) / 8);

@@ -20,7 +20,7 @@
 // NVIDIA's L kernels have no such variant in the capture.
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_GOOGLE_include_directive : require
-#if !defined(D4R_HLSL)
+#if !defined(D4R_HLSL) && !defined(D4R_M_HLSL_STAGE)
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
@@ -163,7 +163,7 @@ f16vec4 packTile(f16vec4 value) { return value; }
 f16vec4 unpackTile(f16vec4 value) { return value; }
 #endif
 #endif
-#if D4R_AMD_DXC || defined(D4R_HLSL)
+#if D4R_AMD_DXC || defined(D4R_HLSL) || defined(D4R_M_HLSL_STAGE)
 shared vec3 colSum[128];          // vertical pair first, then the neighbouring column
 #endif
 const float L10 = 3.3219281;        // log2(10)
@@ -393,7 +393,11 @@ void main()
     a2 = unpackFloat2x16(acc[8]);
 #endif
     vec3 outA0 = vec3(0.0), outA1 = vec3(0.0);
+#ifdef D4R_M_HLSL_STAGE
+    D4R_REPEAT(r, 2)            // written out by m_hlsl_build.py: DXC keeps this loop, even with [unroll]
+#else
     for (int r = 0; r < 2; ++r)
+#endif
     {
         const ivec2 pix = ivec2(gid.x, y0 + r);
         vec3 outA = vec3(0.0);
@@ -533,7 +537,7 @@ void main()
         vec3 sum = myCol;
         float n = y1 ? 2.0 : 1.0;
         if (x1) { sum += nbrCol; n += y1 ? 2.0 : 1.0; }
-#elif !defined(D4R_HLSL)
+#elif !defined(D4R_HLSL) && !defined(D4R_M_HLSL_STAGE)
     // Vulkan: the neighbouring column (x + 1, same row) is lane (invocation id) ^ 1 in the wave; the paired rows
     // stay in the same invocation. Saves 1536 B LDS and the final barrier, same sums and order.
     const vec3 myCol = outA0 + outA1;

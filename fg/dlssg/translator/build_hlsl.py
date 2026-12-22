@@ -16,6 +16,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import glsl2hlsl  # noqa: E402
+import rdna3_opt  # noqa: E402
 import rdna4_opt  # noqa: E402
 
 # ags_wmma.hlsli: beside this script in the release (scripts/package_release_windows.sh), the engine's in the repository
@@ -26,6 +27,8 @@ if not os.path.exists(AGS_WMMA):
 FAST = os.environ.get('NVX_HLSL_FAST') == '1'
 # rdna4_opt.py's Lite kernel transforms on a gfx12 cache (CACHE/arch, dlssg_setup.py); NVX_HLSL_RDNA4_OPT=0 skips them
 RDNA4_OPT = os.environ.get('NVX_HLSL_RDNA4_OPT', '1') != '0'
+# rdna3_opt.py's Full kernel transforms on a gfx11 cache; NVX_HLSL_RDNA3_OPT=0 skips them
+RDNA3_OPT = os.environ.get('NVX_HLSL_RDNA3_OPT', '1') != '0'
 RUNTIME = [os.path.join(HERE, 'rt.hlsl'), os.path.join(HERE, 'rt_smem.hlsli'), os.path.join(HERE, 'wmma_emul.hlsli'),
            AGS_WMMA]
 
@@ -40,7 +43,8 @@ def main():
         shutil.copy(f, out)
     ok, failed = 0, []
     arch_file = os.path.join(cache, 'arch')
-    gfx12 = os.path.exists(arch_file) and open(arch_file, encoding='utf-8').read().strip() == 'gfx12'
+    arch = open(arch_file, encoding='utf-8').read().strip() if os.path.exists(arch_file) else ''
+    gfx12, gfx11 = arch == 'gfx12', arch == 'gfx11'
     opt_applied, opt_missed = [], []
     for d in sorted(glob.glob(os.path.join(cache, 'kernels', '*', ''))):
         module = os.path.basename(os.path.dirname(d))
@@ -60,6 +64,8 @@ def main():
             # the dxc flags the kernel's float modes need, for the host (first line)
             if FAST:
                 flags = flags + ['-DNVX_RDNA4_FAST']
+            if gfx11 and RDNA3_OPT:
+                flags = flags + ['-DNVX_OFF32']
             source = '// dxc: %s\n%s' % (' '.join(flags), text)
             if gfx12 and RDNA4_OPT:
                 optimized, missed = rdna4_opt.apply(name, source, FAST)
@@ -68,15 +74,23 @@ def main():
                 elif optimized != source:
                     opt_applied.append(name)
                 source = optimized
+            if gfx11 and RDNA3_OPT:
+                optimized, missed = rdna3_opt.apply(name, source)
+                if missed:
+                    opt_missed.append('%s: %s' % (name, missed))
+                elif optimized != source:
+                    opt_applied.append(name)
+                source = optimized
             open(os.path.join(out, name + '.hlsl'), 'w', encoding='utf-8', newline='\n').write(source)
             ok += 1
     open(os.path.join(out, 'failed.txt'), 'w', encoding='utf-8', newline='\n').write('\n'.join(failed) + '\n')
-    if gfx12 and RDNA4_OPT:
-        # which RDNA 4 transforms applied, and why the others kept the generated source
-        open(os.path.join(out, 'rdna4_opt.txt'), 'w', encoding='utf-8', newline='\n').write(
+    if (gfx12 and RDNA4_OPT) or (gfx11 and RDNA3_OPT):
+        # which RDNA 4 / RDNA 3 transforms applied, and why the others kept the generated source
+        rdna = 'rdna4' if gfx12 else 'rdna3'
+        open(os.path.join(out, rdna + '_opt.txt'), 'w', encoding='utf-8', newline='\n').write(
             ''.join('applied %s\n' % n for n in opt_applied) + ''.join('kept %s\n' % m for m in opt_missed))
-        print('build_hlsl: RDNA 4 transforms on %d kernels, %d kept their source (rdna4_opt.txt)'
-              % (len(opt_applied), len(opt_missed)))
+        print('build_hlsl: RDNA %s transforms on %d kernels, %d kept their source (%s_opt.txt)'
+              % (rdna[4], len(opt_applied), len(opt_missed), rdna))
     print('build_hlsl: %d kernel sources in %s, %d not converted (failed.txt)' % (ok, out, len(failed)))
 
 

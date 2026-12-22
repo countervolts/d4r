@@ -3,8 +3,11 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
+import struct
 import subprocess
 import tempfile
 import hlsl_build
@@ -13,6 +16,35 @@ from test_m import dot2_defines, dot2_merge_defines
 
 HERE = Path(__file__).resolve().parent
 NAMES = {'enc1': 'm_enc1', 'enc2': 'm_enc2', 'enc3_tube': 'm_tube', 'dec2': 'm_dec2', 'dec1': 'm_dec1'}
+
+
+def activation_tables():
+    """activation_m.glsl's table for d3d12/expand_m_planes.hlsl, by bits 7 to 15 of an FP8 value as binary16, whose lower
+    bits are zero: SIGMOID (its RGBA8 value, k / 255, in the high half), TANH, GATE (1 - gate in the high half)."""
+    entries = [(int(a, 16), int(b, 16)) for a, b in
+               re.findall(r'uvec2\(0x([0-9a-f]{8})u, 0x([0-9a-f]{8})u\)', (HERE / 'activation_m.glsl').read_text())]
+    if len(entries) != 256: raise ValueError('activation_m.glsl: 256 entries expected')
+    half = lambda bits: struct.unpack('<e', struct.pack('<H', bits))[0]
+    bits = lambda value: struct.unpack('<H', struct.pack('<e', value))[0]        # to nearest even
+    tables = {'SIGMOID': [], 'TANH': [], 'GATE': []}
+    codes = {bits((-1 if code & 128 else 1) * (m / 8 * 2 ** -6 if e == 0 else (1 + m / 8) * 2 ** (e - 7))) >> 7: code
+             for code in range(256) for e, m in [(code >> 3 & 15, code & 7)] if code & 127 != 127}
+    for place in range(512):
+        x, y = entries[codes[place]] if place in codes else (0, 0)
+        level = math.floor(struct.unpack('<f', struct.pack('<f', half(x & 0xffff) * 255.0))[0] + 0.5)
+        tables['SIGMOID'].append((x & 0xffff) | bits(level / 255.0) << 16)
+        tables['TANH'].append(x >> 16)
+        tables['GATE'].append(y & 0xffff | bits(1.0 - half(y & 0xffff)) << 16)
+    return '\n'.join(f'static const uint {name}[512] = {{' + ', '.join(f'0x{v:08x}u' for v in values) + '};'
+                     for name, values in tables.items()) + '\n'
+
+
+def float_biases(directory):
+    """whether preset L's input and expansion blocks carry the f32 copies of their bias tiles (test_m.py pack_layer's
+    slots 32 to 40, the expansion's to 38), which endpoint_l.hlsl reads"""
+    data = (Path(directory) / 'offsets.bin').read_bytes()
+    enc, dec = (struct.unpack_from('<72I', data, at + 8) for at in (40, len(data) - 296))
+    return all(enc[32:41]) and all(dec[32:39])
 
 
 def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', expand_mode='split', vector_io=True, stream_mlp=True):
@@ -42,7 +74,8 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
     # binds the AGS intrinsic UAV), and M's expansion on f16 WMMA
     exact = vector_io
     f16_expand = exact and not preset_l
-    if exact: marker = b'D4RML007'
+    # D4RML008 (M): the same with the input matrix in WMMA tiles, which the runtime lays out (enc0_m_wmma.hlsli)
+    if exact: marker = b'D4RML007' if preset_l else b'D4RML008'
     ldr = (directory / 'ldr').exists()
     compiler = hlsl_build.dxc_path(dxc)
     # The FP8 WMMA backend (compile_m.py build_dxil) keeps its shaders of the same names beside the weights.
@@ -58,6 +91,9 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
     native_half = {'ags': ['-DD4R_RNE16_EXTERNAL=1', '-DD4R_RNE16_AGS_GFX11=1'], 'emulate': ['-DD4R_RNE16_EXACT=1'],
                    'native': ['-DD4R_NATIVE_HALF=1']}[mode]
     matrix_rounding = native_half
+    # d3dhip: the stages beside the HIP network with its plane layout as their own tokens, without the two copies of
+    # m_planes.hlsl; preset L's in one dispatch each (d3d12/endpoint_l.hlsl). The other route keeps the stages below.
+    planes = exact and math == 'fast' and mode == 'ags' and (not preset_l or float_biases(directory))
     with tempfile.TemporaryDirectory(prefix='.d3d12-ml-', dir=directory) as tmp:
         out = Path(tmp)
         def matrix(source, output, defines):
@@ -87,18 +123,37 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
                    '-DD4R_M_INPUT_F16=1' if split else '-DD4R_M_INPUT_F16=0', '-DD4R_M_OUTPUT_F16=1', '-DD4R_M_UNROLL_C32_IO=1'] + flags)
             stage('dec0_l_head', 'dec0_l_head')
             matrix('merge_m_wmma.hlsl', 'merge_l', ['-DC=32', '-DXC=64'])
+            if planes:
+                features = HERE / 'enc0_features.glsl'   # as compile_m.py's enc0_lx
+                lines, _ = hlsl_build.translate(features.read_text(), False, HERE, features.as_posix())
+                with tempfile.TemporaryDirectory(prefix='d4r-enc0l.') as include:
+                    (Path(include) / 'enc0_features_hlsl.hlsli').write_text('\n'.join(lines) + '\n')
+                    paths = ['-I', str(HERE), '-I', str(HERE / 'd3d12'), '-I', include]
+                    matrix('endpoint_l.hlsl', 'enc0_l_planes', ['-DFRONT=1', *paths, *light])
+                    matrix('endpoint_l.hlsl', 'dec0_l_planes', ['-DFRONT=0', *paths])
         else:
-            stage('enc0_m', 'enc0_m', ['-DDOT2=1', f'-DD4R_M_INPUT_WMMA={int(input_wmma)}', *light])
+            tiles = ['-DD4R_M_INPUT_TILES=1'] if exact else []
+            stage('enc0_m', 'enc0_m', ['-DDOT2=1', f'-DD4R_M_INPUT_WMMA={int(input_wmma)}', *tiles, *light])
+            if planes: stage('enc0_m', 'enc0_m_planes', ['-DDOT2=1', '-DD4R_M_INPUT_WMMA=1', '-DD4R_M_PLANES=1', *tiles, *light])
             if f16_expand:   # dec0_m.comp's own D3D12 declarations (D4R_HLSL), as compile_m.py builds RDNA 4's
                 hlsl_build.build(HERE / 'dec0_m.comp', out / 'dec0_m.dxil', ['-DD4R_M_EXPAND_F16=1', *native_half], wave=32, dxc=dxc)
+                if planes:
+                    with tempfile.TemporaryDirectory(prefix='d4r-dec0m.') as include:
+                        (Path(include) / 'activation_m_tables.hlsli').write_text(activation_tables())
+                        matrix('expand_m_planes.hlsl', 'dec0_m_planes', ['-I', str(HERE), '-I', str(HERE / 'd3d12'), '-I', include])
             else:
                 stage('dec0_m', 'dec0_m', ['-DDOT2=1', '-DINT8=1'])
         suffix = '_l' if preset_l else '_m'
         # preset L's smallest tier is 12x12, not 11x11: with 11 its -1..+2 taps now and then read past the tile, into
         # shared memory another wave writes later (RX 7700 XT, 1280x720 -> 2560x1440: identical runs diverged in one
         # 16x16 block every 25-160 frames; 12x12: 3 x 160 frames identical, docs/hillclimb/journal.md)
+        # wave64: as wave32, L's LDR build gave a few different pixels from identical inputs in rare frames, which the
+        # history spread (RX 7700 XT, 32.0.32031, 854x480 -> 2560x1440: six runs of 96 frames, six results; wave64: 24 of
+        # 24 runs the same, the image wave32 gives when it does not fail; cause not found), and with the rows written out
+        # (post_m.comp D4R_REPEAT) the driver's wave32 code rounds differently. wave64 gives the previous frames in both
         for output, tile in [('post' + suffix, 12 if preset_l else 10), ('post' + suffix + '_q', 16 if preset_l else 15), ('post' + suffix + '_c', 12 if preset_l else 11)]:
-            stage('post_m', output, ['-DHALF_RGB10=1', '-DDISPLAY_MV=1', '-DD4R_POST_PACKED_TILES=1', f'-DPRESET_L={int(preset_l)}', f'-DTILE_W={tile}', f'-DTILE_H={tile}', *light])
+            stage('post_m', output, ['-DHALF_RGB10=1', '-DDISPLAY_MV=1', '-DD4R_POST_PACKED_TILES=1', f'-DPRESET_L={int(preset_l)}', f'-DTILE_W={tile}', f'-DTILE_H={tile}', *light],
+                  wave=64)
         # the exact package stores the f32 result into the game's format (down_m.comp WIDE_STORE), and has an RGBA8
         # (and BGRA8) output as well; older ones round it to binary16 toward zero first
         wide = ['-DWIDE_STORE=1'] if exact else []
@@ -117,12 +172,16 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
         # Publish the compatibility marker last; an interrupted update refuses
         # feature creation instead of combining an old marker with new shaders.
         (target / 'd3d12_ml.bin').unlink(missing_ok=True)
+        # an earlier build's plane stages must not stay beside other stages
+        stale = [] if planes else [f'{end}{suffix}_planes{kind}' for end in ('enc0', 'dec0') for kind in ('.dxil', '.bindings.json')]
+        for name in stale: (target / name).unlink(missing_ok=True)
         for file in out.iterdir():
             if file.name != 'd3d12_ml.bin': file.replace(target / file.name)
         (out / 'd3d12_ml.bin').replace(target / 'd3d12_ml.bin')
         manifest = directory / 'model.json'
         if manifest.exists():
             metadata = json.loads(manifest.read_text())
+            for name in stale: metadata['files'].pop(f'rdna3/{name}', None)
             for file in [*target.glob('*.dxil'), target / 'd3d12_ml.bin']:
                 metadata['files'][file.relative_to(directory).as_posix()] = hashlib.sha256(file.read_bytes()).hexdigest()
             manifest.write_text(json.dumps(metadata, indent=1))

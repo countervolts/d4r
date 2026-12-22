@@ -506,11 +506,11 @@ def build_f(model, output, lines, compiler):
     print(f'RR F: {written} stages, {len(phases)} four-phase stages',flush=True)
 
 
-def build_f_gfx11(model, output, lines, compiler):
+def build_f_gfx11(model, output, lines, compiler, only=None):
     """An RDNA3 preset F model (compile_rr2.py with D4R_RR_GFX11=1): every stage's and phase's RR_GFX11 source as
     compile_rr2.py preprocessed it (<shader>.preprocessed.comp) on f16 WMMA (rr_hlsl.translate gfx11), the f16 weights
     from the widened copies as they are (no FP8 tiles), and the phases' input pass (phasesx P5). None of the gfx12
-    builder's FP8 rewrites apply."""
+    builder's FP8 rewrites apply. ONLY: just these stages' DXIL, no metadata (build_engine_models.py hip_layout)."""
     stages={};phases={}
     for line in lines:
         f=line.split()
@@ -534,7 +534,9 @@ def build_f_gfx11(model, output, lines, compiler):
     from d3d12 import rr2_pixel_opt
     pixel_opt=os.environ.get('D4R_F_G11_PIXEL_OPT','1')!='0'
     pixel_stages=('dec0_1','post','down','pooled','downp')
+    if only and not set(only)<=set(stages):raise ValueError('no such stage: '+', '.join(sorted(set(only)-set(stages))))
     for name,f in stages.items():
+        if only and name not in only:continue
         shader=f[2];wave=int(f[3]);weight=f[4];argfile=f[5]
         args=(model/argfile).stat().st_size
         info=phases.get(name)
@@ -567,6 +569,7 @@ def build_f_gfx11(model, output, lines, compiler):
         words=int(re.search(r'#define RR_SPILL_WORDS (\d+)',translated)[1])
         if words:scratch.append(f'scratch {name} {words}')
         print(f'RR F {name}: HLSL (gfx11)' + (', phases' if info else ''),flush=True)
+    if only:return
     for p in (0,1):
         hlsl=output/f'exposure_f{p}.hlsl'
         hlsl.write_text(translate(exposure_f_source(model,p),0,speed=False,precise=True))
@@ -584,7 +587,7 @@ def build_f_gfx11(model, output, lines, compiler):
     print(f'RR F (gfx11): {len(stages)} stages, {len(phases)} phased stages',flush=True)
 
 
-def build(model, output=None, dxc=None, target='windows'):
+def build(model, output=None, dxc=None, target='windows', only=None):
     if target not in ('windows','vkd3d'):raise ValueError('D3D12 target must be windows or vkd3d')
     _TARGET_DEFINES[:]=['-DD4R_AGS_SCALAR_REGISTERS=1','-DD4R_VKD3D=1'] if target=='vkd3d' else []
     model=Path(model).resolve();output=Path(output).resolve() if output else model
@@ -592,10 +595,11 @@ def build(model, output=None, dxc=None, target='windows'):
     lines=(model/'rr.txt').read_text().splitlines()
     if not lines:raise ValueError('empty RR model')
     compiler=hlsl_build.dxc_path(dxc)
+    if only and not (lines[0]=='D4RR0002' and 'arithmetic gfx11' in lines):raise ValueError('--stages is for a gfx11 RR F model')
     if lines[0]=='D4RR0002':
         if 'arithmetic gfx11' in lines:
             if target=='vkd3d':raise ValueError('a gfx11 RR F model is for AMD\'s Windows driver (RADV runs its Vulkan shaders)')
-            build_f_gfx11(model,output,lines,compiler)
+            build_f_gfx11(model,output,lines,compiler,only)
         else:build_f(model,output,lines,compiler)
     elif lines[0]=='D4RR0001':
         gfx11='arithmetic gfx11' in lines
@@ -613,5 +617,6 @@ if __name__=='__main__':
     ap.add_argument('--dxc')
     ap.add_argument('--d3d12-target',choices=('windows','vkd3d'),default='windows',help='AMD\'s Windows driver, or '
                     'vkd3d-proton with patches/vkd3d-proton')
+    ap.add_argument('--stages',nargs='+',help='a gfx11 RR F model: only these stages, without the model\'s metadata')
     a=ap.parse_args()
-    build(a.model,a.output,a.dxc,a.d3d12_target)
+    build(a.model,a.output,a.dxc,a.d3d12_target,a.stages)

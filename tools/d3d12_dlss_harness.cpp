@@ -1815,13 +1815,16 @@ int main(int argc, char** argv)
         }
     }
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
-    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    // D4R_HARNESS_QUEUE=compute: evaluate on a compute queue and list, as Unreal Engine's async compute does
+    char queueType[16] = {};
+    GetEnvironmentVariableA("D4R_HARNESS_QUEUE", queueType, sizeof(queueType));
+    queueDesc.Type = std::strcmp(queueType, "compute") == 0 ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
     check(g_device->CreateCommandQueue(&queueDesc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&g_queue)),
           "CreateCommandQueue");
-    check(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+    check(g_device->CreateCommandAllocator(queueDesc.Type, __uuidof(ID3D12CommandAllocator),
                                            reinterpret_cast<void**>(&g_allocator)),
           "CreateCommandAllocator");
-    check(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_allocator, nullptr,
+    check(g_device->CreateCommandList(0, queueDesc.Type, g_allocator, nullptr,
                                       __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&g_list)),
           "CreateCommandList");
     check(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&g_fence)),

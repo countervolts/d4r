@@ -1,8 +1,10 @@
 // Exercise the actual game submission hooks, including delayed execution,
 // discarded lists, multiple lists in a batch and per-submission timestamp rate.
 #include "d4r_d3d12_submit.h"
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 using Microsoft::WRL::ComPtr;
@@ -26,21 +28,22 @@ static void wait(Owner& owner) {
     const auto result = WaitForSingleObject(event, 10000); CloseHandle(event);
     check(result == WAIT_OBJECT_0, "GPU timeout");
 }
-int main() {
+static int run(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type) {
+    const char* name = type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "direct" : "compute";
     try {
-        ComPtr<ID3D12Device> device;
-        check(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))), "device");
         ComPtr<ID3D12CommandQueue> queue;
-        D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        D3D12_COMMAND_QUEUE_DESC desc{type};
         check(SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))), "queue");
         ComPtr<ID3D12CommandAllocator> alloc[2];
         ComPtr<ID3D12GraphicsCommandList> lists[2];
         for (int i = 0; i < 2; ++i) {
-            check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc[i]))), "allocator");
-            check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[i].Get(), nullptr,
+            check(SUCCEEDED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&alloc[i]))), "allocator");
+            check(SUCCEEDED(device->CreateCommandList(0, type, alloc[i].Get(), nullptr,
                                                     IID_PPV_ARGS(&lists[i]))), "list");
         }
-        check(d4r_submit::install(device.Get()), "install submission hooks");
+        check(d4r_submit::install(device), "install submission hooks");
+        for (int i = 0; i < 2; ++i)  // D3D12 1.618 with AMD's driver: a list gets its private vtable here
+            check(SUCCEEDED(lists[i]->Close()) && SUCCEEDED(lists[i]->Reset(alloc[i].Get(), nullptr)), "first reset");
         Owner a, b;
         d4r_submit::track(lists[0].Get(), pending(a));
         check(a.submitted == 0 && d4r_submit::pending(&a), "unsubmitted list completed early");
@@ -74,11 +77,11 @@ int main() {
         check(d4r_submit::forget(&a) == 1 && !d4r_submit::pending(&a), "forget pending owner");
         // Lists destroyed without execution or reset report a discard; executed ones report nothing more.
         ComPtr<ID3D12CommandAllocator> temporaryAlloc;
-        check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&temporaryAlloc))), "allocator");
+        check(SUCCEEDED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&temporaryAlloc))), "allocator");
         for (const bool run : {false, true}) {
             Owner c;
             ComPtr<ID3D12GraphicsCommandList> temporary;
-            check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, temporaryAlloc.Get(), nullptr,
+            check(SUCCEEDED(device->CreateCommandList(0, type, temporaryAlloc.Get(), nullptr,
                                                       IID_PPV_ARGS(&temporary))), "temporary list");
             d4r_submit::track(temporary.Get(), pending(c));
             d4r_submit::track(temporary.Get(), pending(c));
@@ -93,7 +96,21 @@ int main() {
         }
         lists[0]->Close();
         check(SUCCEEDED(device->GetDeviceRemovedReason()), "device removed");
-        std::puts("delayed submission, discard, batched lists, timestamp frequency and owner retirement passed");
+        std::printf("%s lists: delayed submission, discard, batched lists, timestamp frequency and owner retirement passed\n", name);
         return 0;
-    } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
+    } catch (const std::exception& e) { std::fprintf(stderr, "%s lists: %s\n", name, e.what()); return 1; }
+}
+
+int main(int argc, char** argv) {
+    // --warp: Microsoft's CPU renderer, no GPU needed
+    ComPtr<IDXGIAdapter> adapter;
+    if (argc > 1 && !std::strcmp(argv[1], "--warp")) {
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))))
+            return std::fputs("no WARP adapter\n", stderr), 1;
+    }
+    ComPtr<ID3D12Device> device;
+    if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))))
+        return std::fputs("no device\n", stderr), 1;
+    return run(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT) | run(device.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
 }

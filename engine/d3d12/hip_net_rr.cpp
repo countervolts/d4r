@@ -784,7 +784,9 @@ HipNetworkRr::HipNetworkRr(ID3D12Device* device, const std::string& modelDirecto
             n.modules.push_back(module);
             hipCheck(hipModuleGetFunction(&stage.function, module, code_name.c_str()),
                      ("hipModuleGetFunction(" + code_name + ")").c_str());
-            auto weights = readFile(modelDirectory + "/weights-" + stage.name + "m.bin");
+            // the kernels' own weight file (RDNA3's operand layouts, packaging/build_engine_models.py), else the model's
+            const std::string weightName = "/weights-" + stage.name + "m.bin";
+            auto weights = readFile((std::filesystem::exists(kernels + weightName) ? kernels : modelDirectory) + weightName);
             uint32_t layout[4]{};
             hipDeviceptr_t global = nullptr;
             size_t bytes = 0;

@@ -34,6 +34,22 @@ class KLayoutTests(unittest.TestCase):
         self.assertIn('"D4RKLY01portable", 16', runtime)
         self.assertIn('d3d12_k_layout.bin', runtime)
 
+    def test_portable_packages_say_that_their_relu_is_right_on_rdna3(self):
+        """A package without the marker must not run its DXIL network by default on RDNA 3."""
+        source = (ROOT / 'engine/compile_k.py').read_text(encoding='utf-8')
+        runtime = (ROOT / 'engine/d3d12/runtime_d3d12.cpp').read_text(encoding='utf-8')
+        shim = (ROOT / 'tools/d4r_nvngx_shim_native_d3d12.cpp').read_text(encoding='utf-8')
+        self.assertIn("(output / 'd3d12_k_relu.bin').write_bytes(b'D4RKRL01')", source)
+        self.assertIn('"D4RKRL01", 8', runtime)
+        self.assertIn('AmdGeneration::Rdna3 && !model->portableRelu()', shim)
+
+    def test_the_relu_covers_every_register(self):
+        """RDNA 3 keeps a binary16 accumulator in eight registers, RDNA 4 in four: clearing the rest wipes RDNA 3's."""
+        source = (ROOT / 'engine/d3d12/coopmat_ags.hlsli').read_text(encoding='utf-8')
+        body = source[source.index('D4rAcc d4rReluAcc(D4rAcc a)'):].split('\n}', 1)[0]
+        self.assertEqual(re.findall(r'i < (\d+)', body), ['8'])
+        self.assertNotIn('= 0u', body)
+
     def test_the_installer_passes_the_gpu_target(self):
         builder = (ROOT / 'packaging/build_engine_models.py').read_text()
         self.assertIn("'--gpu-arch', arch", builder)

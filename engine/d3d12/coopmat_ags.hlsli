@@ -119,15 +119,16 @@ void d4r_load_h(out D4rAcc m, uint s, uint off, uint stride, uint layout)
 void d4r_store_h(D4rAcc m, uint s, uint off, uint stride, uint layout)
 { matrixSharedStore(MatrixAcc16 | D4R_COL(layout), s + (off >> 1u), stride >> 1u, matrixConvert(D4rAccumulatorType, MatrixAcc16, m.m)); }
 #if D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF && !D4R_VKD3D
+// max(x, 0) of a binary16 accumulator in its registers. RDNA3 keeps one element per register, in the low half of all
+// eight; RDNA4 packs two into each of the first four. Every half of every register is treated alike, which is right for both.
 D4rAcc d4rReluAcc(D4rAcc a)
 {
     D4rAcc r;
-    [unroll] for (uint i = 0; i < 4; ++i)
+    [unroll] for (int i = 0; i < 8; ++i)
     {
         const float16_t2 v = max(float16_t2(asfloat16(uint16_t(a.m.reg[i])), asfloat16(uint16_t(a.m.reg[i] >> 16))), float16_t2(0.0, 0.0));
         r.m.reg[i] = uint(asuint16(v.x)) | (uint(asuint16(v.y)) << 16);
     }
-    [unroll] for (uint i = 4; i < 8; ++i) r.m.reg[i] = 0u;
     return r;
 }
 #endif

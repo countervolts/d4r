@@ -65,6 +65,18 @@ def wide(weights):
     return next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if (n + 511) // 512 * 512 + 2 * n == t)
 
 
+# the exact model's whole stages that other settings run faster (measured per stage on an RX 7700 XT, Windows; the same
+# arithmetic, so the same output): the deep levels have few windows and gain from the whole workgroup processor's memory
+EXACT_FLAGS = {
+    'enc1': ['-mno-cumode', '-mllvm', '-amdgpu-sched-strategy=max-memory-clause'],
+    'enc4': ['-mno-cumode'],
+    'enc5': ['-mcumode', '-mllvm', '-amdgpu-sched-strategy=max-ilp'],
+    'dec4_0': ['-mno-cumode'],
+    'dec4_1': ['-mno-cumode', '-mllvm', '-amdgpu-sched-strategy=max-ilp'],
+    'dec1_0': ['-mno-cumode'],
+}
+
+
 def stage_flags(stage, fast):
     """build_vkhip_f.sh d3dhipFlags"""
     if fast:
@@ -74,14 +86,17 @@ def stage_flags(stage, fast):
             return ['-mllvm', '-amdgpu-sched-strategy=max-ilp']
         if stage == 'dec4_0':
             return ['-mllvm', '-amdgpu-sched-strategy=max-memory-clause']
+    elif stage in EXACT_FLAGS:
+        return EXACT_FLAGS[stage]
     base = stage.rsplit('_p', 1)[0] if stage[-3:-1] == '_p' else stage
     if base in ('enc2', 'enc3', 'enc5', 'dec3_0', 'dec3_1', 'dec2_0', 'dec2_1'):
         return ['-mno-cumode', '-mllvm', '-amdgpu-set-wave-priority']
     if base == 'dec4_0':
         return ['-mllvm', '-amdgpu-sched-strategy=max-ilp']
+    image = [] if fast else ['-DGLSL_IMAGE_CONST']   # (glsl_hip_hybrid.h)
     if base == 'dec0_1':
-        return ['-DGLSL_IMAGE_TABLE_AT=2048']
-    return []
+        return ['-DGLSL_IMAGE_TABLE_AT=2048', *image]
+    return image if base == 'enc0' else []
 
 
 def run(cmd, stdout=None):
@@ -129,7 +144,7 @@ def build(model, fast, arch, rocm, jobs):
         d = json.loads(recorded.read_text()) if recorded.is_file() else {'defs': []}
         if fast or '-DRR2_WPOS' in d['defs']:   # (or an exact model with the same layouts: compile_rr2.py LAYOUT)
             # without the defines of compile_rr2.py RADV_DEFS, as the D3D12 text (the engine may mix the two)
-            defs, inc, src = [x for x in d['defs'] if x not in ('-DRR2_RADV', '-DRR2_TOKP')] + phase, d['include'], Path(d['source'])
+            defs, inc, src = [x for x in d['defs'] if x not in ('-DRR2_RADV', '-DRR2_TOKP')] + ['-DRR2_HIP', *phase], d['include'], Path(d['source'])
         else:
             widen = ['-DRR_G11_WIDE'] if not phase and stage == 'dec0_0' else []
             defs = ['-DRR_EXACT_CONVERT', '-DRR_GFX11', '-DRR_G11_FAST', *widen, *phase,

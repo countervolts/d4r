@@ -39,6 +39,16 @@ def convert(source):
         if depth: raise ValueError('unclosed array constructor')
         source = source[:m.start()] + '{' + source[m.end():end - 1] + '}' + source[end:]
 
+    # D4R_REPEAT(i, N) { ... }: the block N times with i a constant, for a loop DXC does not unroll (the
+    # reconstruction's two rows: 12 to 14% fewer vector instructions, 113 -> 104 registers as wave64)
+    while m := re.search(r'\bD4R_REPEAT\s*\(\s*(\w+)\s*,\s*(\d+)\s*\)\s*\{', source):
+        depth, end = 1, m.end()
+        while depth and end < len(source):
+            depth += (source[end] == '{') - (source[end] == '}')
+            end += 1
+        if depth: raise ValueError('unclosed D4R_REPEAT block')
+        source = source[:m.start()] + ''.join(f'{{ const int {m[1]} = {i};' + source[m.end():end] + '\n' for i in range(int(m[2]))) + source[end:]
+
     def buffer(m):
         layout, access, typename, fields, name = m.groups()
         binding = int(re.search(r'binding\s*=\s*(\d+)', layout)[1])
@@ -130,7 +140,7 @@ def build(shader, output, defines=(), wave=32, dxc=None, glslang=None, native_ha
         raise ValueError('not an M/L frame stage: ' + shader.name)
     glslang = glslang or os.environ.get('D4R_GLSLANG') or shutil.which('glslangValidator')
     if not glslang: raise FileNotFoundError('set D4R_GLSLANG or put glslangValidator on PATH')
-    result = subprocess.run([str(glslang), '-E', '-S', 'comp', *defines, str(shader)], capture_output=True, text=True)
+    result = subprocess.run([str(glslang), '-E', '-S', 'comp', '-DD4R_M_HLSL_STAGE=1', *defines, str(shader)], capture_output=True, text=True)
     if result.returncode: raise RuntimeError(result.stdout + result.stderr)
     source, schema = convert(result.stdout)
     with tempfile.TemporaryDirectory(prefix='d4r-ml-stage.') as temp:

@@ -11,7 +11,11 @@ struct glslImage { glslV8i d; };
 __device__ void glslImageStore2d(vec4 v, int dmask, int x, int y, glslV8i rsrc, int tfe, int aux)
     __asm("llvm.amdgcn.image.store.2d.v4f32.i32");
 GD ivec2 glslImageSize(const glslImage&) { return ivec2{1 << 30, 1 << 30}; }
+#ifdef GLSL_IMAGE_CONST   // (build_rr_hip.py, exact model: the descriptor by scalar loads, no loop over the lanes around the store)
+GD void glslImageStore(const glslImage& image, ivec2 c, vec4 v) { glslImageStore2d(v, 15, c.x, c.y, *(const __attribute__((address_space(4))) glslV8i*)&image.d, 0, 0); }
+#else
 GD void glslImageStore(const glslImage& image, ivec2 c, vec4 v) { glslImageStore2d(v, 15, c.x, c.y, image.d, 0, 0); }
+#endif
 // GLSL.std.450 NMin / NMax (the shader's spirv_instruction declarations): the operand that is not NaN
 GD f16vec2 pmin2(f16vec2 a, f16vec2 b) { return __builtin_elementwise_min(a, b); }
 GD f16vec2 pmax2(f16vec2 a, f16vec2 b) { return __builtin_elementwise_max(a, b); }

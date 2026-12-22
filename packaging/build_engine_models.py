@@ -20,6 +20,7 @@ Everything written is derived from NVIDIA's DLLs: it stays in this folder and mu
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -315,10 +316,43 @@ class Builder:
         if subprocess.run([sys.executable, str(tool), '--find-rocm'], capture_output=True).returncode:
             print(f'  {name}: no HIP compiler; the DXIL network (slower)')
             return
+        if name == 'rr-f-gfx11' and sys.platform == 'win32' and self.hip_layout(name, out, tool):
+            return
         if not self.run(f'{name}-hip.log', sys.executable, tool, out, '--arch', self.arch,
                         *(['--fast'] if name in RR_FAST_MODELS else []), check=False):
             shutil.rmtree(out / 'hip', ignore_errors=True)
             print(f'  {name}: the HIP network failed (log {self.work / f"{name}-hip.log"}); the DXIL network (slower)')
+
+    def hip_layout(self, name, out, tool):
+        """OUT/hip from the same model in RDNA3's operand layouts (compile_rr2.py D4R_RR_G11_LAYOUT=1): the same output in
+        19-20% less time (RX 7700 XT, 2026-12-22). AMD's D3D12 compiler crashes on that model's decoders, so only what the
+        HIP network needs of it goes into OUT/hip: the code objects, their weights and encoder 0's gather. OUT itself stays
+        as it is, for the DXIL network and the Vulkan route. False when it failed: OUT's own layout then."""
+        layout, engine = self.work / f'{name}-layout', self.kit / 'engine'
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('D4R_RR_', 'D4R_RR2_', 'D4R_PTX2RR_'))}
+        env.update(D4R_RR_GFX11='1', D4R_RR_ULTRA='0', D4R_RR_G11_LAYOUT='1')
+        stages = lambda d: [re.sub(r' (b\d+|r\d+)(?= |$)', '', l) if l.startswith(('stage enc0 ', 'stage enc0g ')) else l
+                            for l in (d / 'rr.txt').read_text().splitlines()]   # (without encoder 0's bands and record size)
+        try:
+            if not (self.run(f'{name}-layout-hip.log', sys.executable, engine / 'compile_rr2.py', '--dll', self.runtime / 'nvngx_dlssd.dll',
+                             layout, '--ptx-dir', self.work / 'ptx-rr', env=env, check=False) and
+                    self.run(f'{name}-gather-hip.log', sys.executable, engine / 'compile_rr_dxil.py', layout, '--stages', 'enc0g', check=False) and
+                    self.run(f'{name}-kernels-hip.log', sys.executable, tool, layout, '--arch', self.arch, check=False)):
+                print(f'  {name}: the faster HIP layout failed (logs {self.work}); the plain one')
+                return False
+            if stages(layout) != stages(out) or any(f.read_bytes() != (layout / f.name).read_bytes() for f in out.glob('*.args')):
+                print(f'  {name}: the faster HIP layout does not fit the model; the plain one')
+                return False
+            for source in [*layout.glob('weights-*m.bin'), layout / 'enc0g.dxil']:
+                shutil.copy2(source, layout / 'hip' / source.name)
+            shutil.rmtree(out / 'hip', ignore_errors=True)
+            shutil.move(layout / 'hip', out / 'hip')
+            return True
+        except OSError as error:   # (a file the layout model should have is missing)
+            print(f'  {name}: the faster HIP layout failed ({error}); the plain one')
+            return False
+        finally:
+            shutil.rmtree(layout, ignore_errors=True)
 
     def exact_decoders(self, out):
         """the fast model's D3D12 decoders' first kernels from rr-f-gfx11: AMD's D3D12 compiler (driver 32.0.32029,

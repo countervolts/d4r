@@ -153,11 +153,13 @@ static bool rdna4_installed();
 // rest of the session; on RDNA 3 that is the portable layout (since 12-06), and the user saw heavy smearing on the
 // moving character that 11-10 (d3dhip throughout) did not have. d3dhip is now retried and only given up after
 // kHipSplitGiveUp misses in a row or kHipSplitGiveUpTotal in all; D4R_D3DHIP_SPLIT_RETRY=0 gives up at once as before.
+// A split that never saw its list's Close (engineHipSplitNever) ends it at once too: each retry would wait 2 s in vain.
 static bool engine_dx_hip_split_missed(Feature& feature, uint32_t frame, const char* engine)
 {
     constexpr unsigned kHipSplitGiveUp = 16, kHipSplitGiveUpTotal = 64;
     const unsigned run = ++feature.engineHipSplitMisses, total = ++feature.engineHipSplitMissTotal;
-    const bool giveUp = env_uint("D4R_D3DHIP_SPLIT_RETRY", 1) == 0 || run >= kHipSplitGiveUp || total >= kHipSplitGiveUpTotal;
+    const bool giveUp = env_uint("D4R_D3DHIP_SPLIT_RETRY", 1) == 0 || feature.engineHipSplitNever ||
+                        run >= kHipSplitGiveUp || total >= kHipSplitGiveUpTotal;
     if (giveUp)
         logf("engine backend (D3D12%s, d3dhip): feature %u could not split its list at frame %u (%u in a row, %u in all); "
              "the DXIL engine replaces it", engine, feature.handle.Id, frame, run, total);
@@ -1746,20 +1748,20 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
             }
         }
         // D4R_D3DHIP_K=1: the network on the model's native HIP layers (compile_k.py --hip; engine\k\hipnet.bin and
-        // hip\), between the engine's front and back in the game's split list. Faster than the DXIL network where
-        // AMD's driver compiles that network poorly (26.10.1 on RDNA3) and on RDNA4 (RX 9070 XT, 26.10.1: 1.30
-        // against 1.38 ms at 720p -> 1440p, 2.70 against 2.77 at 1080p -> 4K), slower on others. Default (2): on
-        // with an RDNA4 GPU, or an RDNA3 GPU on driver 26.10.1 or newer, in the fast set ([Kernels] PreferAccuracy = false) when the package has the HIP layers;
-        // 0 never, 1 on any GPU.
-        // RDNA3 too from AMD Software 26.10.1 (driver 32.0.32015) on, whose shader compiler schedules the DXIL network
-        // about 9% worse than 26.8.1's (docs/windows-k-d3dhip.md): RX 7700 XT, 26.10.1, harness, interleaved:
-        // 2.48 -> 2.26 ms at 720p -> 1440p, 2.61 -> 2.39 at 1706x960 -> 1440p. Older drivers keep the DXIL network.
+        // hip\), between the engine's front and back in the game's split list. 0 never, 1 on any GPU. Default (2): only where
+        // the package's DXIL network is slower or wrong, in the fast set ([Kernels] PreferAccuracy = false) and when the
+        // package has the HIP layers.
+        // RDNA3 runs the DXIL network: RX 7700 XT, 32.0.32031, harness, 1706x960 -> 1440p, interleaved: 1.67 against 2.14 ms
+        // in SDR, 1.77 against 2.22 in HDR (docs/windows-k-d3dhip.md). A package from before 2026-12-22 (no
+        // d3d12_k_relu.bin) gives a wrong picture on it there, so that one takes the HIP layers.
         // On RDNA4 with D4RCBV09 (transposed + phase-split WMMA DXIL + compactHead + K_OUT_2X1), native DXIL beats
         // both d3dhip and d3daco by 7-16% at equal GPU clock while saving 50-185 MiB VRAM and avoiding command-list
         // splits. Only auto-select d3dhip on RDNA4 for older non-compact-head models (or if forced via D4R_D3DHIP_K=1).
         const unsigned d3dhipK = env_uint("D4R_D3DHIP_K", 2);
-        const bool rdna3Hip = amd_render_generation(g.device) == AmdGeneration::Rdna3 &&
-                              g_renderDriverVersion >= ((uint64_t(32) << 48) | (uint64_t(32015) << 16));
+        const bool rdna3Hip = amd_render_generation(g.device) == AmdGeneration::Rdna3 && !model->portableRelu();
+        if (rdna3Hip && feature.engineDx == nullptr)
+            logf("engine backend (D3D12): this K package was built before 2026-12-22 and its DXIL network is wrong on RDNA 3: "
+                 "rebuild the engine models (install.cmd)");
         const bool rdna4AutoHip = rdna4_installed() && (!model->compactHead() || !model->dxilNetwork());
         if (feature.engineDx == nullptr && !feature.engineKHipFailed && model->externalHead() &&
             (d3dhipK == 1 || (d3dhipK == 2 && env_uint("D4R_PREFER_ACCURACY", 0) == 0 && (rdna4AutoHip || rdna3Hip))))

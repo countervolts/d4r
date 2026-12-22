@@ -79,6 +79,49 @@ GD f16vec2 max(f16vec2 a, f16vec2 b) { return __builtin_elementwise_max(a, b); }
 GD f16vec4 min(f16vec4 a, f16vec4 b) { return __builtin_elementwise_min(a, b); }
 GD f16vec4 max(f16vec4 a, f16vec4 b) { return __builtin_elementwise_max(a, b); }
 template <class T> GD T clamp(T x, T lo, T hi) { return min(max(x, lo), hi); }
+// RR2_HIP: the operand and rounding steps of engine/rr/ultra/rr2_m.comp in fewer instructions than LLVM finds, the same bits
+// x * 65536 rounded to binary16, times 2^-16: v_fma_mix_f32 converts and multiplies in one step. It has to add something:
+// -0, which changes no value (+0 would turn -0 into +0), from a register: the assembler reads a literal "-0" as +0
+GD float glslRnd16Scaled(float x)
+{
+    const _Float16 h = _Float16(x * 65536.0f);
+    float r;
+    __asm__("v_fma_mix_f32 %0, %1, %2, %3 op_sel_hi:[1,0,0]" : "=v"(r) : "v"(h), "s"(1.52587890625e-05f), "s"(-0.0f));
+    return r;
+}
+// t[the bits of h]: the byte offset in one v_mad_u32_u16, not a mask and a shift
+GD uint glslTable16(const uint16_t* t, _Float16 h)
+{
+    uint at;
+    __asm__("v_mad_u32_u16 %0, %1, 2, 0" : "=v"(at) : "v"(h));
+    return *(const uint16_t*)((const char*)t + at);
+}
+// a pointer that is the same for the whole wave, in scalar registers: a lane's part is then the load's 32-bit offset, where
+// LLVM adds it to the 64-bit address first. (A global pointer: a generic one becomes flat loads.)
+GD const uvec4* glslUniform(const uvec4* p)
+{
+    __attribute__((address_space(1))) const uvec4* g = (__attribute__((address_space(1))) const uvec4*)p;
+    __asm__("" : "=s"(g) : "0"(g));
+    return (const uvec4*)g;
+}
+// the bits of binary16(x * 65536 + 0) in the low half of z, whose high half is zero and stays so
+GD uint glslCode16(float x, uint z)
+{
+    __asm__("v_fma_mixlo_f16 %0, %1, %2, 0" : "+v"(z) : "v"(x), "s"(65536.0f));
+    return z;
+}
+// a table of 65536 16-bit entries as a structured buffer (stride 2, 65536 records): the load scales the index itself
+__device__ uint16_t glslBufferLoad16(uvec4 rsrc, int index, int offset, int soffset, int flags) __asm("llvm.amdgcn.struct.buffer.load.i16");
+GD uvec4 glslTable(const uint16_t* t)
+{
+    const uint64_t a = uint64_t(t);
+    return uvec4{uint(a), (uint(a >> 32) & 0xffffu) | (2u << 16), 65536u, 0xfacu | (22u << 12)};
+}
+GD uint16_t glslLookup16(const uint16_t* t, float x, uint& z) { z = glslCode16(x, z); return glslBufferLoad16(glslTable(t), int(z), 0, 0, 0); }
+// h * 2^-16 as binary32, from the low or the high half (-0 is added, as in glslRnd16Scaled)
+GD float glslScaledLo(f16vec2 h) { float r; __asm__("v_fma_mix_f32 %0, %1, %2, %3 op_sel_hi:[1,0,0]" : "=v"(r) : "v"(__builtin_bit_cast(uint, h)), "s"(1.52587890625e-05f), "s"(-0.0f)); return r; }
+GD float glslScaledHi(f16vec2 h) { float r; __asm__("v_fma_mix_f32 %0, %1, %2, %3 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "=v"(r) : "v"(__builtin_bit_cast(uint, h)), "s"(1.52587890625e-05f), "s"(-0.0f)); return r; }
+GD float glslTimes65536(float x) { return __builtin_ldexpf(x, 16); }   // (not folded into a conversion: keeps the sign of a zero)
 GD float fma(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
 GD _Float16 fma(_Float16 a, _Float16 b, _Float16 c) { return __builtin_fmaf16(a, b, c); }
 GD vec2 fma(vec2 a, vec2 b, vec2 c) { return __builtin_elementwise_fma(a, b, c); }

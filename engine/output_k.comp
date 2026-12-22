@@ -368,7 +368,11 @@ void gaussQuad(vec2 pA, vec2 pB, float fline0, float f0, float f1, float f2, flo
     float fline = fline0;
     // Keep the outer 4-row loop rolled on D3D12 (runtime zero from unused flag bit 31) and keep
     // the cross-term stride as vec2: cuts VGPRs 83 -> 66 and ISA 13872 -> 13164 on gfx1200.
+#if D4R_OUTPUT_UNROLL
+    [unroll] for (int r = 0; r < 4; ++r)
+#else
     [loop] for (int r = 0; r < 4 + int(p.flags & 0x80000000u); ++r)
+#endif
     {
         const int bs = int(roundEven(fline)) - 1;
         const vec2 dA = float(a0 + r) - pA;
@@ -384,8 +388,12 @@ void gaussQuad(vec2 pA, vec2 pB, float fline0, float f0, float f1, float f2, flo
             const vec4 E = vec4(db2f1.xy, db2f1.xy) + lin;
             const vec4 w = exp2(E);
             const float Y = loadTileCY(ti);
+#if D4R_OUTPUT_UNROLL
+            sumY = fma(w, vec4(Y), sumY); sumW += w;
+#else
             if (r == 0 && j == 0) { sumY = w * Y; sumW = w; }
             else { sumY = fma(w, vec4(Y), sumY); sumW += w; }
+#endif
             db += 1.0; lin += vec4(cr2.xx, cr2.yy); ti += stepB;
         }
         fline += fs;
@@ -399,6 +407,11 @@ void gaussQuad(vec2 pA, vec2 pB, float fline0, float f0, float f1, float f2, flo
 #else
 #define TI(y, x) (int((uint(y) & 63u) * 24u) + (x))
 #define TJ(j, s) int(uint(j) * uint(s))
+#endif
+#if D4R_OUTPUT_UNROLL
+#define PP_LOOP [unroll] for (int pp = 0; pp < 2; ++pp)
+#else
+#define PP_LOOP [loop] for (int pp = 0; pp < 2 + int(p.flags & 0x80000000u); ++pp)
 #endif
 void main()
 {
@@ -800,7 +813,7 @@ void main()
     const uint lutBase = (((p.flags >> 8) & 15u) << 11) | (bright << 10) | uint(mi.x << 4) | uint(mi.y);
 
     // Sequential per-pixel histTex + gaussQuad + blend + stores (keeps VGPRs minimal)
-    [loop] for (int pp = 0; pp < 2 + int(p.flags & 0x80000000u); ++pp)
+    PP_LOOP
     {
         const ivec2 pix = (pp == 0) ? pix0 : pix1;
         const vec2 q = (pp == 0) ? q0 : q1;

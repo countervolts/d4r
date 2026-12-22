@@ -753,7 +753,11 @@ bool native_split_frame(Feature& feature,  ID3D12GraphicsCommandList* list,  uin
             CloseHandle(event);
         if (!done)
         {
-            logf("frame %u: the split list of frame %u has not run yet; not splitting", frame, frame - kOutputSlots);
+            // never closed as far as the hooks saw: they miss this game's calls, and every retry would wait again
+            const bool missed = d4r_split::recording(part.list);
+            logf("frame %u: the split list of frame %u has not run yet%s; not splitting", frame, frame - kOutputSlots,
+                 missed ? " and was never seen closed" : "");
+            feature.engineHipSplitNever = feature.engineHipSplitNever || missed;
             return false;
         }
     }

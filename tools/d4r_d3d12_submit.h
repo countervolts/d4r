@@ -3,7 +3,9 @@
 // NGX hands the shim an open command list and never says what becomes of it, so ID3D12CommandQueue's
 // ExecuteCommandLists and ID3D12GraphicsCommandList's Reset are hooked in their vtables (shared by every queue and
 // list the game's device creates): after a batch that holds a tracked list the hook signals d4r's own fence on that
-// queue, and a tracked list reset or destroyed before it was executed was discarded. SR can retire unfenced
+// queue, and a tracked list reset or destroyed before it was executed was discarded. Lists do not all share one
+// vtable: compute lists have their own, and with D3D12 1.618 and AMD's driver every list gets a private one at its
+// first Reset. A tracked list's own vtable is therefore hooked as well (watch_reset). SR can retire unfenced
 // recordings by frame count. RR requires the hooks and keeps each recording until one of the three happens.
 #pragma once
 #include <d3d12.h>
@@ -49,6 +51,8 @@ inline bool patch(void** vtable, size_t slot, void* hook, void** original) {
     FlushInstructionCache(GetCurrentProcess(), &vtable[slot], sizeof(void*));
     return true;
 }
+
+inline void** vtable_of(IUnknown* object) { return *reinterpret_cast<void***>(object); }
 
 // A signal on one queue says nothing about another queue's progress. Store each fence on its queue so
 // queue destruction and address reuse cannot alias timelines. Called under State::mutex.
@@ -147,6 +151,20 @@ inline HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12Co
     if (const auto split = s.splitReset.load()) split(list);
     return s.reset(list, allocator, pipeline);
 }
+
+// Reset is hooked in the vtable of the probe list; a list with another vtable gets the hook in its own. Every list of
+// D3D12's runtime leads to the same Reset, so one original serves all; a table that leads elsewhere is left alone.
+inline void watch_reset(ID3D12GraphicsCommandList* list) {
+    State& s = state();
+    void** const vtable = vtable_of(list);
+    if (s.reset == nullptr || vtable[ResetSlot] != reinterpret_cast<void*>(s.reset)) return;
+    MEMORY_BASIC_INFORMATION memory{};
+    void* previous = nullptr;
+    if (VirtualQuery(vtable, &memory, sizeof(memory)) && memory.Protect == PAGE_READWRITE)
+        vtable[ResetSlot] = reinterpret_cast<void*>(&detail::reset);   // a private table on the heap
+    else
+        patch(vtable, ResetSlot, reinterpret_cast<void*>(&detail::reset), &previous);
+}
 } // namespace detail
 
 // Hooks the vtables of the queues and lists `device` creates (once per process). False: recordings cannot be
@@ -188,6 +206,7 @@ inline bool installed() { return detail::state().installed.load(); }
 // The recording just made into `list`: reported through `p` when the list is executed, reset or destroyed.
 inline void track(ID3D12GraphicsCommandList* list, const Pending& p) {
     detail::watch(list);
+    detail::watch_reset(list);
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.pending[list].push_back(p);

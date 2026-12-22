@@ -175,6 +175,24 @@ the release's own (`tools/models/hip`, staged by `scripts/stage_engine_kit.sh` f
 with `D4R_HIP_COMPILER_LICENSES`; 178 MB, 62 MB compressed), else `D4R_ROCM_DIR`, `HIP_PATH` or the newest
 `Program Files\AMD\ROCm\<version>`. Without one, or when the build fails, the model keeps the DXIL network.
 
+On Windows rr-f-gfx11's hip/ comes from the same model in RDNA 3's operand layouts (`compile_rr2.py` with
+`D4R_RR_G11_LAYOUT=1`, `Builder.hip_layout`): the code objects, their weights and encoder 0's gather. The DXIL network and the
+SPIR-V keep the plain layout, because AMD's D3D12 compiler crashes on the other one's decoders. When a step fails, the
+plain hip/ is built as before. On top of the layouts, for the HIP build only (`-DRR2_HIP`, same output bits):
+
+- the conversions, the FP8 activation and the cubic table in fewer vector instructions (glsl_hip.h, `RR2_HX` in
+  engine/rr/ultra/rr2_m.comp); the bias tiles through scalar loads; the token's own operands kept in registers instead of
+  written to and read from shared memory (`RR2_OWN`);
+- compiler settings per stage for the exact model (`EXACT_FLAGS` in build_rr_hip.py).
+
+Measured on Windows 11 (RX 7700 XT, AMD's driver 32.0.32031, 2560x1440 output, GPU ms per frame, before -> after, medians of 3
+interleaved rounds, nothing else running); the frames are the same bit for bit:
+
+| RR F | Quality | Balanced | Performance | Ultra Performance |
+|---|---|---|---|---|
+| exact | 26.59 -> 18.58 (-30.1%) | 20.92 -> 14.89 (-28.8%) | 15.89 -> 11.29 (-28.9%) | 8.41 -> 6.09 (-27.6%) |
+| fast | 17.53 -> 16.43 (-6.3%) | 13.94 -> 13.18 (-5.4%) | 10.75 -> 10.08 (-6.2%) | 5.88 -> 5.52 (-6.0%) |
+
 The compile needs no Visual Studio: `-D__HIPCC_RTC__ -nostdlibinc -nostdinc++ -include hip_freestanding.h`
 (kernels/rr/hip_freestanding.h adds the warp functions hipRTC's header mode leaves out) gives the same code objects as
 the full headers, with the HIP SDK's clang and with the trimmed copy. The trimmed copy needs `bin/.hipVersion`: without

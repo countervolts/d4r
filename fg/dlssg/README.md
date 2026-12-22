@@ -75,6 +75,21 @@ d4r on RX 7700 XT (gfx1101), harness at 2560x1440, DLSS-G 310.7.0, fast mode, GP
 FG Lite (`--lite`, DLSS-G 310.9.16 from Streamline 2.14.16), same setup: 2x 2.86, 4x 3.83, 6x 4.81 ms per real
 frame (each further generated frame ~0.49 ms); Ghost of Tsushima 4x: 4.2-4.5 ms, 76-82 real fps. Details of each step: private/notes/dlssg-rdna3-opt.md (not published).
 
+On Windows (RX 7700 XT, AMD's driver 32.0.32031, the DXIL route, harness at 2560x1440 from 1280x720, DLSS-G 310.7.0 and Lite 310.9.16, fast
+mode; 3 interleaved rounds of 200 frames, two in flight, medians, GPU ms per real frame):
+
+| before -> after | 2x | 3x | 4x |
+|---|---|---|---|
+| FG Full | 6.64 -> 4.18 (-37.0%) | 10.94 -> 6.67 (-39.0%) | 15.24 -> 9.15 (-39.9%) |
+| FG Lite | 2.90 -> 2.25 (-22.5%) | 3.40 -> 2.73 (-19.8%) | 3.88 -> 3.22 (-17.1%) |
+
+What changed: DL1Net's convolutions load their operands before they need them, and five of them have other tile shapes on Windows (`WIN11` in
+t1/_conv.py; Linux keeps its own). Full's convolutions and the k_upscale kernels run on the DXIL route (translator/rdna3_opt.py), and the host starts no launch
+groups on RDNA 3 (`GroupsFirst=0`), because every hand-off from D3D12 to the Vulkan route and back leaves the GPU idle for 0.24 to 0.32 ms.
+The frames are the same bit for bit. Only BlendCandidatesFused of 310.7.0 still runs on Vulkan (AMD's D3D12 compiler has no fused
+multiply-add, and it needs one). When the GPU is idle between frames it lowers its clock
+(one frame in flight, 2 rounds): Full gains the same, Lite 4x goes from 4.02 to 3.87 ms, but Lite 2x from 3.02 to 3.19 ms.
+
 ## Build and test
 
 `scripts/build_dlssg.sh` builds the host and the layer; `scripts/package_release.sh` stages them into
