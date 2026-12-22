@@ -1068,6 +1068,45 @@ under Proton, models from the installer's builder, 1080p -> 4K, 10th percentile 
 6.94 ms, D 8.85 -> 6.52, E 8.89 -> 6.51, with byte-identical frames. No game has been measured yet. Dropping the barriers between the
 stages, as preset K does, could save 5% at most (measured without any, with wrong output) and is not done.
 
+### Preset F in f32, with its fast model's matrices (2026-12-22, later)
+
+F's default build for RDNA4 on Linux is 21% faster again (why f32 is: "The stages in f32 for a 64-lane wave" in
+[../README.md](../README.md)). Its frames are no longer byte-identical to the 32-lane stages'. D, E, the exact build,
+the other GPUs' builds and the Windows builds are unchanged. What is new, and the switch that leaves it out:
+
+- the 64-lane stages compute the activation and the softmax in f32 and the symmetric score tiles once (`D4R_RR2_LEAN=0`;
+  it also turns the rest off);
+- the C = 32 stages use the rank-16 queries / keys and the folded value-and-output matrix of `Speed = fast`
+  (`D4R_RR2_FOLD=0`; needed for a D3D12 or vkhip model, whose builders refuse a folded one);
+- encoder 0's gather and guide, and decoder 0's tail, run inside the network's wave instead of in passes of their own
+  that hand 200 MB a frame at 1440p through memory (`rr2_gather64.glsl`, `rr2_tail64.glsl`; `D4R_RR2_MERGED=0`);
+- a native output filter and downsampler (`rr2_post64.comp`, `rr2_down64.comp`; `D4R_RR2_NATIVE_POST=0`).
+
+Median GPU milliseconds of the whole frame, RX 9070 XT (RADV, Mesa 26.3.2), synthetic scene, interleaved runs:
+
+| 720p -> 1080p | 960p -> 1440p | 1080p -> 4K | 1440p -> 4K | 4K -> 4K (`D4R_RR_POST_3_2=1`) |
+|---:|---:|---:|---:|---:|
+| 2.58 -> 2.05 | 4.33 -> 3.42 | 5.85 -> 4.61 | 9.21 -> 7.29 | 19.33 -> 15.25 |
+
+`Speed = fast` now takes the same time as the default (1080p -> 4K 4.62 ms) with the same quality.
+
+PSNR of v / (1 + v) to the exact build (`--exact`), 720p -> 1080p, a camera panning for 140 frames:
+
+| Frames | 0 - 19 | 40 - 59 | 80 - 99 | 120 - 139 |
+|---|---:|---:|---:|---:|
+| the previous default | 54.9 | 51.2 | 50.5 | 51.2 |
+| this one | 54.8 | 55.2 | 55.0 | 55.5 |
+
+The first frames after a reset are 1 to 2 dB further from the exact build than before (51 - 55 dB against 53 - 57 over 3 to
+8 frames, all sizes above). Later ones are closer, because the history is now rounded to binary16 as the kernel does it:
+RADV's image store and `packHalf2x16` truncate, and the previous default lost half a step that way every frame (it settled
+0.0025 darker, of a tone-mapped 0..1). No game has been measured yet.
+
+That loss comes from `D4R_RR2_UNGUARDED`, which sets the translated output filter's `SUST_Z` to 0. With only `SUST_Z`
+restored in `post.generated.comp` the previous default holds 58.6 dB over the 140 frames, at the same speed within 1%. The
+other unguarded builds that still use the translated filter (`D4R_RR2_NATIVE_POST=0`, `post32`, RDNA3 fast) have not been
+changed or checked.
+
 ## RDNA4 fast: preset F's fast model for FP8 matrices (2026-12-21)
 
 `[RayReconstruction] Speed = fast` on RDNA4 (Vulkan engine route only) runs `engine/rr-f-fast`: the standard `rr-f`
@@ -1087,7 +1126,8 @@ RX 9070 XT, 10th percentile of the profiled GPU frame:
 | 1080p -> 4K | 7.14 ms | 6.79 ms |
 | 960p -> 1440p | 5.24 ms | 4.91 ms |
 
-Both columns predate the 64-lane stages; the section above has the current times.
+Both columns predate the 64-lane stages. The default build has the first two items as well by now, and takes the same time
+(the section above).
 
 The test app's synthetic scene, PSNR to the CUDA path (NVIDIA's kernels), mean of the first 8 frames:
 

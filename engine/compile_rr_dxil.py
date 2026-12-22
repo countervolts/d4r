@@ -327,6 +327,10 @@ def build_f(model, output, lines, compiler):
             if fast_approx:
                 source,_=rr2_native_opt.fast_approx_pixel_math(source,stage)
         return source
+    # the Linux default's folded projections (compile_rr2.py FOLD) change the weights these stages read
+    for recorded in sorted((model/'native-work').glob('*/defs.json')):
+        if {'-DRR2_QK16','-DRR2_VO'} & set(json.loads(recorded.read_text())['defs']):
+            raise ValueError(f'{recorded.parent.name} has folded projections: build the F model with D4R_RR2_FOLD=0 for D3D12')
     stages={};phases={}
     for line in lines:
         f=line.split()

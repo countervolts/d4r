@@ -43,6 +43,7 @@ struct MDec0Params { int32_t size[2], tokW; uint32_t reset; float rndOffs[2], rn
 struct MPostParams {
     int32_t colOrigin[2], hiSize[2], rndSize[2]; float hi2rnd[2], rndOffs[2], invRnd[2], gain; uint32_t reset; float expo, expoPrev;
     int32_t mvSize[2]; float mvScale[2], mvOffs[2]; // display-resolution motion (post_m.comp, D4RM0005): zero size otherwise
+    float sigma, unused;                            // post_m64.comp: the expansion stage's covariance scale
 };
 struct MDownParams { int32_t srcSize[2], outOrigin[2], colOrigin[2], colSize[2]; float out2rnd[2], rndOffs[2], expo; };
 struct MLayerParams { int32_t w, h, sx, sy; uint32_t o[72]; };
@@ -54,7 +55,7 @@ inline uint32_t exposureGrid(uint32_t render, uint32_t output) { return output /
 static_assert(sizeof(MEnc0Params) == 144 && offsetof(MEnc0Params, expo) == 100 && offsetof(MEnc0Params, halfInv) == 108 &&
               offsetof(MEnc0Params, mvMax) == 128, "enc0_m.comp and exposure_k.comp (words 25, 26)");
 static_assert(sizeof(MDec0Params) == 64, "dec0_m.comp");
-static_assert(sizeof(MPostParams) == 88 && offsetof(MPostParams, expo) == 56 && offsetof(MPostParams, mvSize) == 64,
+static_assert(sizeof(MPostParams) == 96 && offsetof(MPostParams, expo) == 56 && offsetof(MPostParams, mvSize) == 64,
               "post_m.comp and exposure_k.comp (words 14, 15)");
 static_assert(sizeof(MDownParams) == 52 && offsetof(MDownParams, expo) == 48, "down_m.comp and exposure_k.comp (word 12)");
 static_assert(sizeof(MLayerParams) == 304, "layer_m.comp");

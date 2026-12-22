@@ -1229,6 +1229,57 @@ M 4.34 -> 3.68, L 6.62 -> 5.07. M's and L's frames are byte-identical there too;
 vkhip's 53.9. No game has been measured yet. `python3 -m unittest tests.test_wave64_layers` checks K's waits against the window
 trimming for every shift at output sizes from 256 to 8192.
 
+### The stages in f32 for a 64-lane wave (RDNA4, 2026-12-22, later)
+
+An RX 9070 XT runs these networks at its power limit, so a frame takes as long as its operations, and an f32 add,
+multiply, fma, minimum or maximum of a 64-lane wave issues on both vector units in one cycle where a binary16 one takes
+two. The stages around K's network, and all of M's and L's, now have a build made of such operations: constants folded,
+no binary16 rounding between products, shared terms computed once. They are not NVIDIA's roundings. K takes them by default,
+as it was not exact before either; **M and L stay exact unless asked**.
+
+- **K**: `input_k64.comp` and `output_k64.comp`, with a head of 16 values a token. `D4R_ENGINE_K_LAYER_WAVE=32` and
+  `[Kernels] PreferAccuracy` take the previous stages and layers.
+- **M and L, `[DLSS] Speed = fast`** (`D4R_ENGINE_M_FAST=1`): `layer_m64.comp` with `M_FAST` for the layers (L: also the
+  input and expansion stages, M's are `front_m64.comp`), `post_m64.comp`, `down_m64.comp`: the model's `*_w64f.spv`.
+  `PreferAccuracy = true` overrides it; `M_EXACT=1` builds models without these stages.
+- **M and L by default** (`Speed = exact`) return the same bytes as before. The exact layers only take their weights'
+  offsets as constants now, which is worth 0 - 3%: nearly all of the fast set's gain is the binary16 roundings it leaves out.
+- Other GPUs and drivers run what they ran. Models built before this change work and stay at their speed.
+
+Median GPU milliseconds of the whole frame, RX 9070 XT (RADV, Mesa 26.3.2), synthetic scene, interleaved runs of the
+previous commit's build and this one:
+
+| Preset | 720p -> 1080p | 960p -> 1440p | 1080p -> 4K | 1440p -> 4K | 4K -> 4K |
+|---|---:|---:|---:|---:|---:|
+| K | 0.62 -> 0.53 | 1.00 -> 0.85 | 2.24 -> 1.72 | 2.27 -> 1.78 | 2.33 -> 1.86 |
+| M | 1.27 -> 1.27 | 2.29 -> 2.26 | 3.14 -> 3.06 | 4.82 -> 4.72 | 9.69 -> 9.51 |
+| M, `Speed = fast` | 1.27 -> 0.92 | 2.29 -> 1.67 | 3.14 -> 2.28 | 4.82 -> 3.58 | 9.69 -> 7.30 |
+| L | 1.79 -> 1.77 | 3.15 -> 3.06 | 4.44 -> 4.34 | 6.97 -> 6.84 | 14.13 -> 13.70 |
+| L, `Speed = fast` | 1.79 -> 1.36 | 3.15 -> 2.41 | 4.44 -> 3.43 | 6.97 -> 5.28 | 14.13 -> 11.14 |
+
+Distance from the previous frames, PSNR of v / (1 + v): K 69 - 75 dB, fast M 50 - 61, fast L 50 - 60 (LDR M 51 - 55, L
+52 - 56) over the first 3 to 8 frames; K 72 dB after 100 frames. No game has been measured yet.
+
+**Short tests miss errors that add up.** These networks feed on their own output, so a deviation far below one step of the
+picture counts when it always has the same sign. Four of them looked fine over 8 frames and were found over 140 to 300:
+
+- an activation curve one operation cheaper than NVIDIA's polynomial (L: 50 dB, 41 dB after 140 frames; `w64_math.glsl`);
+- the input dither 1/128 of an FP8 step low (`gather64.glsl`), and a normalisation's epsilon at a quarter of its value;
+- the history filter's weights summing to 0.9998 (M settled 0.0008 darker; `post_m64.comp`).
+
+Over 300 frames of a uniform pan the fast M now stays at 53 - 54 dB. L falls to 39 dB there, and so does the exact L when its input
+is changed by 0.05% (41 dB): blocks of a repeating pattern settle a fraction of a pixel apart. The better measure is the
+true picture, which a synthetic scene has (mean of 15 frames out of 300):
+
+| | exact set | fast set | exact set, input +-0.05% |
+|---|---:|---:|---:|
+| M | 38.81 dB | 38.87 dB | 38.81 dB |
+| L | 34.41 dB | 34.47 dB | 34.39 dB |
+
+One finding that is not used: RADV's rgba16f image store truncates, in the exact stages as well, so M's and L's history
+loses half a binary16 step a frame. Rounding it brings both 0.25 dB closer to the true picture and makes it 0.003 brighter.
+What an NVIDIA card's store does has not been checked.
+
 ### Defaults on 2026-10-14
 
 At that point each model builder made the fastest build measured above unless told otherwise. The shim ran
@@ -1830,7 +1881,10 @@ Not useful:
 | `prepare_frames.py` | Ordinary raw HDR frame preparation without NGX parameter blocks |
 | `input_k.comp`, `layer.comp`, `output_k.comp` | Own input, fused network, and reconstruction shaders |
 | `layer_k64.comp`, `layer_k64_split.comp`, `k64.glsl`, `k_flow.glsl` | Preset K's network for 64-lane waves (RDNA4 on RADV): whole windows, the deepest layers in phases, shared matrix helpers, the waits that replace the barriers |
-| `layer_m64.comp` | Presets M and L: `layer_m.comp`'s exact build for 64-lane waves (RDNA4 on RADV) |
+| `input_k64.comp`, `output_k64.comp` | Preset K's input and output stages for those waves, in f32 |
+| `layer_m64.comp` | Presets M and L: `layer_m.comp`'s exact build for 64-lane waves (RDNA4 on RADV); with `M_FAST` the f32 one of `[DLSS] Speed = fast` |
+| `front_m64.comp`, `post_m64.comp`, `down_m64.comp` | Presets M and L, that f32 set's other stages: M's input and expansion, the reconstruction, the downsample |
+| `gather64.glsl`, `head64.glsl`, `w64_math.glsl` | Shared by them: the input features, the head's packed outputs, the activation and softmax (also Ray Reconstruction F's) |
 | `layer_m_rdna2.comp`, `merge_m_rdna2.comp`, `layer_l_rdna2.comp`, `k_offsets.glsl`, `rr/rr2_gather10.glsl`, `rr/rr_lean_post.py` | The installer's faster RDNA2 build of K, L, M and RR F fast ([docs/rdna2-speedups.md](../docs/rdna2-speedups.md)) |
 | `layer_dot2.comp` | Preset K's network without cooperative matrices (RDNA2), `<layer>_dot2.spv` |
 | `layer_m_dot2.comp`, `merge_m_dot2.comp`, `fp8_soft.glsl` | Preset M's network and the encoders' patch merges without cooperative matrices or FP8 (RDNA2): v_dot2 and v_dot4 (int8 MLP and patch merges), FP8 in binary16 and integer arithmetic |

@@ -1,0 +1,245 @@
+#version 460
+// d4r engine, presets M and L: the reconstruction (post_m.comp) for RDNA4's fast set, on 64-lane waves. The same
+// formulas, bindings, parameters and tiles, in operations a wave64 issues in one cycle and with the constants folded,
+// not the same roundings:
+//  * a colour stays in the form 1 + 100 c between the range compression's logarithm and its inverse: there the
+//    exposure change is one fma and the blend another, and neither end adds or multiplies.
+//  * the third candidate's weight is what the first two leave of the sum.
+//  * the Catmull-Rom weights from u = t (1 - t): w0 + w3 = -u / 2, so the middle pair weighs 1 + u / 2.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+// an invocation owns a vertical pixel pair; the workgroup covers 16x16 reconstruction pixels
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 colOrigin;
+    ivec2 hiSize, rndSize;
+    vec2 hi2rnd, rndOffs;
+    vec2 invRnd;
+    float gain;
+    uint reset;
+    float expo, expoPrev;
+    ivec2 mvSize;
+    vec2 mvScale, mvOffs;
+    float sigma;
+} p;
+#ifndef PRESET_L
+#define PRESET_L 0
+#endif
+#ifndef DISPLAY_MV
+#define DISPLAY_MV (!PRESET_L)
+#endif
+#ifndef LDR
+#define LDR 0
+#endif
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 2) uniform sampler2D mixTex;
+layout(set = 0, binding = 3) uniform sampler2D gateTex;
+layout(set = 0, binding = 5) uniform sampler2D histTex;
+layout(set = 0, binding = 6) uniform sampler2D mvATex;
+layout(set = 0, binding = 7) uniform sampler2D mvBTex;
+layout(set = 0, binding = 8) uniform sampler2D mvCTex;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D histOut;
+layout(set = 0, binding = 10, rgb10_a2) uniform writeonly image2D halfOut;
+layout(set = 0, binding = 11, std430) writeonly buffer Packed { uint w[]; } packed;
+#if DISPLAY_MV
+layout(set = 0, binding = 12) uniform sampler2D motionTex;
+#endif
+#ifndef TILE_W
+#define TILE_W 10
+#endif
+#ifndef TILE_H
+#define TILE_H 10
+#endif
+#if TILE_W * TILE_H > 256
+#error "the tile fill assumes at most two tile entries per thread"
+#endif
+const int TAP_LO = -1, TAP_HI = PRESET_L != 0 ? 2 : 1;
+// a render texel as binary16 pairs: colour, first weight; second weight, gates; the exponent's three factors
+shared uvec2 tile0[TILE_W * TILE_H], tile1[TILE_W * TILE_H], tile2[TILE_W * TILE_H];
+uvec2 packTile(vec4 v) { return uvec2(packFloat2x16(f16vec2(v.xy)), packFloat2x16(f16vec2(v.zw))); }
+vec4 unpackTile(uvec2 v) { return vec4(vec2(unpackFloat2x16(v.x)), vec2(unpackFloat2x16(v.y))); }
+
+#include "head64.glsl"
+spirv_instruction(set = "GLSL.std.450", id = 79) float nminf(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) vec3 nmaxf(vec3 a, vec3 b);
+const float INF = uintBitsToFloat(0x7f800000u);
+#if LDR
+// display-referred colour: no exposure, no compression
+const float PACK = 1.0;
+vec3 mapped(vec3 c) { return c; }
+vec3 pack(vec3 m) { return m; }
+vec3 unpack(vec3 v) { return v; }
+#else
+const float G = 0.30103 * 0.36, PACK = 0.4081632490158081;
+vec3 mapped(vec3 c) { return fma(c, vec3(100.0), vec3(1.0)); }
+vec3 pack(vec3 m) { return log2(m) * G; }
+vec3 unpack(vec3 v) { return exp2(nmaxf(v * (3.3219281 / 0.36), vec3(1e-4 * 3.3219281 / 0.36))); }
+#endif
+
+// the previous result at q (pixels), five bilinear taps of a Catmull-Rom filter
+vec3 history(vec2 q, vec2 inv)
+{
+    const vec2 base = floor(q - 0.5) + 0.5, t = q - base;
+    const vec2 h = 0.5 * fma(-t, t, t), w3 = -h * t, w0 = fma(h, t, -h), w12 = h + 1.0;
+    const vec2 w2 = t * fma(t, fma(t, vec2(-1.5), vec2(2.0)), vec2(0.5));
+    // 1 / (1 + h) for h up to 1/8: the position is off by 0.002 of a pixel at most
+    const vec2 mid = fma(w2, fma(h, h, 1.0 - h), base) * inv, lo = (base - 1.0) * inv, hi = (base + 2.0) * inv;
+    // the corners' weights, c = h.x h.y together, are left out: the others are divided by what they leave, 1 / (1 - c) =
+    // 1 + c + c^2 + ... Two terms are not enough: each frame then loses up to 0.02% of the history, and M settled 0.0008
+    // darker (of a tone-mapped 0..1).
+    const float corners = h.x * h.y;
+    const vec2 n = w12 * fma(corners, corners + 1.0, 1.0);
+    const float a = w0.x * n.y, b = w0.y * n.x, c = w12.x * n.y, d = w3.y * n.x, e = w3.x * n.y;
+    const vec3 s = fma(textureLod(histTex, vec2(hi.x, mid.y), 0.0).rgb, vec3(e), fma(textureLod(histTex, vec2(mid.x, hi.y), 0.0).rgb, vec3(d),
+                   fma(textureLod(histTex, mid, 0.0).rgb, vec3(c), fma(textureLod(histTex, vec2(mid.x, lo.y), 0.0).rgb, vec3(b),
+                   textureLod(histTex, vec2(lo.x, mid.y), 0.0).rgb * a))));
+    return s;
+}
+void main()
+{
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy), gid = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 origin = ivec2(p.hi2rnd * vec2(16 * ivec2(gl_WorkGroupID.xy))) - 2, last = p.rndSize - 1;
+#if LDR
+    const float e1 = 1.0, e2 = 1.0;
+#else
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, e2 = p.expoPrev == 0.0 ? 1.0 : p.expoPrev;
+#endif
+    const int li = lid.y * 16 + lid.x;
+    [[unroll]] for (int e = 0; e < (TILE_W * TILE_H + 127) / 128; ++e)
+    {
+        const int te = e * 128 + li;
+        if (te < TILE_W * TILE_H)
+        {
+            const ivec2 t = clamp(origin + ivec2(te % TILE_W, te / TILE_W), ivec2(0), last);
+            const vec3 c = e1 * texelFetch(colorTex, p.colOrigin + t, 0).rgb;
+            vec3 l; [[unroll]] for (int k = 0; k < 3; ++k) l[k] = abs(c[k]) < INF ? nminf(c[k], 32752.0) : 0.0;
+#if !LDR
+            l = log2(nmaxf(fma(l, vec3(100.0), vec3(1.0)), vec3(1e-4))) * G;
+#endif
+            const vec4 g = texelFetch(gateTex, t, 0), m = texelFetch(mixTex, t, 0);
+            tile0[te] = packTile(vec4(l, g.w));
+            tile1[te] = packTile(vec4(m.x, g.xyz));
+            tile2[te] = packTile(vec4(headCov(m, p.sigma) * vec3(-0.721325, -0.721325, -1.44265), 0.0));
+        }
+    }
+    memoryBarrierShared(); barrier();
+    // y0 is even; the odd row takes the even row's three (L: four) texel rows, as in NVIDIA's kernel
+    const int y0 = 2 * gid.y;
+    const vec2 posx = fma(vec2(gid.x, y0) + 0.5, p.hi2rnd, p.rndOffs);
+    const float posy[2] = {posx.y, fma(float(y0) + 1.5, p.hi2rnd.y, p.rndOffs.y)};
+    const vec2 cell = floor(posx - 0.5), d0 = (cell + 0.5) - posx;
+    const float d1 = (cell.y + 0.5) - posy[1];
+    // the first tap's texel; its range known to the compiler, the others are immediates of the loads
+    const ivec2 first = ivec2(cell) - origin + TAP_LO;
+    const uint k0 = uint(first.y * TILE_W + first.x) & 0xffu;
+    vec4 a0[2] = {vec4(0.0), vec4(0.0)}, a1[2] = {vec4(0.0), vec4(0.0)};
+    float W[2] = {0.0, 0.0};
+    [[unroll]] for (int i = TAP_LO; i <= TAP_HI; ++i)
+    {
+        const float dx = d0.x + float(i), sq = dx * dx;
+        [[unroll]] for (int j = TAP_LO; j <= TAP_HI; ++j)
+        {
+            const uint k = k0 + uint((j - TAP_LO) * TILE_W + i - TAP_LO);
+            const vec4 t0 = unpackTile(tile0[k]), t1 = unpackTile(tile1[k]), t2 = unpackTile(tile2[k]);
+            const float ex = sq * t2.x, ey = dx * t2.z;
+            const float dy[2] = {d0.y + float(j), d1 + float(j)};
+            [[unroll]] for (int r = 0; r < 2; ++r)
+            {
+                const float w = exp2(fma(dy[r], fma(dy[r], t2.y, ey), ex));
+                W[r] += w;
+                a0[r] = fma(vec4(w), t0, a0[r]); a1[r] = fma(vec4(w), t1, a1[r]);
+            }
+        }
+    }
+    const vec2 size = vec2(p.hiSize), inv2 = 2.0 / size, invSize = 1.0 / size;
+    const bool reset = p.reset != 0u, insideX = gid.x < p.hiSize.x;
+    const float ratio = e1 / e2;
+    vec3 sum = vec3(0.0);
+    [[unroll]] for (int r = 0; r < 2; ++r)
+    {
+        const ivec2 pix = ivec2(gid.x, y0 + r);
+        const vec2 centre = vec2(pix) + 0.5, pos = vec2(posx.x, posy[r]);
+        const ivec2 near = ivec2(pos);
+        const float inv = 1.0 / W[r];
+        const vec3 cur = inv * a0[r].rgb;
+        // the two most likely of the three motion candidates (A, C, B)
+        vec2 mvA, mvB, mvC;
+        bool displayMv = false;
+#if DISPLAY_MV
+        [[branch]] if (p.mvSize.x > 0)
+        {
+            const ivec2 t = ivec2(centre * (vec2(p.mvSize) * invSize));
+            mvA = p.mvScale * (texelFetch(motionTex, clamp(t, ivec2(0), p.mvSize - 1), 0).xy + p.mvOffs);
+            mvB = mvA; mvC = mvA; displayMv = true;
+        }
+        else
+#endif
+        {
+            mvA = texelFetch(mvATex, near, 0).xy; mvB = texelFetch(mvBTex, near, 0).xy;
+            mvC = textureLod(mvCTex, clamp(pos, vec2(0.5), vec2(p.rndSize) - 0.5) * p.invRnd, 0.0).xy;
+        }
+        const float wa = a0[r].w, wc = a1[r].x, wb = W[r] - wa - wc;
+        const bool s1 = wa < wc;
+        vec2 v1 = s1 ? mvC : mvA, v2 = s1 ? mvA : mvC;
+        const float x1 = max(wa, wc), y1 = min(wa, wc);
+        if (y1 < wb) v2 = mvB;
+        const float y2 = max(y1, wb);
+        const bool s2 = x1 < y2;
+        const vec2 big = s2 ? v2 : v1, small = s2 ? v1 : v2;
+        const float k1 = clamp(fma(max(x1, y2) * inv, 1.1, -0.05), 0.0, 1.0), k2 = clamp(fma(min(x1, y2) * inv, 1.1, -0.05), 0.0, 1.0);
+        float b2 = k2 / (k1 + k2);
+        if (b2 < (1.0 / 255.0)) b2 = 0.0;
+        // the previous result there, or the frame's own colour where there is none
+        const vec2 q1 = centre + big, q2 = centre + small;
+#define OUT(q) (reset || max(abs(fma(q.x, inv2.x, -1.0)), abs(fma(q.y, inv2.y, -1.0))) > 1.0)
+        const bool out1 = OUT(q1), out2 = OUT(q2);
+        const bool second = b2 > 0.0 && !displayMv && any(notEqual(big, small));
+        vec3 h1 = history(q1, invSize), h2 = h1;
+        [[branch]] if (second) h2 = history(q2, invSize);
+#if PRESET_L
+        h1 = unpack(h1); h2 = unpack(h2);
+#endif
+        [[branch]] if (out1 || (second && out2))
+        {
+            vec3 own = mapped(e2 * texelFetch(colorTex, p.colOrigin + clamp(near, ivec2(0), last), 0).rgb);
+#if !PRESET_L && !LDR
+            own = pack(nmaxf(own, vec3(1e-4)));
+#endif
+            if (out1) h1 = own;
+            if (second ? out2 : out1) h2 = own;
+        }
+        vec3 hist = fma(h2 - h1, vec3(b2), h1);
+#if !PRESET_L
+        hist = unpack(hist);
+#endif
+#if !LDR
+        hist = fma(hist, vec3(ratio), vec3(1.0 - ratio));
+#endif
+        const vec3 lin = unpack(cur);
+        if (!(abs(hist.x + hist.y + hist.z) < INF)) hist = lin;
+        const float g0 = clamp(p.gain * a1[r].y, 0.0, 1.0);
+        const vec2 gg = a1[r].zw * inv, gate = fma(vec2(g0), 1.0 - gg, gg);
+        const vec3 diff = lin - hist, outA = fma(diff, vec3(gate.x), hist), outB = fma(diff, vec3(gate.y), hist);
+        imageStore(histOut, pix, vec4(pack(outA), 0.0));
+        const vec3 pk = min(fma(pack(outB), PACK * vec3(2047.0, 2047.0, 1023.0), vec3(0.5)), vec3(2047.0, 2047.0, 1023.0));
+        const bool inside = insideX && pix.y < p.hiSize.y;
+#if LDR
+        const uvec3 u = uvec3(max(pk, vec3(0.0)));
+#else
+        const uvec3 u = uvec3(pk);
+#endif
+        if (inside) { packed.w[pix.y * p.hiSize.x + pix.x] = u.r | (u.g << 11) | (u.b << 22); sum += outA; }
+    }
+    // the half-resolution mean of the new history, over the pixels that exist
+    const vec3 other = subgroupShuffleXor(sum, 1u);
+    if ((lid.x & 1) == 0 && insideX && y0 < p.hiSize.y)
+    {
+        const float n = (y0 + 1 < p.hiSize.y ? 2.0 : 1.0) * (gid.x + 1 < p.hiSize.x ? 2.0 : 1.0);
+        imageStore(halfOut, ivec2(gid.x, y0) >> 1, vec4(pack((sum + other) * (1.0 / n)) * PACK, 0.0));
+    }
+}

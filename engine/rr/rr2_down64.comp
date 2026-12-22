@@ -1,0 +1,91 @@
+#version 460
+// Preset F's downsampler for RDNA4 (compile_rr2.py NATIVE_POST): the filter of rr2_down_opt.comp in f32 (a wave64 issues f32
+// minima, maxima and fused adds on both vector units), with the work that neighbouring outputs share done once, as
+// engine/down_m64.comp does. A workgroup is 16 x 16 output pixels: 128 invocations filter four outputs of one of the 28 source
+// rows each, then two rows of an output column.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer ParamBlock { uint w[]; } param;
+layout(set = 0, binding = 2, std430) readonly buffer Arena16 { uint16_t h[]; } arena16;
+layout(set = 0, binding = 2, std430) readonly buffer Arena32 { uint w[]; } arena;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D S40;
+layout(set = 0, binding = 5, std430) readonly buffer ValBuf { float exposure; } values;
+#define PI(o) int(param.w[(o) >> 2])
+shared float rows[32 * 16 * 3];
+
+// the five taps of an even output coordinate; an odd one takes them mirrored
+const float W0 = -0.041351318359375, W1 = 0.08728027343750, W2 = 0.6201171875, W3 = 0.3720703125, W4 = -0.038299560546875;
+vec3 taps(vec3 a, vec3 b, vec3 c, vec3 d, vec3 e) { return fma(e, vec3(W4), fma(d, vec3(W3), fma(c, vec3(W2), fma(b, vec3(W1), a * W0)))); }
+
+void main()
+{
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 dst0 = ivec2(PI(128), PI(132)), dst1 = min(ivec2(PI(136), PI(140)), ivec2(PI(8), PI(12)));
+    // the tile's source rectangle holds every tap of its outputs
+    const ivec2 src0 = ivec2(PI(152), PI(156)), last = min(ivec2(PI(0), PI(4)), ivec2(PI(160), PI(164))) - 1;
+    const int stride = PI(144);
+    const ivec2 block = dst0 + 16 * ivec2(gl_WorkGroupID.xy), base = 3 * block / 2 - 2;
+    const int item = 16 * lid.y + lid.x;
+    [[branch]] if (item < 112) {
+        const int x0 = base.x + 6 * (item & 3), row = stride * (clamp(base.y + (item >> 2), src0.y, last.y) - src0.y) - src0.x;
+        const uint rgAt = param.w[6] >> 2, bAt = param.w[8] >> 1;
+        vec3 t[10];
+        // away from the rectangle's sides the ten texels are one run
+        [[branch]] if (base.x >= src0.x && base.x + 27 <= last.x) {
+            const uint a = uint(row + x0), b = bAt + a;
+            uint w[10], h[5];
+            [[unroll]] for (uint k = 0u; k < 10u; ++k) w[k] = arena.w[rgAt + a + k];
+            [[branch]] if ((b & 1u) == 0u) { [[unroll]] for (uint k = 0u; k < 5u; ++k) h[k] = arena.w[(b >> 1) + k]; }
+            else { [[unroll]] for (uint k = 0u; k < 5u; ++k) h[k] = uint(arena16.h[b + 2u * k]) | (uint(arena16.h[b + 2u * k + 1u]) << 16); }
+            [[unroll]] for (int k = 0; k < 10; ++k) {
+                const f16vec2 rg = unpackFloat2x16(w[k]), bb = unpackFloat2x16(h[k >> 1]);
+                t[k] = vec3(rg, bb[k & 1]);
+            }
+        } else [[unroll]] for (int k = 0; k < 10; ++k) {
+            const uint a = uint(row + clamp(x0 + k, src0.x, last.x));
+            t[k] = vec3(unpackFloat2x16(arena.w[rgAt + a]), uint16BitsToFloat16(arena16.h[bAt + a]));
+        }
+        // four outputs, each within the range of its taps: centred on texels 2, 4, 5 and 7, or 3, 4, 6 and 7 from an odd column on
+        vec3 v[4];
+        const vec3 a1 = min(t[5], t[6]), b1 = max(t[5], t[6]);
+        [[branch]] if ((block.x & 1) == 0) {
+            const vec3 a0 = min(t[3], t[4]), a2 = min(a0, a1), b0 = max(t[3], t[4]), b2 = max(b0, b1);
+            v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), min(t[2], a0)), max(max(t[0], t[1]), max(t[2], b0)));
+            v[1] = clamp(taps(t[6], t[5], t[4], t[3], t[2]), min(t[2], a2), max(t[2], b2));
+            v[2] = clamp(taps(t[3], t[4], t[5], t[6], t[7]), min(t[7], a2), max(t[7], b2));
+            v[3] = clamp(taps(t[9], t[8], t[7], t[6], t[5]), min(min(t[7], t[8]), min(t[9], a1)), max(max(t[7], t[8]), max(t[9], b1)));
+        } else {
+            const vec3 a0 = min(min(t[2], t[3]), t[4]), a2 = min(min(t[7], t[8]), a1), b0 = max(max(t[2], t[3]), t[4]), b2 = max(max(t[7], t[8]), b1);
+            v[0] = clamp(taps(t[5], t[4], t[3], t[2], t[1]), min(min(t[1], t[5]), a0), max(max(t[1], t[5]), b0));
+            v[1] = clamp(taps(t[2], t[3], t[4], t[5], t[6]), min(a0, a1), max(b0, b1));
+            v[2] = clamp(taps(t[8], t[7], t[6], t[5], t[4]), min(t[4], a2), max(t[4], b2));
+            v[3] = clamp(taps(t[5], t[6], t[7], t[8], t[9]), min(t[9], a2), max(t[9], b2));
+        }
+        const uint at = uint(item) * 12u;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) { rows[at + 3u * q] = v[q].x; rows[at + 3u * q + 1u] = v[q].y; rows[at + 3u * q + 2u] = v[q].z; }
+    }
+    memoryBarrierShared(); barrier();
+    const ivec2 pix = block + ivec2(lid.x, 2 * lid.y);
+    if (any(greaterThanEqual(pix, dst1))) return;
+    const uint o = uint(3 * lid.y * 16 + lid.x) * 3u;
+    vec3 t[7];
+    [[unroll]] for (uint k = 0u; k < 7u; ++k) { const uint i = o + k * 48u; t[k] = vec3(rows[i], rows[i + 1u], rows[i + 2u]); }
+    vec3 v[2];
+    [[branch]] if ((block.y & 1) == 0) {
+        const vec3 lo = min(min(t[2], t[3]), t[4]), hi = max(max(t[2], t[3]), t[4]);
+        v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), lo), max(max(t[0], t[1]), hi));
+        v[1] = clamp(taps(t[6], t[5], t[4], t[3], t[2]), min(min(t[5], t[6]), lo), max(max(t[5], t[6]), hi));
+    } else {
+        const vec3 lo = min(min(t[2], t[3]), min(t[4], t[5])), hi = max(max(t[2], t[3]), max(t[4], t[5]));
+        v[0] = clamp(taps(t[5], t[4], t[3], t[2], t[1]), min(t[1], lo), max(t[1], hi));
+        v[1] = clamp(taps(t[2], t[3], t[4], t[5], t[6]), min(t[6], lo), max(t[6], hi));
+    }
+    // the curve's inverse, (10^(v / 0.36) - 1) / 100, and the exposure
+    const float K = 3.3219280948873622 / 0.36, inv = 0.01 / values.exposure;
+    [[unroll]] for (int r = 0; r < 2; ++r) {
+        const vec3 lin = fma(exp2(clamp(v[r], 1e-4, 3.0) * K), vec3(inv), vec3(-inv));
+        if (pix.y + r < dst1.y) imageStore(S40, ivec2(PI(48), PI(52)) + pix + ivec2(0, r), vec4(lin, 1.0));
+    }
+}

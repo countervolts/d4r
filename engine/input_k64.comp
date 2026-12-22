@@ -1,0 +1,230 @@
+#version 460
+// d4r engine, preset K: the input stage (input_k.comp) for RDNA4, on 64-lane waves. The same algorithm, bindings and output,
+// in f32, which both of the SIMD's vector units run at once, and with less read twice:
+//   1. the group's render texels: depth and motion vector, and with CTILE also the colour's terms (its value on the log
+//      curve, and in the weighted mean), once each
+//   2. the sub-blocks, one lane each: a token's four are neighbours, so that the feature's average needs no barrier
+// CTILE pays where few texels lie under many pixels: at 1080p to 4K (RX 9070 XT) 116 us against 131, at 1440p to 4K 154
+// against 143, at 4K to 4K 362 against 198. The terms and vectors cross shared memory in binary16. compile_k.py writes
+// input_k_w64.spv and, with CTILE, input_k_w64t.spv from it.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+#ifndef LDR
+#define LDR 0
+#endif
+#ifndef CTILE
+#define CTILE 0
+#endif
+#ifndef HIST_PLANAR
+#define HIST_PLANAR 0
+#endif
+layout(local_size_x = 256) in;                       // 8x8 tokens: lane 4 * token + sub-block
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    vec2 out2rnd, rndOffs;
+    vec2 mvScale, mvOffs;
+    vec2 invHist, invValid;
+    vec2 tok2uv;
+    ivec2 colOrigin, colSize, depOrigin, depSize, mvOrigin, mvSize;
+    int tokW;
+    uint flags;
+    float expo, expoIn, expoRatio;
+    float minW;
+} p;
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 2) uniform sampler2D histTex;
+layout(set = 0, binding = 3) uniform sampler2D motionTex;
+layout(set = 0, binding = 4) uniform sampler2D depthTex;
+layout(set = 0, binding = 5) uniform sampler2D featTex;
+layout(set = 0, binding = 6, std430) writeonly buffer Out { f16vec4 v[]; } outb;
+#if HIST_PLANAR
+layout(set = 0, binding = 7) uniform sampler2D histCgTex;
+vec3 historyAt(vec2 uv) { return vec3(textureLod(histTex, uv, 0.0).rg, textureLod(histCgTex, uv, 0.0).r); }
+#else
+vec3 historyAt(vec2 uv) { return textureLod(histTex, uv, 0.0).rgb; }
+#endif
+// DT: the texels of a group's footprint along one axis: 32 pixels' nearest ones, the 3x3 neighbourhood's border and one for
+// the rounding. The runtime takes the smallest pipeline that holds the frame's (at most a texel per pixel): how many groups
+// fit in shared memory at once decides this stage's speed (CTILE at 1080p to 4K: 240 us with 36 texels, 118 with 20).
+layout(constant_id = 9) const int DT = 36;
+#if CTILE
+#define TERM uvec4
+#define TMV(v) ((v).w)
+#else
+#define TERM uint
+#define TMV(v) (v)
+#endif
+shared TERM term[DT * DT];                         // binary16: Y, L.y | L.z, S.x | S.y, S.z | the texel's motion vector
+shared float depthTile[DT * DT];
+
+vec2 roundHalfAway(vec2 x) { return trunc(x + sign(x) * 0.5); }
+ivec2 clampTo(ivec2 v, ivec2 origin, ivec2 size) { return min(max(v, ivec2(0)) + origin, origin + size); }
+float expandK(float v)
+{
+    const float knee = uintBitsToFloat(0x3F7FBE88u);
+    [[branch]] if (subgroupAll(v < knee)) return 1.0 / (1.0 - v);
+    return v < knee ? 1.0 / (1.0 - v) : (exp2((v + uintBitsToFloat(0x3C4FAE29u)) * 12.984255313873291) - 1.0) / (9.0 * v);
+}
+// the log curve's value of a luma (lumaL) and its factor for the chroma beside it (logK)
+#if LDR
+float logK(float Y) { return fma(Y, 3.0, 1.0); }
+#else
+float logK(float Y) { const float m = max(Y, 0.0); return log2(fma(m, 12.0, 1.0)) * 0.6931471824645996 / (m + 1e-6); }
+#endif
+float srgb(float v) { const float x = clamp(v, 0.0, 1.0); return x > 0.0031308 ? fma(exp2(log2(x) * (1.0 / 2.4)), 1.055, -0.055) : 12.92 * x; }
+vec2 nearest(vec2 pixCentre) { return roundHalfAway(pixCentre * p.out2rnd - 0.5 + p.rndOffs); }
+#define PK(a, b) packFloat2x16(f16vec2(a, b))
+#define AT(x, y) ((y) * DT + (x))
+
+// a texel's terms: Y and its chroma on the log curve | the weighted sum's term
+void terms(ivec2 t, out vec3 L, out vec3 S)
+{
+    const vec3 c = p.expo * max(texelFetch(colorTex, clampTo(t, p.colOrigin, p.colSize), 0).rgb, 0.0);
+    const float hrb = 0.25 * (c.r + c.b), Y = min(fma(c.g, 0.5, hrb), 65504.0);
+    const vec2 co = vec2(0.5 * (c.r - c.b), fma(c.g, 0.5, -hrb));
+    L = vec3(Y, co * logK(Y));
+#if LDR
+    S = vec3(Y, co);
+#else
+    S = max(1.0 / (Y + 1.0), p.minW) * vec3(Y, co);
+#endif
+}
+
+void main()
+{
+    const bool displayMv = (p.flags & 4u) != 0u;
+    const vec2 P0 = vec2(gl_WorkGroupID.xy * 32u);
+    const ivec2 origin = ivec2(nearest(P0 + 0.5)) - 1;
+    const ivec2 ext = min(ivec2(nearest(P0 + 31.5)) + 2 - origin, ivec2(DT));
+    const float rExt = 1.0 / float(ext.x);
+    // ------------------------------------------------------------ 1. the group's render texels
+    for (int i = int(gl_LocalInvocationIndex); i < ext.x * ext.y; i += 256)
+    {
+        const int y = int((float(i) + 0.5) * rExt);
+        const ivec2 r = ivec2(i - y * ext.x, y), t = origin + r;
+        const int at = AT(r.x, r.y);
+        uint mv = 0u;
+        [[branch]] if (!displayMv)
+        {
+            const float d = texelFetch(depthTex, clampTo(t, p.depOrigin, p.depSize), 0).r;
+            mv = packFloat2x16(f16vec2(texelFetch(motionTex, clampTo(t, p.mvOrigin, p.mvSize), 0).xy));
+            depthTile[at] = (p.flags & 2u) != 0u ? -d : d;       // larger = nearer
+        }
+#if CTILE
+        vec3 L, S; terms(t, L, S);
+        term[at] = uvec4(PK(L.x, L.y), PK(L.z, S.x), PK(S.y, S.z), mv);
+#else
+        term[at] = mv;
+#endif
+    }
+    memoryBarrierShared(); barrier();
+    // ------------------------------------------------------------ 2. the sub-blocks
+    const uint s = gl_LocalInvocationIndex & 3u, tk = gl_LocalInvocationIndex >> 2;
+    const ivec2 tok = ivec2(gl_WorkGroupID.xy * 8u + uvec2(tk & 7u, tk >> 3)), sub = ivec2(s & 1u, s >> 1);
+    const ivec2 X = tok * 4 + sub * 2;
+    // the current colour's mean and range over 3x3 texels
+    vec3 S = vec3(0.0);
+    f16vec2 lo0 = f16vec2(65504.0), hi0 = f16vec2(-65504.0);
+    float16_t lo1 = float16_t(65504.0), hi1 = float16_t(-65504.0);
+#if !CTILE
+    vec3 lo = vec3(65504.0), hi = -lo;
+#endif
+    {
+        const ivec2 c0 = ivec2(nearest(vec2(X) + 1.0)) - origin;
+        const int at = AT(c0.x, c0.y);
+        [[unroll]] for (int ky = -1; ky <= 1; ++ky)
+        [[unroll]] for (int kx = -1; kx <= 1; ++kx)
+        {
+#if CTILE
+            const uvec3 v = term[at + AT(kx, ky)].xyz;
+            const f16vec2 a = unpackFloat2x16(v.x), b = unpackFloat2x16(v.y), c = unpackFloat2x16(v.z);
+            lo0 = min(lo0, a); hi0 = max(hi0, a); lo1 = min(lo1, b.x); hi1 = max(hi1, b.x);
+            S += vec3(b.y, c);
+#else
+            vec3 L, w; terms(c0 + origin + ivec2(kx, ky), L, w);
+            lo = min(lo, L); hi = max(hi, L); S += w;
+#endif
+        }
+    }
+#if CTILE
+    const vec3 lo = vec3(lo0, lo1), hi = vec3(hi0, hi1);
+#endif
+    const vec3 m = S * (1.0 / 9.0);
+#if LDR
+    const vec3 avg = m;
+    const float Ylo = lo.x * logK(lo.x), Yhi = hi.x * logK(hi.x);
+#else
+    const vec3 avg = m / max(1.0 - m.x, p.minW);
+    const float Ylo = log2(fma(lo.x, 12.0, 1.0)) * 0.6931471824645996, Yhi = log2(fma(hi.x, 12.0, 1.0)) * 0.6931471824645996;
+#endif
+    const vec3 A = avg * logK(avg.x);
+    const vec3 range = vec3(Yhi, hi.yz) - vec3(Ylo, lo.yz), halfr = 0.5 * range, rden = vec3(2.0, 0.5, 0.5) / fma(range, vec3(8.0), vec3(1.0));
+    // the history of the four pixels
+    const vec2 n0 = nearest(vec2(X) + 0.5), n1 = nearest(vec2(X) + 1.5);
+    const ivec2 r0 = ivec2(n0) - origin, r1 = ivec2(n1) - origin;
+    const int jr = 2 * sub.x + (1 - sub.y);             // the representative pixel
+    bool invalid = (p.flags & 1u) != 0u;
+    float mismatch = 0.0, Yh = 0.0;
+    vec2 dqr = vec2(0.0);
+    vec2 qs[4];
+    [[unroll]] for (int j = 0; j < 4; ++j)
+    {
+        const ivec2 o = ivec2(j & 1, j >> 1);
+        vec2 mv;
+        [[branch]] if (displayMv) mv = texelFetch(motionTex, clampTo(X + o, p.mvOrigin, p.mvSize), 0).xy;
+        else
+        {
+            // the vector of the nearest of the texel's diagonal depth neighbours
+            const int at = AT(o.x == 0 ? r0.x : r1.x, o.y == 0 ? r0.y : r1.y);
+            const float d0 = depthTile[at], dmm = depthTile[at - DT - 1], dpm = depthTile[at - DT + 1],
+                        dmp = depthTile[at + DT - 1], dpp = depthTile[at + DT + 1];
+            float n = max(d0, dmm);
+            int to = dmm > d0 ? -DT - 1 : 0;
+            to = dpm > n ? 1 - DT : to; n = max(n, dpm);
+            to = dmp > n ? DT - 1 : to; n = max(n, dmp);
+            to = dpp > n ? DT + 1 : to;
+            to = fma(abs(d0), 0.001, d0) < 0.5 * max(dmm + dpp, dpm + dmp) ? to : 0;
+            mv = vec2(unpackFloat2x16(TMV(term[at + to])));
+        }
+        const vec2 dq = p.mvScale * (mv + p.mvOffs), q = vec2(X + o) + 0.5 + dq, qv = q * p.invValid;
+        invalid = invalid || any(notEqual(clamp(qv, 0.0, 1.0), qv));
+        qs[j] = q * p.invHist;
+        if (j == jr) dqr = dq;
+    }
+    const vec4 feat = textureLod(featTex, (vec2(tok * 4 + 2) + dqr) * p.tok2uv, 0.0);
+    vec3 hs[4];
+    [[unroll]] for (int j = 0; j < 4; ++j) hs[j] = historyAt(qs[j]);
+    [[unroll]] for (int j = 0; j < 4; ++j)
+    {
+#if LDR
+        const vec3 lj = hs[j];
+#else
+        const vec3 lj = hs[j] * (expandK(hs[j].r) * p.expoRatio);
+#endif
+        const vec3 d = max(abs(A - lj * logK(lj.x)) - halfr, 0.0) * rden;
+        mismatch += min(d.x + d.y + d.z, 1.0);
+        if (j == jr) Yh = lj.x;
+    }
+    const vec4 fsum = subgroupClusteredAdd(invalid ? vec4(0.0) : feat, 4u);
+    const ivec2 pr = ivec2(sub.y == 0 ? r1.x : r0.x, sub.x == 0 ? r0.y : r1.y);
+#if CTILE
+    const float Yc = float(unpackFloat2x16(term[AT(pr.x, pr.y)].x).x);
+#else
+    const vec3 cr = max(texelFetch(colorTex, clampTo(origin + pr, p.colOrigin, p.colSize), 0).rgb, 0.0);
+    const float Yc = p.expo * fma(cr.g, 0.5, 0.25 * (cr.r + cr.b));
+#endif
+    Yh = invalid ? Yc : Yh;
+#if LDR
+    const float tc = p.expoIn * (Yc / max(1.0 - Yc, 0.2)), th = p.expoIn * (Yh / max(1.0 - Yh, 0.2));
+#else
+    const float tc = p.expoIn * Yc, th = p.expoIn * Yh;
+#endif
+    float f = 0.25 * fsum[s], mm = invalid ? 0.0 : 0.25 * mismatch;
+    f = abs(f) < uintBitsToFloat(0x7F800000u) ? f : 0.0;
+    mm = abs(mm) < uintBitsToFloat(0x7F800000u) ? mm : 0.0;
+    outb.v[uint(tok.y * p.tokW + tok.x) * 4u + s] = f16vec4(srgb(tc * max(1.0 / (tc + 1.0), p.minW)), srgb(th * max(1.0 / (th + 1.0), p.minW)), f, mm);
+}

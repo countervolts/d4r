@@ -284,7 +284,10 @@ struct Pipeline {
     VkPipeline f16Inputs = VK_NULL_HANDLE;
     // K's output stages: both again with HEAD32 (specialization constant 8), for a network that writes the compact head
     VkPipeline head32 = VK_NULL_HANDLE, head32F16 = VK_NULL_HANDLE;
+    // output_k64.comp's: `handle` reads the 64-lane network's head, head32 the compact one and this the whole one
+    VkPipeline head40 = VK_NULL_HANDLE;
     ~Pipeline() {
+        if (head40) vkDestroyPipeline(device, head40, nullptr);
         if (head32) vkDestroyPipeline(device, head32, nullptr);
         if (head32F16) vkDestroyPipeline(device, head32F16, nullptr);
         if (f16Inputs) vkDestroyPipeline(device, f16Inputs, nullptr);
@@ -294,7 +297,8 @@ struct Pipeline {
     }
     void create(VkDevice dev, const std::string& file, const std::vector<VkDescriptorType>& types,
                 uint32_t subgroup, VkPipelineCache cache, VkPipelineCreateFlags flags = 0,
-                const VkSpecializationInfo* specialization = nullptr, bool f16InputVariant = false, bool head32Variant = false) {
+                const VkSpecializationInfo* specialization = nullptr, bool f16InputVariant = false, bool head32Variant = false,
+                bool head16Default = false) {
         device = dev;
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for (uint32_t i = 0; i < types.size(); ++i)
@@ -340,6 +344,14 @@ struct Pipeline {
                 result = vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, &head32F16);
             }
         }
+        if (head16Default) {
+            const VkSpecializationMapEntry entry{8, 0, sizeof(uint32_t)};
+            for (uint32_t head = 1; head <= 2 && result == VK_SUCCESS; ++head) {   // output_k64.comp HEAD
+                const VkSpecializationInfo variant{1, &entry, sizeof(head), &head};
+                ci.stage.pSpecializationInfo = &variant;
+                result = vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, head == 1 ? &head32 : &head40);
+            }
+        }
         vkDestroyShaderModule(dev, shader, nullptr);
         check(result, "vkCreateComputePipelines");
         if (const char* isaDir = std::getenv("D4R_TMP_ISA_DIR")) {   // TEMP diagnostic
@@ -383,9 +395,10 @@ void bindImage(VkDevice device, VkDescriptorSet set, uint32_t binding, VkImageVi
     vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
 }
 void dispatch(VkCommandBuffer cb, const Pipeline& pipeline, VkDescriptorSet set, uint32_t x, uint32_t y, bool f16Inputs = false,
-              uint32_t z = 1, bool head32 = false) {
-    const VkPipeline handle = head32 ? (f16Inputs && pipeline.head32F16 ? pipeline.head32F16 : pipeline.head32)
-                                     : f16Inputs && pipeline.f16Inputs ? pipeline.f16Inputs : pipeline.handle;
+              uint32_t z = 1, unsigned head = 40) {   // head: the values per token of the head an output stage reads
+    const VkPipeline handle = pipeline.head40 ? (head == 16 ? pipeline.handle : head == 32 ? pipeline.head32 : pipeline.head40)
+                              : head == 32 ? (f16Inputs && pipeline.head32F16 ? pipeline.head32F16 : pipeline.head32)
+                                           : f16Inputs && pipeline.f16Inputs ? pipeline.f16Inputs : pipeline.handle;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, handle);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
     vkCmdDispatch(cb, x, y, z);
@@ -523,7 +536,18 @@ struct Model::Impl {
     bool uploaded = false, hasExposure = false, hasDirectOrigins = false, hasRegularDepth = false, hasDisplayMotion = false,
          hasGameExposure = false, hasRatioTables = false, accuracyStages = false, dot2 = false, planarHistory = false,
          head32 = false,   // the fast output stages also exist for the compact head (Pipeline::head32)
-         wave64 = false;   // the network runs the layers for a 64-lane wave (<layer>_w64.spv), whose head is the compact one
+         wave64 = false,   // the network runs the layers for a 64-lane wave (<layer>_w64.spv)
+         stages64 = false; // and the stages around it are the 64-lane ones (input_k64.comp, output_k64.comp); its head is
+                           // then 16 values a token, in packages without them the compact one
+    // input_k64.comp for a group's footprint of up to 20 (with the colour tiled) and 24 texels along an axis; `input` is
+    // then the one for all of them (36)
+    std::array<Pipeline, 2> input64;
+    // the input stage for a frame of `scale` render texels per output pixel (at most 1, along the longer axis)
+    const Pipeline& inputFor(float scale) const {
+        if (!stages64) return input;
+        const int texels = int(std::ceil(31.0f * scale + 0.01f)) + 3;   // of 32 pixels, the border and the rounding
+        return texels <= 20 ? input64[0] : texels <= 24 ? input64[1] : input;
+    }
     unsigned linearLighting = 0;   // percent of the K reconstruction's blend done in linear light (output_k.comp LIN_BLEND)
     Impl(VkPhysicalDevice physical, VkDevice dev) : device(physical, dev) {}
 };
@@ -563,7 +587,7 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     for (unsigned i = 0; i < KLayers && llpcTiles; ++i) llpcTiles = exists(directory + "/" + Names[i] + "_llpc.spv");
     // RDNA4 on RADV: the network for 64-lane waves where the model has it (layer_k64.comp, <layer>_w64.spv; the deepest
     // layers as layer_k64_split.comp's phases, <layer>_w64_split.bin), on weights_w64.bin (compile_k.py wave64_weights).
-    // Its dec0 writes the compact head. D4R_ENGINE_K_LAYER_WAVE=32: the 32-lane layers; the accuracy setting takes those too.
+    // D4R_ENGINE_K_LAYER_WAVE=32: the 32-lane layers and stages; the accuracy setting takes those too.
     const char* layerWave = std::getenv("D4R_ENGINE_K_LAYER_WAVE");
     m.wave64 = network == KNetwork::MatrixRdna4 && !accuracy && wave64Matrices(physical) &&
                !(layerWave && !std::strcmp(layerWave, "32")) && exists(directory + "/weights_w64.bin");
@@ -574,10 +598,12 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     llpcTiles = llpcTiles || m.wave64;
     if (llpcTiles && exists(tileFile)) {
         auto tiles = read(tileFile);
-        llpcTiles = tiles.size() == weights.size() + 8 && !std::memcmp(tiles.data(), m.wave64 ? "D4RW6401" : "D4RWTL01", 8);
+        // weights_w64.bin revision 1: dec0 with the compact head; 2: with the 16-value one, for the 64-lane output stage
+        m.stages64 = m.wave64 && tiles.size() >= 8 && !std::memcmp(tiles.data(), "D4RW6402", 8);
+        llpcTiles = tiles.size() == weights.size() + 8 && (m.stages64 || !std::memcmp(tiles.data(), m.wave64 ? "D4RW6401" : "D4RWTL01", 8));
         if (llpcTiles) std::memcpy(weights.data(), tiles.data() + 8, weights.size());
     } else llpcTiles = false;
-    m.wave64 = m.wave64 && llpcTiles;
+    m.wave64 = m.wave64 && llpcTiles; m.stages64 = m.stages64 && llpcTiles;
     if (weights.size() > m.device.properties.limits.maxStorageBufferRange)
         throw std::runtime_error("model weights exceed the device's storage buffer range");
     m.weights.create(m.device, weights.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -660,7 +686,15 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     // cooperative-matrix route loads the architecture-independent stages (upstream code).
     const std::string inputSpv = m.dot2 && !m.accuracyStages && exists(directory + "/input_k_dot2.spv")
                                      ? directory + "/input_k_dot2.spv" : directory + "/input_k.spv";
-    m.input.create(device, inputSpv, inTypes, stageWave, cache, layerFlags, nullptr, true);
+    if (m.stages64) {
+        const auto create = [&](Pipeline& pipeline, const char* file, int32_t footprint) {
+            const VkSpecializationMapEntry entry{9, 0, sizeof(footprint)};
+            const VkSpecializationInfo texels{1, &entry, sizeof(footprint), &footprint};
+            pipeline.create(device, directory + file, inTypes, 64, cache, 0, &texels);
+        };
+        create(m.input64[0], "/input_k_w64t.spv", 20); create(m.input64[1], "/input_k_w64.spv", 24); create(m.input, "/input_k_w64.spv", 36);
+    } else
+        m.input.create(device, inputSpv, inTypes, stageWave, cache, layerFlags, nullptr, true);
     // [DLSS] LinearLighting (D4R_ENGINE_K_LINEAR_LIGHTING = 50 or 100): the fast HDR stages built with LIN_BLEND
     // (output_k*_lin50.spv, _lin100.spv) blend and resolve that share of the luma in linear light. A model folder
     // without them (LDR, older packages) keeps its own stages.
@@ -682,6 +716,7 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
             file = directory + "/" + name + linSuffix + ".spv";
         else
             file = directory + "/" + name + (m.accuracyStages ? "_accuracy.spv" : ".spv");
+        if (m.stages64) return file.substr(0, file.size() - 4) + "_w64.spv";
         if (m.dot2 && !m.accuracyStages) {
             const std::string dot2 = file.substr(0, file.size() - 4) + "_dot2.spv";
             if (exists(dot2)) return dot2;
@@ -690,17 +725,16 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     };
     // A package whose dec0 writes the compact head (native layers, the 64-lane ones) gets the output stages for it as well.
     m.head32 = !m.accuracyStages && (m.wave64 || exists(directory + "/hip/dltss_pwin_dec0_layer_h32.hsaco"));
-    m.output.create(device, outputFile("output_k"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
-    if (exists(outputFile("output_k_rgb10")))
-        m.outputRgb10.create(device, outputFile("output_k_rgb10"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
-    if (exists(outputFile("output_k_store_rgba8")))
-        m.outputRgba8.create(device, outputFile("output_k_store_rgba8"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
-    if (exists(outputFile("output_k_store_r11g11b10")))
-        m.outputR11.create(device, outputFile("output_k_store_r11g11b10"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
-    const std::pair<Pipeline*, const char*> copyStores[] = {{&m.outputRgba32, "output_k_store_rgba32f"},
+    const auto createOutput = [&](Pipeline& pipeline, const char* name) {
+        pipeline.create(device, outputFile(name), outTypes, m.stages64 ? 64 : stageWave, cache, layerFlags, nullptr, !m.stages64,
+                        m.head32 && !m.stages64, m.stages64);
+    };
+    createOutput(m.output, "output_k");
+    const std::pair<Pipeline*, const char*> stores[] = {{&m.outputRgb10, "output_k_rgb10"}, {&m.outputRgba8, "output_k_store_rgba8"},
+        {&m.outputR11, "output_k_store_r11g11b10"}, {&m.outputRgba32, "output_k_store_rgba32f"},
         {&m.outputBgra8, "output_k_store_bgra8"}, {&m.outputE5, "output_k_store_e5b9g9r9"}};
-    for (const auto& [pipeline, name] : copyStores)
-        if (exists(outputFile(name))) pipeline->create(device, outputFile(name), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
+    for (const auto& [pipeline, name] : stores)
+        if (exists(outputFile(name))) createOutput(*pipeline, name);
     if (exists(directory + "/exposure_k0.spv") && exists(directory + "/exposure_k1.spv")) {
         m.exposure[0].create(device, directory + "/exposure_k0.spv", {b,t,b}, wave, cache, 0, nullptr, true);
         const std::string update = directory + (m.accuracyStages && exists(directory + "/exposure_k1_accuracy.spv")
@@ -798,11 +832,13 @@ struct Engine::Impl {
     const Pipeline* finalStore = nullptr; // setFrame: the final-store pipeline for the frame's output
     bool f16Inputs = false;  // the frame's colour and motion are exact in binary16: the stages without the conversion
     bool external = false;   // the caller owns the token and head buffers; the layers run outside
-    bool compactHead = false; // ExternalNetwork::compactHead, or the 64-lane layers' (Model wave64)
+    unsigned head = 40;       // the values per token of the network's head: 32 with ExternalNetwork::compactHead; the
+                              // 64-lane layers' 16 (Model::Impl::stages64) or 32
     bool trim = true;        // only the windows the results depend on (kLayerGroups)
     bool frontDone = false;  // recordFront has run and recordBack is due
     // Recorded into each frame's command buffer, so a frame still queued on the GPU keeps its own values.
     InputParams input{}; OutputParams output{};
+    const Pipeline& inputStage() const { return model.inputFor(std::max(input.out2rnd[0], input.out2rnd[1])); }
     struct Bindings {
         FrameImages images{};
         FrameOutput finalOutput{};
@@ -865,8 +901,8 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
     }
     e.external = external != nullptr;
     e.overlap = e.model.rdna2.overlap && !e.external;
-    e.compactHead = external ? external->compactHead : e.model.wave64;
-    if (e.compactHead && !e.model.head32) throw std::runtime_error("the network writes the compact head but the model has no output stage for it");
+    e.head = external ? (external->compactHead ? 32 : 40) : e.model.stages64 ? 16 : e.model.wave64 ? 32 : 40;
+    if (e.head == 32 && !e.model.head32) throw std::runtime_error("the network writes the compact head but the model has no output stage for it");
     if (const char* trim = std::getenv("D4R_ENGINE_K_TRIM")) e.trim = std::strcmp(trim, "0") != 0;
     if (e.external && (!external->tokens || !external->head)) throw std::runtime_error("external network without its buffers");
     for (unsigned i = 0; i < KLayers; ++i) {
@@ -1204,16 +1240,16 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     auto base = e.shape.layers[0];
     // one stage: a dispatch, or with Rdna2Tuning::overlap two bands that wait for what they read themselves
     const auto stage = [&](const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t y, uint32_t z, Overlap::Rows rows, bool f16 = false,
-                           bool head32 = false) {   // (the compact head: the native and 64-lane layers, which never overlap)
+                           unsigned head = 40) {   // (a smaller head: the native and 64-lane layers, which never overlap)
         if (e.overlap) e.bands.stage(cb, f16 && p.f16Inputs ? p.f16Inputs : p.handle, p.layout, set, x, y, z, rows);
-        else dispatch(cb, p, set, x, y, f16, z, head32);
+        else dispatch(cb, p, set, x, y, f16, z, head);
     };
     const auto layerBarrier = [&](VkAccessFlags src, VkAccessFlags dst) {
         if (!e.overlap) memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, src, dst);
     };
     constexpr VkAccessFlags readWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     if (e.overlap) e.bands.begin(cb, e.model.device.handle);
-    stage(e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, 1, {8}, e.f16Inputs);
+    stage(e.inputStage(), e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, 1, {8}, e.f16Inputs);
     mark(3);
     const auto groups = kLayerGroups(e.shape, e.trim);
     const unsigned layers = kRecordedLayers();
@@ -1239,7 +1275,7 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     }
     layerBarrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     // (the network's grid is a quarter of the output: 16 output rows are four of its rows, and the stage filters past them)
-    stage(*e.finalStore, e.outputSets[e.previous], (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, 1, {4, 0, 4}, e.f16Inputs, e.compactHead);
+    stage(*e.finalStore, e.outputSets[e.previous], (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, 1, {4, 0, 4}, e.f16Inputs, e.head);
     if (e.overlap) e.bands.finish(cb);
     mark(4 + KLayers);
     memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -1278,7 +1314,7 @@ void Engine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
     }
     stamp(); // exposure
     auto base = e.shape.layers[0];
-    dispatch(cb, e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, e.f16Inputs);
+    dispatch(cb, e.inputStage(), e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, e.f16Inputs);
     stamp(); // input
     memoryBarrier(cb, compute, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     e.frontDone = true;
@@ -1294,7 +1330,7 @@ void Engine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) 
     auto stamp = [&] { if (stamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stamps, query++); };
     stamp(); // before the final store
     dispatch(cb, *e.finalStore, e.outputSets[e.previous],
-             (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs, 1, e.compactHead);
+             (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs, 1, e.head);
     memoryBarrier(cb, compute, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     stamp(); // after the final store
     e.previous = 1 - e.previous; e.frameSet = false; e.frontDone = false;

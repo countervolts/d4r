@@ -63,7 +63,12 @@ layout(set = 0, binding = 15, rg16f) uniform writeonly image2D mvBOut;
 layout(set = 0, binding = 16, rg16f) uniform writeonly image2D mvCOut;
 layout(set = 0, binding = 17, std430) readonly buffer Noise { uint16_t n[]; } noise;
 #define EP ep
+#ifdef M_FAST
+#extension GL_EXT_spirv_intrinsics : require
+#include "gather64.glsl"
+#else
 #include "enc0_features.glsl"
+#endif
 #undef EP
 #elif KIND == 4
 #define TABLE_AT 12
@@ -82,10 +87,13 @@ layout(set = 0, binding = 9, rgba8) uniform writeonly image2D gateOut;
 layout(set = 0, binding = 10, rgba8) uniform writeonly image2D mixOut;
 layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D covOut;
 #include "l_head.glsl"
+#include "head64.glsl"
 #else
 #define TABLE_AT 7
 #endif
+#ifndef M_FAST
 layout(set = 0, binding = TABLE_AT, std430) readonly buffer Table { uint8_t v[]; } gelu;
+#endif
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define HAC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -94,8 +102,37 @@ layout(set = 0, binding = TABLE_AT, std430) readonly buffer Table { uint8_t v[];
 #define A16 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B16 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 const uint UC = uint(C), NT = uint(C) / 16u, UXC = uint(XC), LT = uint(XC) / 16u, WIN = 4u;
+#ifdef M_FAST
+#include "w64_math.glsl"
+#define SUM ACC
+#else
+#define SUM HAC
+#endif
 #define FOR(i, n) [[unroll]] for (uint i = 0u; i < uint(n); ++i)
 #define EL(i) [[unroll]] for (int i = 0; i < 4; ++i)
+
+// Where a weight sits in the layer's pack: test_m.py pack_layer's order, which follows from the layer's shape alone
+// (compile_m.py checks it). As constants the offsets become the loads' immediates, where the parameter block's would
+// cost an address computation per lane and matrix.
+const uint HB = 32u * uint(NH) * UC, MB = 3u * HB, EB = MB + 8u * UC * UC;                       // FP8: the heads, the MLP, what follows
+const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 64u * UC;               // binary16: the biases
+#define O_GAIN1 0u
+#define O_OFF1 UC
+#define O_GAIN2 (17u * UC)
+#define O_OFF2 (18u * UC)
+#define O_Q(h) (HB + 64u * UC * (h))
+#define O_V(h) (HB + 64u * UC * (h) + 32u * UC)
+#define O_BIAS(h) (HB16 + 256u * (h))
+#define O_WO(h) (32u * UC * (h))
+#define O_W1(c) (MB + 64u * UC * (c))
+#define O_B1(c) (MB16 + 512u * (c))
+#define O_W2(c) (MB + 64u * UC * (c) + 32u * UC)
+#define O_WX EB                                         // patch merge or expand
+#define O_BX EB16
+#define O_WE1 (EB + 4u * UC * UXC)                      // L's embedding
+#define O_BE1 (EB16 + 16u * UXC)
+#define O_WE2 (O_WE1 + 1024u)
+#define O_BE2 (O_BE1 + 512u)
 
 uint col, cb;       // the lane's column (l & 15) and its first channel in a tile: 0, 8, 4, 12
 int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
@@ -109,8 +146,13 @@ B8 tileB(fe4m3vec4 v) { B8 b; EL(i) b[i] = v[i]; return b; }
 A8 asA(B8 b) { A8 a; EL(i) a[i] = b[i]; return a; }
 B8 asB(A8 a) { B8 b; EL(i) b[i] = a[i]; return b; }
 // a bias vector (its tile's 16 rows are equal) as an accumulator whose rows are the channels
-HAC bias(uint off) { const f16vec4 v = w16.w[off / 4u + cb / 4u]; HAC b; EL(i) b[i] = v[i]; return b; }
+SUM bias(uint off) { const f16vec4 v = w16.w[off / 4u + cb / 4u]; SUM b; EL(i) b[i] = v[i]; return b; }
 
+#ifdef M_FAST
+// the sums in f32 throughout: no rounding between the products, one conversion at the end
+#define K32(dst, a0, b0, a1, b1) { dst = coopMatMulAdd(a1, b1, coopMatMulAdd(a0, b0, dst)); }
+#define K32R K32
+#else
 // one logical k32 as ZLUDA lowers m16n8k32: two k16 products on the f32 accumulator, then one binary16 rounding
 // (spv_exact_convert.py marks the conversions, or RADV would drop them)
 #define K32(dst, a0, b0, a1, b1) { \
@@ -121,17 +163,32 @@ HAC bias(uint off) { const f16vec4 v = w16.w[off / 4u + cb / 4u]; HAC b; EL(i) b
 #define K32R(dst, a0, b0, a1, b1) { \
     dst = coopMatMulAdd(a1, b1, coopMatMulAdd(a0, b0, dst)); \
     EL(j_) (dst)[j_] = float(float16_t((dst)[j_])); }
+#endif
 
 // clamp to +-448 and encode: the residual stream and the expansion / merge results, which binary16 may overflow
 fe4m3vec2 fp8Pair(f16vec2 v) { return fe4m3vec2(vec2(clamp(v, f16vec2(-448.0), f16vec2(448.0)))); }
 // the same for a value that is never infinite (attention's Q and output, the normalised tokens): the hardware's
 // saturating conversion alone (layer_m.comp SATF2_)
 vec2 finite2(vec2 v) { return vec2(isinf(v.x) ? uintBitsToFloat(0x7fc00000u) : v.x, isinf(v.y) ? uintBitsToFloat(0x7fc00000u) : v.y); }
+#ifdef M_FAST
+// an f32 sum of FP8 products is never infinite either
+fe4m3vec2 fp8Sat(vec2 v) { fe4m3vec2 t; saturatedConvertEXT(t, finite2(v)); return t; }
+#define TO8(dst, a) { const fe4m3vec2 u_ = fp8Sat(vec2((a)[0], (a)[1])), v_ = fp8Sat(vec2((a)[2], (a)[3])); \
+    (dst)[0] = u_.x; (dst)[1] = u_.y; (dst)[2] = v_.x; (dst)[3] = v_.y; }
+#define TO8F TO8
+// the activation, times ACT_SCALE
+#define GELU8(dst, h) { FOR(j_, 2) { const fe4m3vec2 t_ = fp8Sat(act2(vec2((h)[2u * j_], (h)[2u * j_ + 1u]))); \
+    (dst)[2u * j_] = t_.x; (dst)[2u * j_ + 1u] = t_.y; } }
+#else
 fe4m3vec2 fp8Fin(f16vec2 v) { fe4m3vec2 t; saturatedConvertEXT(t, finite2(vec2(v))); return t; }
 #define TO8(dst, a) { const fe4m3vec2 u_ = fp8Pair(f16vec2((a)[0], (a)[1])), v_ = fp8Pair(f16vec2((a)[2], (a)[3])); \
     (dst)[0] = u_.x; (dst)[1] = u_.y; (dst)[2] = v_.x; (dst)[3] = v_.y; }
 #define TO8F(dst, a) { const fe4m3vec2 u_ = fp8Fin(f16vec2((a)[0], (a)[1])), v_ = fp8Fin(f16vec2((a)[2], (a)[3])); \
     (dst)[0] = u_.x; (dst)[1] = u_.y; (dst)[2] = v_.x; (dst)[3] = v_.y; }
+// the four codes go through two 16-bit pairs (the byte loads fill either half of a register): one shift-or
+#define GELU8(dst, h) { u16vec4 t_; EL(j_) t_[j_] = uint16_t(gelu.v[uint(float16BitsToUint16((h)[j_]))]); \
+    const u8vec4 y_ = unpack8(pack32(t_.xz) | (pack32(t_.yw) << 8)); EL(j_) (dst)[j_] = uintBitsToFloate4m3EXT(y_[j_]); }
+#endif
 
 f16vec2 other(f16vec2 v, uint lanes) { return unpackFloat2x16(subgroupShuffleXor(packFloat2x16(v), lanes)); }
 // NVIDIA's softmax numerator on two neighbouring keys (the even key's carry reaches the odd)
@@ -141,6 +198,22 @@ f16vec2 softmax2(f16vec2 s)
     const f16vec2 v = fma(t, fma(t, -t, f16vec2(0.92730712890625)), f16vec2(1.375));
     return unpackFloat2x16((packFloat2x16(v) << 5) + 0x7FF88000u);
 }
+#ifdef M_FAST
+// 1 / sqrt(the token's sum of squares), and the normalised token in FP8, in f32
+float norm(vec4 x[NT])
+{
+    float s = 0.0001220703125 / 4.0;   // (four lanes share the sum)
+    FOR(n, NT) EL(i) s = fma(x[n][i], x[n][i], s);
+    s += subgroupShuffleXor(s, 32u);
+    s += subgroupShuffleXor(s, 16u);
+    return inversesqrt(s);
+}
+fe4m3vec4 normed(vec4 x, float r, f16vec4 g)
+{
+    const vec4 v = x * (r * vec4(g));
+    return fe4m3vec4(fp8Sat(v.xy), fp8Sat(v.zw));
+}
+#else
 // SWIN_TOK_NATURAL's tok_rsq (layer_m.comp RSQ_TREE): per lane the tiles of each parity, the two parities, then the
 // channels c + 4 (lane ^ 32), c + 8 (lane ^ 16) and the two sums
 float16_t rsqTree(f16vec2 P[NT])
@@ -168,6 +241,7 @@ fe4m3vec4 normed(f16vec4 x, float16_t r, f16vec4 g)
     precise const f16vec4 v = x * rg;
     return fe4m3vec4(fp8Fin(v.xy), fp8Fin(v.zw));
 }
+#endif
 
 #if EXPAND
 shared fe4m3vec4 NEX[16 * C];                   // the expanded tokens: [low-resolution token][sub-position][channel]
@@ -200,7 +274,18 @@ void main()
     const uint src = uint(mirror(ty, p.Hh)) * uint(p.W) + uint(mirror(tx, p.W));
     ACC RES[WIN][NT];                          // the residual stream: rows are channels, columns tokens
     B8 H1[WIN][NT];                             // the normalised tokens, the K operand of every product
+#ifndef M_FAST
+#define XV f16vec4
     f16vec4 X[WIN][NT];                         // the block's input
+#elif KIND == 3
+#define XV vec4
+    vec4 X[WIN][NT];
+#else
+    fe4m3vec4 X8[WIN][NT];                      // the block's input as it is stored, one term or two
+#if EXPAND
+    fe4m3vec4 S8[WIN][NT];
+#endif
+#endif
 #if EXPAND
     // ------------------------------------------------------------ patch expand: x0 = q8(E) + skip
     {
@@ -216,11 +301,11 @@ void main()
             low[k] = tileB(inb.a[(lt * UXC + c) / 4u]);
 #endif
         }
-        const uint ew = p.o[68], eb = p.o[69];
+        const uint ew = O_WX, eb = O_BX;
         FOR(s, 4) FOR(n, NT)
         {
             const uint at = 16u * (s * NT + n);
-            HAC e = bias(eb + at);
+            SUM e = bias(eb + at);
             for (uint k = 0u; k < LT; k += 2u)
             {
                 A8 a0 = tileA(TILE(ew, k, 4u * UC, at)), a1 = tileA(TILE(ew, k + 1u, 4u * UC, at));
@@ -235,7 +320,11 @@ void main()
     {
         WINV
         const uint at = ((byr >> 1) * 4u + (bxr >> 1)) * UC + ((byr & 1u) * 2u + (bxr & 1u)) * (UC / 4u) + cb / 4u;
+#ifdef M_FAST
+        FOR(n, NT) { X8[w][n] = NEX[at + 4u * n]; S8[w][n] = skb.a[(src * UC + cb) / 4u + 4u * n]; }
+#else
         FOR(n, NT) X[w][n] = f16vec4(vec4(NEX[at + 4u * n]) + vec4(skb.a[(src * UC + cb) / 4u + 4u * n]));
+#endif
     }
 #if KIND == 4
     SYNC
@@ -243,19 +332,27 @@ void main()
 #elif KIND == 3
     // ------------------------------------------------------------ L's input: features, embedding -> x0
     {
-        floate4m3_t fe[32];
-        gatherFeatures(lane, ivec2(X0, Y0), ep.expo == 0.0 ? 1.0 : ep.expo, ep.expoPrev == 0.0 ? 1.0 : ep.expoPrev, lane < 32u, fe);
         const uint px = lane & 7u, py = lane >> 3;
         const uint at = (((py >> 2) * 2u + (px >> 2)) * 16u + (py & 3u) * 4u + (px & 3u)) * 8u;
+#ifdef M_FAST
+        // the slots' words: 0-3, 4-7, 8 9 - -, 12 13 - -, 16 17 - -, ... (a dash: always zero)
+        uint o[5];
+        gather64(ivec2(X0 + int(px), Y0 + int(py)), o);
+        const uint fe[8] = {o[0], o[1], o[2] & 0xffffu, o[2] >> 16, o[3] & 0xffffu, o[3] >> 16, o[4] & 0xffffu, o[4] >> 16};
+        FOR(k, 8) FE[at + k] = uintBitsToFloate4m3EXT(unpack8(fe[k]));
+#else
+        floate4m3_t fe[32];
+        gatherFeatures(lane, ivec2(X0, Y0), ep.expo == 0.0 ? 1.0 : ep.expo, ep.expoPrev == 0.0 ? 1.0 : ep.expoPrev, lane < 32u, fe);
         FOR(k, 8) FE[at + k] = fe4m3vec4(fe[4u * k], fe[4u * k + 1u], fe[4u * k + 2u], fe[4u * k + 3u]);
+#endif
     }
     SYNC
     {
-        const uint w1 = p.o[60], b1 = p.o[61], w2 = p.o[62], b2 = p.o[63];
+        const uint w1 = O_WE1, b1 = O_BE1, w2 = O_WE2, b2 = O_BE2;
         A8 a[2][2], c[2][NT];
         FOR(k, 2) { FOR(n, 2) a[k][n] = tileA(TILE(w1, k, 32u, 16u * n)); FOR(n, NT) c[k][n] = tileA(TILE(w2, k, UC, 16u * n)); }
-        HAC z0[2]; z0[0] = bias(b1); z0[1] = bias(b1 + 16u);
-        HAC y0[NT]; FOR(n, NT) y0[n] = bias(b2 + 16u * n);
+        SUM z0[2]; z0[0] = bias(b1); z0[1] = bias(b1 + 16u);
+        SUM y0[NT]; FOR(n, NT) y0[n] = bias(b2 + 16u * n);
         FOR(w, WIN)
         {
             const uint at = (w * 16u + tk) * 8u + cb / 4u;
@@ -263,28 +360,44 @@ void main()
             B8 h[2];
             FOR(n, 2)
             {
-                HAC z = z0[n];
+                SUM z = z0[n];
                 K32(z, a[0][n], f0, a[1][n], f1)
-                f16vec4 r; EL(i) r[i] = max(z[i], float16_t(0.0));
+                XV r; EL(i) r[i] = max(z[i], XV(0.0).x);
                 TO8(h[n], r)
             }
             FOR(n, NT)
             {
-                HAC y = y0[n];
+                SUM y = y0[n];
                 K32(y, c[0][n], h[0], c[1][n], h[1])
                 EL(i) X[w][n][i] = y[i];
             }
         }
     }
 #else
+#ifdef M_FAST
+    FOR(w, WIN) { WINV FOR(n, NT) X8[w][n] = inb.a[(src * UC + cb) / 4u + 4u * n]; }
+#else
     FOR(w, WIN) { WINV FOR(n, NT) X[w][n] = f16vec4(inb.a[(src * UC + cb) / 4u + 4u * n]); }
+#endif
 #endif
     // ------------------------------------------------------------ norm 1
     {
         f16vec4 gain[NT], off[NT];
-        FOR(n, NT) { gain[n] = w16.w[(p.o[0] / 4u + cb / 4u) + 4u * n]; off[n] = w16.w[(p.o[1] / 4u + cb / 4u) + 4u * n]; }
+        FOR(n, NT) { gain[n] = w16.w[(O_GAIN1 / 4u + cb / 4u) + 4u * n]; off[n] = w16.w[(O_OFF1 / 4u + cb / 4u) + 4u * n]; }
         FOR(w, WIN)
         {
+#ifdef M_FAST
+            vec4 x[NT];
+#if KIND == 3
+            FOR(n, NT) x[n] = X[w][n];
+#elif EXPAND
+            FOR(n, NT) x[n] = vec4(X8[w][n]) + vec4(S8[w][n]);
+#else
+            FOR(n, NT) x[n] = vec4(X8[w][n]);
+#endif
+            const float r = norm(x);
+            FOR(n, NT) { EL(i) RES[w][n][i] = x[n][i] + float(off[n][i]); H1[w][n] = tileB(normed(x[n], r, gain[n])); }
+#else
             f16vec2 sq[NT]; FOR(n, NT) sq[n] = squares(X[w][n]);
             const float16_t r = rsqTree(sq);
             FOR(n, NT)
@@ -293,16 +406,17 @@ void main()
                 EL(i) RES[w][n][i] = y[i];
                 H1[w][n] = tileB(normed(x, r, gain[n]));
             }
+#endif
         }
     }
     // ------------------------------------------------------------ attention, one head at a time
     for (uint hd = 0u; hd < uint(NH); ++hd)
     {
-        const uint oq = p.o[4u + 4u * hd], ov = p.o[5u + 4u * hd], ob = p.o[6u + 4u * hd], ow = p.o[7u + 4u * hd];
+        const uint oq = O_Q(hd), ov = O_V(hd), ob = O_BIAS(hd), ow = O_WO(hd);
         A8 Q[WIN][2]; A16 V[WIN][2];
         FOR(m, 2)
         {
-            HAC q[WIN]; FOR(w, WIN) q[w] = HAC(0.0);
+            SUM q[WIN]; FOR(w, WIN) q[w] = SUM(0.0);
             FOR(k2, NT / 2u)
             {
                 A8 a0 = tileA(TILE(oq, 2u * k2, 32u, 16u * m)), a1 = tileA(TILE(oq, 2u * k2 + 1u, 32u, 16u * m));
@@ -313,22 +427,30 @@ void main()
         // V transposed: rows are the tokens (the keys), columns the head's channels
         FOR(m, 2)
         {
-            HAC v[WIN]; FOR(w, WIN) v[w] = HAC(0.0);
+            SUM v[WIN]; FOR(w, WIN) v[w] = SUM(0.0);
             FOR(k2, NT / 2u)
             {
                 B8 b0 = tileB(TILE(ov, 2u * k2, 32u, 16u * m)), b1 = tileB(TILE(ov, 2u * k2 + 1u, 32u, 16u * m));
                 FOR(w, WIN) { A8 h0 = asA(H1[w][2u * k2]), h1 = asA(H1[w][2u * k2 + 1u]); K32(v[w], h0, b0, h1, b1) }
             }
-            FOR(w, WIN) EL(i) V[w][m][i] = v[w][i];
+            FOR(w, WIN) EL(i) V[w][m][i] = float16_t(v[w][i]);
         }
         // the scores: rows are the keys, columns the queries, on the relative position bias [query][key]
         const f16vec2 r0 = w16p.w[(ob / 2u + tk * 8u + key0 / 2u)], r1 = w16p.w[(ob / 2u + tk * 8u + key0 / 2u) + 4u];
         B8 O[WIN][2];
         FOR(w, WIN)
         {
-            HAC s; s[0] = r0.x; s[1] = r0.y; s[2] = r1.x; s[3] = r1.y;
+            SUM s; s[0] = r0.x; s[1] = r0.y; s[2] = r1.x; s[3] = r1.y;
             B8 q0 = asB(Q[w][0]), q1 = asB(Q[w][1]);
             K32(s, Q[w][0], q0, Q[w][1], q1)
+#ifdef M_FAST
+            vec4 e; EL(i) e[i] = softmaxE(s[i]);
+            float sum = (e.x + e.y) + (e.z + e.w);
+            sum += subgroupShuffleXor(sum, 32u);
+            sum += subgroupShuffleXor(sum, 16u);
+            const float rc = 1.0 / sum;
+            B16 pb; EL(i) pb[i] = float16_t(e[i] * rc);
+#else
             // the softmax, its sum in NVIDIA's order: keys k and k + 8, then + 2, + 4 and the pair
             const f16vec2 e0 = softmax2(f16vec2(s[0], s[1])), e1 = softmax2(f16vec2(s[2], s[3]));
             precise const f16vec2 v0 = e0 + e1;
@@ -338,11 +460,16 @@ void main()
             const float16_t rc = float16_t(1.0 / float(sum));
             const f16vec2 p0 = e0 * rc, p1 = e1 * rc;
             B16 pb; pb[0] = p0.x; pb[1] = p0.y; pb[2] = p1.x; pb[3] = p1.y;
+#endif
             FOR(m, 2)
             {
                 ACC o = coopMatMulAdd(V[w][m], pb, ACC(0.0));
+#ifdef M_FAST
+                TO8F(O[w][m], o)
+#else
                 f16vec4 h; EL(i) h[i] = float16_t(o[i]);
                 TO8F(O[w][m], h)
+#endif
             }
         }
         FOR(n, NT)
@@ -354,9 +481,14 @@ void main()
     // ------------------------------------------------------------ norm 2
     {
         f16vec4 gain[NT], off[NT];
-        FOR(n, NT) { gain[n] = w16.w[(p.o[2] / 4u + cb / 4u) + 4u * n]; off[n] = w16.w[(p.o[3] / 4u + cb / 4u) + 4u * n]; }
+        FOR(n, NT) { gain[n] = w16.w[(O_GAIN2 / 4u + cb / 4u) + 4u * n]; off[n] = w16.w[(O_OFF2 / 4u + cb / 4u) + 4u * n]; }
         FOR(w, WIN)
         {
+#ifdef M_FAST
+            vec4 x[NT]; FOR(n, NT) EL(i) x[n][i] = RES[w][n][i];
+            const float r = norm(x);
+            FOR(n, NT) { H1[w][n] = tileB(normed(x[n], r, gain[n])); EL(i) RES[w][n][i] = ACT_SCALE * x[n][i] + ACT_SCALE * float(off[n][i]); }
+#else
             f16vec4 x[NT]; f16vec2 sq[NT];
             FOR(n, NT) { EL(i) x[n][i] = float16_t(RES[w][n][i]); sq[n] = squares(x[n]); }
             const float16_t r = rsqTree(sq);
@@ -366,29 +498,24 @@ void main()
                 const f16vec4 y = x[n] + off[n];
                 EL(i) RES[w][n][i] = y[i];
             }
+#endif
         }
     }
     // ------------------------------------------------------------ the MLP, 32 hidden channels at a time
     for (uint c = 0u; c < UC / 8u; ++c)
     {
-        const uint ow1 = p.o[20u + 3u * c], ob1 = p.o[21u + 3u * c], ow2 = p.o[22u + 3u * c];
+        const uint ow1 = O_W1(c), ob1 = O_B1(c), ow2 = O_W2(c);
         B8 G[WIN][2];
         FOR(m, 2)
         {
-            HAC b = bias(ob1 + 16u * m);
-            HAC h[WIN]; FOR(w, WIN) h[w] = b;
+            SUM b = bias(ob1 + 16u * m);
+            SUM h[WIN]; FOR(w, WIN) h[w] = b;
             FOR(k2, NT / 2u)
             {
                 A8 a0 = tileA(TILE(ow1, 2u * k2, 32u, 16u * m)), a1 = tileA(TILE(ow1, 2u * k2 + 1u, 32u, 16u * m));
                 FOR(w, WIN) K32(h[w], a0, H1[w][2u * k2], a1, H1[w][2u * k2 + 1u])
             }
-            // the four codes go through two 16-bit pairs (the byte loads fill either half of a register): one shift-or
-            FOR(w, WIN)
-            {
-                u16vec4 t; EL(i) t[i] = uint16_t(gelu.v[uint(float16BitsToUint16(h[w][i]))]);
-                const u8vec4 y = unpack8(pack32(t.xz) | (pack32(t.yw) << 8));
-                EL(i) G[w][m][i] = uintBitsToFloate4m3EXT(y[i]);
-            }
+            FOR(w, WIN) GELU8(G[w][m], h[w])
         }
         FOR(n, NT)
         {
@@ -396,6 +523,9 @@ void main()
             FOR(w, WIN) K32R(RES[w][n], a0, G[w][0], a1, G[w][1])
         }
     }
+#ifdef M_FAST
+    FOR(w, WIN) FOR(n, NT) EL(i) RES[w][n][i] *= 1.0 / ACT_SCALE;   // the residual stream was scaled with the activation
+#endif
 #if KIND == 4
     // ------------------------------------------------------------ L's expansion head: per-pixel reconstruction inputs
     FOR(w, WIN) FOR(n, NT)
@@ -408,12 +538,19 @@ void main()
         {
             const uint ht = (((py >> 2) * 2u + (px >> 2)) * 16u + (py & 3u) * 4u + (px & 3u)) * (UC / 4u);
 #define V(c) float(HO[ht + uint(c) / 4u][uint(c) % 4u])
+#ifdef M_FAST
+            const vec3 m = vec3(V(LH_MIX0), V(LH_MIX1), V(LH_MIX2)), ex = exp2((m - max(max(m.x, m.y), m.z)) * 1.442695);
+            STORE_HEAD(at, 1.0 / (exp2(vec3(V(LH_GATE0), V(LH_GATE1), V(LH_GATE2)) * -1.442695) + 1.0), ex.xy * (1.0 / (ex.x + ex.y + ex.z)),
+                       inversesqrt(exp2(vec2(V(LH_COVA), V(LH_COVB)) * -1.442695) + 1.0), 1.0 / (exp2(V(LH_RHO) * (dp.rho * -2.88539)) + 1.0))
+            imageStore(featOut, at, fma(1.0 / (exp2(vec4(V(LH_FEAT0), V(LH_FEAT1), V(LH_FEAT2), V(LH_FEAT3)) * 2.88539) + 1.0), vec4(-2.0), vec4(1.0)));
+#else
             imageStore(gateOut, at, HEAD_UNORM(vec4(sigmoidL(V(LH_GATE0)), sigmoidL(V(LH_GATE1)), sigmoidL(V(LH_GATE2)), 0.0)));
             const vec3 m = vec3(V(LH_MIX0), V(LH_MIX1), V(LH_MIX2)), ex = exp2((m - max(max(m.x, m.y), m.z)) * 1.442695);
             imageStore(mixOut, at, HEAD_UNORM(vec4(ex * (1.0 / (ex.z + (ex.x + ex.y))), 0.0)));
             const float a = dp.sigma * sigmoidL(clamp(V(LH_COVA), -20.0, 20.0)), b = dp.sigma * sigmoidL(clamp(V(LH_COVB), -20.0, 20.0));
             imageStore(covOut, at, vec4(a * a, b * b, a * b * tanhL(V(LH_RHO) * dp.rho), 0.0));
             imageStore(featOut, at, HEAD_SNORM(vec4(tanhL(V(LH_FEAT0)), tanhL(V(LH_FEAT1)), tanhL(V(LH_FEAT2)), tanhL(V(LH_FEAT3)))));
+#endif
 #undef V
         }
     }
@@ -441,18 +578,23 @@ void main()
         const uint md = uint(ym) * W2 + uint(xm);
         B8 b[4u * NT];
         FOR(k, 4u * NT) b[k] = tileB(NB[col * UC + cb / 4u + 4u * k]);
-        const uint mw = p.o[68], mb = p.o[69];
+        const uint mw = O_WX, mb = O_BX;
         FOR(u, LT)
         {
-            HAC y = bias(mb + 16u * u);
+            SUM y = bias(mb + 16u * u);
             for (uint k = 0u; k < 4u * NT; k += 2u)
             {
                 A8 a0 = tileA(TILE(mw, k, UXC, 16u * u)), a1 = tileA(TILE(mw, k + 1u, UXC, 16u * u));
                 K32(y, a0, b[k], a1, b[k + 1u])
             }
             // NVIDIA's encoders clamp the merged result to +-2 pi (as f16) before its e4m3 encoding
-            const f16vec2 lo = clamp(f16vec2(y[0], y[1]), f16vec2(-6.2831855), f16vec2(6.2831855));
-            const f16vec2 hi = clamp(f16vec2(y[2], y[3]), f16vec2(-6.2831855), f16vec2(6.2831855));
+#ifdef M_FAST
+#define XV2 vec2
+#else
+#define XV2 f16vec2
+#endif
+            const XV2 lo = clamp(XV2(y[0], y[1]), XV2(-6.2831855), XV2(6.2831855));
+            const XV2 hi = clamp(XV2(y[2], y[3]), XV2(-6.2831855), XV2(6.2831855));
             const uint c = 16u * u + cb;
             if (mok)
 #if PLANES

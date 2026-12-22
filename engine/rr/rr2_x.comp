@@ -25,6 +25,12 @@
 layout(local_size_x = 64) in;
 #include "rr2_stage.h"
 #include "rr_exact.glsl"
+#ifdef RR2_LEAN
+#define ACT_OPS 3   // (w64_math.glsl)
+#include "../w64_math.glsl"
+#else
+#define ACT_SCALE 1.0
+#endif
 #if KIND > 3 || (C != 32 && C != 64 && C != 96 && C != 128)
 #error rr2_x.comp: a 64-, 96- or 128-channel stage
 #endif
@@ -74,8 +80,12 @@ B8 act8(ACC h)
 {
     B8 b;
     [[unroll]] for (int i = 0; i < 4; i += 2) {
+#ifdef RR2_LEAN
+        const fe4m3vec2 t = q82(act2(vec2(h[i], h[i + 1])));
+#else
         const vec2 x = vec2(h[i], h[i + 1]), y = clamp(x, vec2(-2.0), vec2(2.0));
         const fe4m3vec2 t = q82(x * fma(y, fma(-abs(y), vec2(0.0810546875), vec2(0.412109375)), vec2(0.5)));
+#endif
         b[i] = t.x; b[i + 1] = t.y;
     }
     return b;
@@ -198,6 +208,41 @@ void main()
         A8 wo0[MT], wo1[MT];
         FOR(m, MT) { wo0[m] = TA(hw, W_WO0, 32, m, 0u); wo1[m] = TA(hw, W_WO0, 32, m, 1u); }
         FOR(wv, 4) {
+#ifdef RR2_LEAN
+            // Score tiles are computed for key tiles >= the query tile, the others read back transposed: the score of key
+            // k and query q is the one of key q and query k, which another lane holds. Slots: the cross quadrant 0 - 3;
+            // (1, 0), read at query tile 1, and then (3, 2) in slot 4.
+            if (wv > 0u) WAVE_SYNC
+#define SLOT(hi, lo) (((hi) == (lo) + 1u && ((lo) & 1u) == 0u ? 4u : ((hi) - 2u) * 2u + (lo)) * 128u)
+            vec4 e[4];         // [key tile]: this lane's keys
+            FOR(kt, 4) {
+                if (kt < wv) {
+                    FOR(h, 2) {
+                        const uint at = SLOT(wv, kt) + (cb + 2u * h) * 8u + (col >> 1u);
+                        const f16vec2 a = unpackFloat2x16(SM[at]), b = unpackFloat2x16(SM[at + 8u]);
+                        e[kt][2u * h] = float((col & 1u) == 0u ? a.x : a.y); e[kt][2u * h + 1u] = float((col & 1u) == 0u ? b.x : b.y);
+                    }
+                } else {
+                    const vec4 b = w32v.w[hf + (W_BIAS0_F / 16u + (kt * 4u + wv) * 64u)];
+                    ACC s;
+                    EL(i) s[i] = b[i];
+                    K32(s, key[kt][0], asB(key[wv][0]), key[kt][1], asB(key[wv][1]))
+                    EL(i) e[kt][i] = softmaxE(s[i]);
+                    if (kt > wv)
+                        FOR(h, 2) SM[SLOT(kt, wv) + col * 8u + (cb >> 1u) + h] = packFloat2x16(f16vec2(e[kt][2u * h], e[kt][2u * h + 1u]));
+                }
+            }
+            float sum = 0.0;
+            FOR(kt, 4) EL(i) sum += e[kt][i];
+            sum += subgroupShuffleXor(sum, 32u);
+            sum += subgroupShuffleXor(sum, 16u);
+            const float r = 1.0 / sum;
+            B8 p[4];
+            FOR(kt, 4) FOR(h, 2) {
+                const fe4m3vec2 t = fe4m3vec2(vec2(e[kt][2u * h], e[kt][2u * h + 1u]) * r);
+                p[kt][2u * h] = t.x; p[kt][2u * h + 1u] = t.y;
+            }
+#else
             if (wv == 2u) WAVE_SYNC
             f16vec2 e[4][2];   // [key tile][this lane's keys, in pairs]
             FOR(kt, 4) {
@@ -232,6 +277,7 @@ void main()
                 const fe4m3vec2 t = fe4m3vec2(pv);
                 p[kt][2u * h] = t.x; p[kt][2u * h + 1u] = t.y;
             }
+#endif
             B8 o[2];
             FOR(c, 2) {
                 ACC a = ACC(0.0);
@@ -245,7 +291,7 @@ void main()
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
-    const float f1 = float(s1), f2 = float(s2);
+    const float f1 = float(s1), f2 = float(s2) / ACT_SCALE;
     FOR(wv, 4) FOR(m, MT) {
         EL(i) {
 #if KIND == 2
@@ -257,8 +303,8 @@ void main()
         x[wv][m] = q8b(AT[wv][m]);
     }
     [[unroll]] for (uint g = 0u; g < 4u; g += GRP) {
-        ACC ML[GRP][MT];
-        FOR(m, MT) { const ACC b = bias(W_BU_F + 64u * m); FOR(j, GRP) ML[j][m] = b; }
+        ACC ML[GRP][MT];                       // times ACT_SCALE
+        FOR(m, MT) { ACC b = bias(W_BU_F + 64u * m); EL(i) b[i] *= ACT_SCALE; FOR(j, GRP) ML[j][m] = b; }
         [[dont_unroll]] for (uint br = 0u; br < NB; ++br) {
             const uint bw = RW + BRANCH * br / 4u, bf = cb / 4u + BRANCH * br / 16u;
             B8 h[GRP][2];

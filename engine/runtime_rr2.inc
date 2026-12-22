@@ -69,6 +69,7 @@ struct R2Model {
     Pipeline exposureOne;         // both exposure passes in one (exposure_f2.spv, 64-bit atomics); else null
     bool particles = false;       // the model has R2DownP
     bool gather = false;          // the model has R2Gather
+    bool merged = false;          // encoder 0's own shader gathers its features: R2Gather is not run
     bool post32 = false;          // optional rr2_post_kernel_3_2 (post32) for output/render < 4/3 (DLAA and near-native)
     bool lightBarriers = false;   // rdna2.txt (Rdna2Tuning)
     bool gfx11 = false;           // "arithmetic gfx11" (RDNA3: f16 matrices, engine/rr/rr_gfx11.glsl)
@@ -157,8 +158,13 @@ struct R2Model {
                 continue;
             }
             if (key == "wave64") {
-                std::string name, file;
-                if (f >> name >> file && wave64 && exists(directory + "/" + file)) wide[name] = file;
+                // (a second shader: with the code around the network block in the same wave, engine/rr/rr2_gather64.glsl and
+                // rr2_tail64.glsl; encoder 0's gathers its features itself)
+                std::string name, file, whole;
+                f >> name >> file >> whole;
+                if (wave64 && !file.empty() && exists(directory + "/" + file)) wide[name] = file;
+                const char* translated = std::getenv("D4R_ENGINE_RR_TRANSLATED");
+                if (wave64 && !whole.empty() && !(translated && *translated == '1') && exists(directory + "/" + whole)) { wide[name] = whole; merged = merged || name == "enc0"; }
                 continue;
             }
             if (key != "stage") continue;
@@ -170,6 +176,7 @@ struct R2Model {
             while (stage < R2Stages && name != R2Names[stage]) ++stage;
             if (stage >= R2Stages || seen[stage] || pointerList.empty())
                 throw std::runtime_error("rr.txt: unknown, repeated or invalid stage: " + line);
+            if (stage == R2Gather && merged) continue;
             seen[stage] = true;
             auto& st = stages[stage];
             while (f >> option) {
@@ -208,7 +215,7 @@ struct R2Model {
         for (unsigned stage = 0; stage < R2DownP; ++stage)
             if (!seen[stage]) throw std::runtime_error("rr.txt: incomplete Ray Reconstruction preset F model");
         particles = seen[R2DownP];
-        gather = seen[R2Gather] && stages[R2Gather].record != 0 && stages[R2Enc0].args.size() >= 8;
+        gather = !merged && seen[R2Gather] && stages[R2Gather].record != 0 && stages[R2Enc0].args.size() >= 8;
         post32 = seen[R2Post32];
         for (unsigned stage : {R2DownP, R2Gather, R2Post32})
             if (!seen[stage]) blob(stages[stage].weights, stages[stage].pending, std::vector<char>(16));

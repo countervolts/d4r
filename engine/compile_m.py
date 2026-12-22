@@ -19,7 +19,7 @@ The weights are values read from NVIDIA's DLSS and are not redistributable with 
 # D4RM0004 / D4RL0002 add active-rectangle sampling for dynamic input sizes.
 # D4RM0003 coupled the blocked FP8 operands, RGBA32F half-history backing and 8x64 downsample dispatch;
 # the previous package's shader workgroup dimensions are not interchangeable with this runtime.
-import argparse, glob, hashlib, itertools, json, os, shutil, struct, subprocess, sys, tempfile
+import argparse, glob, hashlib, itertools, json, os, re, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
 import numpy as np
 HERE = Path(__file__).resolve().parent
@@ -142,6 +142,74 @@ def compile_fp8_layers(output, ldr=None):
             flags = [f'-DPLANES={planes}'] + L_FAST
             layer('enc0l', 'enc0_l' + suffix, ldr + flags + L_WPW_ENC0)
             layer('dec0l', 'dec0_l' + suffix, flags + L_WPW)
+
+
+def shader_offsets(name):
+    """{index in the parameter block's o[72]: weight offset} of a layer as layer_m64.comp's constants have it"""
+    text = (HERE / 'layer_m64.comp').read_text()
+    text = text[text.index('// Where a weight sits'):]
+    text = re.sub(r'//.*', '', text[:text.index('\nuint col, cb;')])
+    channels, heads, merge, expand = mm.LAYERS[name]
+    value = {'UC': channels, 'NH': heads, 'UXC': merge or expand or 16, 'uint': int}
+    clean = lambda e: re.sub(r'\b(\d+)u\b', r'\1', e)
+    for line in re.findall(r'^const uint (.*?);', text, re.M):
+        for item in re.split(r',\s*', line):
+            key, expression = item.split(' = ')
+            value[key] = eval(clean(expression), {}, value)
+    macros = {}
+    for key, parameter, expression in re.findall(r'^#define (O_\w+)(?:\((\w)\))? (.+)$', text, re.M):
+        macros[key] = lambda i=0, p=parameter, e=clean(expression): eval(e, {}, {**value, **({p: i} if p else {})})
+        if not parameter: value[key] = macros[key]()
+    at = {i: macros[k]() for i, k in enumerate(('O_GAIN1', 'O_OFF1', 'O_GAIN2', 'O_OFF2'))}
+    for h in range(heads):
+        at.update({4 + 4 * h + i: macros[k](h) for i, k in enumerate(('O_Q', 'O_V', 'O_BIAS', 'O_WO'))})
+    for c in range(channels // 8):
+        at.update({20 + 3 * c + i: macros[k](c) for i, k in enumerate(('O_W1', 'O_B1', 'O_W2'))})
+    if merge or expand: at.update({68: macros['O_WX'](), 69: macros['O_BX']()})
+    if name == 'enc0l': at.update({60 + i: macros[k]() for i, k in enumerate(('O_WE1', 'O_BE1', 'O_WE2', 'O_BE2'))})
+    return at
+
+
+def check_offsets(name, o):
+    """the pack against the constants the layers for a 64-lane wave are compiled with"""
+    wrong = {i: (o[i], at) for i, at in shader_offsets(name).items() if o[i] != at}
+    if wrong:
+        raise ValueError(f'{name}: layer_m64.comp and test_m.py pack_layer place the weights differently: {wrong}')
+
+
+def fast_stages(preset_l, ldr):
+    """the stages of the fast wave64 set (runtime_m.inc `fast`): (stem, source, defines) of each <stem>_w64f.spv"""
+    p = 'l' if preset_l else 'm'
+    layer = ['-DTEXL=1', '-DM_FAST=1']
+    stages = [(stem, 'layer_m64.comp', layer + defines(name)) for name, stem in SHADERS.items()]
+    for planes, suffix in ((0, ''), (1, '_planes')):
+        flags = [f'-DPLANES={planes}']
+        if preset_l:
+            stages += [('enc0_l' + suffix, 'layer_m64.comp', layer + defines('enc0l') + flags + ldr),
+                       ('dec0_l' + suffix, 'layer_m64.comp', layer + defines('dec0l') + flags)]
+        else:
+            stages += [('enc0_m' + suffix, 'front_m64.comp', ['-DSTAGE=0'] + flags + ldr),
+                       ('dec0_m' + suffix, 'front_m64.comp', ['-DSTAGE=1'] + flags)]
+    # the reconstruction's tiles: as post_m.comp's builds of the same names
+    for tier, tile in zip(('', '_q', '_c'), (11, 16, 12) if preset_l else (10, 15, 11)):
+        stages.append((f'post_{p}{tier}', 'post_m64.comp', (['-DPRESET_L=1'] if preset_l else []) +
+                       ['-DHALF_RGB10=1', f'-DTILE_W={tile}', f'-DTILE_H={tile}'] + ldr))
+    for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1']), ('_r11g11b10', ['-DOUTPUT_R11G11B10=1'])):
+        stages.append(('down_m' + store, 'down_m64.comp', flags + ldr))
+    return stages
+
+
+def compile_fast_wave64(output, preset_l, ldr):
+    """RDNA4 on RADV: the whole evaluation for a 64-lane wave in f32, without NVIDIA's binary16 roundings between the
+    products (layer_m64.comp M_FAST, front_m64.comp, post_m64.comp, down_m64.comp). It reads the exact set's weights;
+    the exact set stays beside it for [Kernels] PreferAccuracy (engine/README.md). M_EXACT=1 in the environment (the
+    model builder's --exact) leaves the fast set out."""
+    if not EXACT_FP8 or os.environ.get('M_EXACT') == '1':
+        for old in output.glob('*_w64f.spv'): old.unlink()   # (an earlier build's in the same folder: the runtime would take them)
+        return
+    for stem, source, flags in fast_stages(preset_l, ldr):
+        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / source),
+                        '-o', str(output / (stem + '_w64f.spv'))], check=True, stdout=subprocess.DEVNULL)
 
 
 def build_dxil(output, ldr, preset_l=False, target='windows'):
@@ -358,6 +426,7 @@ def main():
     layers = []
     for P, name in zip(Ps, mm.ORDER):
         o, b8, b16 = pack_layer(mm.plain_layer(P, name), name)
+        check_offsets(name, o)
         layers.append((add8(b8), add16(b16), o))
     blob8, blob16 = fp8_blob(w8), np.concatenate(w16)
     blob8.tofile(a.output / 'weights8.bin'); blob16.tofile(a.output / 'weights16.bin')
@@ -370,6 +439,7 @@ def main():
     # with NVIDIA's translated kernels in the harness (2026-10-11), where the native accuracy kernels' K32_MIX order
     # drifted to 36-41 dB through the FP8 tube
     compile_fp8_layers(a.output)
+    compile_fast_wave64(a.output, False, ['-DLDR=1'] if a.ldr else [])
     for s in ('enc0_m', 'dec0_m', 'post_m', 'down_m'): glsl(s + '.comp', s + '.spv', ['-DLDR=1'] if a.ldr and s != 'dec0_m' else [])
     glsl('down_m.comp', 'down_m_rgb10.spv', ['-DOUTPUT_RGB10=1'] + (['-DLDR=1'] if a.ldr else []))
     # the final store into an R11G11B10F output (Indiana Jones on its native Vulkan route)
@@ -447,6 +517,7 @@ def compile_l(a, one, R):
     def layer(t, name):
         nonlocal n8, n16
         o, b8, b16 = pack_layer(t, name)
+        check_offsets(name, o)
         blocks.append((n8, n16, o)); n8 += add(w8, b8, n8); n16 += add(w16, b16, n16)
     wb = blob_of(one(f'rrlite_enc0_4x4_mvlo_{R}'))
     dither = n16; n16 += add(w16, wb[:4096], n16)
@@ -470,6 +541,7 @@ def compile_l(a, one, R):
     ldr = ['-DLDR=1'] if a.ldr else []
     # the network in the arithmetic of ZLUDA's lowering of NVIDIA's PTX (TEXL), as for preset M (L_NOTES.md)
     compile_fp8_layers(a.output, ldr)
+    compile_fast_wave64(a.output, True, ldr)
     # AMD's Windows driver (LLPC) crashes compiling these FP8 cooperative-matrix modules as glslang writes them, and
     # compiles them after SPIRV-Tools' -O (as preset F's enc0_llpc.spv, compile_rr2.py). RX 9070 XT, driver 26.10.1,
     # 1280x720 -> 2560x1440: the input and expansion stages 0.61 / 0.47 ms against 2.16 / 1.83 ms of the soft-dot2

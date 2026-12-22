@@ -84,8 +84,12 @@ struct MModel::Impl {
     // They read the activation's table, the last 64 KiB of the FP8 weights, through a binding of their own.
     static constexpr VkDeviceSize GeluTable = 65536;
     bool wave64 = false;
+    // the same shaders in f32, without NVIDIA's binary16 roundings between the products (M_FAST, <stem>_w64f.spv), and M's
+    // input and expansion stages written for that wave (front_m64.comp): only on request, [DLSS] Speed = fast
+    // (D4R_ENGINE_M_FAST=1), where the model has them and [Kernels] PreferAccuracy is off. The default is exact.
+    bool fast = false;
     std::string layerFile(const std::string& dir, const std::string& stem) const {
-        return wave64 ? dir + "/" + stem + "_w64.spv" : matrixFile(dir, stem);
+        return wave64 ? dir + "/" + stem + (fast ? "_w64f.spv" : "_w64.spv") : matrixFile(dir, stem);
     }
     bool matrixLlpc = false;             // AMD's Windows driver and the model has every matrix stage's _llpc.spv
     bool wide = false;                   // f16 matrices, no FP8 (RDNA3): plain f16 weights, and only the stages around a vkhip network
@@ -185,7 +189,7 @@ struct MModel::Impl {
             const VkDevice dev = device.handle;
             if (!front.merge.empty()) { traceStage(front.merge); mergeL.create(dev, front.merge, {b,b,b,b,b}, 32, cache, rdna2.pipelineFlags()); }
             if (!front.features.empty()) { traceStage(front.features); inputFeatures.create(dev, front.features, front.inTypes, 32, cache); }
-            const uint32_t wave = presetL && wave64 ? 64 : 32;
+            const uint32_t wave = (presetL && wave64) || fast ? 64 : 32;
             traceStage(front.input); input.create(dev, front.input, front.inTypes, wave, cache, rdna2.pipelineFlags());
             traceStage(front.expand); expand.create(dev, front.expand, front.exTypes, wave, cache, rdna2.pipelineFlags());
         });
@@ -224,6 +228,22 @@ static std::vector<char> widenFp8(const std::vector<char>& b8) {
         std::memcpy(out.data() + i * 2, &bits, 2);
     }
     return out;
+}
+// front_m64.comp's matrices, in place: 256-byte tiles [n16][k16], tile (k, n) at k NT + n, from the row-major [K][N]
+// ones. The embedding's (K 128, four pixels of 32 slots) keeps the 20 slots a pixel that are not always zero
+// (enc0_features.glsl): the features' order in gather64.glsl.
+static void tileFront(std::vector<char>& b8, size_t embed, size_t expand) {
+    static const uint8_t slots[20] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29};
+    const auto tile = [&](size_t at, size_t K, size_t N, size_t kept, const auto& row) {
+        if (at + K * N > b8.size()) throw std::runtime_error("M weights out of range");
+        std::vector<char> t(kept * N);
+        for (size_t k = 0; k < kept; ++k)
+            for (size_t n = 0; n < N; ++n)
+                t[(k / 16 * (N / 16) + n / 16) * 256 + n % 16 * 16 + k % 16] = b8[at + row(k) * N + n];
+        std::memcpy(b8.data() + at, t.data(), t.size());
+    };
+    tile(embed, 128, 64, 80, [](size_t k) { return k / 20 * 32 + slots[k % 20]; });
+    tile(expand, 64, 80, 64, [](size_t k) { return k; });
 }
 MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& directory, VkPipelineCache cache, bool dot2, bool wide)
     : impl(std::make_unique<Impl>(physical, device)) {
@@ -343,6 +363,14 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
             for (const char* stem : {"enc0_l", "dec0_l", "enc0_l_planes", "dec0_l_planes"})
                 m.wave64 = m.wave64 && exists(directory + "/" + stem + "_w64.spv");
         if (m.wave64) { lIn.push_back(b); lEx.push_back(b); }   // the activation's table
+        const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v && std::strcmp(v, "0"); };
+        m.fast = m.wave64 && set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY");
+        for (unsigned i = 0; i < MLayers; ++i) m.fast = m.fast && exists(directory + "/" + MShader[i] + "_w64f.spv");
+        const std::string l = m.presetL ? "l" : "m";
+        for (const std::string& stem : {"enc0_" + l, "dec0_" + l, "enc0_" + l + "_planes", "dec0_" + l + "_planes", "post_" + l,
+                                        "post_" + l + "_q", "post_" + l + "_c", std::string("down_m"), std::string("down_m_rgb10"), std::string("down_m_r11g11b10")})
+            m.fast = m.fast && exists(directory + "/" + stem + "_w64f.spv");
+        if (m.fast && !m.presetL) tileFront(m.bytes8, m.enc0[0], m.dec0[0]);
     }
     const std::string in = m.presetL ? "enc0_l" : "enc0_m", ex = m.presetL ? "dec0_l" : "dec0_m", po = m.presetL ? "post_l" : "post_m";
     auto inTypes = m.presetL ? lIn : std::vector<VkDescriptorType>{b,t,t,t,t,t,t,s,s,s,b,b,b,b};
@@ -352,8 +380,8 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     m.front.merge = m.dot2 && m.presetL ? directory + "/merge_l_dot2.spv" : "";
     m.front.features = splitFeatures ? directory + "/enc_features_l.spv" : "";
     // preset L's input and expansion stages are layers as well; M's are stages of their own
-    const auto stageFile = [&](const std::string& stem) { return m.presetL ? m.layerFile(directory, stem) : m.matrixFile(directory, stem); };
-    const uint32_t stageWave = m.presetL && m.wave64 ? 64 : 32;
+    const auto stageFile = [&](const std::string& stem) { return m.presetL || m.fast ? m.layerFile(directory, stem) : m.matrixFile(directory, stem); };
+    const uint32_t stageWave = (m.presetL && m.wave64) || m.fast ? 64 : 32;
     m.front.input = m.dot2 ? m.dot2File(directory, in + variant) : stageFile(in);
     m.front.expand = m.dot2 ? m.dot2File(directory, ex + variant) : stageFile(ex);
     // LLPC rejects the v_dot2 stages' capability at module creation and crashes on the matrix ones: refuse here,
@@ -399,7 +427,8 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     // the dot2 models' reconstruction writes its half-resolution mean as RGB10A2 (post_m.comp HALF_RGB10)
     // and the wide models', the format of NGX's surface (CUDA format 80), where the CUDA backend's kernels only have an
     // RGBA32F array to hold its codes: at 1080p 0.09 ms (M) and 0.11 ms (L) faster to write and filter
-    const std::string pv = m.dot2 ? "_dot2" : m.wide ? "_wide" : "";
+    // (RDNA4's fast set, 1080p -> 4K: the input stage 316 -> 217 us, which samples it four times a pixel)
+    const std::string pv = m.dot2 ? "_dot2" : m.wide ? "_wide" : m.fast ? "_w64f" : "";
     m.halfRgb10 = !pv.empty() && exists(directory + "/" + po + pv + ".spv");
     const std::string postSuffix = m.halfRgb10 ? pv : "";
     traceStage(directory + "/" + po + postSuffix + ".spv");
@@ -411,7 +440,7 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
         m.postCompact.create(device, directory + "/" + po + "_c" + postSuffix + ".spv", postTypes, postWave, cache);
     }
     // the dot2 models' downsample builds split its horizontal pass finer (down_m.comp SEG)
-    const std::string down = m.dot2 && exists(directory + "/down_m_dot2.spv") ? "_dot2" : "";
+    const std::string down = m.dot2 && exists(directory + "/down_m_dot2.spv") ? "_dot2" : m.fast ? "_w64f" : "";
     traceStage(directory + "/down_m" + down + ".spv");
     m.down.create(device, directory + "/down_m" + down + ".spv", {b,t,s,b}, downWave, cache);
     if (m.wide) {
@@ -747,7 +776,7 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
     e.post = {{0, 0}, {int32_t(e.hw), int32_t(e.hh)}, {int32_t(e.rw), int32_t(e.rh)}, {1.f / fx, 1.f / fy}, {s.jitter[0], s.jitter[1]},
               {1.f / float(e.maxRw), 1.f / float(e.maxRh)}, L ? e.model.lConst[4] : 2.7530112f, reset ? 1u : 0u, 1.f, 0.f,
               {s.displayMotion ? int32_t(e.ow) : 0, s.displayMotion ? int32_t(e.oh) : 0}, {e.enc0.mvScale[0], e.enc0.mvScale[1]},
-              {s.motionOffset[0], s.motionOffset[1]}};
+              {s.motionOffset[0], s.motionOffset[1]}, e.dec0.sigma, 0.f};
     e.down = {{int32_t(e.hw), int32_t(e.hh)}, {0, 0}, {0, 0}, {int32_t(e.rw), int32_t(e.rh)}, {float(e.rw) / float(e.ow), float(e.rh) / float(e.oh)}, {s.jitter[0], s.jitter[1]}, 1.f};
     const uint32_t sw = exposureGrid(e.rw, e.ow), sh = exposureGrid(e.rh, e.oh);
     const uint32_t bx = (sw + 31) / 32, by = (sh + 31) / 32;
@@ -970,8 +999,9 @@ void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
     dispatch(cb, compact ? m.postCompact : (e.quality ? m.postQuality : m.post),
              e.postSets[i], (e.hw + 15) / 16, (e.hh + 15) / 16); nextStage(cb);
     stamp();
-    // D4RM0004's downsample workgroup covers 8x64 output pixels.
-    dispatch(cb, *e.downStore, e.downSet, (e.ow + 7) / 8, (e.oh + 63) / 64);
+    // D4RM0004's downsample workgroup covers 8x64 output pixels, the fast set's (down_m64.comp) 64x8.
+    if (m.fast) dispatch(cb, *e.downStore, e.downSet, (e.ow + 63) / 64, (e.oh + 7) / 8);
+    else dispatch(cb, *e.downStore, e.downSet, (e.ow + 7) / 8, (e.oh + 63) / 64);
     }
     stamp();
     closeStages(cb);

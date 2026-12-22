@@ -25,18 +25,21 @@ ACC bias(uint off, uint t) { return acc4(wb.w[(off + cb) / 4u + 4u * t]); }   //
 
 int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 int tdiv2(int v) { return v < 0 ? -((-v) / 2) : v / 2; }
-f16vec4 softmax_exp(f16vec4 s)
+// (f32 throughout: the scores come out of their products as f32)
+vec4 softmax_exp(vec4 s)
 {
-    const f16vec4 t = clamp(s, f16vec4(uint16BitsToFloat16(uint16_t(0xCD69))), f16vec4(uint16BitsToFloat16(uint16_t(0x4D69))));
-    const f16vec4 v = fma(t * t, f16vec4(uint16BitsToFloat16(uint16_t(0x91D5))), f16vec4(1.0));
-    return f16vec4(exp2(vec4(fma(t, v, f16vec4(uint16BitsToFloat16(uint16_t(0xC50D)))))));
+    const vec4 t = clamp(s, vec4(-21.640625), vec4(21.640625));
+    return exp2(fma(t, fma(t * t, vec4(-0.00071191788), vec4(1.0)), vec4(-5.05078125)));
 }
+// x (0.5 + c (0.41216981 - 0.08108133 |c|)) with c = x clamped to [-2, 2], one operation shorter: beyond 2 the factor's own
+// limits, 0 and 1, take the clamp's place, once the slope stops falling where the unclamped factor turns back (|x| = 2.54).
+// (to a few 1e-5 of x)
 MB gelu(ACC h)
 {
     MB b;
     EL(i) {
-        const float x = h[i], c = clamp(x, -2.0, 2.0);
-        b[i] = float16_t(x * fma(c, fma(-abs(c), 0.08108133, 0.41216981), 0.5));
+        const float x = h[i], k = max(fma(-abs(x), 0.08108133, 0.41216981), 0.2060849);
+        b[i] = float16_t(x * clamp(fma(x, k, 0.5), 0.0, 1.0));
     }
     return b;
 }
