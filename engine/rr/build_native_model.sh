@@ -85,6 +85,18 @@ if [[ "${D4R_RR_GFX11:-0}" == 1 ]]; then
 fi
 # The gfx11 runtime also reproduces NGX's CPU camera arithmetic, whose residues feed temporal specular motion.
 (( GFX11 == 0 )) || sed -i '/^preset /a arithmetic gfx11' "$OUT/rr.txt"
+# The stages with a shader for a 64-lane wave (engine/rr/swin_x.comp; RDNA4, D4R_RR_RELAXED=3): <stage>_w64.spv next to
+# the 32-lane one, with a "wave64" line in rr.txt. runtime_rr.inc runs it on RADV, whose lane order it is written for.
+# The images are byte-identical (RX 9070 XT, 1280x720 -> 3840x2160: preset D 7.29 -> 5.47 ms a frame, E alike); enc4 and
+# enc5 are faster as they were. D4R_RR_WAVE64=0 builds none; the weight files then have no entries for them either.
+export D4R_RR_WAVE64="${D4R_RR_WAVE64:-1}"
+[[ "$D4R_RR_RELAXED" == 3 && "$GFX11" == 0 && "${D4R_RR_MIX:-0}" != 1 ]] || D4R_RR_WAVE64=0
+wave64() { # wave64 STAGE SOURCE [ARGUMENTS of glsl...]: STAGE_w64.spv, named before the stage's own line in rr.txt
+    [[ "$D4R_RR_WAVE64" == 1 ]] || return 0
+    local s="$1"; shift
+    glsl "$OUT/${s}_w64.spv" "$@"
+    sed -i "s/^stage $s /wave64 $s ${s}_w64.spv\n&/" "$OUT/rr.txt"
+}
 # widen WEIGHTS: on RDNA3, append the widened copy and print -DW_WIDE=...; nothing otherwise
 widen() { (( GFX11 )) && printf -- '-DW_WIDE=%su' "$(python3 "$RR/widen_weights.py" "$1")" || true; }
 glsl() { # glsl OUT.spv SOURCE INCLUDE_DIR... [-DEXTRA]
@@ -106,9 +118,11 @@ for s in enc1 enc2 enc3 enc4 enc5 dec4 dec3 dec2 dec1; do
     d="$WORK/$s"; mkdir -p "$d"
     cp "$WORK/dll/$s.npz" "$d/weights.npz"
     [[ -z "$CAP" ]] || python3 "$RR/swin_ref.py" "$CAP" "$s" "$FRAME" "$d/weights.npz" --blocks "$b" 0,0 | tail -2 | sed "s/^/$s: /"
-    python3 "$RR/swin_pack.py" "$s" "$d/weights.npz" "$OUT/weights-${s}m.bin" "$d/swin_stage.h" > /dev/null
+    w64="$D4R_RR_WAVE64"; case $s in enc4|enc5) w64=0 ;; esac
+    D4R_RR_WAVE64=$w64 python3 "$RR/swin_pack.py" "$s" "$d/weights.npz" "$OUT/weights-${s}m.bin" "$d/swin_stage.h" > /dev/null
     glsl "$OUT/${s}_m.spv" "$RR/swin_m.comp" "$d" "$RR" $(widen "$OUT/weights-${s}m.bin")
     native "$s" "weights-${s}m.bin"
+    case $s in enc4|enc5) ;; enc*) wave64 "$s" "$RR/swin_x.comp" "$d" "$RR" -DSX=0 ;; *) wave64 "$s" "$RR/swin_x.comp" "$d" "$RR" -DSX=1 ;; esac
 done
 
 # decoder 0
@@ -118,6 +132,7 @@ cp "$WORK/dll/dec0.npz" "$d/weights.npz"
 python3 "$RR/dec0_pack.py" "$d/weights.npz" "$OUT/weights-dec0m.bin" "$d/dec0_m_w.h" > /dev/null
 glsl "$OUT/dec0_m.spv" "$RR/dec0_m.comp" "$d" "$RR" $(widen "$OUT/weights-dec0m.bin")
 native dec0 weights-dec0m.bin
+wave64 dec0 "$RR/swin_x.comp" "$d" "$RR" -DSX=3
 
 # encoder 0: the translated feature gather + the native rest
 d="$WORK/enc0"; mkdir -p "$d"
@@ -145,6 +160,10 @@ else
     glsl "$OUT/enc0_gather.spv" "$d/enc0_gather.comp" "$d" "$RR"
 fi
 native enc0 weights-enc0m.bin
+if [[ "$D4R_RR_WAVE64" == 1 ]]; then
+    python3 "$RR/gen_enc0_m.py" "$OUT/enc0.generated.comp" "$d/enc0_x.comp" --wave64 > /dev/null
+    wave64 enc0 "$d/enc0_x.comp" "$d" "$RR"
+fi
 
 # the translated output stage (preset D; preset E's when engine/rr/hkpn.comp is not used) has no subgroup operations
 if grep -q '"shader": "generated from the DLL"' <(python3 -c "import json,sys; print(json.dumps(json.load(open('$OUT/model.json'))['stages']['hkpn']))"); then

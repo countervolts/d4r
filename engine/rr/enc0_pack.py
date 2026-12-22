@@ -14,7 +14,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from enc1_ref import inter  # noqa: E402
-from enc1_pack import a_tiles, b_tiles, cubic_table, act_table  # noqa: E402
+from enc1_pack import a_tiles, b_tiles, cubic_table, act_table, wave64_entries  # noqa: E402
 
 I32, I64, I96 = inter(32), inter(64), inter(96)
 
@@ -40,6 +40,8 @@ def main():
         e[k] = ('H', w[k][I32])
     e['cubic'] = ('U', cubic_table())
     e['act'] = ('Y', act_table())
+    if os.environ.get('D4R_RR_WAVE64') == '1':
+        e.update(wave64_entries(e, 32))
     blob, defines = bytearray(), []
     for name, (kind, a) in e.items():
         while len(blob) % 256:
@@ -49,6 +51,10 @@ def main():
             blob += a_tiles(a).tobytes()
         elif kind == 'B':
             blob += b_tiles(a).tobytes()
+        elif kind == 'T':
+            blob += b_tiles(a).reshape(-1, 16, 16).transpose(0, 2, 1).tobytes()
+        elif kind == 'F':
+            blob += np.ascontiguousarray(a, np.float32).tobytes()
         elif kind == 'Y':
             blob += np.ascontiguousarray(a, np.uint8).tobytes()
         elif kind == 'U':

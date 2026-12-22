@@ -15,6 +15,7 @@ attention bias is stored transposed in slot order.
   f16         vectors as is; the attention bias as 96 x 64 [key slot][query slot]
 """
 import os
+import re
 import sys
 
 import numpy as np
@@ -33,6 +34,23 @@ def a_tiles(w):
 def b_tiles(w):
     k, n = w.shape
     return w.reshape(k // 16, 16, n // 16, 16).transpose(0, 2, 1, 3).reshape(-1)
+
+
+def wave64_entries(e, c):
+    """What the presets' one-wave shader (swin_x.comp, RDNA4) reads next to a stage's packed entries e, for a stage of c
+    channels, as further entries: the value weights with every tile transposed ("wvt": the only weights that are the
+    second factor of a product), the biases in f32 ("_f"; the position biases as column-major 16 x 16 tiles
+    [key tile][query tile]) and the input gain in slot order. Put after the others, they leave those where they are."""
+    x = {}
+    for h in range(sum(1 for k in e if re.fullmatch(r'wv\d+', k))):
+        x[f'wvt{h}'] = ('T', e[f'wv{h}'][1])
+        a = np.asarray(e[f'bias{h}'][1], np.float32)
+        x[f'bias{h}_f'] = ('F', a.reshape(a.shape[0] // 16, 16, a.shape[1] // 16, 16).transpose(0, 2, 3, 1))
+    for k, (kd, a) in e.items():
+        if re.fullmatch(r'b(e|m|h|1|2|1_\d+)', k):
+            x[k + '_f'] = ('F', np.asarray(a, np.float32))
+    x['gain0s'] = ('H', np.asarray(e['gain0'][1])[inter(c)])
+    return x
 
 
 CUBIC_MAX = 0x3873   # binary16 bits of 0.55615234375, the clamp of the scaled score

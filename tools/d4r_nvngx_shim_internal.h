@@ -2538,7 +2538,7 @@ struct EngineBackendR
     std::unique_ptr<d4r::RModel> models[7];
 };
 inline EngineBackendR g_engineR;
-bool engine_rr_vkhip_capable(int slot);
+bool engine_rr_vkhip_capable(int slot, const d4r::RModel& model);
 inline const char g_rrLetter[7] = {'D', 'E', 'F', 'A', 'B', 'C', 'F'};
 // NGX's K configuration against what a K model package supports (either engine's Model): the refusal, or null.
 // NVSDK_NGX_DLSS_Feature_Flags: IsHDR 1, MVLowRes 2, MVJittered 4, DepthInverted 8, AutoExposure 0x40.

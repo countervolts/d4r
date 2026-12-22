@@ -66,10 +66,8 @@ REG = r'\b(?:rs|rd|r|f|p|l)\d+(?:_low|_high)?\b'
 DATA = re.compile(r'fetch0|texture|shfl_|GX\d|GA\d|GW\d|SH\d|sust_|movm_|mma_')
 
 
-# (the RDNA3 models of compile_rr2.py LAYOUT; exact: the values that move meet zero weights either way)
-LAYOUT = '1' in (os.environ.get('D4R_RR_ULTRA'), os.environ.get('D4R_RR2_LAYOUT'))
-XF12 = os.environ.get('D4R_RR2_XF12', '1') != '0' and LAYOUT
-BANDS = os.environ.get('D4R_RR2_BANDS', '1') != '0' and LAYOUT
+XF12 = os.environ.get('D4R_RR2_XF12') == '1'     # (both set by compile_rr2.py)
+BANDS = os.environ.get('D4R_RR2_BANDS') == '1'
 XROW = 12 if XF12 else 16   # words of a token's row in the record
 XBASE = 64 * XROW           # the saved values' place in the record
 
@@ -208,6 +206,19 @@ def gather_pass(xf_word, head, decls, pre, tail, first, f16vars, compact=False):
             '    const bool rr2_valid = gl_WorkGroupID.x < rr2_gx;\n'
             '    if (rr2_valid) {   // NVIDIA\'s warp: the translation before the first product\n' + '\n'.join(pre) + '\n    }\n' +
             '\n'.join(store) + '\n}\n'), record
+
+
+def on_wave64(text):
+    """The one-wave shader for a 64-lane wave (--wave64; RDNA4): rr2_w.comp's block on all lanes (RR2_WAVE64), the
+    translated code, one 32-lane warp, on the first half; the vector units skip a half without lanes."""
+    for a, b in (('layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;',
+                  'layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;'),
+                 ('#define RR2_EMBED 1\n', '#define RR2_EMBED 1\n#define RR2_WAVE64 1\n#define RR2_TILE 1\n'),
+                 ('    const bool rr2_valid = ', '    const bool rr2_valid = gl_SubgroupInvocationID < 32u && ')):
+        if text.count(a) != 1:
+            raise SystemExit('--wave64: not a one-wave shader')
+        text = text.replace(a, b)
+    return text
 
 
 def main():
@@ -399,7 +410,7 @@ def main():
         else:
           text = text.replace('gl_WorkGroupID.x', '(gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x)').replace(
             'gl_WorkGroupID.y', '(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y)')
-        Path(out).write_text(text)
+        Path(out).write_text(on_wave64(text) if '--wave64' in sys.argv else text)
         return
     # --tail-waves N (dec0_1, one window per workgroup): the translated tail on N of the block's waves instead of one.
     # Each wave runs its own copy of the tail with only the N-th part of its stores (in order: the first pixel's,
@@ -446,7 +457,7 @@ def main():
              '        rr2_block();\n        barrier();\n    }\n') +
             (tails + '}\n' if tails else
              '    if (rr2_valid) {\n' + '\n'.join(load + keep) + '\n' + wx('\n'.join(tail)) + '\n    }\n}\n'))
-    Path(out).write_text(text)
+    Path(out).write_text(on_wave64(text) if '--wave64' in sys.argv else text)
     print(f'{out}: {len(pre)} gather lines, {len(cut)} cut, {len(tail)} tail lines, {len(seen)} A fragment sets')
 
 

@@ -1,4 +1,6 @@
 """The layers for a 64-lane wave (RDNA4 on RADV): which recipes build them, their manifest lines and weights."""
+import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,8 +15,69 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / 'engine'
-sys.path.insert(0, str(ENGINE))
+sys.path[:0] = [str(ENGINE), str(ENGINE / 'rr')]
 import compile_k  # noqa: E402
+import gen_rr2_enc0  # noqa: E402
+
+
+def recipe(**variables):
+    """compile_rr2.py's choices under these D4R_RR variables"""
+    environment = {k: v for k, v in os.environ.items() if not k.startswith(('D4R_RR', 'M_'))}
+    code = ('import json, os, sys; sys.path.insert(0, "engine"); import compile_rr2 as c; print(json.dumps(dict('
+            'stages=sorted(c.WAVE64), bands=c.BANDS, down=c.NATIVE_DOWN, xf12=os.environ.get("D4R_RR2_XF12"))))')
+    return json.loads(subprocess.run([sys.executable, '-c', code], cwd=ROOT, env={**environment, **variables},
+                                     capture_output=True, text=True, check=True).stdout)
+
+
+class RecipeTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == 'win32', 'the Windows builds have none')
+    def test_default_build_has_them(self):
+        r = recipe(D4R_RR_RELAXED='3')
+        self.assertEqual(r['stages'], sorted('enc0 enc1 enc2 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'.split()))
+        self.assertEqual((r['bands'], r['down'], r['xf12']), (4, True, '1'))
+        off = recipe(D4R_RR_RELAXED='3', D4R_RR2_WAVE64='0', D4R_RR2_BANDS='0', D4R_RR2_XF12='0', D4R_RR2_NATIVE_DOWN='0')
+        self.assertEqual((off['stages'], off['bands'], off['down'], off['xf12']), ([], 0, False, None))
+
+    def test_exact_and_other_gpus_do_not(self):
+        # (the exact RDNA3 build has the bands and the gather records too: compile_rr2.py LAYOUT)
+        for layout, variables in ((False, dict(D4R_RR_RELAXED='0')), (True, dict(D4R_RR_GFX11='1')), (False, dict(D4R_RR_GFX10='1')),
+                                  (False, dict(D4R_RR_GFX11='1', D4R_RR_G11_LAYOUT='0')),
+                                  (False, dict(D4R_RR_GFX10='1', D4R_RR_GFX10_INT8='1'))):
+            with self.subTest(**variables):
+                if layout and sys.platform == 'win32':
+                    continue
+                r = recipe(**variables)
+                self.assertEqual((r['stages'], r['bands'], r['down'], r['xf12']), ([], 4 if layout else 0, False, '1' if layout else None))
+
+
+class PackagingTests(unittest.TestCase):
+    def test_builder_places_the_manifest_s_wave64_files(self):
+        builder = (ROOT / 'packaging/build_engine_models.sh').read_text()
+        function = re.search(r'^model_files\(\) \{.*?^\}', builder, re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'rr.txt').write_text('D4RR0002\nwave64 enc1 enc1_w64.spv\n'
+                                              'stage enc1 enc1_m.spv 32 weights-enc1m.bin enc1.args - - - 8:0\n')
+            files = subprocess.run(['bash', '-c', function + '\nmodel_files "$1"', '-', tmp], capture_output=True,
+                                   text=True, check=True).stdout.split()
+        self.assertEqual(sorted(files), ['enc1.args', 'enc1_m.spv', 'enc1_w64.spv', 'rr.txt', 'weights-enc1m.bin'])
+
+    def test_builder_clears_the_variables(self):
+        builder = (ROOT / 'packaging/build_engine_models.sh').read_text()
+        cleared = re.search(r'RR_COMPILER_VARS=\((.*?)\)', builder, re.S).group(1).split()
+        for name in ('D4R_RR2_WAVE64', 'D4R_RR2_WAVE64_HYBRID', 'D4R_RR2_NATIVE_DOWN', 'D4R_RR_WAVE64'):
+            self.assertIn(name, cleared)
+
+
+class GeneratorTests(unittest.TestCase):
+    def test_translated_code_stays_on_half_the_wave(self):
+        text = ('layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;\n#define RR2_EMBED 1\n'
+                'void main()\n{\n    const bool rr2_valid = gl_SubgroupID < 1u;\n}\n')
+        wide = gen_rr2_enc0.on_wave64(text)
+        self.assertIn('local_size_x = 64', wide)
+        self.assertIn('#define RR2_WAVE64 1', wide)
+        self.assertIn('rr2_valid = gl_SubgroupInvocationID < 32u && gl_SubgroupID < 1u;', wide)
+        with self.assertRaises(SystemExit):
+            gen_rr2_enc0.on_wave64(text.replace('32', '128'))
 
 
 class KWeightTests(unittest.TestCase):

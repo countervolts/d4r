@@ -268,6 +268,7 @@ public:
     void recordUpload(VkCommandBuffer command);
     bool uploadRecorded() const;
     uint32_t preset() const; // NVSDK_NGX_RayReconstruction_Hint_Render_Preset: 4 = D, 5 = E
+    bool wave64Network() const; // presets D and E: Swin stages run as one 64-lane wave per window (RDNA4 on RADV)
     bool hasPost32() const;  // preset F model carries rr2_post_kernel_3_2 (post32.spv) for output/render < 4/3
 private:
     struct Impl;

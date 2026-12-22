@@ -8,7 +8,8 @@ native kernels (the engine's Vulkan network is slower there). With
 M and L take the same switch for their ten shared Swin layers (the section
 below), and the Ray Reconstruction presets take `[Engine] ExperimentalRrVkHip`
 (auto: A - C and D - E on, F on with AMD's Windows driver and off under RADV; all six on RDNA4 only - see
-the RR sections).
+the RR sections). Under RADV, D and E stay on the engine's Vulkan stages when their model has the 64-lane ones
+(2026-12-22: 5.30 ms against vkhip's 6.37 at 1080p -> 4K); `D4R_ENGINE_RR_VKHIP=1` forces vkhip.
 
 ```ini
 [Engine]
@@ -160,11 +161,11 @@ panning pattern, RGB PSNR: frame 8 Vulkan 43.24 dB, vkhip 43.30 dB; 32 frames Vu
 
 ## Preset K on RDNA4 under RADV (2026-12-21)
 
-K's eleven layers run on gfx1200/gfx1201 too, in Linux games on vkd3d-proton and in native Vulkan games.
 **Since 2026-12-22 K runs on the engine's Vulkan network here**, which is now the faster one (2.00 against 2.19 ms at
 1080p -> 4K; [engine/README.md](../engine/README.md)). vkhip still runs it with `[Kernels] PreferAccuracy = true`, with
 `D4R_ENGINE_K_NETWORK=vkhip`, and for a K model built before that date. The rest of this section is the state before it.
 
+K's eleven layers run on gfx1200/gfx1201 too, in Linux games on vkd3d-proton and in native Vulkan games.
 `install.sh` packages them from `kernels/<target>-pwin-hip`. The layers keep their accumulators in f16 registers
 (`PWIN_F16ACC_NATIVE`, gfx12's f16-output WMMA) and dec0 writes the compact 32-value head. The other targets and the
 Windows builds compile to the same code as before; Windows keeps its flags in `kernels/windows-flags.txt`.

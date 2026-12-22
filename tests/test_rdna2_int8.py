@@ -191,7 +191,7 @@ class Rdna2Int8Test(unittest.TestCase):
         self.assertIn("G10_INT8_OUTPUTS = {'post', 'down'} if G10_INT8 else set()", src)
         self.assertIn("int8_out = stage in G10_INT8_OUTPUTS", src)
         self.assertIn("and not UNGUARDED and not int8_out", src)
-        self.assertIn("stage == 'down' and G10_INT8", src)
+        self.assertIn("stage == 'down' and (G10_INT8 or NATIVE_DOWN)", src)
         down = (ROOT / 'engine' / 'rr' / 'rr2_down_opt.comp').read_text()
         for token in ('image2D S40', 'ValBuf', 'shared f16vec2 SRG', 'shared f16vec2 HRG'):
             self.assertIn(token, down)
