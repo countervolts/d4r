@@ -10,7 +10,17 @@ struct Q8I { int s[8]; };           // int32 sums for the 8 output rows of a lan
 struct Q8P16 { uint p[4]; };        // 8 binary16 accumulator values per lane, packed f16x2 pairs
 
 // zero-init from a shared zero vector: keeps the accumulator in VGPRs so ACO fuses every dot4 with DPP
-#define Q8_ZERO(acc) { const uvec4 z0_ = QZ4[0], z1_ = QZ4[1]; \
+#ifdef RR_G10_VZERO
+// volatile loads: every product gets zero registers of its own (NIR would share one load), so the first dot of a sum is
+// the fused v_dot4c_i32_i8_dpp as well instead of v_mov_b32_dpp + v_dot4_i32_i8
+spirv_instruction(id = 61) uvec4 q8_vload(spirv_by_reference uvec4 p, spirv_literal int operands);
+#define QZ0_ q8_vload(QZ4[0], 1)
+#define QZ1_ q8_vload(QZ4[1], 1)
+#else
+#define QZ0_ QZ4[0]
+#define QZ1_ QZ4[1]
+#endif
+#define Q8_ZERO(acc) { const uvec4 z0_ = QZ0_, z1_ = QZ1_; \
     (acc).s[0] = int(z0_.x); (acc).s[1] = int(z0_.y); (acc).s[2] = int(z0_.z); (acc).s[3] = int(z0_.w); \
     (acc).s[4] = int(z1_.x); (acc).s[5] = int(z1_.y); (acc).s[6] = int(z1_.z); (acc).s[7] = int(z1_.w); }
 
@@ -83,7 +93,27 @@ f16vec2 q8_sat2(f16vec2 v)
 // 1.5 * 2^23: adding a signed magnitude <= 127 stays in [2^23, 2^24), whose f32 spacing is exactly 1, so the low
 // byte of the result's bits is the two's-complement int8 (negative halves no longer cross into the 0.5-spaced binade).
 #define Q8_PACK_MAGIC 12582912.0
+#ifdef RR_G10_LEAN
+// RR_G10_LEAN: two elements per v_pk_fma_f16. v * (inv / 256) + 6.0 lands in [4, 8), whose binary16 step is 2^-8, so the
+// low byte of each half is the two's-complement int8; one shift and one bit-field insert join the two words. The byte
+// order of a word is e0 e2 e1 e3 (rr2_pack.py packs the weights' K order the same way).
+uint q8_join(f16vec2 a, f16vec2 b)
+{
+    const uint x = packFloat2x16(a), y = packFloat2x16(b) << 8u;
+    return (x & 0x00ff00ffu) | (y & 0xff00ff00u);
+}
+uint q8_pack4_16(uint w0, uint w1, f16vec2 i16)
+{
+    return q8_join(fma(unpackFloat2x16(w0), i16, f16vec2(6.0)), fma(unpackFloat2x16(w1), i16, f16vec2(6.0)));
+}
 uint q8_pack4_f16(uint w0, uint w1, float inv)
+{
+    return q8_pack4_16(w0, w1, f16vec2(float16_t(inv * 0.00390625)));
+}
+uint q8_pack4_old(uint w0, uint w1, float inv)
+#else
+uint q8_pack4_f16(uint w0, uint w1, float inv)
+#endif
 {
     const f16vec2 p0 = unpackFloat2x16(w0), p1 = unpackFloat2x16(w1);
     // The low byte of the magic-rounded f32 is the two's-complement signed byte (2^23 + q has mantissa q for
@@ -100,12 +130,7 @@ uint q8_pack4_f16(uint w0, uint w1, float inv)
 // finite input in range.
 uint q8_pack4_f16_sat(uint w0, uint w1, float inv)
 {
-    const f16vec2 p0 = q8_sat2(unpackFloat2x16(w0)), p1 = q8_sat2(unpackFloat2x16(w1));
-    const uint b0 = floatBitsToUint(fma(float(p0.x), inv, Q8_PACK_MAGIC));
-    const uint b1 = floatBitsToUint(fma(float(p0.y), inv, Q8_PACK_MAGIC));
-    const uint b2 = floatBitsToUint(fma(float(p1.x), inv, Q8_PACK_MAGIC));
-    const uint b3 = floatBitsToUint(fma(float(p1.y), inv, Q8_PACK_MAGIC));
-    return (b0 & 0xffu) | ((b1 & 0xffu) << 8u) | ((b2 & 0xffu) << 16u) | ((b3 & 0xffu) << 24u);
+    return q8_pack4_f16(packFloat2x16(q8_sat2(unpackFloat2x16(w0))), packFloat2x16(q8_sat2(unpackFloat2x16(w1))), inv);
 }
 // saturate a HAC accumulator's binary16 values in place (only used on the rare extreme-value path before packing)
 void q8_sat_hac(inout HAC h)
@@ -125,15 +150,46 @@ uint q8_pack4_wf16(uint w0, uint w1, float inv)
 uint q8_pack4_code(uint cw, float inv)
 {
     const uvec2 w = g11_sc4(cw);
+#ifdef RR_G10_LEAN
+    return q8_pack4_16(w.x, w.y, f16vec2(float16_t(inv)));   // the codes are widened at 2^-8: no scale left
+#else
     return q8_pack4_f16(w.x, w.y, inv * 256.0);
+#endif
 }
 // four e4m3 codes in the P order (the gather record's layout, rr_gfx11.glsl g11_sc4p) -> signed int8
 uint q8_pack4_codep(uint cw, float inv)
 {
     const uvec2 w = g11_sc4p(cw);
+#ifdef RR_G10_LEAN
+    return q8_pack4_old(w.x, w.y, inv * 256.0);
+#else
     return q8_pack4_f16(w.x, w.y, inv * 256.0);
+#endif
 }
 
+#ifdef RR_G10_LEAN
+// 2 * act(h): with A = |h|, Y = min(A, 2): act = h (0.5 + sign(h) Y (b - a Y)), so 2 act = h + A (2 Y (b - a Y)): five
+// packed operations instead of seven; the factor 2 goes into the hidden scale
+f16vec2 q8_act2(f16vec2 h)
+{
+    const f16vec2 A = abs(h), Y = min(A, f16vec2(2.0));
+    const f16vec2 t = fma(Y, f16vec2(-0.162109375), f16vec2(0.82421875));
+    return fma(A, t * Y, h);
+}
+#define Q8_ACT(d, x) const f16vec2 d = q8_act2(x);
+#define Q8_HMAX 896.0
+#define Q8_HSC (0.5 / 127.0)
+#else
+#define Q8_ACT(d, x) precise f16vec2 h_ = x; precise f16vec2 y_ = clamp(h_, f16vec2(-2.0), f16vec2(2.0)); \
+    precise f16vec2 g_ = fma(y_, fma(-abs(y_), f16vec2(0.0810546875), f16vec2(0.412109375)), f16vec2(0.5)); \
+    precise f16vec2 d = h_ * g_;
+#define Q8_HMAX 448.0
+#define Q8_HSC (1.0 / 127.0)
+#endif
+f16vec2 q8_sat2h(f16vec2 v) { return clamp(v, f16vec2(-Q8_HMAX), f16vec2(Q8_HMAX)); }
+#ifdef RR_G10_LEAN
+float16_t q8_max3(f16vec2 v, float16_t m) { return max(max(abs(v.x), abs(v.y)), m); }
+#endif
 // packed f16 max helpers: max of absolute f16 values as f16vec2
 f16vec2 q8_max_abs(f16vec2 m, f16vec2 v) { return max(m, abs(v)); }
 float q8_f16_vec_max_val(f16vec2 m)
@@ -207,6 +263,11 @@ uint q8_pack_hac_hi(HAC h, float inv)
 }
 f16vec2 q8_hac_max(HAC h, f16vec2 m)
 {
+#ifdef RR_G10_LEAN
+    float16_t t = m.x;
+    [[unroll]] for (int i = 0; i < 8; i += 2) t = max(max(abs(float16_t(RR_E(h, i))), abs(float16_t(RR_E(h, i + 1)))), t);
+    return f16vec2(t, m.y);
+#endif
     m = q8_max_abs(m, f16vec2(float16_t(RR_E(h, 0)), float16_t(RR_E(h, 1))));
     m = q8_max_abs(m, f16vec2(float16_t(RR_E(h, 2)), float16_t(RR_E(h, 3))));
     m = q8_max_abs(m, f16vec2(float16_t(RR_E(h, 4)), float16_t(RR_E(h, 5))));

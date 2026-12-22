@@ -63,6 +63,7 @@ struct R2Model {
     bool particles = false;       // the model has R2DownP
     bool gather = false;          // the model has R2Gather
     bool post32 = false;          // optional rr2_post_kernel_3_2 (post32) for output/render < 4/3 (DLAA and near-native)
+    bool lightBarriers = false;   // rdna2.txt (Rdna2Tuning)
     bool gfx11 = false;           // "arithmetic gfx11" (RDNA3: f16 matrices, engine/rr/rr_gfx11.glsl)
     bool gfx10 = false;           // "arithmetic gfx10" (RDNA2: software CM on v_dot2_f32_f16, engine/rr/rr_gfx10.glsl)
     // AMD's own Windows driver (LLPC) crashes on preset F's encoder 0 and decoder 0 kernel 1 shaders (the translated
@@ -815,6 +816,7 @@ struct R2Engine {
     }
     void recordFrame(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) {
         if (!bound) throw std::runtime_error("REngine::setFrame was not called");
+        const LightBarriers light(model.lightBarriers);
         auto& b = *bound;
         const uint32_t f = frame, cur = f & 1u;
         auto stamp = [&](uint32_t n) { if (stamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stamps, first + n); };

@@ -66,8 +66,10 @@ REG = r'\b(?:rs|rd|r|f|p|l)\d+(?:_low|_high)?\b'
 DATA = re.compile(r'fetch0|texture|shfl_|GX\d|GA\d|GW\d|SH\d|sust_|movm_|mma_')
 
 
-XF12 = os.environ.get('D4R_RR2_XF12', '1') != '0' and os.environ.get('D4R_RR_ULTRA') == '1'
-BANDS = os.environ.get('D4R_RR2_BANDS', '1') != '0' and os.environ.get('D4R_RR_ULTRA') == '1'
+# (the RDNA3 models of compile_rr2.py LAYOUT; exact: the values that move meet zero weights either way)
+LAYOUT = '1' in (os.environ.get('D4R_RR_ULTRA'), os.environ.get('D4R_RR2_LAYOUT'))
+XF12 = os.environ.get('D4R_RR2_XF12', '1') != '0' and LAYOUT
+BANDS = os.environ.get('D4R_RR2_BANDS', '1') != '0' and LAYOUT
 XROW = 12 if XF12 else 16   # words of a token's row in the record
 XBASE = 64 * XROW           # the saved values' place in the record
 
@@ -127,7 +129,7 @@ def split_layout(xf_word, pre, tail, f16vars, compact=False):
     for v in saved:
         if not (v in f16vars or re.fullmatch(r'r\d+', v)):
             raise SystemExit(f'the tail reads {v} from the gather: not a 16- or 32-bit register')
-    # ultra D4R_RR2_XF12: 12-word token rows and the saved binary16 values two to a word
+    # D4R_RR2_XF12: 12-word token rows and the saved binary16 values two to a word
     xt_words = 14 if compact else 16
     if compact:
         record = 64 * xt_words + 32 * len(saved)
@@ -346,6 +348,14 @@ def main():
         else:
           restore = ['            ' + (f'{v} = uint16BitsToFloat16(uint16_t(arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u]));' if v in f16vars
                                      else f'{v} = arena.w[rr2_rec + 1024u + {len(saved)}u * l_ + {n}u];') for n, v in enumerate(saved)]
+        gather = sys.argv[sys.argv.index('--gather') + 1] if '--gather' in sys.argv else None
+        if gather:   # --gather FILE: the features come from a gather written for this shader, not from a pass's record
+            if not compact or BANDS or TW < 2:
+                raise SystemExit('--gather is for the int8 block with --tail-waves 2')
+            if len(saved) != 6:
+                raise SystemExit(f'--gather: the tail reads {len(saved)} of the gather\'s values, not the two pixels\' colours')
+            restore = [l.replace(f'arena.w[rr2_rec + {64 * 14}u', f'GREC[{64 * 14}u') for l in restore]
+            where = where.split('\n', 1)[0] + '\n'      # the window grid's width; there is no record to locate
         load[2:2] = restore
         hdv = ('uint HDV(uint row, uint col) { return col < 4u ? uint(float16BitsToUint16(HD[row * 4u + col])) : 0u; }\n\n'
                if TW > 1 else
@@ -369,17 +379,20 @@ def main():
                 '\n'.join(load + keep) + '\n' + '\n'.join(tail) + '\n    }\n')
             valid = 'gl_SubgroupID < 1u && gl_WorkGroupID.x < rr2_gx'
         text = (
-            head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n#define RR2_XF_ARENA 1\n' +
+            head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n' +
+            ('#define RR2_GATHER_SHARED 1\n' if gather else '#define RR2_XF_ARENA 1\n') +
             ('#define RR2_XF12 1\n' if XF12 else '') + ('#define RR2_XF14 1\n' if compact else '') +
-            block + '\n' + hdv +
+            block + '\n' + hdv + ((here / gather).read_text() + '\n' if gather else '') +
             'void main()\n{\n' + '\n'.join(body[:nd]) + '\n' + where +
-            f'    const bool rr2_valid = {valid};\n'
-            '    rr2_xf = rr2_rec;\n    rr2_block();\n    barrier();\n' + tail_block + '}\n')
+            f'    const bool rr2_valid = {valid};\n' +
+            ('    if (gl_SubgroupID < 2u) rr2_gather(uvec2(gl_WorkGroupID.x, gl_WorkGroupID.y));\n    memoryBarrierShared(); barrier();\n'
+               if gather else '    rr2_xf = rr2_rec;\n') +
+            '    rr2_block();\n    barrier();\n' + tail_block + '}\n')
         # The block's windows in the reverse of the gather's dispatch order: the records the gather wrote last are
         # the ones still in the GPU's last-level cache when the block starts (the records are larger than it), and
         # reading them first keeps the rest from being evicted before it is read. Each window's work is the same;
         # only the order of the workgroups changes (encoder 0 594 -> 578 us at 1280x720 -> 1440p, RX 9070).
-        if BANDS:   # ultra D4R_RR2_BANDS: the grid from the parameters (the runtime may dispatch it in bands of rows)
+        if BANDS:   # D4R_RR2_BANDS: the grid from the parameters (the runtime may dispatch it in bands of rows)
             gx, gy = '((param.w[0] + (param.w[20] & 0xffffu) + 7u) / 8u)', '((param.w[1] + (param.w[20] >> 16u) + 7u) / 8u)'
             text = text.replace('gl_WorkGroupID.x', f'({gx} - 1u - gl_WorkGroupID.x)').replace(
                 'gl_WorkGroupID.y', f'({gy} - 1u - gl_WorkGroupID.y)')

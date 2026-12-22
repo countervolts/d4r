@@ -76,7 +76,7 @@ KERNEL __attribute__((amdgpu_flat_work_group_size(128, 128))) void rrlite_dec0_4
 // 4 (32 R + L)) is D register h of NVIDIA's MMA for token tile m (window) and column tile j, i.e. rows
 // 16 m + (L >> 2) + 8 h, pair-order columns 8 j + 2 (L & 3), + 1 of the block's f16 output.
 DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t sx, int32_t sy, int32_t tw, int32_t th,
-                             int32_t bx, int32_t by)
+                             int32_t bx, int32_t by, uint32_t* direct = nullptr)
 {
     using K = DL;
     constexpr int C = DC, NT = DNT, CIN = DCIN;
@@ -105,8 +105,13 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
     auto wt = [&](int dst, int nt_count, int kc, int st, int nt) { return wl[2 * (dst + ((kc * 2 + st) * nt_count + nt) * 16)]; };
 #endif
 
+#ifdef D4R_L_WIDENED
+    // q8(expand) as f16: 4 dwords per tile and half-wave; the result goes straight to the caller's buffer (direct)
+    __shared__ __attribute__((aligned(16))) uint32_t E16[64 * 16];
+#else
     __shared__ __attribute__((aligned(16))) uint8_t E8[64 * C];
     __shared__ __attribute__((aligned(16))) uint32_t X2[32 * 32];
+#endif
 
     // patch expand: lanes = the block's 16 half-resolution tokens, one sub-position (quadrant) after the other;
     // the codes of q8(expand) go to their child tokens' rows of E8 (as swin_tok_block, which uses a wave each)
@@ -140,7 +145,12 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
 #pragma unroll
                 for (int kc = 0; kc < CIN / 32; ++kc)
                     tok_weight_k32(e, wt(pew, NT, kc, 0, ct), pa[kc][0], wt(pew, NT, kc, 1, ct), pa[kc][1]);
+#ifdef D4R_L_WIDENED
+                *(l_lds4*)(E16 + Tc * 16 + 8 * ct + 4 * hf) = (l_u4){__builtin_bit_cast(uint32_t, l_q8(e.pair(0))), __builtin_bit_cast(uint32_t, l_q8(e.pair(1))),
+                                                                   __builtin_bit_cast(uint32_t, l_q8(e.pair(2))), __builtin_bit_cast(uint32_t, l_q8(e.pair(3)))};
+#else
                 *(u2v*)(E8 + Tc * C + 16 * ct + 8 * hf) = (u2v){codes4(e.pair(0), e.pair(1)), codes4(e.pair(2), e.pair(3))};
+#endif
             }
         }
     }
@@ -167,6 +177,19 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
         hv2 v[NT][4];
 #pragma unroll
         for (int t = 0; t < NT; ++t)
+#ifdef D4R_L_WIDENED
+        {
+            const l_u4 ew = *(const l_lds4*)(E16 + T * 16 + 8 * t + 4 * hf);
+#pragma unroll
+            for (int g = 0; g < 2; ++g)
+            {
+                const h4 sw = decode4(*(const uint32_t*)(sb + tok_word(t, g)));
+                const uint32_t e0 = ew[2 * g], e1 = ew[2 * g + 1]; // scalars: a bit_cast of a vector element reads element 0
+                v[t][2 * g] = __builtin_bit_cast(hv2, e0) + (hv2){sw[0], sw[1]};
+                v[t][2 * g + 1] = __builtin_bit_cast(hv2, e1) + (hv2){sw[2], sw[3]};
+            }
+        }
+#else
 #pragma unroll
             for (int g = 0; g < 2; ++g)
             {
@@ -175,6 +198,7 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
                 v[t][2 * g] = tok_dec2<false>(ew) + tok_dec2<false>(sw);
                 v[t][2 * g + 1] = tok_dec2<true>(ew) + tok_dec2<true>(sw);
             }
+#endif
 
         uint32_t co[NT][2];
         hv2 x2[NT][4];
@@ -183,6 +207,15 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
 
         // pair k of tile t holds natural channels 16 t + 8 half + 2 k, + 1: pair-order columns 8 j + 2 u, + 1 with
         // j = t + 2 (k & 1), u = 2 half + (k >> 1); token row l16 of tile wv
+#ifdef D4R_L_WIDENED
+        (void)0;
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+                *(u2v*)(direct + 32 * (2 * (4 * wv + t + 2 * k) + (l16 >> 3)) + 4 * (l16 & 7) + 2 * hf) =
+                    (u2v){__builtin_bit_cast(uint32_t, x2[t][k]), __builtin_bit_cast(uint32_t, x2[t][k + 2])};
+#else
 #pragma unroll
         for (int t = 0; t < NT; ++t)
 #pragma unroll
@@ -191,11 +224,16 @@ DEV uint32_t d4r_dec0l_block(uint64_t wp, uint64_t inp, uint64_t skipp, int32_t 
                 const int R = 2 * (4 * wv + t + 2 * (k & 1)) + (l16 >> 3), L = 4 * (l16 & 7) + 2 * hf + (k >> 1);
                 X2[32 * R + L] = __builtin_bit_cast(uint32_t, x2[t][k]);
             }
+#endif
     }
+#ifdef D4R_L_WIDENED
+    return 0;
+#else
 #ifdef D4R_TEX_PARALLEL_WINDOWS
     __syncthreads();
 #else
     wave_sync();
 #endif
     return (uint32_t)(uintptr_t)(__attribute__((address_space(3))) void*)X2;
+#endif
 }

@@ -200,12 +200,14 @@ def validate(index, weight_bytes):
                 raise ValueError(f'{name}: tensor at {offset} with {size} elements is outside/alignment-invalid')
 
 
-def pack_i8_weights(weights_path, index, qkv, wo, mlp=False, w1g=0):
+def pack_i8_weights(weights_path, index, qkv, wo, mlp=False, w1g=0, fast=False, f16_layers=()):
     """Quality-gated int8 K approximation (K_I8_QKV/K_I8_WO/K_I8_MLP): repack qkv/wo and optionally the MLP w1/w2
     matrices in place inside their unchanged f16 spans, and write int8_qkvwo.bin (D4K8 + flags bit0 qkv/bit1 wo/
     bit2 MLP) for the runtime.  MLP w1 is symmetric per-column int8 over the K rows (one K group or K-group w1g=32);
     w2 is per-column int8 with the fixed 0.18 f16 shift encoding (scale, 128*scale*rowsum and the summed f32 shift
-    constant at slotbase+10*C dwords), matching layer_dot2*.comp D4R_K_I8_MLP."""
+    constant at slotbase+10*C dwords), matching layer_dot2*.comp D4R_K_I8_MLP.
+    fast: the bytes of a word in D4R_K_I8_FAST's order. f16_layers keep binary16 products; the runtime leaves the matrices
+    of an int8 package as they are, so theirs get its pair interleave ([K/2][N] pairs) here."""
     w = np.fromfile(weights_path, dtype='<f2')
     buf = bytearray(w.tobytes())
     CSHIFT = 0.1800537109375
@@ -225,7 +227,8 @@ def pack_i8_weights(weights_path, index, qkv, wo, mlp=False, w1g=0):
             scs.append(sc)
             rsums.append(np.sum(qq.astype(np.float32), axis=0).astype(np.float32))
         qu = q.reshape(k // 4, 4, n).astype(np.uint32) & 0xff
-        words = (qu[:, 0, :] | (qu[:, 1, :] << 8) | (qu[:, 2, :] << 16) | (qu[:, 3, :] << 24)).astype('<u4')
+        b = (0, 2, 1, 3) if fast else (0, 1, 2, 3)
+        words = (qu[:, b[0], :] | (qu[:, b[1], :] << 8) | (qu[:, b[2], :] << 16) | (qu[:, b[3], :] << 24)).astype('<u4')
         return words, np.stack(scs, 0), np.stack(rsums, 0)
 
     # qkv/wo packing (K_I8_QKV/K_I8_WO)
@@ -239,7 +242,16 @@ def pack_i8_weights(weights_path, index, qkv, wo, mlp=False, w1g=0):
             raise ValueError('int8 matrix packing exceeds its f16 tensor span')
         d0 = (off // 2) * 4
         buf[d0:d0 + len(data)] = data
-    for e in index.values():
+    def interleave(off, k, n):
+        pairs = np.frombuffer(bytes(buf[off * 2:(off + k * n) * 2]), '<u2').reshape(k // 2, 2, n).transpose(0, 2, 1)
+        buf[off * 2:(off + k * n) * 2] = pairs.tobytes()
+    for name in f16_layers:
+        e = index[name]; c = e['C']
+        for key, k, n, packed in (('qkv', c, 32, qkv), ('wo', 32, c, wo), ('w1', c, 32, mlp), ('w2', 32, c, mlp)):
+            for off in e[key] if packed else ():
+                interleave(off, k, n)
+    layers = [e for name, e in index.items() if name not in f16_layers]
+    for e in layers:
         c, h = e['C'], e['H']
         for hh in range(h):
             if qkv:
@@ -248,7 +260,7 @@ def pack_i8_weights(weights_path, index, qkv, wo, mlp=False, w1g=0):
             if wo:
                 pack(e['wo'][hh], 32, c)
     if mlp:
-        for e in index.values():
+        for e in layers:
             c = e['C']; gw = c if not w1g else int(w1g)
             if c % gw != 0:
                 raise ValueError('K_I8_MLP_W1G must divide C')
@@ -282,6 +294,54 @@ def pack_i8_weights(weights_path, index, qkv, wo, mlp=False, w1g=0):
     Path(weights_path).write_bytes(buf)
     flags = (1 if qkv else 0) | (2 if wo else 0) | (4 if mlp else 0)
     (Path(weights_path).parent / 'int8_qkvwo.bin').write_bytes(b'D4K8' + struct.pack('<I', flags))
+
+
+# compile_k.py --rdna2 (docs/rdna2-speedups.md): the layers whose value and output projections are folded into one matrix, and
+# which keep binary16 products. They have the most tokens and lose the most from int8 (K_RDNA2_INT8=0: no int8 at all).
+RDNA2_F16_LAYERS = ('enc0', 'dec0')
+
+
+def fold_rdna2_weights(weights_path, index):
+    """--rdna2: rewrites weights.bin for layer_dot2.comp's D4R_K_FOLD_WO and D4R_K_FOLD_HEAD.  In enc0 and dec0 every head's
+    value matrix becomes W_V x W_O.  dec0's head matrix is reduced to the sixteen values a token output_k.comp reads (of a
+    sub-block's ten: 0, 1, the mean of 3 .. 7, and 9) in its first columns; the MLP's W2 become W2 x W_H and the head's
+    bias takes in b2 x W_H, so the residual is never formed."""
+    source = np.fromfile(weights_path, dtype='<f2')
+    out = source.copy()
+    def read(off, k, n):
+        return source[off:off + k * n].reshape(k, n).astype(np.float64)
+    def write(off, k, n, m):   # the matrix's first columns; the others are not read
+        f = np.zeros((k, n)); f[:, :m.shape[1]] = m
+        out[off:off + k * n] = f.astype(np.float16).ravel()
+    def head16(m):
+        return np.concatenate([np.stack([m[:, 10 * q], m[:, 10 * q + 1], 0.2 * m[:, 10 * q + 3:10 * q + 8].sum(1),
+                                         m[:, 10 * q + 9]], 1) for q in range(4)], 1)
+    for name in RDNA2_F16_LAYERS:
+        e = index[name]; c = e['C']
+        for h in range(e['H']):
+            v = e['qkv'][3 * h + 2]
+            write(v, c, 32, read(v, c, 32) @ read(e['wo'][h], 32, c))
+    e = index['dec0']; c = e['C']
+    head, bias = head16(read(e['head_w'], c, 48)), head16(read(e['head_b'], 1, 48))
+    write(e['head_w'], c, 48, head)
+    for off in e['w2']:
+        write(off, 32, c, read(off, 32, c) @ head)
+    write(e['head_b'], 1, 48, bias + read(e['b2'], 1, c) @ head)
+    out.tofile(weights_path)
+
+
+def constant_offsets(e):
+    """-D for layer_dot2*.comp K_CONST_OFFS (k_offsets.glsl): the layer's weight offsets, compiled in"""
+    step = lambda v: v[1] - v[0]
+    heads = {step(e['qkv'][j::3]) for j in range(3)} | {step(e['table']), step(e['wo'])}
+    if len(heads) != 1:
+        raise ValueError('the heads\' weights are not evenly spaced')
+    slots = {'H4': e['qkv'][0], 'H5': e['qkv'][1], 'H6': e['qkv'][2], 'H7': e['table'][0], 'H8': e['wo'][0], 'HS': heads.pop(),
+             'C44': e['w1'][0], 'C44S': step(e['w1']), 'C45': e['b1'][0], 'C45S': step(e['b1']), 'C46': e['w2'][0], 'C46S': step(e['w2']),
+             'F1': e['bo'], 'F3': e['b2'], 'F104': e.get('merge_w', e.get('expand_w', 0)), 'F105': e.get('merge_b', e.get('expand_b', 0)),
+             'F106': e.get('embed_w', e.get('head_w', 0)), 'F107': e.get('embed_b', e.get('head_b', 0))}
+    return ['-DK_CONST_OFFS=1'] + [f'-DK_{name}={value}u' for name, value in slots.items()]
+
 
 def d3d12_weight_tiles(index, weights, llpc=False, wvo_scaled=False):
     """Transpose individual 16x16 B-operand tiles, preserving binary16 bits and
@@ -621,6 +681,9 @@ def main():
     p.add_argument('--hip-accuracy', type=Path, metavar='KERNEL_DIR', help='with --hip: also package the accuracy '
                    'layers as hip-accuracy/ and the accuracy reconstruction shaders '
                    '(selected with [Kernels] PreferAccuracy)')
+    p.add_argument('--rdna2', action='store_true', help='build the v_dot2 network and its output stages for RDNA2 '
+                   '(docs/rdna2-speedups.md): folded matrices, int8 layers (K_RDNA2_INT8=0: without them) and rdna2.txt for the '
+                   'runtime. The package then runs on the v_dot2 network only')
     a = p.parse_args()
     dxil = a.dxil == 'yes'
     if a.dxil == 'auto' and os.name == 'nt':
@@ -638,6 +701,15 @@ def main():
     i8_mlp = os.environ.get('K_I8_MLP', '0') == '1'
     i8_mlp_w1g = int(os.environ.get('K_I8_MLP_W1G', '0'))
     i8_qk = os.environ.get('K_I8_QK', '0') == '1'
+    f16_layers = ()
+    if a.rdna2:
+        if a.hip or dxil:
+            p.error('--rdna2 packages the Vulkan v_dot2 network alone (no --hip, no D3D12 shaders)')
+        if i8_qkv or i8_wo or i8_mlp or i8_qk or os.environ.get('K_DOT2_RELAXED', '0') == '1':
+            p.error('--rdna2 chooses its own arithmetic: unset K_I8_* and K_DOT2_RELAXED')
+        i8_qkv = i8_wo = i8_mlp = os.environ.get('K_RDNA2_INT8', '1') != '0'
+        i8_mlp_w1g = 0
+        f16_layers = RDNA2_F16_LAYERS if i8_mlp else ()
     if i8_mlp and not (i8_qkv and i8_wo):
         raise ValueError('K_I8_MLP=1 requires K_I8_QKV=1 and K_I8_WO=1 (the int8 MLP prototype builds on int8 QKV/WO)')
     if i8_qk and not (i8_qkv and i8_wo):
@@ -658,8 +730,14 @@ def main():
         print('warning: one reconstruction table only; output at other upscaling ratios will not match NGX', file=sys.stderr)
     a.output.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(weights, a.output / 'weights.bin')
+    if a.rdna2:
+        fold_rdna2_weights(a.output / 'weights.bin', index)
+        (a.output / 'rdna2.txt').write_text('D4RRDNA2\noverlap\nlight-barriers\n', newline='\n')
+    else:
+        (a.output / 'rdna2.txt').unlink(missing_ok=True)
     if i8_qkv or i8_wo or i8_mlp:
-        pack_i8_weights(a.output / 'weights.bin', index, i8_qkv, i8_wo, i8_mlp, i8_mlp_w1g)
+        pack_i8_weights(a.output / 'weights.bin', index, i8_qkv, i8_wo, i8_mlp, i8_mlp_w1g,
+                        fast=a.rdna2, f16_layers=f16_layers)
     else:
         (a.output / 'int8_qkvwo.bin').unlink(missing_ok=True)
     shutil.copyfile(a.lut, a.output / 'lut.bin')
@@ -686,17 +764,22 @@ def main():
                     step = 32 * waves * mmt // 16
                     return pairs / (-(-pairs // step) * step)
                 nw.append(f"-DMMT={max(m for m in (2, 4, 8, 16) if waves * m % 16 == 0 and busy(m) >= 0.6)}")
+            i8 = i8_extra if name not in f16_layers else []
+            if a.rdna2:
+                nw += constant_offsets(e) + (['-DD4R_K_I8_FAST=1'] if i8 else [])
+                nw += ['-DD4R_K_FOLD_WO=1'] if name in RDNA2_F16_LAYERS else []
+                nw += ['-DD4R_K_FOLD_HEAD=1'] if name == 'dec0' else []
             extra = os.environ.get('K_DOT2_DEFS', '').split() + os.environ.get('K_DOT2_DEFS_' + name.upper(), '').split()
             given = {d.split('=')[0] for d in extra}
             nw = [d for d in nw + DOT2_DEFS.get(name, []) if d.split('=')[0] not in given]
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + i8_extra),
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + i8),
                             str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2.spv'))], check=True)
             # AMD's Windows driver (LLPC) rejects SPV_VALVE_mixed_float_dot_product (capability 6912): the same layer
             # with the f16 pair products as two f32 FMAs (runtime.cpp loads it on that driver only)
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + ['-DD4R_PORTABLE_DOT2=1'] + i8_extra),
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + ['-DD4R_PORTABLE_DOT2=1'] + i8),
                             str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2_llpc.spv'))], check=True)
             if name in DOT2_SPLIT and os.environ.get('K_DOT2_SPLIT', '1') != '0':
-                compile_split(a.output, name, e, nw + extra + i8_extra, i8_mlp=i8_mlp,
+                compile_split(a.output, name, e, nw + extra + i8, i8_mlp=i8_mlp,
                               fuse_qa=i8_qkv and i8_wo and os.environ.get('K_DOT2_FUSE_QA', '1') != '0',
                               fuse_mlp=os.environ.get('K_DOT2_FUSE_MLP', '1') != '0')
     # enc3/dec3 split-phase tuning marker (runtime.cpp: geometry-adaptive schedule; absent on older packages)
@@ -716,13 +799,15 @@ def main():
     # alpha and is bound by the memory it reads (RX 7700 XT, 2560x1440: whole frame 28 us faster; the same frames).
     # The runtime follows the marker. K_HIST_PLANAR=0 builds the single image, which the replay tool's readback wants.
     HIST = ['-DHIST_PLANAR=1'] if os.environ.get('K_HIST_PLANAR', '1') != '0' else []
+    # --rdna2: the output stages read the sixteen-value head, share its pass and take the leaner filters (output_k.comp)
+    OUT = ['-DD4R_K_HEAD16=1', '-DK_OUT_HEAD_SHARED=1', '-DD4R_K_OUT_LEAN=1'] if a.rdna2 else []
     if HIST:
         (a.output / 'history_planes.bin').write_bytes(b'D4RH0001')
     else:
         (a.output / 'history_planes.bin').unlink(missing_ok=True)
     for name in ('input_k', 'output_k'):
         subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *(['-DLDR=1'] if a.ldr else []),
-                        str(HERE / (name + '.comp')), '-o', str(a.output / (name + '.spv'))], check=True)
+                        *(OUT if name == 'output_k' else []), str(HERE / (name + '.comp')), '-o', str(a.output / (name + '.spv'))], check=True)
     # final stores straight into the game's packed output textures (output_store.glsl); RGBA16F is output_k.spv
     # (output_k_rgb10.spv keeps its name; the newer stores are output_k_store_*.spv, so a stale output_k_rgba8.spv
     # left in a model folder by older experimental builds is never picked up)
@@ -730,7 +815,7 @@ def main():
     for define, store in (('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'store_rgba8'), ('OUTPUT_R11G11B10', 'store_r11g11b10'),
                           ('OUTPUT_RGBA32F', 'store_rgba32f'), ('OUTPUT_BGRA8', 'store_bgra8'), ('OUTPUT_E5B9G9R9', 'store_e5b9g9r9')):
         subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-D{define}=1',
-                        *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
+                        *(['-DLDR=1'] if a.ldr else []), *OUT, str(HERE / 'output_k.comp'),
                         '-o', str(a.output / f'output_k_{store}.spv')], check=True)
     # [DLSS] LinearLighting: the fast HDR stages with half and all of the blend in linear light (output_k.comp LIN_BLEND)
     if not a.ldr:
@@ -739,7 +824,7 @@ def main():
                                   ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),
                                   ('OUTPUT_BGRA8', 'output_k_store_bgra8'), ('OUTPUT_E5B9G9R9', 'output_k_store_e5b9g9r9')):
                 subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-DLIN_BLEND={blend}',
-                                *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
+                                *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), *OUT, str(HERE / 'output_k.comp'),
                                 '-o', str(a.output / f'{store}{suffix}.spv')], check=True)
     # RDNA2 (dot2) stage set: the history/head/input-tile optimisations are compiled only into the *_dot2.spv stages
     # the runtime takes for the dot2 network. The architecture-independent stages above keep the upstream code for

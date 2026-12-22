@@ -271,8 +271,8 @@ class Rdna2Int8Test(unittest.TestCase):
         for token in ('TW = int(sys.argv[sys.argv.index(\'--tail-waves\') + 1]) if \'--tail-waves\' in sys.argv else 1',
                       'gl_SubgroupID < {TW}u && gl_WorkGroupID.x < rr2_gx'):
             self.assertIn(token, gen)
-        self.assertEqual(q8.count('precise f16vec2 h_ ='), 7)    # act formula: phased/single/pair, token-lane MLP (C 32, C 64/96, MLPSPLIT) + enc0 embedding
-        self.assertEqual(q8.count('precise f16vec2 hv_ ='), 7)
+        self.assertEqual(q8.count('Q8_ACT(hv_, '), 7)    # act formula: phased/single/pair, token-lane MLP (C 32, C 64/96, MLPSPLIT) + enc0 embedding
+        self.assertIn('#define Q8_ACT(d, x) precise f16vec2 h_ = x;', (ROOT / 'engine' / 'rr' / 'rr_gfx10_int8.glsl').read_text())
         # Session 7: C 64 / 96 token-lane cores, opaque packed r / x, the down-projection fence
         for token in ('#define RR_TOKLW_QK 1', '#define RR_TOKLW_MLP 1', 'shared uint TLX[128];',
                       'TLX[tl_hh * 64u + tok_tl] = packFloat2x16(hmx);', 'float MLt[C / 2u];',

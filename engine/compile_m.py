@@ -57,6 +57,43 @@ L_FAST = [] if EXACT or os.environ.get('M_L_FAST', '1') == '0' else \
 SHADERS = {'enc1': 'm_enc1', 'enc2': 'm_enc2', 'enc3_tube': 'm_tube', 'dec2': 'm_dec2', 'dec1': 'm_dec1'}
 
 
+# --rdna2 (docs/rdna2-speedups.md): the fixed int8 ranges of layer_m_rdna2.comp, per layer in the runtime's order (enc1, enc2, six tube
+# blocks, dec2, dec1): of the normalised tokens before the attention, of the attention's output and of the normalised
+# tokens before the MLP. Values outside saturate. Measured as the largest of synthetic scenes (HDR and LDR, moving,
+# with very bright and very dark parts); no game content went into them.
+RDNA2_RANGES = {
+    'M': ((3.3326, 5.4482, 4.0105), (2.7871, 4.3552, 2.9139), (2.4744, 5.0218, 3.4465), (3.4836, 5.4165, 3.8166), (3.9055, 4.7331, 3.8296),
+          (3.6629, 5.2916, 4.0102), (3.9299, 6.9543, 3.8845), (3.8405, 6.1424, 4.6063), (4.2036, 9.2957, 3.8088), (4.0417, 7.7826, 4.8324)),
+    'L': ((0.9555, 2.2216, 2.0166), (0.7956, 2.0031, 1.7350), (1.3716, 2.7258, 1.6777), (0.8561, 2.3711, 1.9091), (1.2804, 3.2205, 1.8403),
+          (1.3419, 3.0727, 2.0722), (1.5076, 4.8220, 1.7823), (1.7561, 5.5038, 2.2617), (2.5663, 4.7383, 1.8506), (3.0511, 4.0256, 2.3866)),
+}
+
+
+def network_dot2(a, glsl, flags):
+    """the v_dot2 network's stages; with --rdna2 the ones on fixed ranges, for RADV (AMD's Windows driver keeps the others)"""
+    merges = (('enc1', 'm_merge1'), ('enc2', 'm_merge2'))
+    if not a.rdna2:
+        for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name) + flags)
+        for name, out in merges: glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name) + flags)
+        return
+    # UNROLL: not where the unrolled loop needs more registers than it saves
+    for name, out in SHADERS.items():
+        c, heads, _, expand = mm.LAYERS[name]
+        glsl('layer_m_rdna2.comp', out + '_dot2.spv', [f'-DC={c}', f'-DNH={heads}', f'-DKIND={2 if expand else 0}', f'-DXC={expand or 16}', '-DGROUPS=2']
+             + ([] if name == 'enc3_tube' else ['-DUNROLL=1']) + flags)
+    for name, out in merges: glsl('merge_m_rdna2.comp', out + '_dot2.spv', dot2_merge_defines(name) + (['-DUNROLL=1'] if name == 'enc1' else []) + flags)
+
+
+def write_tuning(a, preset):
+    """rdna2.txt: what the --rdna2 stages need from the runtime (runtime.cpp Rdna2Tuning)"""
+    file = a.output / 'rdna2.txt'
+    if not a.rdna2:
+        file.unlink(missing_ok=True)
+        return
+    lines = ['D4RRDNA2', 'overlap', 'light-barriers'] + (['folded-outer'] if preset == 'L' else []) + ['fixed-ranges']
+    file.write_text('\n'.join(lines + [' '.join(map(str, r)) for r in RDNA2_RANGES[preset]]) + '\n', newline='\n')
+
+
 def gelu_table():
     """layer_m.comp gelu1 followed by CL8 and e4m3 encoding, indexed by the binary16 bits."""
     from rr.rrmath import q8
@@ -260,7 +297,11 @@ def main():
                     'fast switches (no intermediate FP8 rounding, f32 accumulation)')
     ap.add_argument('--d3d12-target', choices=('windows', 'vkd3d'), default='windows', help='the D3D12 implementation '
                     'the DXIL is built for: AMD\'s Windows driver, or vkd3d-proton with patches/vkd3d-proton (see build_dxil)')
+    ap.add_argument('--rdna2', action='store_true', help="build the v_dot2 network (and preset L's outer stages) for RDNA2 "
+                    '(docs/rdna2-speedups.md): fixed int8 ranges and rdna2.txt for the runtime')
     a = ap.parse_args()
+    if a.rdna2 and a.hip:
+        ap.error('--rdna2 is for the Vulkan v_dot2 network: not with --hip')
     dxil = a.dxil == 'yes'
     if a.dxil == 'auto' and os.name == 'nt':
         try:
@@ -354,8 +395,7 @@ def main():
     # matrices widened to binary16 at load (layer_m_dot2.comp, runtime_m.inc widenM dot2Layout), the relaxed build's
     # arithmetic. These dot2 stages are intentionally approximate relative to the cooperative-matrix stages.
     FP8_DOT2 = ['-DD4R_FP8_DOT2=1']
-    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name) + FP8_DOT2)
-    for name, out in (('enc1', 'm_merge1'), ('enc2', 'm_merge2')): glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name) + FP8_DOT2)
+    network_dot2(a, glsl, FP8_DOT2)
     glsl('enc0_m.comp', 'enc0_m_dot2.spv', ['-DDOT2=1'] + FP8_DOT2 + (['-DLDR=1'] if a.ldr else []))
     glsl('dec0_m.comp', 'dec0_m_dot2.spv', ['-DDOT2=1', '-DINT8=1'] + FP8_DOT2)
     # AMD's Windows driver (LLPC) crashes compiling the FP8 cooperative-matrix network and front stages and rejects
@@ -373,6 +413,7 @@ def main():
         glsl('down_m.comp', out + '.spv', ['-DSEG=2'] + flags + (['-DLDR=1'] if a.ldr else []))
     if a.hip:
         package_hip(a, Ps)
+    write_tuning(a, 'M')
     marker = a.output / 'ldr'      # tells the runtime to skip exposure
     if a.ldr: marker.write_text('1\n')
     elif marker.exists(): marker.unlink()
@@ -459,11 +500,11 @@ def compile_l(a, one, R):
     # display-resolution motion as M's do (post_m.comp DISPLAY_MV, enc0_features.glsl). Not bit-identical to the
     # cooperative-matrix stages.
     FP8_DOT2 = ['-DD4R_FP8_DOT2=1']
-    for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name) + FP8_DOT2)
-    for name, out in (('enc1', 'm_merge1'), ('enc2', 'm_merge2')): glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name) + FP8_DOT2)
-    glsl('layer_l_dot2.comp', 'enc0_l_dot2.spv', ['-DKIND=3'] + FP8_DOT2 + ldr)
+    network_dot2(a, glsl, FP8_DOT2)
+    outer = 'layer_l_rdna2.comp' if a.rdna2 else 'layer_l_dot2.comp'
+    glsl(outer, 'enc0_l_dot2.spv', ['-DKIND=3'] + FP8_DOT2 + ldr)
     glsl('merge_l_dot2.comp', 'merge_l_dot2.spv', FP8_DOT2)
-    glsl('layer_l_dot2.comp', 'dec0_l_dot2.spv', ['-DKIND=4'] + FP8_DOT2)
+    glsl(outer, 'dec0_l_dot2.spv', ['-DKIND=4'] + FP8_DOT2)
     # LLPC: as preset M's *_dot2_llpc.spv (the network, the input and expansion stages without capability 6912)
     for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2_llpc.spv', dot2_defines(name) + FP8_DOT2 + ['-DD4R_PORTABLE_DOT2=1'])
     glsl('layer_l_dot2.comp', 'enc0_l_dot2_llpc.spv', ['-DKIND=3', '-DDOT2_SOFT=1'] + FP8_DOT2 + ldr)
@@ -503,6 +544,7 @@ def compile_l(a, one, R):
             if not src.exists(): continue
             w = np.ascontiguousarray(blob_of(one(kernel))); w.tofile(a.output / f'{name}_weights.bin')
             (a.output / 'hip' / src.name).write_bytes(src.read_bytes())
+    write_tuning(a, 'L')
     marker = a.output / 'ldr'
     if a.ldr: marker.write_text('1\n')
     elif marker.exists(): marker.unlink()

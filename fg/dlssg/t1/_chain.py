@@ -28,7 +28,7 @@ def conv2_chain(C, BW, BH, NTW, bmode, n_members):
     assert (BH * NTW) in (8, 4, 2) and warps % (BH * NTW) == 0
     MPW = MT * BH * NTW // warps       # M tiles per warp
     assert MPW >= 1 and MT % MPW == 0
-    CS = C + 8
+    CS = C + _conv.PAD
     TW2 = BW + 2
     TIN = TW2 * (BH + 2) * CS          # halves
     BOFF = TIN                         # bias rows [NTW][16][16]
@@ -40,7 +40,7 @@ def conv2_chain(C, BW, BH, NTW, bmode, n_members):
     g = dict(C=C, CB=CB, S=S, CS=CS, BW=BW, BH=BH, TW2=TW2, NTW=NTW, NT_ALL=NT_ALL, MT=MT, MPW=MPW, BOFF=BOFF,
              CM=CM, NIN=TW2 * (BH + 2) * (C // 8), C8=C // 8, NB=NTW * 256, NM=n_members,
              ROUND=_conv.ROUND % {'m': 'acc[j]'}, GO=_fuse.GRIDOFF, SPIN=_fuse.SPIN, SPIN0=_fuse.SPIN0,
-             NBX=0)
+             NBX=0, PUTI=_conv.put8('p * %du + c8 * 8u' % CS, 'q'))
     g['NFR'] = NTW * S
     # 'glob' B prefetch depth (steps ahead). gfx11's B fragments take 16 halves per lane (gfx12: 8), so 6 steps
     # ahead need twice the registers there; 3 keeps the chain within 128 VGPRs, i.e. 3 workgroups per CU, which
@@ -241,7 +241,7 @@ void main()
                 uvec4 q = uvec4(0u);
                 if (gx >= 0 && gy >= 0 && gx < W && gy < H)
                     q = NvxU32x4(ip + uint64_t((uint(gy * W + gx) * %(C)du + c8 * 8u) * 2u)).v;
-                smv[(p * %(CS)du + c8 * 8u) >> 3] = q;
+                %(PUTI)s
             }
             for (uint e = lid; e < %(NB)du; e += nthr) {
                 uint col = e & 15u, nt = e >> 8;
@@ -299,7 +299,7 @@ void main()
                 uvec4 q = uvec4(0u);
                 if (gx >= 0 && gy >= 0 && gx < W && gy < H)
                     q = NvxU32x4(ip + uint64_t((uint(gy * W + gx) * %(C)du + c8 * 8u) * 2u)).v;
-                smv[(p * %(CS)du + c8 * 8u) >> 3] = q;
+                %(PUTI)s
             }
             for (uint e = lid; e < %(NB)du; e += nthr) {
                 uint col = e & 15u, nt = e >> 8;

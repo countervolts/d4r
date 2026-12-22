@@ -14,6 +14,15 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
+// The RDNA2 build (compile_k.py --rdna2, docs/rdna2-speedups.md):
+//  - D4R_K_HEAD16: the network's head is sixteen values a token (layer_dot2.comp D4R_K_FOLD_HEAD), four a sub-block: values
+//    0, 1 and 9 of the ten and the mean of 3 .. 7. Nothing here reads the other values.
+//  - D4R_K_OUT_LEAN: the same filters with fewer operations: the history's row pass as four products, the re-exposure of
+//    the history in closed form, and the highest-exponent tap found by its index (its luma is then loaded once, only
+//    where it is needed).
+#if D4R_K_OUT_LEAN
+#extension GL_EXT_control_flow_attributes : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #ifndef D4R_ACCURACY
 #define OUTPUT_STORE_F32 // the final store takes the f32 result (output_store.glsl); accuracy keeps the CUDA backend's half
@@ -52,7 +61,11 @@ layout(constant_id = 7) const bool CANONICAL_INPUT = true;
 #define HEAD_F 3u
 #else
 layout(constant_id = 8) const bool HEAD32 = false;
+#if D4R_K_HEAD16
+const uint HEAD_T = 16u, HEAD_S = 4u, HEAD_L = 3u, HEAD_F = 2u;
+#else
 const uint HEAD_T = HEAD32 ? 32u : 40u, HEAD_S = HEAD32 ? 8u : 10u, HEAD_L = HEAD32 ? 7u : 9u, HEAD_F = HEAD32 ? 2u : 3u;
+#endif
 #endif
 // D4R_K_DOT2_STAGE: the RDNA2 dot2 stage set (compile_k.py writes the *_dot2.spv files with it). These stages
 // intentionally use relaxed arithmetic relative to the cooperative-matrix path: the shared head pass (K_OUT_HEAD_SHARED),
@@ -1312,6 +1325,9 @@ void main()
         // sharpened taps do nothing here; the column pass below keeps them (rows can overshoot).
         const CrAxis cx = crAxis(x0, x1, x2, x3, mx), cy = crAxis(y0, y1, y2, y3, my);
         float R[5][2];
+#if D4R_K_OUT_LEAN
+        const float k1 = cx.mid + cx.s1, k2 = cx.split + cx.s2;
+#endif
 #ifdef D4R_HLSL
         [[unroll]]
 #endif
@@ -1323,7 +1339,11 @@ void main()
 #if D4R_WIN_OUTPUT || (D4R_K_DOT2_STAGE && !defined(D4R_ACCURACY))
                 R[r][c] = crPassRow(T[r][c], T[r][c + 1], T[r][c + 2], T[r][c + 3], cx);
 #else
+#if D4R_K_OUT_LEAN
+                R[r][c] = fma(cx.s3, T[r][c + 3], fma(k2, T[r][c + 2], fma(k1, T[r][c + 1], cx.s0 * T[r][c])));
+#else
                 R[r][c] = crPass(T[r][c], T[r][c + 1], T[r][c + 2], T[r][c + 3], cx);
+#endif
 #endif
 #ifdef D4R_HLSL
         [[unroll]]
@@ -1364,6 +1384,13 @@ void main()
                 const float L = p.expoRatio * (Hq[s] * expandK(Hq[s]));
                 Hq[s] = L * compressK(L);
             }
+        }
+#elif D4R_K_OUT_LEAN
+        {
+            if (subgroupAll(max(max(Hq.x, Hq.y), max(Hq.z, Hq.w)) < 0.9) && p.expoRatio < 9.0)
+                Hq = (p.expoRatio * Hq) * (vec4(1.0) / fma(Hq, vec4(p.expoRatio - 1.0), vec4(1.0)));
+            else
+                for (int s = 0; s < 4; ++s) { const float L = p.expoRatio * (Hq[s] * expandK(Hq[s])); Hq[s] = L * compressK(L); }
         }
 #else
 #ifdef D4R_HLSL
@@ -1537,6 +1564,9 @@ void main()
 #if K_LIN_FILTER
     vec4 sumL = vec4(0.0);
 #endif
+#if D4R_K_OUT_LEAN
+    int tapAt[4];
+#endif
     float16_t line = cB + (float16_t(a0) - cA) * slope;
     for (int r = 0; r < 4; ++r)
     {
@@ -1571,11 +1601,18 @@ void main()
             // The same selection in packed halves. E - eMax has its sign bit set exactly where E < eMax (a rounded
             // difference keeps the sign, -0 included; an exact tie gives +0, so a later tap still wins ties), and
             // max(eMax, E) is the select because E is never NaN (finite table entries and positions).
+#if D4R_K_OUT_LEAN
+            const uint tid = uint(11 - (r * 3 + j)) * 0x00010001u;
+            const uvec2 ek = (uvec2(packFloat2x16(E.xy), packFloat2x16(E.zw)) & 0xFFF0FFF0u) | tid;
+            eMax = max(eMax, f16vec4(unpackFloat2x16(ek.x), unpackFloat2x16(ek.y)));
+            tapAt[r] = ti;
+#else
             const i16vec4 keep = float16BitsToInt16(E - eMax) >> int16_t(15);
             const uvec2 km = uvec2(pack32(i16vec2(keep.xy)), pack32(i16vec2(keep.zw)));
             const uint yp = packFloat2x16(f16vec2(Y.x));
             yMaxP = (km & yMaxP) | (~km & uvec2(yp));
             eMax = max(eMax, E);
+#endif
 #endif
             db += float16_t(1.0); lin += cross;
         }
@@ -1587,10 +1624,25 @@ void main()
 #else
     vec4 F = vec4(sumY) / vec4(sumW);
 #endif
+#if D4R_K_OUT_LEAN
+    if (subgroupAny(any(lessThan(eMax, f16vec4(-12.0)))))
+    {
+        const uvec2 eb = uvec2(packFloat2x16(eMax.xy), packFloat2x16(eMax.zw));
+        const uvec4 id = 11u - uvec4(eb.x & 15u, (eb.x >> 16) & 15u, eb.y & 15u, (eb.y >> 16) & 15u);
+        [[unroll]] for (int s = 0; s < 4; ++s)
+        {
+            const uint rr = (id[s] * 11u) >> 5, jj = id[s] - rr * 3u;       // id / 3, id % 3 for 0..11
+            const int tt = rr < 2u ? (rr == 0u ? tapAt[0] : tapAt[1]) : (rr == 2u ? tapAt[2] : tapAt[3]);
+            yMax[s] = float16_t(loadTileCY(tt + int(jj * uint(stepB))));
+        }
+        F = mix(F, vec4(yMax), lessThan(eMax, f16vec4(-12.0)));
+    }
+#else
 #if K_PACKED_YMAX
     yMax = f16vec4(unpackFloat2x16(yMaxP.x), unpackFloat2x16(yMaxP.y));
 #endif
     F = mix(F, vec4(yMax), lessThan(eMax, f16vec4(-12.0)));
+#endif
 #endif
 #endif
     // The reference holds the filtered current luma in half precision: the blend at the end of the stage reads
@@ -1739,8 +1791,12 @@ void main()
         const uint tb = uint(pix.y * p.tokW + pix.x) * HEAD_T;
         // one precise vector, not filled per component: DXC (1.9, Shader Model 6.9) rejects a precise vector
         // assigned element by element
+#if D4R_K_HEAD16
+#define TOKEN_MEAN(s) float(head.h[tb + s * HEAD_S + HEAD_F])
+#else
 #define TOKEN_MEAN(s) 0.2 * (float(head.h[tb + s * HEAD_S + HEAD_F]) + float(head.h[tb + s * HEAD_S + HEAD_F + 1u]) + float(head.h[tb + s * HEAD_S + HEAD_F + 2u]) \
                             + float(head.h[tb + s * HEAD_S + HEAD_F + 3u]) + float(head.h[tb + s * HEAD_S + HEAD_F + 4u]))
+#endif
         precise const vec4 ms = vec4(TOKEN_MEAN(0u), TOKEN_MEAN(1u), TOKEN_MEAN(2u), TOKEN_MEAN(3u));
 #undef TOKEN_MEAN
         // Match the native scalar FMA chain; dot() permits a different association at half-store boundaries.

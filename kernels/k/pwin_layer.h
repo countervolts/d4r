@@ -673,6 +673,31 @@ __device__ __forceinline__ half_t ptx_row_sum(const half_t (&e)[4][8])
 #define PWIN_SOFTMAX_RC(rs, e) half_reciprocal((half_t)row_sum_total(rs, e))
 #endif
 
+#if defined(PWIN_VSH_SWZ) && D4R_WMMA_LAYOUT != 12
+// Shared V^T operands, 32 B each: 16 lanes read 16 consecutive slots as two b128 loads, which at a plain 32 B pitch hit
+// four of the eight LDS bank groups. Rows 4-7 and 12-15 hold their two 16 B halves swapped: all eight, no padding.
+__device__ __forceinline__ void vsh_store(u8v* s, int kt, int m, const op_t& v)
+{
+    if (!wm_half())
+    {
+        const int x = (m >> 2) & 1;
+        u4v* q = (u4v*)(s + kt * 16 + m);
+        q[x] = (u4v){v[0], v[1], v[2], v[3]};
+        q[x ^ 1] = (u4v){v[4], v[5], v[6], v[7]};
+    }
+}
+__device__ __forceinline__ op_t vsh_load(const u8v* s, int kt, int m)
+{
+    const int x = (m >> 2) & 1;
+    const u4v* q = (const u4v*)(s + kt * 16 + m);
+    const u4v a = q[x], b = q[x ^ 1];
+    return (op_t){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
+}
+#else
+__device__ __forceinline__ void vsh_store(u8v* s, int kt, int m, const op_t& v) { op_img_store(s, kt * 16 + m, v); }
+__device__ __forceinline__ op_t vsh_load(const u8v* s, int kt, int m) { return op_img(s, kt * 16 + m); }
+#endif
+
 // The Swin core for one window: x0 rows of this wave's 16 tokens are in act (f16, C per token).
 // On return act holds the block output y. hb: normalised input rows; K/V of one head at a time in kl/vt.
 #ifdef PWIN_VT_DIRECT
