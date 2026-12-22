@@ -101,7 +101,16 @@ uint nvx_p8(uint off) { return (nvx_pword(off >> 2) >> ((off & 3u) * 8u)) & 0xff
 uint64_t nvx_p64(uint off) { return packUint2x32(uint2(nvx_pword(off >> 2), nvx_pword((off >> 2) + 1u))); }
 
 // ---------------------------------------------------------------- memory through CUDA pointers
-uint nvx_off(uint64_t a) { return uint(min(a - packUint2x32(uint2(nvx_ext.memLo, nvx_ext.memHi)), uint64_t(nvx_ext.memLast))); }
+uint nvx_offw(uint64_t a) { return uint(min(a - packUint2x32(uint2(nvx_ext.memLo, nvx_ext.memHi)), uint64_t(nvx_ext.memLast))); }
+#ifdef NVX_OFF32
+// loads: the heap is below 4 GB (memLast is 32 bits), so an offset is the difference of the low halves, and the compiler drops
+// the high halves of the address arithmetic. It stays inside the heap too, but a pointer from outside (null) reads some word
+// of it instead of the last one. Stores and atomics keep nvx_offw, so that such a pointer never writes over live data.
+// (build_hlsl.py, gfx11)
+uint nvx_off(uint64_t a) { return min(uint(a) - nvx_ext.memLo, nvx_ext.memLast); }
+#else
+#define nvx_off nvx_offw
+#endif
 uint nvx_ld_NvxU8(uint64_t a) { uint o = nvx_off(a); return (nvx_mem.Load(o & ~3u) >> ((o & 3u) * 8u)) & 0xffu; }
 int nvx_ld_NvxI8(uint64_t a) { uint o = nvx_off(a); return int(nvx_mem.Load(o & ~3u) << (24u - (o & 3u) * 8u)) >> 24; }
 uint16_t nvx_ld_NvxU16(uint64_t a) { return nvx_mem.Load<uint16_t>(nvx_off(a)); }
@@ -119,38 +128,38 @@ int nvx_ld_NvxI32A(uint64_t a) { return asint(nvx_mem.Load(nvx_off(a))); }
 // a byte store touches only its own byte: two atomics on the word (other lanes may store the neighbouring bytes)
 void nvx_st_NvxU8(uint64_t a, uint v)
 {
-    uint o = nvx_off(a), sh = (o & 3u) * 8u, w = o & ~3u, old;
+    uint o = nvx_offw(a), sh = (o & 3u) * 8u, w = o & ~3u, old;
     nvx_mem.InterlockedAnd(w, ~(0xffu << sh), old);
     nvx_mem.InterlockedOr(w, (v & 0xffu) << sh, old);
 }
 void nvx_st_NvxI8(uint64_t a, int v) { nvx_st_NvxU8(a, uint(v)); }
-void nvx_st_NvxU16(uint64_t a, uint16_t v) { nvx_mem.Store<uint16_t>(nvx_off(a), v); }
-void nvx_st_NvxU16x2(uint64_t a, u16vec2 v) { nvx_mem.Store<u16vec2>(nvx_off(a), v); }
-void nvx_st_NvxU32(uint64_t a, uint v) { nvx_mem.Store(nvx_off(a), v); }
-void nvx_st_NvxU32x2(uint64_t a, uint2 v) { nvx_mem.Store2(nvx_off(a), v); }
-void nvx_st_NvxU32x4(uint64_t a, uint4 v) { nvx_mem.Store4(nvx_off(a), v); }
-void nvx_st_NvxU32x4a4(uint64_t a, uint4 v) { nvx_mem.Store4(nvx_off(a), v); }
-void nvx_st_NvxU64(uint64_t a, uint64_t v) { nvx_mem.Store<uint64_t>(nvx_off(a), v); }
-void nvx_st_NvxU64x2(uint64_t a, u64vec2 v) { nvx_mem.Store<u64vec2>(nvx_off(a), v); }
-void nvx_st_NvxI64A(uint64_t a, int64_t v) { nvx_mem.Store<int64_t>(nvx_off(a), v); }
-void nvx_st_NvxU64A(uint64_t a, uint64_t v) { nvx_mem.Store<uint64_t>(nvx_off(a), v); }
-void nvx_st_NvxU32A(uint64_t a, uint v) { nvx_mem.Store(nvx_off(a), v); }
-void nvx_st_NvxI32A(uint64_t a, int v) { nvx_mem.Store(nvx_off(a), asuint(v)); }
+void nvx_st_NvxU16(uint64_t a, uint16_t v) { nvx_mem.Store<uint16_t>(nvx_offw(a), v); }
+void nvx_st_NvxU16x2(uint64_t a, u16vec2 v) { nvx_mem.Store<u16vec2>(nvx_offw(a), v); }
+void nvx_st_NvxU32(uint64_t a, uint v) { nvx_mem.Store(nvx_offw(a), v); }
+void nvx_st_NvxU32x2(uint64_t a, uint2 v) { nvx_mem.Store2(nvx_offw(a), v); }
+void nvx_st_NvxU32x4(uint64_t a, uint4 v) { nvx_mem.Store4(nvx_offw(a), v); }
+void nvx_st_NvxU32x4a4(uint64_t a, uint4 v) { nvx_mem.Store4(nvx_offw(a), v); }
+void nvx_st_NvxU64(uint64_t a, uint64_t v) { nvx_mem.Store<uint64_t>(nvx_offw(a), v); }
+void nvx_st_NvxU64x2(uint64_t a, u64vec2 v) { nvx_mem.Store<u64vec2>(nvx_offw(a), v); }
+void nvx_st_NvxI64A(uint64_t a, int64_t v) { nvx_mem.Store<int64_t>(nvx_offw(a), v); }
+void nvx_st_NvxU64A(uint64_t a, uint64_t v) { nvx_mem.Store<uint64_t>(nvx_offw(a), v); }
+void nvx_st_NvxU32A(uint64_t a, uint v) { nvx_mem.Store(nvx_offw(a), v); }
+void nvx_st_NvxI32A(uint64_t a, int v) { nvx_mem.Store(nvx_offw(a), asuint(v)); }
 // atomics through pointers: GLSL atomicOp(NvxT(a).v, x) returns the old value
 #define NVX_ATOM32(op, T, VT) \
-    VT nvx_atom##op##_##T(uint64_t a, VT x) { uint o; nvx_mem.Interlocked##op(nvx_off(a), asuint(x), o); return (VT)o; }
+    VT nvx_atom##op##_##T(uint64_t a, VT x) { uint o; nvx_mem.Interlocked##op(nvx_offw(a), asuint(x), o); return (VT)o; }
 NVX_ATOM32(Add, NvxU32A, uint) NVX_ATOM32(Min, NvxU32A, uint) NVX_ATOM32(Max, NvxU32A, uint)
 NVX_ATOM32(And, NvxU32A, uint) NVX_ATOM32(Or, NvxU32A, uint) NVX_ATOM32(Xor, NvxU32A, uint)
 NVX_ATOM32(Exchange, NvxU32A, uint)
-int nvx_atomAdd_NvxI32A(uint64_t a, int x) { int o; nvx_mem.InterlockedAdd(nvx_off(a), x, o); return o; }
-int nvx_atomMin_NvxI32A(uint64_t a, int x) { int o; nvx_mem.InterlockedMin(nvx_off(a), x, o); return o; }
-int nvx_atomMax_NvxI32A(uint64_t a, int x) { int o; nvx_mem.InterlockedMax(nvx_off(a), x, o); return o; }
-int64_t nvx_atomMin_NvxI64A(uint64_t a, int64_t x) { int64_t o; nvx_mem.InterlockedMin64(nvx_off(a), x, o); return o; }
-int64_t nvx_atomMax_NvxI64A(uint64_t a, int64_t x) { int64_t o; nvx_mem.InterlockedMax64(nvx_off(a), x, o); return o; }
-uint64_t nvx_atomAdd_NvxU64A(uint64_t a, uint64_t x) { uint64_t o; nvx_mem.InterlockedAdd64(nvx_off(a), x, o); return o; }
-uint64_t nvx_atomMin_NvxU64A(uint64_t a, uint64_t x) { uint64_t o; nvx_mem.InterlockedMin64(nvx_off(a), x, o); return o; }
-uint64_t nvx_atomMax_NvxU64A(uint64_t a, uint64_t x) { uint64_t o; nvx_mem.InterlockedMax64(nvx_off(a), x, o); return o; }
-uint nvx_atomCompSwap_NvxU32A(uint64_t a, uint c, uint x) { uint o; nvx_mem.InterlockedCompareExchange(nvx_off(a), c, x, o); return o; }
+int nvx_atomAdd_NvxI32A(uint64_t a, int x) { int o; nvx_mem.InterlockedAdd(nvx_offw(a), x, o); return o; }
+int nvx_atomMin_NvxI32A(uint64_t a, int x) { int o; nvx_mem.InterlockedMin(nvx_offw(a), x, o); return o; }
+int nvx_atomMax_NvxI32A(uint64_t a, int x) { int o; nvx_mem.InterlockedMax(nvx_offw(a), x, o); return o; }
+int64_t nvx_atomMin_NvxI64A(uint64_t a, int64_t x) { int64_t o; nvx_mem.InterlockedMin64(nvx_offw(a), x, o); return o; }
+int64_t nvx_atomMax_NvxI64A(uint64_t a, int64_t x) { int64_t o; nvx_mem.InterlockedMax64(nvx_offw(a), x, o); return o; }
+uint64_t nvx_atomAdd_NvxU64A(uint64_t a, uint64_t x) { uint64_t o; nvx_mem.InterlockedAdd64(nvx_offw(a), x, o); return o; }
+uint64_t nvx_atomMin_NvxU64A(uint64_t a, uint64_t x) { uint64_t o; nvx_mem.InterlockedMin64(nvx_offw(a), x, o); return o; }
+uint64_t nvx_atomMax_NvxU64A(uint64_t a, uint64_t x) { uint64_t o; nvx_mem.InterlockedMax64(nvx_offw(a), x, o); return o; }
+uint nvx_atomCompSwap_NvxU32A(uint64_t a, uint c, uint x) { uint o; nvx_mem.InterlockedCompareExchange(nvx_offw(a), c, x, o); return o; }
 
 // info words: [0, 4096) uvec4 sampler info, then simg_class[65536], timg_class[65536]
 uint4 nvx_smpinfo(uint s) { return nvx_infob.Load4(s * 16u); }

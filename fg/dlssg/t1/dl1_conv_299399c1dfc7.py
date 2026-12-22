@@ -5,7 +5,10 @@ HASH = '299399c1dfc7fe5141148eae8e3f63cd11a956b0e0a5214fef4205bd16345eaf'
 ENTRY = 'k_conv_fp16_nhwc'
 
 def build(src, hooks=None):
-    if _dl1._conv.GFX11:
+    if _dl1._conv.WIN11:
+        # 16x4 pixels, 2 warps (0.0271 -> 0.0215 ms/frame); bit-identical
+        args, grid = dict(NT=2, NTALL=4, BIAS=16384, order='c', TH=4, R=4, warps=2, PF=1), '1 1 1 4 1 1'
+    elif _dl1._conv.GFX11:
         args, grid = dict(NT=2, NTALL=4, BIAS=16384, order='c', TH=8, R=4, warps=4), '1 1 1 8 1 1'
     else:
         # RDNA 4 (gfx1201, 64 CUs) retune from #83: 8 warps, R=2, PF=1 (0.0087 -> 0.0078 ms/frame); bit-identical

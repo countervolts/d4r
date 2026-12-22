@@ -1921,6 +1921,7 @@ struct Feature
     bool engineMHipFailed = false; // d3dhip could not split the list: this feature's D3D12 engine stays on DXIL
     bool engineKHipFailed = false; // the same for preset K's d3dhip (D4R_D3DHIP_K)
     unsigned int engineHipSplitMisses = 0, engineHipSplitMissTotal = 0; // d3dhip frames that could not split (consecutive, all)
+    bool engineHipSplitNever = false; // a split never saw its list's Close: d3dhip is given up at once
     bool engineKAcoFailed = false; // preset K's d3daco network could not be created (D4R_D3DACO_K)
     unsigned int engineMLastWidth = 0, engineMLastHeight = 0;
     unsigned int engineMRenderWidth = 0, engineMRenderHeight = 0; // first evaluation's effective extent

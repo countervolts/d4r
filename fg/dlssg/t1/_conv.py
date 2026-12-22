@@ -10,6 +10,7 @@
 # image row per M tile), weights are staged once per workgroup, the epilogue works on 16-byte rows.
 import os
 import re
+import sys
 import ptxc
 
 RT = open(os.path.join(os.path.dirname(os.path.abspath(ptxc.__file__)), 'rt.glsl')).read()
@@ -33,6 +34,8 @@ TUNED_CUS = 56
 # RDNA3 (gfx11): the tile shapes chosen per kernel where they differ (measured on RX 7700 XT; results are the same for
 # every shape, only the work split changes). RDNA3 prefers small workgroups for these layers.
 GFX11 = os.environ.get('PTXC_LAYOUT') == 'gfx11'
+# RDNA3 on Windows: some layers are faster in other shapes with AMD's compiler (measured there; Linux keeps GFX11's)
+WIN11 = GFX11 and sys.platform == 'win32'
 
 
 # Distance between the rows of a WMMA operand in LDS. On RDNA3 a lane of a coopMatLoad reads a whole row (16 halves) and

@@ -264,6 +264,15 @@ uvec2 g11_sc4p(uint p)
     const uvec4 a_ = h_ ? o_ : (W_), b_ = h_ ? (W_) : o_; \
     (dst).d[0] = a_.x; (dst).d[1] = a_.z; (dst).d[2] = b_.x; (dst).d[3] = b_.z; \
     (dst).d[4] = a_.y; (dst).d[5] = a_.w; (dst).d[6] = b_.y; (dst).d[7] = b_.w; }
+#elif defined(RR2_HIP)
+// (HIP: each half straight from the half wave that has it, two lane reads, not one exchange and two selects)
+#define G11_BW(dst, W_) { const uint la_ = gl_SubgroupInvocationID & 15u, lb_ = la_ | 16u; \
+    const uvec4 a_ = uvec4(subgroupShuffle((W_).x, la_), subgroupShuffle((W_).y, la_), subgroupShuffle((W_).z, la_), subgroupShuffle((W_).w, la_)), \
+        b_ = uvec4(subgroupShuffle((W_).x, lb_), subgroupShuffle((W_).y, lb_), subgroupShuffle((W_).z, lb_), subgroupShuffle((W_).w, lb_)); f16vec2 l_; \
+    l_ = unpackFloat2x16(a_.x); (dst)[0] = l_.x; (dst)[1] = l_.y; l_ = unpackFloat2x16(a_.z); (dst)[2] = l_.x; (dst)[3] = l_.y; \
+    l_ = unpackFloat2x16(b_.x); (dst)[4] = l_.x; (dst)[5] = l_.y; l_ = unpackFloat2x16(b_.z); (dst)[6] = l_.x; (dst)[7] = l_.y; \
+    l_ = unpackFloat2x16(a_.y); (dst)[8] = l_.x; (dst)[9] = l_.y; l_ = unpackFloat2x16(a_.w); (dst)[10] = l_.x; (dst)[11] = l_.y; \
+    l_ = unpackFloat2x16(b_.y); (dst)[12] = l_.x; (dst)[13] = l_.y; l_ = unpackFloat2x16(b_.w); (dst)[14] = l_.x; (dst)[15] = l_.y; }
 #else
 #define G11_BW(dst, W_) { const uvec4 o_ = uvec4(subgroupShuffleXor((W_).x, 16u), subgroupShuffleXor((W_).y, 16u), \
     subgroupShuffleXor((W_).z, 16u), subgroupShuffleXor((W_).w, 16u)); const bool h_ = gl_SubgroupInvocationID >= 16u; \

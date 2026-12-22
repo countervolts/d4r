@@ -1,9 +1,11 @@
 // Exercise the native command-list split (d4r_d3d12_split.h) on a real device: recording after begin() goes into
 // the second part, the second part waits for the fence while the first part has run, a method with a float
 // register argument and stack arguments (ClearDepthStencilView) survives the forwarding stub, and a list reset
-// before it was executed drops its split.
-// usage: test_d3d12_split.exe (MinGW: g++ -std=c++20 -O2 -Itools tools/test_d3d12_split.cpp -ld3d12 -static)
+// before it was executed drops its split. On direct and on compute lists, whose vtables differ.
+// --warp gives every list of a kind the same vtable; the private ones need AMD's driver and D3D12 1.618.
+// usage: test_d3d12_split.exe [--warp] (MinGW: g++ -std=c++20 -O2 -Itools tools/test_d3d12_split.cpp -ld3d12 -ldxgi -static)
 #include "d4r_d3d12_split.h"
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
@@ -15,20 +17,18 @@ static void check(bool ok, const char* message) { if (!ok) throw std::runtime_er
 struct Done { int executed = 0, discarded = 0; };
 static void done(void* owner, bool executed) { ++(executed ? static_cast<Done*>(owner)->executed : static_cast<Done*>(owner)->discarded); }
 
-int main() {
+static int run(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type) {
+    const bool direct = type == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const char* name = direct ? "direct" : "compute";
     try {
-        ComPtr<ID3D12Device> device;
-        check(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))), "device");
-        const char* failure = "";
-        check(d4r_split::install(device.Get(), &failure), failure);
         ComPtr<ID3D12CommandQueue> queue;
-        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        D3D12_COMMAND_QUEUE_DESC qd{type};
         check(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))), "queue");
         ComPtr<ID3D12CommandAllocator> alloc[2];
         ComPtr<ID3D12GraphicsCommandList> lists[2];
         for (int i = 0; i < 2; ++i) {
-            check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc[i]))), "allocator");
-            check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[i].Get(), nullptr,
+            check(SUCCEEDED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&alloc[i]))), "allocator");
+            check(SUCCEEDED(device->CreateCommandList(0, type, alloc[i].Get(), nullptr,
                                                       IID_PPV_ARGS(&lists[i]))), "list");
         }
         auto buffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
@@ -65,25 +65,32 @@ int main() {
             return WaitForSingleObject(event, ms) == WAIT_OBJECT_0;
         };
         Done d;
+        // a Reset first: with D3D12 1.618 and AMD's driver that is when a list gets its private vtable
+        for (int i = 0; i < 2; ++i)
+            check(SUCCEEDED(lists[i]->Close()) && SUCCEEDED(lists[i]->Reset(alloc[i].Get(), nullptr)), "first reset");
+        void** const own = d4r_submit::detail::vtable_of(lists[0].Get());
 
         // the game's list: copy words 0..63, split, copy words 64..127 and clear the depth target
         lists[0]->CopyBufferRegion(readback.Get(), 0, upload.Get(), 0, 256);
         check(d4r_split::begin(lists[0].Get(), lists[1].Get(), fence.Get(), 1, retire.Get(), 1, done, &d), "begin");
         lists[0]->CopyBufferRegion(readback.Get(), 256, upload.Get(), 256, 256);
-        lists[0]->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
-        D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
-        b.Transition = {depth.Get(), 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        lists[0]->ResourceBarrier(1, &b);
-        D3D12_TEXTURE_COPY_LOCATION src{depth.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-        src.SubresourceIndex = 0;
-        D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-        dst.PlacedFootprint = {512, {DXGI_FORMAT_R32_TYPELESS, 64, 1, 1, 256}};
-        lists[0]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        if (direct) {  // graphics methods
+            lists[0]->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
+            D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+            b.Transition = {depth.Get(), 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            lists[0]->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION src{depth.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            src.SubresourceIndex = 0;
+            D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            dst.PlacedFootprint = {512, {DXGI_FORMAT_R32_TYPELESS, 64, 1, 1, 256}};
+            lists[0]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
         check(SUCCEEDED(lists[0]->Close()), "close");
         ID3D12CommandList* batch = lists[0].Get();
         queue->ExecuteCommandLists(1, &batch);
         queue->Signal(idle.Get(), 1);
         check(d.executed == 1, "executed callback");
+        check(d4r_submit::detail::vtable_of(lists[0].Get()) == own, "the list has its own vtable again");
         check(!wait(retire.Get(), 1, 300), "the second part ran before the fence was signalled");
         uint32_t* rb = nullptr;
         fence->Signal(1);
@@ -96,7 +103,7 @@ int main() {
         readback->Unmap(0, nullptr);
         check(first, "first part's copy");
         check(second, "second part's copy (redirected recording)");
-        check(cleared, "ClearDepthStencilView arguments through the stub");
+        check(cleared || !direct, "ClearDepthStencilView arguments through the stub");
 
         // discarded: reset before execution drops the split
         check(SUCCEEDED(alloc[0]->Reset()) && SUCCEEDED(lists[0]->Reset(alloc[0].Get(), nullptr)), "reset");
@@ -127,10 +134,27 @@ int main() {
         check(wait(retire.Get(), 2, 10000) && wait(idle.Get(), 3, 10000), "the second part waits for the hook's return");
         check(between == 1, "the between-parts hook ran exactly once");
         check(d.executed == 2, "executed callback for the hook's split");
-        std::printf("d4r_d3d12_split: all checks passed\n");
+        lists[0]->Close(); lists[1]->Close();
+        std::printf("d4r_d3d12_split, %s lists: all checks passed\n", name);
         return 0;
     } catch (const std::exception& e) {
-        std::printf("d4r_d3d12_split: FAILED: %s\n", e.what());
+        std::printf("d4r_d3d12_split, %s lists: FAILED: %s\n", name, e.what());
         return 1;
     }
+}
+
+int main(int argc, char** argv) {
+    // --warp: Microsoft's CPU renderer, no GPU needed
+    ComPtr<IDXGIAdapter> adapter;
+    if (argc > 1 && !std::strcmp(argv[1], "--warp")) {
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))))
+            return std::fputs("no WARP adapter\n", stderr), 1;
+    }
+    ComPtr<ID3D12Device> device;
+    const char* failure = "";
+    if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))) ||
+        !d4r_split::install(device.Get(), &failure))
+        return std::printf("d4r_d3d12_split: FAILED: no device or no hooks (%s)\n", failure), 1;
+    return run(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT) | run(device.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
 }

@@ -20,6 +20,7 @@ share the weights, so one hipnet.bin serves both variants.
 # shader and dispatch assume the render grid, so a K1 offsets blob is not interchangeable with this runtime.
 # Nothing else in the package changed meaning: the tensor offsets and the layer/input/output stages are the same.
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
@@ -565,9 +566,25 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
         'dec5': (1, 1, []),
         'dec4': (2, 1, ['-Gis']),
     } if use_wmma_split else {}
+    # RDNA 3 (the portable layers on AMD's driver). Times: RX 7700 XT, 32.0.32031, 1280x720 -> 2560x1440; the products, their
+    # order and every rounding stay, and so does every frame.
+    # - The layers with many windows pass their weight tiles through one queue that asks for a tile 4 to 8 products before
+    #   its use, across matrices, heads and MLP chunks (layer.comp AHEAD).
+    portable = not vkd3d and not gfx12 and not k_exact
+    ahead, ahead_deep = ['-DAHEAD=1', '-DQUEUE_H=8'], ['-DAHEAD=1', '-DQUEUE_H=6', '-DQUEUE_M=8', '-DTABLE_AHEAD=0']
+    portable_extra = {'dec0': ['-DAHEAD=1', '-DQUEUE_H=4'], **{name: ahead for name in ('enc1', 'enc2', 'dec2', 'dec1')},
+                      **{name: ahead_deep for name in ('enc3', 'dec3')}} if portable else {}
+    # - The three layers with the fewest windows run as two or three dispatches of many thread groups a window
+    #   (d3d12/layer_k_groups.hlsl; <layer>_s<n>.dxil, <layer>_split.bin: the groups per window of each). A thread group
+    #   stays on one compute unit, so one group a window left most of the GPU idle: enc4 0.056 -> 0.030 ms, dec5 0.143 ->
+    #   0.022, dec4 0.056 -> 0.033. The one-dispatch layers are still built: the runtime falls back to them when the
+    #   driver refuses a split shader, and with D4R_K_NO_SPLIT=1.
+    portable_groups = ('enc4', 'dec5', 'dec4') if portable and os.environ.get('K_GROUPS', '1') != '0' else ()
     dxc = hlsl_build.dxc_path() if transposed_schedule or not vkd3d else None
+    layer_builds = []
     for name, e in index.items():
         layer_ov = os.environ.get('K_DEFS_' + name.upper(), '').split()
+        (output / f'{name}_split.bin').unlink(missing_ok=True)      # of an earlier build for another target
         if name in transposed_schedule:
             pk, pn, kt_extra = transposed_schedule[name]
             extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
@@ -592,8 +609,9 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
         extra += ['-DD4R_COMPACT_HEAD=1'] if name == 'dec0' and use_compact_head else []
         extra += ['-DD4R_TOKEN_RAW_U4=1', '-DD4R_LLPC_LOADS=1'] if not vkd3d else []
         extra += ['-DD4R_AGS_ELEMENTWISE_ADD=1'] if vkd3d else []
+        extra += portable_extra.get(name, [])
         extra += layer_ov
-        hlsl_build.build(HERE / 'layer.comp', output / (name + '.dxil'), defines(e, extra), wave=32, unroll=True)
+        layer_builds.append((output / (name + '.dxil'), defines(e, extra)))
         if name in wmma_split_schedule:
             chpw, npw, sp_flags = wmma_split_schedule[name]
             C, NH, kind = e['C'], e['H'], e['kind']
@@ -608,6 +626,21 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
                 subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
                                 *sp_flags, '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, sp_extra),
                                 str(HERE / 'd3d12' / 'layer_k_t_split.hlsl'), '-Fo', str(output / f'{name}_s{p}.dxil')], check=True)
+        if name in portable_groups:
+            # (K_GROUPS_PHASE, groups per window): patch expand, attention per head, projection and MLP per token tile, merge
+            phases = ([(2, 4)] if e['kind'] == 'dec' else []) + [(0, e['H']), (1, 4)] + ([(3, 2)] if e['kind'] == 'enc' else [])
+            (output / f'{name}_split.bin').write_bytes(struct.pack('<6I', *([z for _, z in phases] + [0] * (6 - len(phases)))))
+            for n, (phase, _) in enumerate(phases):
+                # -Gis: layer.comp's sums keep their order because gelu's precise reaches them through shared memory;
+                # only phase 1 has a gelu here
+                subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                *([] if phase == 1 else ['-Gis']), '-I', str(HERE), '-I', str(HERE / 'd3d12'),
+                                *defines(e, ['-DD4R_WAVE_SIZE=32', f'-DK_GROUPS_PHASE={phase}', '-DMERGE_GROUPS=2', f'-DD4R_ACCUMULATE_F16={acc_f16}',
+                                             '-DD4R_WEIGHT_TILES_COLMAJOR=1'] + rounding + layer_ov),
+                                str(HERE / 'd3d12' / 'layer_k_groups.hlsl'), '-Fo', str(output / f'{name}_s{n}.dxil')], check=True)
+    # DXC takes one to two minutes for a deep layer whose weights pass through the queue: four compilers at a time
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+        list(pool.map(lambda job: hlsl_build.build(HERE / 'layer.comp', *job, wave=32, unroll=True), layer_builds))
     out_approx = ['-DK_AMD_HIRES_BILINEAR=1'] if fast_approx else []
     hires_def = ['-DD4R_HIRES_R16G16=1'] if use_r16g16 else []
     win_out_base = ['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=0',
@@ -629,6 +662,7 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
         # Four lanes share each token's input feature reduction. On RADV and
         # RDNA4 Windows D3D12, wave64 SM6.6 cuts input-stage latency cleanly.
         base = hist + out_ldr_define + reconstruction + out_approx + hires_def + (opt if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1'])
+        base += ['-DD4R_OUTPUT_UNROLL=1'] if portable else []
         hlsl_build.build(HERE / 'output_k.comp', output / f'output_k{tag}.dxil',
                          base + os.environ.get('K_DEFS_OUTPUT_K', '').split(), wave=64, profile=stage_profile)
         hlsl_build.build(HERE / 'output_k.comp', output / f'output_k_rgb10{tag}.dxil', ['-DOUTPUT_RGB10=1'] + base,
@@ -656,6 +690,12 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
                         str(HERE / 'd3d12' / 'exposure_k2.hlsl'), '-Fo', str(output / 'exposure_k2.dxil')], check=True)
     if not vkd3d:
         (output / 'd3d12_k_layout.bin').write_bytes(b'D4RKLY01' + (b'gfx12\0\0\0' if gfx12 else b'portable'))
+    # d3d12_k_relu.bin: portable layers whose enc0 is right on RDNA3 (coopmat_ags.hlsli d4rReluAcc). Portable packages from
+    # before 2026-12-22 have no such file; the runtime keeps their DXIL network off RDNA3 where the HIP layers can run.
+    if vkd3d or gfx12:
+        (output / 'd3d12_k_relu.bin').unlink(missing_ok=True)
+    else:
+        (output / 'd3d12_k_relu.bin').write_bytes(b'D4RKRL01')
     marker = output / 'd3d12_layer_cbv.bin'
     packed_weights = output / 'weights_d3d12.bin'
     packed_weights.write_bytes(b'D4RWTB01' + d3d12_weight_tiles(index, (output / 'weights.bin').read_bytes(), llpc=not vkd3d, wvo_scaled=wvo_scaled and transposed))

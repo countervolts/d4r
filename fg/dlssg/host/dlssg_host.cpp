@@ -287,6 +287,7 @@ void setupCubin(const std::wstring& dir)
     c.accFast = !exact && iniUInt(L"AccFast", 1) != 0;
     c.texHw = !exact && iniUInt(L"TexHw", 1) != 0;
     c.groups = iniUInt(L"Groups", 1) != 0;
+    c.groupsFirst = iniUInt(L"GroupsFirst", fgCacheRdna4(c.cacheDir) ? 1 : 0) != 0;
     c.trace = iniUInt(L"Trace", 0) != 0;
     c.gpuSync = iniUInt(L"GpuSync", 1) != 0;
     c.splitBarriers = iniUInt(L"SplitBarriers", 0) != 0;

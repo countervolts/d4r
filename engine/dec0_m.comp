@@ -104,7 +104,8 @@ static D4rEO EO;
 // identity here. The software rounding per value (fp8_soft.glsl, 34 a lane) took longer: RX 9070 XT, 854x480 ->
 // 2560x1440, the expansion 46 -> 38 us, the same output
 f16vec4 q8(f16vec4 v) { return v; }
-// four FP8 codes (a word) as two binary16 pairs via hardware AGS FP8->f16 conversion (exact for non-NaN codes)
+// four FP8 codes (a word) as two binary16 pairs via hardware AGS FP8->f16 conversion (exact for non-NaN codes). RDNA 4
+// only: RDNA 3 has no FP8 matrices, and AMD's driver (32.0.32031) returns the codes unconverted there, without an error
 uint2 fp8Halves(uint v)
 {
     const Matrix16 r = convert(MatrixB8, MatrixAcc16, 0, m16(uint2(v, 0u)));
@@ -303,8 +304,9 @@ void main()
     [unroll] for (uint kt = 0u; kt < 4u; ++kt)
     {
         const uint w = TK_W + row * 18u + 4u * kt;
-        const uint2 h0 = fp8Halves(matrixShared[w]), h1 = fp8Halves(matrixShared[w + 1u]);
-        const uint2 h2 = fp8Halves(matrixShared[w + 2u]), h3 = fp8Halves(matrixShared[w + 3u]);
+        // in integer arithmetic, not fp8Halves: that needs RDNA 4's FP8 matrices
+        const uint2 h0 = e4m3Unpack4(matrixShared[w]), h1 = e4m3Unpack4(matrixShared[w + 1u]);
+        const uint2 h2 = e4m3Unpack4(matrixShared[w + 2u]), h3 = e4m3Unpack4(matrixShared[w + 3u]);
         a[kt][0] = uint4(h0, h1); a[kt][1] = uint4(h2, h3);
     }
     [unroll] for (uint n = 0u; n < 5u; ++n)

@@ -144,8 +144,19 @@ shared uint XL[4 * 128];   // [wave][positions 0 - 7, 8 - 15][lane & 15][4 words
 #else
 #define G11_BWX(dst, W_) G11_BW(dst, W_)
 #endif
+#if defined(RR2_HIP) && (!defined(RR2_PHASE) || RR2_PHASE == 0)
+// (the uniform part q and the lane's part r apart, glslUniform. Whole stages only: LLVM fails on enc3's first phase.)
+#define G11_LD2U(dst, q, r) { const uvec4* const p_ = glslUniform(w128.w + (q)); const uint r_ = (r); const uvec4 u0_ = p_[r_], u1_ = p_[r_ + 1u]; f16vec2 l_; \
+    l_ = unpackFloat2x16(u0_.x); (dst)[0] = l_.x; (dst)[1] = l_.y; l_ = unpackFloat2x16(u0_.y); (dst)[2] = l_.x; (dst)[3] = l_.y; \
+    l_ = unpackFloat2x16(u0_.z); (dst)[4] = l_.x; (dst)[5] = l_.y; l_ = unpackFloat2x16(u0_.w); (dst)[6] = l_.x; (dst)[7] = l_.y; \
+    l_ = unpackFloat2x16(u1_.x); (dst)[8] = l_.x; (dst)[9] = l_.y; l_ = unpackFloat2x16(u1_.y); (dst)[10] = l_.x; (dst)[11] = l_.y; \
+    l_ = unpackFloat2x16(u1_.z); (dst)[12] = l_.x; (dst)[13] = l_.y; l_ = unpackFloat2x16(u1_.w); (dst)[14] = l_.x; (dst)[15] = l_.y; }
+#define LDA(dst, base, k, mt, kt) G11_LD2U(dst, (W_WPOS + (base) + RR2_AZ) / 8u + 32u * ((mt) * ((k) / 16u) + (kt)), 2u * g11_row(gl_SubgroupInvocationID & 15u))
+#define LDB(dst, base, n, kt, nt) G11_LD2U(dst, (W_WPOS + (base) + RR2_AZ) / 8u + 32u * ((kt) * ((n) / 16u) + (nt)), 2u * (gl_SubgroupInvocationID & 15u))
+#else
 #define LDA(dst, base, k, mt, kt) G11_LD2(dst, (W_WPOS + (base) + RR2_AZ) / 8u + 32u * ((mt) * ((k) / 16u) + (kt)) + 2u * g11_row(gl_SubgroupInvocationID & 15u))
 #define LDB(dst, base, n, kt, nt) G11_LD2(dst, (W_WPOS + (base) + RR2_AZ) / 8u + 32u * ((kt) * ((n) / 16u) + (nt)) + 2u * (gl_SubgroupInvocationID & 15u))
+#endif
 // Accumulators that carry the products' scale 2^-16 (K32 multiplies by it before the products): a chain that starts
 // from a bias reads it from the weight file's scaled float32 copy (W_FSC, engine/rr/widen_weights.py --pos), and an
 // accumulator carried across a loop stays scaled, so no step multiplies. K32P: a scaled accumulator in, the rounded
@@ -161,10 +172,21 @@ shared uint XL[4 * 128];   // [wave][positions 0 - 7, 8 - 15][lane & 15][4 words
 #define BVSP(X, stride, n, i) w32f.w[(W_FSC + W_##X##_F + (stride) * (n) + RR2_AZ) / 4u + (i)]
 #define K32P(acc, a0, b0, a1, b1) { (acc) = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), (acc))); \
     [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = rnd16((acc)[i_] * 65536.0); }
+#ifdef RR2_HIP
+#define K32S(acc, a0, b0, a1, b1) { (acc) = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), (acc))); \
+    [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = glslRnd16Scaled((acc)[i_]); }
+#else
 #define K32S(acc, a0, b0, a1, b1) { (acc) = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), (acc))); \
     [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = rnd16((acc)[i_] * 65536.0) * 1.52587890625e-05; }
+#endif
 #define K32C(last, acc, a0, b0, a1, b1) { if (last) K32P(acc, a0, b0, a1, b1) else K32S(acc, a0, b0, a1, b1) }
+#ifdef RR2_HIP
+// (LLVM makes float16_t(x * 65536.0) a v_fma_mixlo_f16 with +0 added, which turns a sum that rounded to -0 into +0. The sign
+// of a zero operand can decide a tie in a later matrix instruction: one token of 24 frames, RX 7700 XT, 2026-12-22.)
+#define UNS(x) glslTimes65536(x)
+#else
 #define UNS(x) ((x) * 65536.0)
+#endif
 #if defined(RR2_VO) && (!defined(RR2_WU) || !defined(G11_RELAX) || MT != 2 || RR2_PHASE != 0)
 #error RR2_VO is for the ultra build's C = 32 stages (unscaled weights, relaxed, one phase)
 #endif
@@ -234,7 +256,11 @@ shared uint XL[4 * 128];   // [wave][positions 0 - 7, 8 - 15][lane & 15][4 words
 #ifdef G11_DIRECT
 // q8(act(h)) widened, from the weight file's widened copy of the table (W_WIDE): that copy turns the NaN code into a
 // NaN; RR_G11_FAST's widening (g11_sc4) clears bit 14, which only that code sets (RR2_ACT14: widen_weights.py did)
+#ifdef RR2_HIP
+#define ACTW(h) glslTable16(w16u.w + (W_WIDE + W_ACT), h)
+#else
 #define ACTW(h) uint(w16u.w[W_WIDE + W_ACT + bh(h)])
+#endif
 #ifdef RR2_ACT14
 #define ACTM(x) (x)
 #else
@@ -343,6 +369,66 @@ uint g11_codesP(uint ma, uint mb, uint sa, uint sb)
 #else
 #define K32E(last, acc, a0, b0, a1, b1) K32C(last, acc, a0, b0, a1, b1)
 #define WSUM(src, i) g11_wid2(f16vec2(float16_t((src)[i]), float16_t((src)[(i) + 1])))
+#endif
+#if defined(RR2_HIP) && defined(RR2_HALF) && RR2_PHASE == 0 && defined(RR2_ACT14)
+#define RR2_HX 1
+#endif
+#ifdef RR2_HX
+#if KIND == 2 && C > 128
+#define RR2_ZN 1   // (dec4_0: no register to spare)
+#endif
+#ifndef RR2_ZN
+#define RR2_ZN 1
+#endif
+uint rr2_zh[8];   // RR2_ZN registers whose high halves are zero (glslCode16)
+#define K32A(last, acc, a0, b0, a1, b1) K32E(last, acc, a0, b0, a1, b1)
+#define ACT8A(dst, h) { uvec4 aw_; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
+    aw_[i_ >> 1] = pack32(u16vec2(glslLookup16(w16u.w + (W_WIDE + W_ACT), (h)[i_], rr2_zh[i_ % RR2_ZN]), glslLookup16(w16u.w + (W_WIDE + W_ACT), (h)[i_ + 1], rr2_zh[(i_ + 1) % RR2_ZN]))); G11_BWX(dst, aw_) }
+#else
+#define K32A(last, acc, a0, b0, a1, b1) K32C(last, acc, a0, b0, a1, b1)
+#define ACT8A(dst, h) ACT8(dst, h)
+#endif
+#if defined(RR2_HX) && C <= 96
+#define RR2_RES 1   // (not the deep stages: there LLVM runs out of registers with it)
+#define K32H2(h_, a0, b0, a1, b1) { RAC t_; [[unroll]] for (int q_ = 0; q_ < 4; ++q_) { t_[2 * q_] = glslScaledLo((h_)[q_]); t_[2 * q_ + 1] = glslScaledHi((h_)[q_]); } \
+    t_ = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), t_)); \
+    [[unroll]] for (int q_ = 0; q_ < 4; ++q_) (h_)[q_] = f16vec2(float16_t(t_[2 * q_] * 65536.0), float16_t(t_[2 * q_ + 1] * 65536.0)); }
+#define BVH(dst, X, m) { static_assert(W_##X % 16u == 0u, "bias tile not aligned"); const uvec4* const p_ = glslUniform(w128.w + W_##X / 16u + 2u * (m)); const uvec4 b_ = p_[hl]; [[unroll]] for (int q_ = 0; q_ < 4; ++q_) (dst)[q_] = unpackFloat2x16(b_[q_]); }
+#endif
+#ifdef RR2_RES
+#define K32R(acc, a0, b0, a1, b1) K32H2(acc, a0, b0, a1, b1)
+#define ACCH(acc, i) (acc)[(i) >> 1]
+#else
+#define K32R(acc, a0, b0, a1, b1) K32S(acc, a0, b0, a1, b1)
+#define ACCH(acc, i) f16vec2(float16_t(UNS((acc)[i])), float16_t(UNS((acc)[(i) + 1])))
+#endif
+#if defined(RR2_HX) && !(KIND == 2 && C > 128)   // (not dec4_0: registers)
+#undef LD8BP
+#define LD8BP(m, ARR, off, stride) { const uint b_ = (off) + (gl_SubgroupInvocationID & 15u) * (stride) + (gl_SubgroupInvocationID >= 16u ? 2u : 0u); \
+    const uvec2 s0_ = g11_sc4p(ARR[b_]), s1_ = g11_sc4p(ARR[b_ + 1u]); const uvec4 q_ = uvec4(s0_.x, s0_.y, s1_.x, s1_.y); G11_BW(m, q_) }
+#ifndef RR_G11_XA_SHUFFLE
+#define RR_G11_XA_SHUFFLE 1
+#endif
+#endif
+#if defined(RR2_HX) && (KIND == 1 || (KIND == 2 && C <= 96) || KIND == 4)
+#define RR2_OWN 1
+#define OWN_ST(m, src) [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) rr2_xw[m][i_ >> 1] = WSUM(src, i_);
+#define OWN_A(dst, W_) { const uint la_ = g11_row(gl_SubgroupInvocationID & 15u), lb_ = la_ | 16u; f16vec2 l_; \
+    l_ = unpackFloat2x16(subgroupShuffle((W_).x, la_)); (dst)[0] = l_.x; (dst)[1] = l_.y; l_ = unpackFloat2x16(subgroupShuffle((W_).z, la_)); (dst)[2] = l_.x; (dst)[3] = l_.y; \
+    l_ = unpackFloat2x16(subgroupShuffle((W_).x, lb_)); (dst)[4] = l_.x; (dst)[5] = l_.y; l_ = unpackFloat2x16(subgroupShuffle((W_).z, lb_)); (dst)[6] = l_.x; (dst)[7] = l_.y; \
+    l_ = unpackFloat2x16(subgroupShuffle((W_).y, la_)); (dst)[8] = l_.x; (dst)[9] = l_.y; l_ = unpackFloat2x16(subgroupShuffle((W_).w, la_)); (dst)[10] = l_.x; (dst)[11] = l_.y; \
+    l_ = unpackFloat2x16(subgroupShuffle((W_).y, lb_)); (dst)[12] = l_.x; (dst)[13] = l_.y; l_ = unpackFloat2x16(subgroupShuffle((W_).w, lb_)); (dst)[14] = l_.x; (dst)[15] = l_.y; }
+#endif
+#ifdef RR2_HX
+#define BVU(acc, at, r) { const uvec4* const p_ = glslUniform(w128.w + (at) / 16u); const uint r_ = (r); const uvec4 u0_ = p_[r_], u1_ = p_[r_ + 1u]; \
+    [[unroll]] for (int i_ = 0; i_ < 4; ++i_) { (acc)[i_] = uintBitsToFloat(u0_[i_]); (acc)[i_ + 4] = uintBitsToFloat(u1_[i_]); } }
+#define BVT(acc, X, m) { static_assert((W_FSC + W_##X##_F) % 16u == 0u, "bias tile not aligned"); BVU(acc, W_FSC + W_##X##_F + 64u * (m), 2u * hl) }
+#define BVST(acc, X, stride, n, m) { static_assert((W_FSC + W_##X##_F) % 16u == 0u && (stride) % 16u == 0u, "bias tile not aligned"); BVU(acc, W_FSC + W_##X##_F + (stride) * (n) + 64u * (m), 2u * hl) }
+#define BVTH(acc) BVT(acc, BH, 0u)
+#else
+#define BVTH(acc) [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = BVP(BH, 8u * hl + uint(i_));
+#define BVT(acc, X, m) [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = BVP(X, 16u * (m) + 8u * hl + uint(i_));
+#define BVST(acc, X, stride, n, m) [[unroll]] for (int i_ = 0; i_ < 8; ++i_) (acc)[i_] = BVSP(X, stride, n, 16u * (m) + 8u * hl + uint(i_));
 #endif
 #undef G11_BWA
 #define G11_BWA(dst, src) { uvec4 w_; [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) w_[i_ >> 1] = WSUM(src, i_); G11_BWX(dst, w_) }
@@ -814,6 +900,9 @@ void main()
     const uint tid = gl_LocalInvocationIndex, wv = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint hl = lane >> 4u, col = lane & 15u;
     RR_ZERO16 = uint16_t(gl_NumWorkGroups.z - 1u);
+#ifdef RR2_HX
+    [[unroll]] for (int i = 0; i < 8; ++i) rr2_zh[i] = 0u;
+#endif
 #if defined(RR2_STEPS) || defined(RR2_ADDR)
     rr2_z = gl_NumWorkGroups.z - 1u;
 #endif
@@ -828,6 +917,9 @@ void main()
     const int tx = x0 + int(t & 7u), ty = y0 + int(t >> 3u);
     const bool inside = tx >= 0 && ty >= 0 && tx < ex && ty < ey;
 
+#ifdef RR2_OWN
+    uvec4 rr2_xw[MT];   // the block's input, this lane's token and channels (4 widened pairs per tile)
+#endif
     // ---------------------------------------------------------------- the block's input x: one token per thread
 #if RR2_PHASE == 3 || RR2_PHASE == 4   // (phases 3 and 4 start from the record)
 #elif KIND == 2 && RR2_PHASE == 1
@@ -864,12 +956,12 @@ void main()
 #endif
         RAC X[MT];
         [[unroll]] for (uint m = 0u; m < MT; ++m)
-            [[unroll]] for (int i = 0; i < 8; ++i) X[m][i] = BVP(EBU, 16u * m + 8u * hl + uint(i));
+            BVT(X[m], EBU, m)
         [[unroll]] for (uint br = 0u; br < 2u; ++br) {
             B8 Hb[2];
             [[unroll]] for (uint c = 0u; c < 2u; ++c) {
                 RAC h;
-                [[unroll]] for (int i = 0; i < 8; ++i) h[i] = BVSP(EBD0, EBRANCHB, br, 16u * c + 8u * hl + uint(i));
+                BVST(h, EBD0, EBRANCHB, br, c)
 #if defined(RR2_XF12) && defined(RR2_XF_ARENA)
                 {
                     A8 a0, a1, a2;
@@ -880,7 +972,7 @@ void main()
                     // and hold tile 3's positions 0 - 7 now, so the products add up in the same order (the same binary32
                     // bits for 12.6 million random sums, RX 7700 XT)
                     h = coopMatMulAdd(a2, fb[2], h);
-#ifndef RR2_WU
+#if !defined(RR2_WU) && !defined(RR2_HX)
                     [[unroll]] for (int i_ = 0; i_ < 8; ++i_) h[i_] = rnd16(h[i_] * 65536.0);
 #endif
                 }
@@ -888,10 +980,10 @@ void main()
                 [[unroll]] for (uint kt = 0u; kt < 4u; kt += 2u) {
                     A8 a0, a1;
                     LDA(a0, W_EWD0 + EBRANCH * br, 64u, c, kt); LDA(a1, W_EWD0 + EBRANCH * br, 64u, c, kt + 1u);
-                    K32C(kt + 2u >= 4u, h, a0, fb[kt], a1, fb[kt + 1u])
+                    K32A(kt + 2u >= 4u, h, a0, fb[kt], a1, fb[kt + 1u])
                 }
 #endif
-                ACT8(Hb[c], h)
+                ACT8A(Hb[c], h)
             }
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
                 A8 a0, a1;
@@ -900,7 +992,11 @@ void main()
             }
         }
         [[unroll]] for (uint m = 0u; m < MT; ++m) {
+#ifdef RR2_OWN
+            OWN_ST(m, X[m])
+#else
             SHQ8STB(X[m], XT, wv * 4u * C + 4u * m, C / 4u)
+#endif
         }
     }
     barrier();
@@ -921,13 +1017,17 @@ void main()
         barrier();   // every wave has its part of GT in registers: XT takes its place
         [[unroll]] for (uint m = 0u; m < MT; ++m) {
             RAC a;
-            [[unroll]] for (int i = 0; i < 8; ++i) a[i] = BVP(B1, 16u * m + 8u * hl + uint(i));
+            BVT(a, B1, m)
             [[unroll]] for (uint kt = 0u; kt < 8u; kt += 2u) {
                 A8 w0, w1;
                 LDA(w0, W_W1, 128u, m, kt); LDA(w1, W_W1, 128u, m, kt + 1u);
                 K32E(kt + 2u >= 8u, a, w0, gb[kt], w1, gb[kt + 1u])
             }
+#ifdef RR2_OWN
+            OWN_ST(m, a)
+#else
             SHQ8STB(a, XT, wv * 4u * C + 4u * m, C / 4u)
+#endif
         }
     }
     barrier();
@@ -947,7 +1047,7 @@ void main()
         for (uint mm = 0u; mm < MT; ++mm) {
             const uint m = MT * wv + mm;
             RAC a;
-            [[unroll]] for (int i = 0; i < 8; ++i) a[i] = BVP(BE, 16u * m + 8u * hl + uint(i));
+            BVT(a, BE, m)
             [[unroll]] for (uint kt = 0u; kt < CL / 16; kt += 2u) {
                 A8 w0, w1;
                 LDA(w0, W_WE, CL, m, kt); LDA(w1, W_WE, CL, m, kt + 1u);
@@ -993,7 +1093,9 @@ void main()
                 [[unroll]] for (int i = 0; i < 8; ++i) arena.w[scRv(m, i)] = uint(float16BitsToUint16(xr[m][i]));   // x for phase 2
 #endif
                 const uint xa = (16u * wv + col) * (C / 4u) + 4u * m + 2u * hl;
-#ifdef RR2_HALF
+#ifdef RR2_OWN
+                [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) rr2_xw[m][i_ >> 1] = g11_wid2v(f16vec2(xr[m][i_], xr[m][i_ + 1]));
+#elif defined(RR2_HALF)
                 [[unroll]] for (int h2 = 0; h2 < 2; ++h2) {
                     const f16vec2 a_ = f16vec2(xr[m][4 * h2], xr[m][4 * h2 + 1]), b_ = f16vec2(xr[m][4 * h2 + 2], xr[m][4 * h2 + 3]);
                     XT[xa + uint(h2)] = g11_codesP(g11_mag2v(a_), g11_mag2v(b_), packFloat2x16(a_), packFloat2x16(b_));
@@ -1022,9 +1124,14 @@ void main()
 #else
     // ---------------------------------------------------------------- attention: the heads' out-projections sum up
 #if RR2_PHASE == 0 || RR2_PHASE == 2
+#ifdef RR2_RES
+    f16vec2 AT[MT][4];
+    [[unroll]] for (uint m = 0u; m < MT; ++m) BVH(AT[m], BO, m)
+#else
     RAC AT[MT];
     [[unroll]] for (uint m = 0u; m < MT; ++m)
         [[unroll]] for (int i = 0; i < 8; ++i) AT[m][i] = BVP(BO, 16u * m + 8u * hl + uint(i));   // (scaled, K32S)
+#endif
 #endif
 #if RR2_PHASE == 2
 #ifdef RR_GFX11
@@ -1036,7 +1143,7 @@ void main()
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
                 A8 a0, a1;
                 LDA(a0, W_WO0 + HEAD * hd, 32u, m, 0u); LDA(a1, W_WO0 + HEAD * hd, 32u, m, 1u);
-                K32S(AT[m], a0, Ob[0], a1, Ob[1])
+                K32R(AT[m], a0, Ob[0], a1, Ob[1])
             }
         }
     }
@@ -1070,6 +1177,10 @@ void main()
     // C = 32: the wave's XT operands (token tile wv, the one K-pair) widened once for every head
     B8 xb0, xb1;
     A8 xa0, xa1;
+#ifdef RR2_OWN
+    G11_BW(xb0, rr2_xw[0]) G11_BW(xb1, rr2_xw[1])
+    OWN_A(xa0, rr2_xw[0]) OWN_A(xa1, rr2_xw[1])
+#else
     SH8B(xb0, XT, wv * 4u * C, C / 4u);
     SH8B(xb1, XT, wv * 4u * C + 4u, C / 4u);
 #ifdef RR_G11_XA_SHUFFLE
@@ -1078,6 +1189,7 @@ void main()
 #else
     SH8A(xa0, XT, wv * 4u * C, C / 4u);
     SH8A(xa1, XT, wv * 4u * C + 4u, C / 4u);
+#endif
 #endif
 #endif
     [[dont_unroll]] for (uint hd = 0u; hd < NH; ++hd) {
@@ -1109,6 +1221,10 @@ void main()
 #ifndef RR2_XT_HOIST
                 B8 xb0, xb1;
                 A8 xa0, xa1;
+#ifdef RR2_OWN
+                G11_BW(xb0, rr2_xw[kt]) G11_BW(xb1, rr2_xw[kt + 1u])
+                OWN_A(xa0, rr2_xw[kt]) OWN_A(xa1, rr2_xw[kt + 1u])
+#else
                 SH8B(xb0, XT, n * 4u * C + 4u * kt, C / 4u);
                 SH8B(xb1, XT, n * 4u * C + 4u * kt + 4u, C / 4u);
 #ifdef RR_G11_XA_SHUFFLE
@@ -1119,6 +1235,7 @@ void main()
 #else
                 SH8A(xa0, XT, n * 4u * C + 4u * kt, C / 4u);
                 SH8A(xa1, XT, n * 4u * C + 4u * kt + 4u, C / 4u);
+#endif
 #endif
 #endif
                 [[unroll]] for (uint c = 0u; c < 2u; ++c) {
@@ -1237,6 +1354,8 @@ void main()
 #if defined(RR2_KMERGE)
                         const uint o2_ = o_ + (kt * 4u) * 256u;   // tiles 2kt (o_ + kt * 1024) and 2kt + 1
                         [[unroll]] for (int i_ = 0; i_ < 8; ++i_) b_[i_] = 0.5 * (w32f.w[W_FSC / 4u + o2_ + uint(i_)] + w32f.w[W_FSC / 4u + o2_ + 1024u + uint(i_)]);
+#elif defined(RR2_HX)
+                        BVU(b_, W_FSC + W_BIAS0_F + HEAD * hd + (kt * 4u + wv) * 1024u, 4u * (gl_SubgroupInvocationID & 15u) + 2u * (gl_SubgroupInvocationID >> 4u))
 #elif defined(RR2_WPOS)
                         [[unroll]] for (int i_ = 0; i_ < 8; ++i_) b_[i_] = w32f.w[W_FSC / 4u + o_ + uint(i_)];   // (scaled copy)
 #else
@@ -1252,7 +1371,9 @@ void main()
                     ACC p_ = coopMatMulAdd(k1, Qb[1], coopMatMulAdd(k0, Qb[0], b_));
 #endif
 #ifdef RR_GFX11
-#ifndef G11_RELAX
+#ifdef RR2_HX
+                    [[unroll]] for (int i_ = 0; i_ < 8; ++i_) e[kt][i_] = hb(glslLookup16(w16u.w + W_CUBIC / 2u, p_[i_], rr2_zh[i_ % RR2_ZN]));
+#elif !defined(G11_RELAX)
                     [[unroll]] for (int i_ = 0; i_ < 8; ++i_) c[i_] = float16_t(p_[i_] * 65536.0);
 #else
                     [[unroll]] for (uint q_ = 0u; q_ < 4u; ++q_) { const f16vec2 g_ = g11_cubic2(p_[2u * q_], p_[2u * q_ + 1u]); e[kt][2u * q_] = g_.x; e[kt][2u * q_ + 1u] = g_.y; }
@@ -1262,8 +1383,12 @@ void main()
 #endif
                 }
 #endif
-#ifndef G11_RELAX
+#if !defined(G11_RELAX) && !defined(RR2_HX)
+#ifdef RR2_HIP
+                [[unroll]] for (int i = 0; i < 8; ++i) e[kt][i] = hb(glslTable16(w16u.w + W_CUBIC / 2u, c[i]));
+#else
                 [[unroll]] for (int i = 0; i < 8; ++i) e[kt][i] = hb(uint(w16u.w[W_CUBIC / 2u + bh(c[i])]));
+#endif
 #endif
             }
             // key slot 16kt + 8hl + i is NVIDIA's column 8j + 2tt + half with j = 4(kt >> 1) + (kt & 1) + 2((i >> 1) & 1),
@@ -1372,7 +1497,7 @@ void main()
         [[unroll]] for (uint m = 0u; m < MT; ++m) {
             A8 a0, a1;
             LDA(a0, W_WO0 + HEAD * hd, 32u, m, 0u); LDA(a1, W_WO0 + HEAD * hd, 32u, m, 1u);
-            K32S(AT[m], a0, Ob[0], a1, Ob[1])
+            K32R(AT[m], a0, Ob[0], a1, Ob[1])
         }
 #endif
     }
@@ -1406,14 +1531,18 @@ void main()
 #endif
 #ifdef G11_PK
 #if KIND != 2
+#ifdef RR2_OWN
+        const uvec4 xs_ = rr2_xw[m];
+#else
         const uvec2 xs0_ = g11_sc4p(XT[xa]), xs1_ = g11_sc4p(XT[xa + 1u]);
         const uvec4 xs_ = uvec4(xs0_.x, xs0_.y, xs1_.x, xs1_.y);   // x widened, the pairs (i, i + 1) for i = 0, 2, 4, 6
+#endif
 #endif
 #if RR2_PHASE == 2
         f16vec2 nr_[2];
 #endif
         [[unroll]] for (int i = 0; i < 8; i += 2) {
-            const f16vec2 a_ = f16vec2(float16_t(UNS(AT[m][i])), float16_t(UNS(AT[m][i + 1])));
+            const f16vec2 a_ = ACCH(AT[m], i);
             precise f16vec2 p_ = a_ * f16vec2(s1);
 #if KIND == 2
             precise f16vec2 r_ = f16vec2(xr[m][i], xr[m][i + 1]) + p_;
@@ -1483,9 +1612,14 @@ void main()
     return;
 #else
 #if RR2_PHASE != 3
+#ifdef RR2_RES
+    f16vec2 ML[MT][4];
+    [[unroll]] for (uint m = 0u; m < MT; ++m) BVH(ML[m], BU, m)
+#else
     RAC ML[MT];
     [[unroll]] for (uint m = 0u; m < MT; ++m)
         [[unroll]] for (int i = 0; i < 8; ++i) ML[m][i] = BVP(BU, 16u * m + 8u * hl + uint(i));   // (scaled, K32S)
+#endif
 #endif
 #if RR2_PHASE == 4
 #ifdef RR_GFX11
@@ -1497,7 +1631,7 @@ void main()
             [[unroll]] for (uint m = 0u; m < MT; ++m) {
                 A8 a0, a1;
                 LDA(a0, w2, 32u, m, 0u); LDA(a1, w2, 32u, m, 1u);
-                K32S(ML[m], a0, Hb[0], a1, Hb[1])
+                K32R(ML[m], a0, Hb[0], a1, Hb[1])
             }
         }
     }
@@ -1562,17 +1696,17 @@ void main()
 #else
         [[unroll]] for (uint c = 0u; c < 2u; ++c) {
             RAC h;
-            [[unroll]] for (int i = 0; i < 8; ++i) h[i] = BVSP(BD0, BRANCHB, br, 16u * c + 8u * hl + uint(i));
+            BVST(h, BD0, BRANCHB, br, c)
             [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
                 A8 a0, a1;
                 LDA(a0, w1, C, c, kt); LDA(a1, w1, C, c, kt + 1u);
-                K32C(kt + 2u >= MT, h, a0, Nb[kt], a1, Nb[kt + 1u])
+                K32A(kt + 2u >= MT, h, a0, Nb[kt], a1, Nb[kt + 1u])
             }
 #if RR2_PHASE == 3 && defined(RR_GFX11)
             { F8V hc_ = uvec2(0u); [[unroll]] for (int i_ = 0; i_ < 8; ++i_) hc_[i_ >> 2] |= ACTQ(float16_t(h[i_])) << TOK_SHIFT(i_);
               G11_ST(hc_, arena.w, scBase() + SC_HB + (br * 4u + wv) * 128u + c * 64u, 4u) }
 #else
-            ACT8(Hb[c], h)
+            ACT8A(Hb[c], h)
 #endif
         }
 #if RR2_PHASE == 3
@@ -1583,7 +1717,7 @@ void main()
         [[unroll]] for (uint m = 0u; m < MT; ++m) {
             A8 a0, a1;
             LDA(a0, w2, 32u, m, 0u); LDA(a1, w2, 32u, m, 1u);
-            K32S(ML[m], a0, Hb[0], a1, Hb[1])
+            K32R(ML[m], a0, Hb[0], a1, Hb[1])
         }
 #endif
 #endif
@@ -1602,7 +1736,7 @@ void main()
         [[unroll]] for (int i = 0; i < 8; i += 2) {
             const uint w = (t * 32u + inter(16u * m + 8u * hl + uint(i))) >> 1u;
             RSW(w) = packFloat2x16(f16vec2(float16_t(rv[m][i]), float16_t(rv[m][i + 1])));
-            MSW(w) = packFloat2x16(f16vec2(float16_t(UNS(ML[m][i])), float16_t(UNS(ML[m][i + 1]))));
+            MSW(w) = packFloat2x16(ACCH(ML[m], i));
         }
 #else
     [[unroll]] for (uint m = 0u; m < MT; ++m)
@@ -1636,7 +1770,7 @@ void main()
                 f16vec2 y2[2];
                 [[unroll]] for (int b2 = 0; b2 < 2; ++b2) {
                     const int i = 4 * h2 + 2 * b2;
-                    const f16vec2 a_ = f16vec2(float16_t(UNS(ML[m][i])), float16_t(UNS(ML[m][i + 1])));
+                    const f16vec2 a_ = ACCH(ML[m], i);
                     precise f16vec2 p_ = a_ * f16vec2(s2);
                     precise f16vec2 y_ = f16vec2(rv[m][i], rv[m][i + 1]) + p_;
                     y2[b2] = y_;
@@ -1696,7 +1830,7 @@ void main()
 #if GUIDE || KIND == 3 || KIND == 4
     {   // the guide head (rows 0-3 on lanes 0-15)
         RAC hv;
-        [[unroll]] for (int i = 0; i < 8; ++i) hv[i] = BVP(BH, 8u * hl + uint(i));
+        BVTH(hv)
         [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
             A8 a0, a1;
             LDA(a0, W_WH, C, 0u, kt); LDA(a1, W_WH, C, 0u, kt + 1u);
@@ -1752,7 +1886,7 @@ void main()
         RAC a[MW];
         [[unroll]] for (uint j = 0u; j < MW; ++j) {
             const uint m = min(wv + 4u * j, CM / 16u - 1u);
-            [[unroll]] for (int i = 0; i < 8; ++i) a[j][i] = BVP(BM, 16u * m + 8u * hl + uint(i));
+            BVT(a[j], BM, m)
         }
         [[unroll]] for (uint ks = 0u; ks < C / 8u; ++ks) {
             B8 g0, g1;

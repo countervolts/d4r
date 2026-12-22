@@ -5,11 +5,15 @@
 // second list d4r owns, and ExecuteCommandLists submits the first part, a queue Wait until `fence` reaches `value`
 // (signalled once DLSS has written its result), then the second part. The game sees one list.
 //
-// Recording is redirected by replacing every recording method of ID3D12GraphicsCommandList (vtable slots from
-// ClearState on) with a generic forwarding stub: it maps the list being called to the list it records into, keeps
-// every argument register as it was and jumps to the original method, so no method needs its own wrapper. Close
-// closes both parts; Reset of a part that was never executed drops the split (discarded). The second part starts
-// with no bound state, as NGX's evaluate leaves the list's state undefined for the caller anyway.
+// While a list is split, its vtable pointer leads to a table of d4r's own: Close closes both parts and puts the list's
+// own table back, and every recording method (vtable slots from ClearState on) is a generic forwarding stub that
+// keeps every argument register as it was, puts the second list in place of the game's and jumps to the second list's
+// own method, so no method needs its own wrapper. No other list is touched. The table is swapped on the object because
+// lists do not all share one: compute lists have their own, and with D3D12 1.618 and AMD's driver every list gets a
+// private one at its first Reset (hooks in the shared one then never saw a Close: every split was lost, each frame
+// waited 2 s for it, and the network never ran; Subliminal, 2026-12-22). Reset of a part that was never executed drops
+// the split (discarded). The second part starts with no bound state, as NGX's evaluate leaves the list's state
+// undefined for the caller anyway.
 //
 // Include in one translation unit; needs d4r_d3d12_submit.h's hooks (installed first).
 #pragma once
@@ -20,11 +24,14 @@
 #include <vector>
 
 namespace d4r_split {
-constexpr size_t CloseSlot = 9, FirstRedirected = 11, MaxSlots = 86, MaxSplits = 16;
+// ID3D12GraphicsCommandList10 ends at slot 86; the stubs go on, for interfaces this header does not know
+constexpr size_t CloseSlot = 9, FirstRedirected = 11, MaxSlots = 128, MaxSplits = 16;
 
 struct Split {
     std::atomic<ID3D12GraphicsCommandList*> list{nullptr}; // the game's list
     std::atomic<bool> recording{false};                    // calls on `list` go to `second`
+    void** original = nullptr;                             // the vtable of `list` outside the split
+    void* table[MaxSlots] = {};                            // the one it has while `recording`
     ID3D12GraphicsCommandList* second = nullptr;
     ID3D12Fence* fence = nullptr;  // the second part waits until it reaches value
     uint64_t value = 0;
@@ -41,35 +48,27 @@ struct Split {
 };
 
 namespace detail {
-using Close = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
 inline Split splits[MaxSplits];
 inline std::atomic<int> active{0};
 inline std::mutex mutex;
-inline Close close = nullptr;
 inline std::atomic<bool> ready{false};
 } // namespace detail
 } // namespace d4r_split
 
 #if defined(D4R_D3D12_SPLIT_DECL)
-// The stubs and their tables are assembled once, in the unit that owns the DLL entry point; a unit that only
-// redirects through them reads the tables from there.
+// The stubs are assembled once, in the unit that owns the DLL entry point; the other units read their table from there.
 extern "C" {
-extern void* d4r_split_original[d4r_split::MaxSlots];  // the used attribute belongs to its definition
 extern void* d4r_split_thunks[d4r_split::MaxSlots];
 void* d4r_split_target(void* self);
 }
 #else
 extern "C" {
-// the original methods, by vtable slot (used by the stubs below)
-__attribute__((used)) void* d4r_split_original[d4r_split::MaxSlots] = {};
 extern void* d4r_split_thunks[d4r_split::MaxSlots];
 
 // The list a call on `self` records into: the second part while `self` is split, otherwise `self`.
 __attribute__((used)) void* d4r_split_target(void* self)
 {
     using namespace d4r_split::detail;
-    if (active.load(std::memory_order_acquire) == 0)
-        return self;
     for (auto& split : splits)
         if (split.list.load(std::memory_order_acquire) == self && split.recording.load(std::memory_order_acquire))
             return split.second;
@@ -105,13 +104,14 @@ d4r_split_thunk_\n:
     pop %rdx
     pop %rcx
     mov %rax, %rcx
-    jmp *(d4r_split_original + 8 * \n)(%rip)
+    mov (%rax), %rax
+    jmp *(8 * \n)(%rax)
     .endm
     .macro d4r_split_entry n
     .quad d4r_split_thunk_\n
     .endm
     .set d4r_split_i, 11
-    .rept 75
+    .rept 117
     d4r_split_stub %d4r_split_i
     .set d4r_split_i, d4r_split_i + 1
     .endr
@@ -123,7 +123,7 @@ d4r_split_thunks:
     .quad 0
     .endr
     .set d4r_split_i, 11
-    .rept 75
+    .rept 117
     d4r_split_entry %d4r_split_i
     .set d4r_split_i, d4r_split_i + 1
     .endr
@@ -142,10 +142,19 @@ inline Split* find(ID3D12GraphicsCommandList* list)
     return nullptr;
 }
 
+// mutex held: the split's list has its own vtable again
+inline void restore(Split& split)
+{
+    void*** const list = reinterpret_cast<void***>(split.list.load(std::memory_order_acquire));
+    if (split.recording.load() && *list == split.table)
+        *list = split.original;
+    split.recording.store(false, std::memory_order_release);
+}
+
 // mutex held
 inline void finish(Split& split, bool executed)
 {
-    split.recording.store(false, std::memory_order_release);
+    restore(split);
     split.list.store(nullptr, std::memory_order_release);
     active.fetch_sub(1, std::memory_order_acq_rel);
     if (split.done)
@@ -162,12 +171,12 @@ inline HRESULT STDMETHODCALLTYPE close_hook(ID3D12GraphicsCommandList* list)
         std::lock_guard<std::mutex> lock(mutex);
         if (Split* split = find(list); split != nullptr && split->recording.load())
         {
-            split->recording.store(false, std::memory_order_release);
-            second = close(split->second);
+            restore(*split);
+            second = split->second->Close();
             split->closed = true;
         }
     }
-    const HRESULT first = close(list);
+    const HRESULT first = list->Close();
     return FAILED(second) ? second : first;
 }
 
@@ -179,7 +188,7 @@ inline void reset_hook(ID3D12GraphicsCommandList* list)
     if (split == nullptr)
         return;
     if (split->recording.load())
-        close(split->second);
+        split->second->Close();
     finish(*split, false);
 }
 
@@ -236,8 +245,8 @@ inline bool execute_hook(ID3D12CommandQueue* queue, UINT count, ID3D12CommandLis
 
 inline bool installed() { return detail::ready.load(); }
 
-// Replaces the recording methods of the command lists `device` creates (once per process). Needs the submission
-// hooks. False: lists cannot be split (the reason in *failure).
+// Installs the submission hooks, which run a split list's two parts (once per process). False: lists cannot be split
+// (the reason in *failure).
 inline bool install(ID3D12Device* device, const char** failure = nullptr)
 {
     using namespace detail;
@@ -247,56 +256,6 @@ inline bool install(ID3D12Device* device, const char** failure = nullptr)
         return true;
     if (!d4r_submit::install(device, failure))
         return false;
-    ID3D12CommandAllocator* allocator = nullptr;
-    ID3D12GraphicsCommandList* list = nullptr;
-    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
-        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list))))
-    {
-        if (allocator) allocator->Release();
-        if (failure) *failure = "the probe list could not be created";
-        return false;
-    }
-    // the vtable's length is that of the newest interface the runtime implements; patching past it would
-    // corrupt whatever follows, so a newer interface this header does not know stops at the last one it does
-    static const GUID list10 = {0x7013c015, 0xd161, 0x4b63, {0xa0, 0x8c, 0x23, 0x85, 0x52, 0xdd, 0x8a, 0xcc}};
-    static const GUID list9 = {0x34ed2808, 0xffe6, 0x4c2b, {0xb1, 0x1a, 0xca, 0xbd, 0x2b, 0x0c, 0x59, 0xe1}};
-    static const GUID list8 = {0xee936ef9, 0x599d, 0x4d28, {0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51}};
-    const struct { const GUID* iid; size_t slots; } versions[] = {
-        {&list10, 86}, {&list9, 84}, {&list8, 82}, {&__uuidof(ID3D12GraphicsCommandList7), 81},
-        {&__uuidof(ID3D12GraphicsCommandList6), 80}, {&__uuidof(ID3D12GraphicsCommandList5), 79},
-        {&__uuidof(ID3D12GraphicsCommandList4), 77}, {&__uuidof(ID3D12GraphicsCommandList3), 68},
-        {&__uuidof(ID3D12GraphicsCommandList2), 67}, {&__uuidof(ID3D12GraphicsCommandList1), 66}};
-    size_t slots = 60;
-    for (const auto& version : versions)
-    {
-        IUnknown* newer = nullptr;
-        if (SUCCEEDED(list->QueryInterface(*version.iid, reinterpret_cast<void**>(&newer))))
-        {
-            newer->Release();
-            slots = version.slots;
-            break;
-        }
-    }
-    void** vtable = *reinterpret_cast<void***>(list);
-    bool ok = true;
-    void* closeOriginal = nullptr;
-    ok = d4r_submit::detail::patch(vtable, CloseSlot, reinterpret_cast<void*>(&close_hook), &closeOriginal);
-    if (closeOriginal) close = reinterpret_cast<Close>(closeOriginal);
-    for (size_t slot = FirstRedirected; ok && slot < slots; ++slot)
-    {
-        void* original = nullptr;
-        ok = d4r_submit::detail::patch(vtable, slot, d4r_split_thunks[slot], &original);
-        if (original) d4r_split_original[slot] = original;
-        ok = ok && d4r_split_original[slot] != nullptr;
-    }
-    list->Close();
-    list->Release();
-    allocator->Release();
-    if (!ok || close == nullptr)
-    {
-        if (failure) *failure = "the command list vtable could not be patched";
-        return false;
-    }
     auto& s = d4r_submit::detail::state();
     s.splitExecute = &execute_hook;
     s.splitReset = &reset_hook;
@@ -317,8 +276,12 @@ inline bool begin(ID3D12GraphicsCommandList* list, ID3D12GraphicsCommandList* se
     if (!ready.load())
         return false;
     std::lock_guard<std::mutex> lock(mutex);
-    if (find(list) != nullptr)
-        return false;
+    if (Split* earlier = find(list))
+    {
+        if (!earlier->closed)
+            return false;
+        finish(*earlier, false); // closed, never executed and open again: the game has reset it
+    }
     for (auto& split : splits)
     {
         if (split.list.load() != nullptr)
@@ -333,8 +296,14 @@ inline bool begin(ID3D12GraphicsCommandList* list, ID3D12GraphicsCommandList* se
         split.owner = owner;
         split.beforeSecond = beforeSecond;
         split.beforeOwner = beforeOwner;
+        d4r_submit::detail::watch_reset(list);  // in the list's own table, before it is swapped
+        split.original = d4r_submit::detail::vtable_of(list);
+        for (size_t slot = 0; slot < MaxSlots; ++slot)
+            split.table[slot] = slot < FirstRedirected ? split.original[slot] : d4r_split_thunks[slot];
+        split.table[CloseSlot] = reinterpret_cast<void*>(&close_hook);
         split.recording.store(true, std::memory_order_release);
         split.list.store(list, std::memory_order_release);
+        *reinterpret_cast<void***>(list) = split.table;
         active.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
@@ -352,8 +321,7 @@ inline const char* refusal(ID3D12GraphicsCommandList* list, uint64_t* existing =
     if (const Split* split = find(list))
     {
         if (existing != nullptr) *existing = split->value;
-        return split->closed ? "the list is still split from an earlier evaluation (closed, not executed yet)"
-                             : "the list is still split from an earlier evaluation (still recording)";
+        return "the list is still split from an earlier evaluation (still recording)";
     }
     for (const auto& split : splits)
         if (split.list.load() == nullptr)
@@ -382,6 +350,17 @@ inline bool orphan(ID3D12GraphicsCommandList* second, void (*release)(void*, boo
             split.fence->Signal(split.value);
         return true;
     }
+    return false;
+}
+
+// Whether the split whose second part is `second` still waits for its list's Close.
+inline bool recording(ID3D12GraphicsCommandList* second)
+{
+    using namespace detail;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto& split : splits)
+        if (split.list.load() != nullptr && split.second == second)
+            return split.recording.load();
     return false;
 }
 

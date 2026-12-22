@@ -49,6 +49,45 @@
 #ifndef PREFETCH_N
 #define PREFETCH_N 2
 #endif
+// AHEAD (the D3D12 build's RDNA 3 schedule): the layer's weight tiles pass through one queue in the order of their
+// products, over the ends of the matrices, heads and MLP chunks. Every product requests the tile that is needed QUEUE_x
+// products later. AMD's compiler issues a load where the source has it and waits right before its first use, so a batch
+// of PREFETCH_K or PREFETCH_N costs a memory round trip each time. The products and their order do not change.
+#ifndef AHEAD
+#define AHEAD 0
+#endif
+#if AHEAD
+#if !defined(D4R_HLSL) || !D4R_WEIGHT_TILES_COLMAJOR || !D4R_TOKEN_RAW_U4 || TPW != 1 || !FOLD_GAINS
+#error AHEAD needs the D3D12 build with tiled weights, raw token buffers, folded gains and at most one tile a wave
+#endif
+// tiles in flight in the heads, the MLP, before the heads (embedding or patch expand) and after the MLP (merge or head)
+#ifndef QUEUE_H
+#define QUEUE_H 8
+#endif
+#ifndef QUEUE_M
+#define QUEUE_M QUEUE_H
+#endif
+#ifndef QUEUE_E
+#define QUEUE_E QUEUE_M
+#endif
+#ifndef QUEUE_G
+#define QUEUE_G QUEUE_M
+#endif
+#define QUEUE_MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define QUEUE QUEUE_MAX2(QUEUE_MAX2(QUEUE_H, QUEUE_M), QUEUE_MAX2(QUEUE_E, QUEUE_G))
+// 1: the head and chunk loops stay loops (AMD's compiler unrolls them; DXC takes minutes to unroll the deep layers).
+// The tiles' places in the queue may then not depend on the loop counter: the queue divides a chunk's tiles.
+#ifndef QUEUE_ROLL
+#define QUEUE_ROLL (C > 32)
+#endif
+#if QUEUE_ROLL && ((C / 4) % QUEUE != 0 || QUEUE_H > QUEUE_M || QUEUE_G < QUEUE_M)
+#error QUEUE_ROLL needs QUEUE_H <= QUEUE_M <= QUEUE_G and a queue that divides a chunk
+#endif
+// 1: the position tables of a head requested before its values' products
+#ifndef TABLE_AHEAD
+#define TABLE_AHEAD 1
+#endif
+#endif
 layout(local_size_x = 128 / TPW) in;
 // D4R_HLSL: the D3D12 build of this file (hlsl_build.py, dialect_hlsl.h): the cooperative matrices are AMD's WMMA
 // (d3d12/coopmat_ags.hlsli) and the shared arrays regions of its word array; binding N is register tN/uN there
@@ -316,6 +355,99 @@ HACC geluTile(ACC x)
     return result;
 }
 #endif
+#if AHEAD
+const uint HM = POSATTN ? 2u : 4u, HFIRST = POSATTN ? 6u : 4u;   // a head's matrices: (Q, K,) V, output; the first one's offset
+#if KIND == 2
+const uint NE = uint(XC) / 16u * NT;
+#elif EMBED
+const uint NE = NT;
+#else
+const uint NE = 0u;
+#endif
+#if HEAD
+const uint NG = 3u * NT;
+#elif KIND == 1
+const uint NMI = (uint(MERGE_N) / 16u + 3u) / 4u, NG = 4u * NT * NMI;
+#else
+const uint NG = 0u;
+#endif
+const uint QH = NE, QM = QH + uint(NH) * HM * 2u * NT, QG = QM + UC / 8u * 4u * NT, QN = QG + NG;   // the phases' first tiles, the end
+// tiles requested once t of them are used: no phase hands over more than the next one's queue holds
+uint requested(uint t)
+{
+    const uint n = t < QH ? min(t + uint(QUEUE_E), max(QH, t + uint(QUEUE_H))) : t < QM ? min(t + uint(QUEUE_H), max(QM, t + uint(QUEUE_M)))
+                 : t < QG ? min(t + uint(QUEUE_M), max(QG, t + uint(QUEUE_G))) : t + uint(QUEUE_G);
+    return min(n, QN);
+}
+// where tile n is: offset and stride in binary16 values
+void tileEntry(uint n, uint mt, out uint entry, out uint off, out uint stride)
+{
+    entry = 0u; off = 0u; stride = 32u;
+    if (n >= QH && n < QG)
+    {
+        // pairs of tiles: matrix m of head or chunk k, K step i (Q, K, V, fc1) or output tile i (output, fc2)
+        const bool heads = n < QM;
+        const uint t = heads ? n - QH : n - QM, per = heads ? HM : 2u, k = t / (2u * NT * per), q = t % (2u * NT * per);
+        const uint m = q / (2u * NT), i = (q % (2u * NT)) / 2u, j = q & 1u;
+        const bool inward = m + 1u < per;
+        entry = heads ? (inward ? HFIRST + m : 8u) + 5u * k : (inward ? 44u : 46u) + 3u * k;
+        off = inward ? i * 512u + 16u * j : i * 16u + 16u * UC * j;
+        stride = inward ? 32u : UC;
+    }
+    else if (n < QH)
+    {
+#if EMBED
+        entry = 106u; off = n * 16u; stride = UC;
+#else
+        entry = 104u; off = n / NT * 16u * 4u * UC + mt * UC + n % NT * 16u; stride = 4u * UC;
+#endif
+    }
+    else
+    {
+#if HEAD
+        entry = 106u; off = (n - QG) / 3u * 16u * 48u + (n - QG) % 3u * 16u; stride = 48u;
+#elif KIND == 1
+        entry = 104u; stride = uint(MERGE_N);
+        off = (n - QG) / NMI * 16u * uint(MERGE_N) + min(mt + 4u * ((n - QG) % NMI), uint(MERGE_N) / 16u - 1u) * 16u;
+#endif
+    }
+}
+const uint PH = HM * 2u * NT, PM = 4u * NT;   // tiles of a head, of a chunk
+#define QTILE(n) queue[(n) % uint(QUEUE)]
+#define QWAVE mt0
+#define REQUEST_TILE(n) { uint en, at, by; tileEntry(n, mt0, en, at, by); LDW(QTILE(n), WEIGHT_OFFSET(en) + at, by); }
+// by_ tiles used, t of them so far
+#define USED(t, by_) for (uint u = 0u; u < (by_); ++u) if (requested((t) - (by_)) + u < requested(t)) REQUEST_TILE(requested((t) - (by_)) + u)
+// at a phase's first tile t: the queue's extra places
+#define DEEPEN(t, by_) for (uint u = 0u; u < uint(QUEUE); ++u) if (requested((t) - (by_)) + (by_) + u < requested(t)) REQUEST_TILE(requested((t) - (by_)) + (by_) + u)
+// the same inside the head and chunk loops: k tiles after the matrix's first one, whose number is `first` and whose
+// place in the queue follows from `fs`
+#if QUEUE_ROLL
+#define FIRST_SLOT(first, inIteration) (inIteration)
+// tile q of head or chunk k: q is known when the shader is compiled, k only when the driver has unrolled the loop
+void tilePlaceHead(uint k, uint q, uint wave, out uint off, out uint stride)
+{
+    uint en, at, by; tileEntry(QH + q % PH, wave, en, at, by); en += 5u * (k + q / PH);
+    if (q >= PH && k + 1u == uint(NH)) tileEntry(QM + q - PH, wave, en, at, by);
+    off = WEIGHT_OFFSET(en) + at; stride = by;
+}
+void tilePlaceChunk(uint k, uint q, uint wave, out uint off, out uint stride)
+{
+    uint en, at, by; tileEntry(QM + q % PM, wave, en, at, by);
+    if (q < PM) en += 3u * k;
+    else if (k + 1u < UC / 8u) en += 3u * (k + 1u);
+    else if (QG < QN) tileEntry(QG + q - PM, wave, en, at, by);
+    else en += 3u * k;               // nothing follows: a load without a use, which the driver's compiler drops
+    off = WEIGHT_OFFSET(en) + at; stride = by;
+}
+#define USED_HEAD(k, by_) for (uint u = 0u; u < (by_); ++u) { uint at, by; tilePlaceHead(h, fs - QH + (k) - (by_) + uint(QUEUE_H) + u, QWAVE, at, by); LDW(QTILE(fs + (k) - (by_) + uint(QUEUE_H) + u), at, by); }
+#define USED_CHUNK(k, by_) for (uint u = 0u; u < (by_); ++u) { uint at, by; tilePlaceChunk(ch, fs - QM + (k) - (by_) + uint(QUEUE_M) + u, QWAVE, at, by); LDW(QTILE(fs + (k) - (by_) + uint(QUEUE_M) + u), at, by); }
+#else
+#define FIRST_SLOT(first, inIteration) (first)
+#define USED_HEAD(k, by_) USED(first + (k), by_)
+#define USED_CHUNK(k, by_) USED(first + (k), by_)
+#endif
+#endif
 void main()
 {
     const uint mt0 = (gl_LocalInvocationID.x >> 5) * uint(TPW), lane = gl_LocalInvocationID.x & 31u;   // wave = TPW token tiles
@@ -338,6 +470,10 @@ void main()
     HACC RES_ TILES[C / 16];                         // x0, added back at the MLP boundary as one f16 add
 #define acc ACC_ TILE
 #define residual RES_ TILE
+#if AHEAD
+    MB queue[QUEUE];
+    for (uint n = 0u; n < uint(QUEUE); ++n) if (n < requested(0u)) REQUEST_TILE(n)
+#endif
     // ------------------------------------------------------------ input: x0 into acc, x0 * rsqrt(sum x0^2) into BF
 #if KIND == 2
     {
@@ -360,6 +496,15 @@ void main()
         FORW {
             WINV
             for (uint nt = 0u; nt < NT; ++nt) acc[nt] = bias_tile(WEIGHT_OFFSET(105) + mt * UC + nt * 16u, 4u * UC);
+#if AHEAD
+            MA xe[2]; LOAD_T_RAW(xe[0],0u,SLO);          // two by turns, the next one requested before a step's products
+            for (uint kt = 0u; kt < uint(XC) / 16u; ++kt)
+            {
+                if (kt + 1u < uint(XC) / 16u) LOAD_T_RAW(xe[(kt + 1u) & 1u],(kt+1u)*16u,SLO);
+                for (uint nt = 0u; nt < NT; ++nt) { acc[nt] = coopMatMulAdd(xe[kt & 1u], QTILE(kt * NT + nt), acc[nt]); USED(kt * NT + nt + 1u, 1u) }
+            }
+            DEEPEN(QH, 1u)
+#else
             for (uint kt = 0u; kt < uint(XC) / 16u; ++kt)
             {
                 MA a; LOAD_T_RAW(a,kt*16u,SLO);
@@ -367,6 +512,7 @@ void main()
                 for (uint nt = 0u; nt < NT; ++nt) LDX(b[nt], WEIGHT_OFFSET(104) + kt * 16u * 4u * UC + mt * UC + nt * 16u, 4u * UC);
                 for (uint nt = 0u; nt < NT; ++nt) acc[nt] = coopMatMulAdd(a, b[nt], acc[nt]);
             }
+#endif
         }
         SYNC      // everyone has read the low-resolution tokens
         FORW { WINV for (uint nt = 0u; nt < NT; ++nt) STORE_B_PATCH(acc[nt],0u,mt*UC+nt*16u,S4); }
@@ -406,13 +552,23 @@ void main()
         }
         for (uint nt = 0u; nt < NT; ++nt)
         {
+#if AHEAD
+            MB b = QTILE(nt);
+#else
             MB b; LDX(b, WEIGHT_OFFSET(106) + nt * 16u, UC);
+#endif
 #if defined(D4R_HLSL) && D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF && !D4R_VKD3D
             FORW { WINV STORE_B_TOKEN(d4rReluAcc(coopMatMulAdd(EA_ TILE,b,bias_tile(WEIGHT_OFFSET(107)+nt*16u,UC))),mt*16u,nt*16u); }
 #else
             FORW { WINV STORE_B_TOKEN(coopMatMulAdd(EA_ TILE,b,bias_tile(WEIGHT_OFFSET(107)+nt*16u,UC)),mt*16u,nt*16u); }
 #endif
+#if AHEAD
+            USED(nt + 1u, 1u)
+#endif
         }
+#if AHEAD
+        DEEPEN(QH, 1u)
+#endif
 #if !(defined(D4R_HLSL) && D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF && !D4R_VKD3D)
         FORW { WINV for (uint c = 0u; c < HC; c += 4u) writeBToken(tok,ch0+c,max(readBToken(tok,ch0+c),f16vec4(0.0))); }
 #endif
@@ -465,11 +621,16 @@ void main()
 #if KIND == 2
     SYNC      // x0 lived in TT; the heads overwrite it
 #endif
+#if AHEAD
+    MA xn[C / 16];
+    for (uint kt = 0u; kt < NT; ++kt) LOAD_B_TOKEN(xn[kt],mt0*16u,kt*16u);
+#else
     MA XN_ TILES[C / 16];                            // the normalised input of each tile, for every head's Q, K, V
 #define xn XN_ TILE
     FORW { WINV for (uint kt = 0u; kt < NT; ++kt) LOAD_B_TOKEN(xn[kt],mt*16u,kt*16u); }
+#endif
     // ------------------------------------------------------------ attention, one head at a time
-#if defined(D4R_HLSL) && C <= 32
+#if defined(D4R_HLSL) && (C <= 32 || (AHEAD && !QUEUE_ROLL))
     [[unroll]]
 #endif
     for (uint h = 0u; h < uint(NH); ++h)   // rolled except C <= 32 (enc0/dec0) where unrolling cuts allocas 14 -> 7
@@ -477,6 +638,17 @@ void main()
         const uint otab = WEIGHT_OFFSET(7u + 5u * h), owo = WEIGHT_OFFSET(8u + 5u * h);
         // Q, K, V of every tile, two K steps at a time: their weight tiles are requested before the first product,
         // and each is loaded once for the wave's tiles (one projection at a time: fewer live accumulators)
+#if AHEAD
+#define PROJ(WOFF, STORE0, STORE1) { \
+            ACC P0_ = ACC(0.0), P1_ = ACC(0.0); \
+            const uint first = QH + (h * HM + hm) * 2u * NT, fs = FIRST_SLOT(first, QH + hm * 2u * NT); \
+            for (uint i = 0u; i < NT; ++i) \
+            { \
+                P0_ = coopMatMulAdd(xn[i], QTILE(fs + 2u * i), P0_); P1_ = coopMatMulAdd(xn[i], QTILE(fs + 2u * i + 1u), P1_); \
+                USED_HEAD(2u * i + 2u, 2u) \
+            } \
+            FORW { WINV STORE0; STORE1; } }
+#else
 #define PROJ(WOFF, STORE0, STORE1) { \
             ACC P0_ TILES, P1_ TILES; \
             FORW { P0_ TILE = ACC(0.0); P1_ TILE = ACC(0.0); } \
@@ -491,10 +663,26 @@ void main()
                 FORW { for (uint i = 0u; i < uint(PREFETCH_K) && kt + i < NT; ++i) { P0_ TILE = coopMatMulAdd(xn[kt + i], bw[2u * i], P0_ TILE); P1_ TILE = coopMatMulAdd(xn[kt + i], bw[2u * i + 1u], P1_ TILE); } } \
             } \
             FORW { WINV STORE0; STORE1; } }
+#endif
+#if AHEAD && TABLE_AHEAD
+#if POSATTN
+        MA table[4]; for (uint kt = 0u; kt < 4u; ++kt) LD(table[kt], wb.w, otab + mt0 * 1024u + kt * 16u, 64u);
+#else
+        HACC table[4];
+#endif
+#endif
 #if !POSATTN
+#define hm 0u
         PROJ(WEIGHT_OFFSET(4u + 5u * h), STORE_B_TOKEN(P0_ TILE,mt*16u,0u), STORE_B_TOKEN(P1_ TILE,mt*16u,16u))       // Q: this tile's own rows
+#undef hm
+#define hm 1u
         PROJ(WEIGHT_OFFSET(5u + 5u * h), STORE_T_TOKEN(P0_ TILE,mt*16u,0u,SQ), STORE_T_TOKEN(P1_ TILE,mt*16u,16u,SQ))
 #endif
+#undef hm
+#if AHEAD && TABLE_AHEAD && !POSATTN
+        for (uint nt = 0u; nt < 4u; ++nt) LD(table[nt], wb.w, otab + mt0 * 1024u + nt * 16u, 64u);
+#endif
+#define hm (HM - 2u)
         PROJ(WEIGHT_OFFSET(6u + 5u * h), STORE_T_TOKEN(P0_ TILE,VOFF/SQ+mt*16u,0u,SQ), STORE_T_TOKEN(P1_ TILE,VOFF/SQ+mt*16u,16u,SQ))
         SYNC
         MA OA0_ TILES, OA1_ TILES;
@@ -503,7 +691,11 @@ void main()
 #if !POSATTN
         {
             ACC s[4];
+#if AHEAD && TABLE_AHEAD
+            for (uint nt = 0u; nt < 4u; ++nt) s[nt] = ACC(table[nt]);
+#else
             for (uint nt = 0u; nt < 4u; ++nt) { HACC tb; LD(tb, wb.w, otab + mt * 1024u + nt * 16u, 64u); s[nt] = ACC(tb); }
+#endif
             MA qa[2]; LOAD_B_TOKEN(qa[0],mt*16u,0u); LOAD_B_TOKEN(qa[1],mt*16u,16u);
             for (uint kt = 0u; kt < 2u; ++kt)
             {
@@ -535,7 +727,9 @@ void main()
                 for (uint i = 0u; i < 2u; ++i)
                 {
                     const uint kt = k2 + i;
-#if POSATTN
+#if POSATTN && AHEAD && TABLE_AHEAD
+                    a[i] = table[kt];
+#elif POSATTN
                     LD(a[i], wb.w, otab + mt * 1024u + kt * 16u, 64u);
 #else
                     LOAD_B_TOKEN(a[i],mt*16u,kt*16u);
@@ -549,6 +743,17 @@ void main()
             LOAD_B_TOKEN(OA0_ TILE,mt*16u,0u); LOAD_B_TOKEN(OA1_ TILE,mt*16u,16u);
         }
         }
+#undef hm
+#if AHEAD
+        {
+            const uint first = QH + (h * HM + HM - 1u) * 2u * NT, fs = FIRST_SLOT(first, QH + (HM - 1u) * 2u * NT);
+            for (uint i = 0u; i < NT; ++i)
+            {
+                acc[i] = coopMatMulAdd(OA1_, QTILE(fs + 2u * i + 1u), coopMatMulAdd(OA0_, QTILE(fs + 2u * i), acc[i]));
+                USED_HEAD(2u * i + 2u, 2u)
+            }
+        }
+#else
         for (uint n0 = 0u; n0 < NT; n0 += uint(PREFETCH_N))
         {
             MB b0[PREFETCH_N], b1[PREFETCH_N];
@@ -557,12 +762,18 @@ void main()
                 acc[n0 + i] = coopMatMulAdd(OA1_ TILE, b1[i], coopMatMulAdd(OA0_ TILE, b0[i], acc[n0 + i]));
             } }
         }
+#endif
         SYNC      // every wave is done with K and V before the next head overwrites them
     }
     // ------------------------------------------------------------ MLP: its input is the stream itself (gain folded into fc1)
     {
+#if AHEAD
+        MA m[C / 16];
+        ACC h0 = bias_tile(WEIGHT_OFFSET(45u), 32u), h1 = bias_tile(WEIGHT_OFFSET(45u) + 16u, 32u);
+#else
         MA M_ TILES[C / 16];
 #define m M_ TILE
+#endif
         FORW {
         WINV
         for (uint nt = 0u; nt < NT; ++nt) acc[nt] = ACC(HACC(acc[nt]) + residual[nt]);
@@ -570,18 +781,35 @@ void main()
 #if !FOLD_GAINS
         for (uint c = 0u; c < HC; c += 4u) writeBToken(tok,ch0+c,readBToken(tok,ch0+c)*wb.w[(WEIGHT_OFFSET(2)+ch0+c)/4u]);
 #endif
+#if AHEAD
         for (uint kt = 0u; kt < NT; ++kt) LOAD_B_TOKEN(m[kt],mt*16u,kt*16u);
+#else
+        for (uint kt = 0u; kt < NT; ++kt) LOAD_B_TOKEN(m[kt],mt*16u,kt*16u);
+#endif
         for (uint nt = 0u; nt < NT; ++nt) {
             acc[nt] = ACC(HACC(acc[nt]) + HACC(bias_tile(WEIGHT_OFFSET(3) + nt * 16u, UC)));
         }
         }
-#if defined(D4R_HLSL) && C <= 32
+#if AHEAD
+        DEEPEN(QM, 2u)
+#endif
+#if defined(D4R_HLSL) && (C <= 32 || (AHEAD && !QUEUE_ROLL))
         [[unroll]]
 #endif
         for (uint ch = 0u; ch < (UC / 8u); ++ch)   // rolled except C <= 32 (enc0/dec0)
         {
             const uint ow1 = WEIGHT_OFFSET(44u + 3u * ch), ob1 = WEIGHT_OFFSET(45u + 3u * ch), ow2 = WEIGHT_OFFSET(46u + 3u * ch);
             ACC H0_ TILES, H1_ TILES;
+#if AHEAD
+            const uint first = QM + ch * 4u * NT, fs = FIRST_SLOT(first, QM);
+            H0_ = h0; H1_ = h1;
+            { const uint next = WEIGHT_OFFSET(45u + 3u * min(ch + 1u, UC / 8u - 1u)); h0 = bias_tile(next, 32u); h1 = bias_tile(next + 16u, 32u); }
+            for (uint i = 0u; i < NT; ++i)
+            {
+                H0_ = coopMatMulAdd(m[i], QTILE(fs + 2u * i), H0_); H1_ = coopMatMulAdd(m[i], QTILE(fs + 2u * i + 1u), H1_);
+                USED_CHUNK(2u * i + 2u, 2u)
+            }
+#else
             FORW { H0_ TILE = bias_tile(ob1, 32u); H1_ TILE = bias_tile(ob1 + 16u, 32u); }
             for (uint kt = 0u; kt < NT; kt += uint(PREFETCH_K))
             {
@@ -589,13 +817,16 @@ void main()
                 for (uint i = 0u; i < uint(PREFETCH_K) && kt + i < NT; ++i) { LDW(b[2u * i], ow1 + (kt + i) * 512u, 32u); LDW(b[2u * i + 1u], ow1 + (kt + i) * 512u + 16u, 32u); }
                 FORW { for (uint i = 0u; i < uint(PREFETCH_K) && kt + i < NT; ++i) { H0_ TILE = coopMatMulAdd(m[kt + i], b[2u * i], H0_ TILE); H1_ TILE = coopMatMulAdd(m[kt + i], b[2u * i + 1u], H1_ TILE); } }
             }
+#endif
 #ifdef D4R_HLSL
             FORW { WINV STORE_T_TOKEN(H0_ TILE,mt*16u,0u,SQ); STORE_T_TOKEN(H1_ TILE,mt*16u,16u,SQ); }
 #else
             FORW { WINV STORE_T_TOKEN(geluTile(H0_ TILE),mt*16u,0u,SQ); STORE_T_TOKEN(geluTile(H1_ TILE),mt*16u,16u,SQ); }
 #endif
+#if !AHEAD
             MB w2a[PREFETCH_N], w2b[PREFETCH_N];
             for (uint i = 0u; i < uint(PREFETCH_N) && i < NT; ++i) { LDW(w2a[i], ow2 + i * 16u, UC); LDW(w2b[i], ow2 + 16u * UC + i * 16u, UC); }
+#endif
             MA GA0_ TILES, GA1_ TILES;
             FORW {
                 WINV
@@ -604,15 +835,26 @@ void main()
 #endif
                 LOAD_T_TOKEN(GA0_ TILE,mt*16u,0u,SQ); LOAD_T_TOKEN(GA1_ TILE,mt*16u,16u,SQ);
             }
+#if AHEAD
+            for (uint i = 0u; i < NT; ++i)
+            {
+                acc[i] = coopMatMulAdd(GA1_, QTILE(fs + 2u * NT + 2u * i + 1u), coopMatMulAdd(GA0_, QTILE(fs + 2u * NT + 2u * i), acc[i]));
+                USED_CHUNK(2u * NT + 2u * i + 2u, 2u)
+            }
+#else
             FORW { for (uint i = 0u; i < uint(PREFETCH_N) && i < NT; ++i) acc[i] = coopMatMulAdd(GA1_ TILE, w2b[i], coopMatMulAdd(GA0_ TILE, w2a[i], acc[i])); }
             for (uint n0 = uint(PREFETCH_N); n0 < NT; n0 += uint(PREFETCH_N))
             {
                 for (uint i = 0u; i < uint(PREFETCH_N) && n0 + i < NT; ++i) { LDW(w2a[i], ow2 + (n0 + i) * 16u, UC); LDW(w2b[i], ow2 + 16u * UC + (n0 + i) * 16u, UC); }
                 FORW { for (uint i = 0u; i < uint(PREFETCH_N) && n0 + i < NT; ++i) acc[n0 + i] = coopMatMulAdd(GA1_ TILE, w2b[i], coopMatMulAdd(GA0_ TILE, w2a[i], acc[n0 + i])); }
             }
+#endif
         }
         FORW { WINV for (uint nt = 0u; nt < NT; ++nt) STORE_B_TOKEN(acc[nt],mt*16u,nt*16u); }
 #undef m
+#if AHEAD && (HEAD || KIND == 1)
+        DEEPEN(QG, 2u)
+#endif
     }
     // ------------------------------------------------------------ outputs (the block output is in BF, token layout)
 #define OUTV const bool inside = ty >= 0 && ty < p.Hh && tx >= 0 && tx < p.W; const uint dst = uint(ty * p.W + tx);
@@ -624,12 +866,19 @@ void main()
         for (uint kt = 0u; kt < NT; ++kt)
         {
             MB b[3];
+#if AHEAD
+            for (uint nt = 0u; nt < 3u; ++nt) b[nt] = QTILE(QG + kt * 3u + nt);
+#else
             for (uint nt = 0u; nt < 3u; ++nt) LDX(b[nt], WEIGHT_OFFSET(106) + kt * 16u * 48u + nt * 16u, 48u);
+#endif
             FORW {
                 WINV
                 MA a; LOAD_B_TOKEN(a,mt*16u,kt*16u);
                 for (uint nt = 0u; nt < 3u; ++nt) HO_ TILE[nt] = coopMatMulAdd(a, b[nt], HO_ TILE[nt]);
             }
+#if AHEAD
+            USED(QG + kt * 3u + 3u, 3u)
+#endif
         }
         FORW {
             WINV OUTV
@@ -713,6 +962,14 @@ void main()
         FORW {
             WINV
             for (uint i = 0u; i < NI; ++i) MG_ TILE[i] = bias_tile(WEIGHT_OFFSET(105) + min(mt + 4u * i, MN / 16u - 1u) * 16u, MN);
+#if AHEAD
+            MA a[2]; LOAD_T_RAW(a[0],0u,S4);             // two by turns, the next one requested before a step's products
+            for (uint kt = 0u; kt < 4u * NT; ++kt)
+            {
+                if (kt + 1u < 4u * NT) LOAD_T_RAW(a[(kt + 1u) & 1u],(kt+1u)*16u,S4);
+                for (uint i = 0u; i < NI; ++i) { MG_[i] = coopMatMulAdd(a[kt & 1u], QTILE(QG + kt * NI + i), MG_[i]); USED(QG + kt * NI + i + 1u, 1u) }
+            }
+#else
             for (uint kt = 0u; kt < 4u * UC / 16u; kt += 2u)
             {
                 MA a[2]; MB b[2 * ((MERGE_N / 16 + 3) / 4)];
@@ -724,6 +981,7 @@ void main()
                 for (uint j = 0u; j < 2u; ++j)
                     for (uint i = 0u; i < NI; ++i) MG_ TILE[i] = coopMatMulAdd(a[j], b[j * NI + i], MG_ TILE[i]);
             }
+#endif
         }
         // BF is free (every wave gathered before the barrier above, and every tile's products are done): the merged
         // tokens go there

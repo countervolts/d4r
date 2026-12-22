@@ -246,7 +246,7 @@ struct Model::Impl {
     std::array<Pipeline, 2> exposure;
     Pipeline exposureOne;
     bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false, compactHead = false, historyPlanes = false;
-    bool dxilNetwork = true;
+    bool dxilNetwork = true, portableRelu = false;
     unsigned linearLighting = 0;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
     std::mutex setup; // execute: one setup list at a time
@@ -318,20 +318,26 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     // (the transposed and phase-split kernels, layer_k_t*.hlsl, and the compact head output_k reads with them) runs on
     // RDNA 4 only, "portable" (layer.comp) on any WMMA GPU. A package without the marker is a gfx12 one, which the
     // Windows build always was. On another GPU a gfx12 package's DXIL network is unusable (dxilNetwork).
+    bool portable = false;
+    if (m.layerCbv && fileExists(directory + "/d3d12_k_layout.bin")) {
+        const auto layout = readFile(directory + "/d3d12_k_layout.bin");
+        portable = layout.size() == 16 && !std::memcmp(layout.data(), "D4RKLY01portable", 16);
+    }
+    if (portable && fileExists(directory + "/d3d12_k_relu.bin")) {
+        const auto relu = readFile(directory + "/d3d12_k_relu.bin");
+        m.portableRelu = relu.size() == 8 && !std::memcmp(relu.data(), "D4RKRL01", 8);
+    }
     if (!gfx12Wmma && m.layerCbv) {
-        const auto layout = fileExists(directory + "/d3d12_k_layout.bin") ? readFile(directory + "/d3d12_k_layout.bin")
-                                                                           : std::vector<char>{};
         const auto marker = readFile(directory + "/d3d12_layer_cbv.bin");
         const bool vkd3d = marker.size() == 8 && (!std::memcmp(marker.data(), "D4RCBV01", 8) || !std::memcmp(marker.data(), "D4RCBV02", 8));
-        const bool portable = layout.size() == 16 && !std::memcmp(layout.data(), "D4RKLY01portable", 16);
         m.dxilNetwork = vkd3d || portable;
     }
-    const bool allowSplit = gfx12Wmma && (!std::getenv("D4R_K_NO_SPLIT") || std::strcmp(std::getenv("D4R_K_NO_SPLIT"), "1") != 0);
+    // the layers in several dispatches: a gfx12 package's (layer_k_t_split.hlsl) on RDNA 4, a portable package's
+    // (layer_k_groups.hlsl) on the other GPUs. Those have not been run on RDNA 4, which keeps the portable whole layers
+    const bool allowSplit = gfx12Wmma != portable && (!std::getenv("D4R_K_NO_SPLIT") || std::strcmp(std::getenv("D4R_K_NO_SPLIT"), "1") != 0);
     // an unusable network's pipelines are not even created (only an external network runs with this model)
     for (unsigned i = 0; m.dxilNetwork && i < KLayers; ++i) {
         const std::string layer = KLayerNames[i];
-        try { m.network[i].create(device, shader(layer), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens), true, m.layerCbv, KLayerNames[i]); }
-        catch (const std::exception& e) { throw std::runtime_error(std::string(KLayerNames[i]) + " (AMD WMMA): " + e.what()); }
         const std::string splitMeta = directory + "/" + KLayerNames[i] + "_split.bin";
         if (allowSplit && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs && fileExists(splitMeta)) {
             const auto sb = readFile(splitMeta);
@@ -342,11 +348,18 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
                     if (m.split[i].z[p] == 0) continue;
                     const std::string sname = std::string(KLayerNames[i]) + "_s" + std::to_string(p);
                     if (!fileExists(directory + "/" + sname + ".dxil")) { ok = false; break; }
-                    m.split[i].phase[p].create(device, shader(sname), layerSplitBindings(m.layerCbv), true, m.layerCbv, sname.c_str());
+                    // a driver that does not take a phase: the whole layer, below
+                    try { m.split[i].phase[p].create(device, shader(sname), layerSplitBindings(m.layerCbv), true, m.layerCbv, sname.c_str()); }
+                    catch (const std::exception&) { ok = false; break; }
                 }
                 if (ok) { m.split[i].active = true; m.hasSplit = true; }
             }
         }
+        // A portable package's whole layer is only the fallback of its split one, and AMD's compiler takes long for the deep
+        // ones (offline for gfx1101: enc4, dec5 and dec4 27 s of the 47 s for all layers, whole and split)
+        if (portable && m.split[i].active) continue;
+        try { m.network[i].create(device, shader(layer), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens), true, m.layerCbv, KLayerNames[i]); }
+        catch (const std::exception& e) { throw std::runtime_error(std::string(KLayerNames[i]) + " (AMD WMMA): " + e.what()); }
     }
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, "input_k");
     unsigned linear = 0;
@@ -422,6 +435,7 @@ bool Model::hasRgb10Output() const { return bool(impl->outputRgb10); }
 bool Model::hasDirectOrigins() const { return impl->data.hasDirectOrigins; }
 unsigned Model::linearLighting() const { return impl->linearLighting; }
 bool Model::dxilNetwork() const { return impl->dxilNetwork; }
+bool Model::portableRelu() const { return impl->portableRelu; }
 bool Model::compactHead() const { return impl->compactHead; }
 bool Model::externalHead() const { return (!impl->compactHead && !impl->dec0TokOut) || bool(impl->outputH40); }
 void Model::recordUpload(ID3D12GraphicsCommandList* list) {
@@ -1008,6 +1022,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             mark(4 + i);
         }
     } else {
+        bool scratchUsed = false;
         for (unsigned i = 0; i < layers; ++i) {
             D3D12_RESOURCE_BARRIER ub[2]{};
             ub[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1018,7 +1033,8 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             }
             list->ResourceBarrier(i >= 6 ? 2u : 1u, ub);
             if (e.model.split[i].active) {
-                if (i > 0 && e.model.split[i - 1].active) uavBarrier(list, e.splitScratch.Get());
+                if (scratchUsed) uavBarrier(list, e.splitScratch.Get());
+                scratchUsed = true;
                 const UINT sp = Impl::SplitBase + i * Impl::SplitSlots;
                 bool first = true;
                 for (unsigned p = 0; p < 6; ++p) {

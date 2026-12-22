@@ -10,6 +10,7 @@ struct Config {
     bool texHw = false;      // ENTRY.hw.spv (texture-unit filtering)
     bool accFast = false;    // ENTRY.fa.spv / groups/NAME.fa.spv (fp32 accumulation)
     bool groups = true;      // T1 launch groups (persistent fused kernels)
+    bool groupsFirst = false;   // a group's first kernel stays on the Vulkan route, so that its group runs (RDNA4)
     bool trace = false;      // every launch in the log
     bool splitBarriers = false; // every ResourceBarrier ends a kernel batch (else only non-shader transitions)
     bool gpuSync = true;     // false: hand-offs between the D3D12 queue and the kernels wait on the CPU

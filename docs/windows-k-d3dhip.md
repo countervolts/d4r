@@ -15,8 +15,8 @@ d3dhip's handoff is now GPU-side: the split's front fence is created shared, imp
 semaphore (`HipNetworkDx::useFence`), and `launchAfter(wait, signal)` queues the semaphore wait, the network and the
 signal on HIP's stream; the game's queue waits for the signal before the back. No CPU wait between the parts. Output is
 byte-identical to the CPU-serialized handoff (48 of 48 replay files). `D4R_D3DHIP_SYNC=cpu` restores the old handoff.
-Preset K's d3dhip was opt-in on RDNA3, `D4R_D3DHIP_K=1` (DXIL remains faster on 26.8.1); from driver 26.10.1 on it is
-now the default there too (section below). On RDNA4 it is the default
+Preset K's d3dhip was opt-in on RDNA3, `D4R_D3DHIP_K=1` (DXIL remains faster on 26.8.1), then the default there from
+driver 26.10.1 on; since 2026-12-22 K runs the DXIL network on RDNA3 again (section below). On RDNA4 it is the default
 in the fast set when the package has HIP layers (`compile_k.py --hip` with a gfx1201 kernel folder; the release
 packages have none yet); `D4R_D3DHIP_K=0` keeps the DXIL network, and `[Kernels] PreferAccuracy = true` keeps it too.
 RX 9070 XT, 26.10.1, harness, interleaved: 1.371 -> 1.297 ms at 1280x720 -> 2560x1440, 2.799 -> 2.744 at 1080p ->
@@ -24,9 +24,35 @@ RX 9070 XT, 26.10.1, harness, interleaved: 1.371 -> 1.297 ms at 1280x720 -> 2560
 against f16 accumulation): the output is not byte-identical (57 dB against the DXIL route on the motion scene, the same
 quality-scene PSNR, blinds and flicker).
 
-## d3dhip K by default on RDNA3 from driver 26.10.1 (2026-11-10)
+## K's default on RDNA3: the DXIL network again (2026-12-22)
 
-The default (`D4R_D3DHIP_K` unset) now takes d3dhip on RDNA3 when the render GPU's driver is 32.0.32015 (AMD Software
+With that day's shaders the DXIL network is the faster one on driver 32.0.32031: 1.67 against 2.14 ms in SDR and 1.77
+against 2.22 in HDR at 1706x960 -> 2560x1440 (below). So `D4R_D3DHIP_K` unset now means the DXIL network on RDNA3, on
+every driver, and `D4R_D3DHIP_K=1` picks d3dhip. Both take the same game inputs (`engine_k_refusal` and the input stage
+are shared). A K package from before that day has no `d3d12_k_relu.bin`, and its DXIL network gives a wrong picture on
+RDNA3: there the shim keeps d3dhip when the package has HIP layers, and logs that the models should be rebuilt.
+
+HDR, harness, three interleaved rounds of 100 frames, medians (ms):
+
+| Size | DXIL | d3dhip |
+|---|---:|---:|
+| 1280x720 -> 1920x1080 | 1.02 | 1.40 |
+| 854x480 -> 2560x1440 | 1.63 | 2.08 |
+| 2560x1440 -> 2560x1440 (DLAA) | 1.95 | 2.47 |
+| 1920x1080 -> 3840x2160 | 3.60 | 4.30 |
+
+Inputs checked, DXIL against d3dhip after 24 moving frames (37 cases, 46.6 to 71.7 dB; the shaders of release 0.2.0 give
+24.6 and 29.3 dB in two of them): motion vectors at render and at display size, jittered, scaled and negated, RG16F, RG32F
+and RGBA16 typeless, with a panning scene and a moving object; inverted and regular depth; automatic exposure, the game's
+exposure texture (R32F, RGBA32F), exposure scale and pre-exposure; RGBA16F, RGBA32F, RGB10A2, BGRA8 and RGBA8 colour;
+RGBA16F, RGBA32F, RGB10A2, R11G11B10F, RGB9E5 and RGBA8 output; dynamic resolution, textures wider than the frame, a reset
+every frame, linear lighting; DLAA to Ultra Performance, 21:9 and 4K. Not checked: textures with a nonzero origin. In the
+quality scene both routes score the same against the true picture (within 0.06 dB). That score needs
+`D4R_HARNESS_QUALITY_AGE=0` with the native engine: the harness's default compares with the previous frame's picture.
+
+## d3dhip K by default on RDNA3 from driver 26.10.1 (2026-11-10, replaced by the section above)
+
+The default (`D4R_D3DHIP_K` unset) then took d3dhip on RDNA3 when the render GPU's driver is 32.0.32015 (AMD Software
 26.10.1) or newer and the package has HIP layers; older drivers keep the DXIL network, the faster one on 26.8.1 (above).
 The driver version comes from the render GPU's PnP driver key (`DriverVersion`), not from DXGI, so OptiScaler's
 spoofing cannot change it; the shim logs it next to the render GPU. RX 7700 XT, 26.10.1, harness,
@@ -55,6 +81,51 @@ variant, so the RDNA 3 engine keeps its own stages and converts between its toke
 plane layout: `tokens` ([tok][64] FP8) into the network's input, its head into `dec1`, a byte permutation
 (`engine/d3d12/m_planes.hlsl`, two dispatches). Everything else is the RDNA4 d3dhip machinery: the split list, the
 GPU-fence handoff, one network per render size. `D4R_D3DHIP_M=0` or `D4R_DX_NET=dxil` keeps the DXIL network.
+
+Since 2026-12-22 packages also hold stages that use the network's plane layout themselves (`rdna3/enc0_m_planes.dxil` and
+`dec0_m_planes.dxil`, L's `enc0_l_planes.dxil` and `dec0_l_planes.dxil`). The runtime then skips both permutations; L's
+two stages replace six (`engine/d3d12/endpoint_l.hlsl`), and M's expansion is `engine/d3d12/expand_m_planes.hlsl`. A
+package without them runs as described above. With the wave64 reconstruction whose row loop is written out
+(`post_m.comp` `D4R_REPEAT`): RX 7700 XT, 32.0.32031, output 2560x1440, harness, three interleaved rounds, six runs a
+build, medians (GPU ms). Every image of K and L is equal; M's differs only by the corrected FP8 conversion, see below. K is the DXIL network, the default on RDNA3 since that day (above). K's images were equal but wrong, see "K's DXIL network on RDNA3" below; its times are from before that fix:
+
+| Render size | K before | K after | M before | M after | L before | L after |
+|---|---:|---:|---:|---:|---:|---:|
+| 1706x960 | 1.98 | 1.72 (-12.8%) | 7.77 | 7.11 (-8.4%) | 13.13 | 10.92 (-16.8%) |
+| 1484x835 | 1.94 | 1.69 (-13.1%) | 6.26 | 5.72 (-8.6%) | 10.39 | 8.72 (-16.1%) |
+| 1280x720 | 1.91 | 1.66 (-13.2%) | 4.76 | 4.47 (-6.2%) | 7.85 | 6.60 (-15.9%) |
+| 854x480 | 1.88 | 1.63 (-13.5%) | 2.71 | 2.52 (-7.2%) | 3.91 | 3.46 (-11.7%) |
+
+### K's DXIL network on RDNA3 (wrong from 60f3210 to 2026-12-22)
+
+`d4rReluAcc` (`engine/d3d12/coopmat_ags.hlsli`, only used by the portable `enc0`) read the f16 accumulator in RDNA4's
+register layout and cleared registers 4 to 7. RDNA3 keeps one element in each of eight registers, so half of the first
+layer's embedding became 0: a dot grid and stripes in Ghost of Tsushima, a smear behind moving objects in the harness.
+Every check of that time compared a new build with an older one, so none showed it. The helper now treats all eight
+registers alike; only `enc0.dxil` changes, and an RDNA4 package stays identical. PSNR of the DXIL network against
+d3dhip, 40 frames, motion scene, before -> after (HDR frames tone-mapped with x / (1 + x)):
+
+| Size | SDR (RGBA8) | HDR |
+|---|---:|---:|
+| 1706x960 -> 2560x1440 | 28.8 -> 53.2 dB | 36.1 -> 59.6 dB |
+| 1280x720 -> 2560x1440 | 26.2 -> 46.9 dB | 33.1 -> 55.4 dB |
+| 854x480 -> 2560x1440 | 24.1 -> 42.9 dB | 30.8 -> 51.5 dB |
+| 640x360 -> 1280x720 | 23.8 -> 46.6 dB | 30.3 -> 56.0 dB |
+
+Time at 1706x960 -> 2560x1440, three interleaved rounds of 150 frames, medians, before / after / d3dhip: SDR 1.684 /
+1.667 / 2.142 ms, HDR 1.724 / 1.768 / 2.220 ms. Release 0.2.0 also has a fault on the d3dhip side: its `output_k_h40`
+stages were built with `D4R_NO_TOKOUT`, so K's token feature was never written (fixed in c55fb50).
+
+### M's FP8 conversion
+
+M's expansion multiplied raw FP8 codes on RDNA3 from 60f3210 to 2026-12-22. The corrected conversion costs at most
+0.03 ms and changes M's image: see "What changed" in
+[approximations-windows-rdna3.md](approximations-windows-rdna3.md#what-changed). The new image is byte-identical to the
+old build's with nothing but the conversion corrected (16 cases of up to 96 frames).
+
+L's LDR reconstruction (`post_l*` in `l-ldr`) is now built as wave64. As wave32 it gave a few different pixels from
+identical inputs in rare frames, and the history spread them: six runs of the same 96 frames gave six results at 854x480.
+As wave64 all 24 runs were the same, equal to the wave32 image of the frames without the fault. The cause is not known.
 
 Layers: `D4R_VKHIP_LAYERS=1 kernels/build.sh m DIR` for the gfx110x target (the dataflow set; the release ships it as
 `kernels/<target>-swin-hip`), packaged with `compile_m.py --hip DIR`; `build-engine-models.py` does that on a gfx110x GPU.
@@ -149,3 +220,19 @@ the exact reconstruction (0.73 ms) and the large HIP layers (enc0, enc1, dec1, d
 tuned). Native-half Gaussian sums in the reconstruction (the reference's own arithmetic, -0.06 ms) differ from the
 current Windows build's f32 sums, which were chosen because AMD's Cyberpunk application profile breaks native half
 accumulation.
+
+## d3dhip with D3D12 1.618: every list has its own vtable (2026-12-22)
+
+Subliminal (Unreal Engine 5.8, ships D3D12Core 1.618) ran RR F fast at 14 ms instead of 10 on an RX 7700 XT: d3dhip never ran.
+With that runtime and AMD's driver a command list gets a private vtable at its first Reset, whose drawing and binding methods
+lead straight into amdxc64.dll. Compute lists have a vtable of their own in every runtime. d4r_d3d12_split.h hooked the shared
+vtable of direct lists only, so it never saw such a list close: each frame waited 2 s for its split, 16 times, then the DXIL
+network took over. WARP shows none of this, a GPU device does.
+
+The split now swaps the vtable pointer of the one list it splits, from begin() to Close, and calls the second list's own methods.
+d4r_d3d12_submit.h hooks Reset in the vtable the tracked list really has. A split that never saw its Close ends d3dhip at once.
+
+Checked on the GPU with Windows' D3D12 and 1.618, on direct and compute lists (`D4R_HARNESS_QUEUE=compute`), 1280x720 -> 2560x1440,
+40 frames: RR F exact and fast, K, M and L give the last frame of the build before, bit for bit, at the same speed (one run each).
+F fast with 1.618: 14.4 ms before, 10.0 after. `tools/test_d3d12_split.cpp` and `test_d3d12_submit.cpp` pass on both list types.
+Not tested: Linux (vkd3d-proton).

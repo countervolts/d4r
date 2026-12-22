@@ -161,6 +161,9 @@ struct R2Model
     Pipeline exposureOne;
     Pipeline post1x, down1x;
     bool particles = false, gather = false;
+    // RDNA 3: encoder 0's gather for the HIP network's encoder 0 (hip/enc0g.dxil), whose window records are shorter than
+    // the DXIL one's. They fit where the longer ones go, so the arena is laid out for those and either encoder 0 can run
+    Pipeline hipGather;
     // "arithmetic gfx11" (an RDNA 3 model: compile_rr2.py with D4R_RR_GFX11=1, f16 WMMA, engine/rr/rr_gfx11.glsl);
     // rr-d3d12.txt's own arithmetic line says its shaders were translated for it
     bool gfx11 = false, dxGfx11 = false;
@@ -384,6 +387,8 @@ struct R2Model
         }
         particles = seen[R2DownP];
         gather = seen[R2Gather] && stages[R2Gather].record != 0 && stages[R2Enc0].args.size() >= 8;
+        if (gather && std::filesystem::exists(directory + "/hip/enc0g.dxil"))
+            hipGather.create(device, directory + "/hip/enc0g.dxil", stages[R2Gather].layout);
         { // encoder 0's second table
             auto bytes = slurp(directory + "/enc0-aux.bin");
             auxPending.assign(bytes.begin(), bytes.end());
@@ -1448,7 +1453,8 @@ struct R2Engine
                 stageDump(list, "00-start");
             if (stage == R2Enc0 && model.gather)
             {
-                dispatch(list, model.stages[R2Gather].pipeline, b.gather[cur], gx, gy);
+                const bool hipRecords = model.hipGather && external && external->network->runs(R2Enc0);
+                dispatch(list, hipRecords ? model.hipGather : model.stages[R2Gather].pipeline, b.gather[cur], gx, gy);
                 if (std::getenv("D4R_RR_TMP_FINE")) stamp(14); // TMP
             }
             // The external network's stage: the same block the engine would bind, its grid and (its host derives the

@@ -22,6 +22,14 @@ Presets M and L at their intended modes, RX 7700 XT, network on the native HIP l
 | M | Performance | 1280x720 | 5.25 ms | 1920x1080 | 11.57 ms |
 | L | Ultra Performance | 854x480 | 4.33 ms | 1280x720 | 9.64 ms |
 
+Since 2026-12-22, driver 32.0.32031, same harness (3 interleaved rounds, medians), 2560x1440 output, in ms; before and after that day's changes, same images for K and L (M's FP8 conversion was corrected, which changes its image on RDNA3; see [the RDNA3 page](approximations-windows-rdna3.md#what-changed)). K is the DXIL network, and its times were taken before the fix of its first layer (same page): Quality with the fix, 150 frames, HDR 1.77 (HIP network 2.22), SDR 1.67 (2.14); the other modes were not timed again:
+
+| Preset | Quality | Balanced | Performance | Ultra Performance |
+|---|---:|---:|---:|---:|
+| K | 1.98 -> 1.72 | 1.94 -> 1.69 | 1.91 -> 1.66 | 1.88 -> 1.63 |
+| M | 7.77 -> 7.11 | 6.26 -> 5.72 | 4.76 -> 4.47 | 2.71 -> 2.52 |
+| L | 13.13 -> 10.92 | 10.39 -> 8.72 | 7.85 -> 6.60 | 3.91 -> 3.46 |
+
 ## Method
 
 - **Hardware and settings:** Radeon RX 7700 XT (RDNA3, 54 CUs), Ryzen 9 5900XT, Linux 6.18. SILENT HILL Townfall at 2560×1440 output.

@@ -23,7 +23,10 @@ struct Enc0Params      // enc0_m.comp's Params (runtime_m_d3d12.cpp MEnc0Params,
     ivec2 mvMax;
     vec2 mvPix;             // output / render
 };
-ByteAddressBuffer p_buf : register(t0);
+#ifndef ENC0_PARAMS
+#define ENC0_PARAMS t0
+#endif
+ByteAddressBuffer p_buf : register(ENC0_PARAMS);
 static Enc0Params ep;
 D4R_SAMPLER(colorTex, t1, s1)
 D4R_SAMPLER(motionTex, t2, s2)
@@ -38,10 +41,15 @@ ByteAddressBuffer noise_b : register(t12);  // L's dither table, 8 x 16 x 16 bin
 #define ENC0_NOISE(i) ((noise_b.Load(((i) * 2u) & ~3u) >> (16u * ((i) & 1u))) & 0xffffu)
 #define EP ep
 #define ENC0_DISPLAY_MV 1
+#ifdef ENC0_ENDPOINT   // endpoint_l.hlsl: the slots as binary16 pairs on the FP8 grid
+#define ENC0_PAIRS 1
+#else
 #define F8T float16_t
 #define F8OF(h) (h)
+#endif
 // enc0_features.glsl through hlsl_build.translate (compile_m.py writes it next to the build)
 #include "enc0_features_hlsl.hlsli"
+#ifndef ENC0_ENDPOINT
 // the block's 64 pixels' 32 FP8 slots, eight words a pixel (enc0_m.comp L_FEATURES' buffer layout)
 groupshared uint LF[64 * 8];
 void gatherBlockFeatures(uint li, uint2 gid)
@@ -60,3 +68,4 @@ void gatherBlockFeatures(uint li, uint2 gid)
         LF[li * 8u + 2u * k] = c.x; LF[li * 8u + 2u * k + 1u] = c.y;
     }
 }
+#endif

@@ -2802,7 +2802,7 @@ static ID3D12GraphicsCommandList* native_command_list(ID3D12GraphicsCommandList*
         if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCSTR>((*reinterpret_cast<void***>(list))[0]), &module))
             GetModuleFileNameA(module, path, sizeof(path));
-        logf("evaluate: command list implemented by %s", path);
+        logf("evaluate: command list (type %d) implemented by %s", static_cast<int>(list->GetType()), path);
     }
     return list;
 }

@@ -36,22 +36,22 @@ The HIP Swin layers d3dhip runs are the same native kernels as the Linux vkhip a
 
 ### The RDNA3 D3D12 stages
 
-Input (`enc0_m.comp`, L's `enc0_l_features` and `enc0_l_network`), expansion (`dec0_m.comp`, L's `dec0_l`, `l_patch_dec0`, `dec0_l_head`), reconstruction (`post_m.comp`), downsample (`down_m.comp`) and exposure, from `engine/m_d3d12_build.py`'s package `rdna3/`. In the current (`D4RML007`) package:
+Input (`enc0_m.comp`, L's `enc0_l_features` and `enc0_l_network`), expansion (`dec0_m.comp`, L's `dec0_l`, `l_patch_dec0`, `dec0_l_head`), reconstruction (`post_m.comp`), downsample (`down_m.comp`) and exposure, from `engine/m_d3d12_build.py`'s package `rdna3/`. In the current package (`D4RML007` for L, `D4RML008` for M, whose input matrix is stored in tiles; the arithmetic is the same). With the HIP network, L's input and expansion stages run as one dispatch each (`endpoint_l.hlsl`), with every sum in the same order:
 
 | Step | NVIDIA's kernel | RDNA3 D3D12, `D4RML007` | Kind |
 |---|---|---|---|
-| M's expansion GEMM (tokens x [64][80] matrix) | FP8 operands, f16 accumulator, one binary16 rounding per 32 products | FP8 values widened to f16 (exact) on `v_wmma_f32_16x16x16_f16`, f32 inside each 32, the same binary16 rounding per 32 (`dec0_m.comp D4R_M_EXPAND_F16`) | Rounding change (summation order inside 32) |
+| M's expansion GEMM (tokens x [64][80] matrix) | FP8 operands, f16 accumulator, one binary16 rounding per 32 products | FP8 values widened to f16 (exact; the raw codes from 60f3210 to 2026-12-22, see [What changed](#what-changed)) on `v_wmma_f32_16x16x16_f16`, f32 inside each 32, the same binary16 rounding per 32 (`dec0_m.comp D4R_M_EXPAND_F16`) | Rounding change (summation order inside 32) |
 | Conversions f32 -> binary16 | `cvt.rn`: to nearest even | to nearest even, on AGS's matrix conversion (`engine/d3d12/rne16_ags.hlsli`) | None |
 | Final store into the game's texture | formatted f32 store (`sust.p`) | the f32 result to the format's conversion (`down_m.comp WIDE_STORE`, as the Linux branch's RDNA3 stage set) | None |
 | Output formats | any | RGBA16F, RGBA32F, RGB10A2, R11G11B10F, and RGBA8 / BGRA8 where the device has typed UAV stores for them | - |
 
 ### Instructions that look like approximations
 
-As on Linux: `v_rcp_f32`, `v_rsq_f32`, `v_exp_f32`, `v_log_f32` are NVIDIA's own `.approx` instructions as ZLUDA lowers them; GELU, the softmax numerators and the reciprocals are DLSS's own design. d4r reproduces them rather than adding them. No RDNA3 D3D12 M/L shader contains an integer matrix or integer dot-product instruction in the `D4RML007` package.
+As on Linux: `v_rcp_f32`, `v_rsq_f32`, `v_exp_f32`, `v_log_f32` are NVIDIA's own `.approx` instructions as ZLUDA lowers them; GELU, the softmax numerators and the reciprocals are DLSS's own design. d4r reproduces them rather than adding them. No RDNA3 D3D12 M/L shader contains an integer matrix or integer dot-product instruction in the `D4RML007` or `D4RML008` package.
 
 ## Preset K
 
-d3dhip K runs the fast native layer set (`kernels/k`, `kernels/windows-flags.txt` for gfx1101): the Linux page's K network table applies unchanged (f32 accumulators in enc0-2 / dec0-2, f32 sums in the L2 norm and softmax: widening; the residual added once: a rounding change). vkhip K in Vulkan games runs the same layers.
+K's DXIL network, the default on RDNA3 since 2026-12-22, keeps binary16 accumulators and rounds after every 16 products (`coopmat_ags.hlsli` `D4R_ACCUMULATE_F16`). d3dhip K (`D4R_D3DHIP_K=1`) runs the fast native layer set (`kernels/k`, `kernels/windows-flags.txt` for gfx1101): the Linux page's K network table applies unchanged (f32 accumulators in enc0-2 / dec0-2, f32 sums in the L2 norm and softmax: widening; the residual added once: a rounding change). vkhip K in Vulkan games runs the same layers.
 
 K's D3D12 stages (input, output, exposure, from `engine/compile_k.py`) are built with `D4R_NATIVE_HALF`, so their binary16 conversions round toward zero ([Open items](#open-items)).
 
@@ -79,6 +79,21 @@ Found and fixed on 2026-11-10 (`../rdna3-patches/10-ml-exact-rdna3.patch`):
 3. **The rounding emulation was wrong for binary16 subnormals.** `dialect_hlsl.h`'s emulated rounding relies on `precise` to keep `(v + 0.75) - 0.75`, which AMD's D3D12 compiler folds: half of the inputs under 2^-14 truncated. `D4R_RNE16_EXACT` is a form that is exact on all 2^20 inputs (subnormals through `round()`, overflow to infinity). It is not the default: built into L's `enc0_l_network` and `dec0_l` it gives a 10 dB worse image for a reason not found, while a debug build that computes AGS's and the emulation's result on every conversion of the reconstruction found them equal everywhere and gave AGS's output byte for byte.
 4. **Output passed through half.** RGB10A2 output was rounded to binary16 toward zero before its store; the f32 result now goes to the format's conversion. RGBA8 and BGRA8 output were refused and are now accepted.
 5. **A latent bug in relaxed RDNA3 RR.** `rr_wmma.hlsli`'s AGS rounding of a pair read gfx12's register layout and returned 0 for the second value on gfx11. Every RR package's DXIL is unchanged by the fix (the compiler removes the only calls), so no released output depended on it.
+
+Found and fixed on 2026-12-22 (driver 32.0.32031):
+
+6. **M's expansion multiplied raw FP8 codes.** Since 60f3210 `dec0_m.comp` converted the tokens with AGS's FP8 matrix conversion. RDNA3 has no FP8 matrices, and the driver reports no error: it returns the four codes as they are, followed by a zero, and the f16 product took those bits as binary16 values. Both D3D12 routes of M had this; L, Ray Reconstruction and RDNA4 did not, and K had a different fault (7). The tokens are converted in integer arithmetic again, as before 60f3210, and M's image changes; the cost is at most 0.03 ms at 2560x1440. Quality against the harness's true picture, 48 frames, 640x360 -> 1280x720 unless noted:
+7. **K's DXIL network lost half of its first layer.** Since 60f3210 the ReLU after `enc0`'s embedding (`coopmat_ags.hlsli d4rReluAcc`) used RDNA4's register layout and cleared half of the values on RDNA3. d3dhip K, then the default in games on current drivers, was not affected; the fixed DXIL network is the default now. Numbers: [windows-k-d3dhip.md](windows-k-d3dhip.md#ks-dxil-network-on-rdna3-wrong-from-60f3210-to-2026-12-22).
+
+| Scene | M before | M fixed | K | L |
+|---|---:|---:|---:|---:|
+| Still | 13.8 dB | 25.4 dB | 26.1 dB | 20.5 dB |
+| Still, 1280x720 -> 2560x1440 | 13.9 dB | 24.9 dB | | |
+| Pan, 1 pixel a frame | 13.5 dB | 15.4 dB | 16.0 dB | 17.0 dB |
+| Pan, 3 pixels a frame | 11.9 dB | 10.5 dB | 10.7 dB | 10.6 dB |
+| HDR mid tones, RMS error after tone mapping | 0.129 | 0.016 | 0.061 | 0.016 |
+
+   Fine lines visibly broke up before. The fast pan does not separate the presets, and M scored higher in it only because its image was softer.
 
 Cost and gain, `scripts/hillclimb/perf/bench.py`, `D4RML006` (old) against `D4RML007` packages, same shim, three interleaved rounds:
 

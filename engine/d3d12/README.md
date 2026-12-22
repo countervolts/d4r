@@ -449,6 +449,25 @@ shared network blocks. The shader keeps scalar I/O by default; the native builde
 enables the vector schedule. `m_d3d12_build.py --scalar-io` retains earlier package
 markers for controlled comparisons. The native host accepts both schedules;
 older hosts reject `D4RML006`. L's C32 pixel blocks keep their existing I/O path.
+
+M packages now use `D4RML008`: the input stage's matrix is stored in 16x16 WMMA tiles, because the driver gathers a
+transposed tile in 16-bit loads. For the HIP network, M and L packages also hold `enc0_*_planes` and `dec0_*_planes`,
+which read and write the network's plane layout directly; L's run a whole end of the network in one dispatch
+(`endpoint_l.hlsl`), and M's expansion is `expand_m_planes.hlsl`. AMD's compiler issues a matrix load where the source has it and waits right before its first use,
+so these shaders request each step's weights one step ahead.
+
+RDNA 3 has no FP8 matrices, and AMD's driver does not convert FP8 in AGS's matrix conversion there: it returns the raw
+codes without an error. M's expansion multiplied raw codes on RDNA 3 from 60f3210 to 2026-12-22; it now converts them in
+integer arithmetic (`dec0_m.comp`, `expand_m_planes.hlsl`), which changes M's image there. `fp8Halves` (`convert`
+from `MatrixB8`) is for RDNA 4 only.
+
+K's portable layers (RDNA 3) pass their weight tiles through one queue of requests (`layer.comp` `AHEAD`), and the three
+layers with the fewest windows (`enc4`, `dec5`, `dec4`: 6 to 24 windows at 1440p output, for 108 SIMDs) run as two or
+three dispatches of many thread groups a window (`layer_k_groups.hlsl`, `<layer>_s<n>.dxil`, `<layer>_split.bin` with the
+groups per window of each). A thread group never leaves its compute unit, so one group a window left most of the GPU idle.
+The whole layers are still in the package: `D4R_K_NO_SPLIT=1` runs them, and so does RDNA 4 with a portable package. A
+layer whose split shader the driver refuses runs whole too. Otherwise the runtime does not create those three whole
+layers: AMD's offline compiler needs 27 s for them, of 47 s for all of K's layers, whole and split.
 Layer accuracy checks can use `test_m_layer.py --backend wmma --vector-io
 --cbv --split-expand` with a rebuilt layer runner.
 
@@ -456,8 +475,8 @@ Fast native builds consume one MLP hidden tile at a time in registers for the
 five shared network shapes. This preserves the matrix rounding before GELU,
 the scalar packing conversion after GELU, and
 each residual's product order. `m_d3d12_build.py --lds-mlp` retains the previous
-LDS schedule for comparison. L's pre-existing reconstruction nondeterminism remains
-unresolved; the network change is not a fix for it. FP8 math and L's C32 pixel blocks
+LDS schedule for comparison. L's reconstruction did not repeat itself in LDR as wave32; both
+presets' reconstructions are wave64 now, which does. FP8 math and L's C32 pixel blocks
 retain their existing MLP schedules. Layer checks select this schedule with
 `--fast --define D4R_M_STREAM_MLP=1`.
 

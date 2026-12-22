@@ -3091,7 +3091,8 @@ bool dxFunctionUsesGlobal(CuFunction& fn)
 bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize)
 {
     if (!dxWanted(fn) || psize > 4096 || !dxInit()) return false;
-    if (!g.groups.empty() && g.groupFirst.count(fn.gkey)) return false;
+    // on RDNA3 the two hand-offs around a group cost far more than the group saves (~0.25 ms, four times a frame)
+    if (g_cfg.groupsFirst && !g.groups.empty() && g.groupFirst.count(fn.gkey)) return false;
     const bool usesGlobal = dxFunctionUsesGlobal(fn);
     ID3D12Resource* spanRes = nullptr;
     uint64_t spanSize = 0;

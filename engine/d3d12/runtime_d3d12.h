@@ -79,6 +79,9 @@ public:
     // False: the package's DXIL network was built for RDNA 4 only (d3d12_k_layout.bin "gfx12", or a package from before
     // that marker) and this GPU is not RDNA 4. Only an external network (d3dhip) may then run with this model.
     bool dxilNetwork() const;
+    // The portable DXIL network is right on RDNA 3 (d3d12_k_relu.bin). Packages from before 2026-12-22 lose half of enc0's
+    // embedding there: a dot grid and stripes, smears behind moving objects.
+    bool portableRelu() const;
     bool compactHead() const;
     bool externalHead() const;   // an external network's 40-value head can run with it (always, or output_k*_h40)
     // The package's DXIL files that are missing ("" when complete).
