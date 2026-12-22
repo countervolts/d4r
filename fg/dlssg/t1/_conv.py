@@ -35,6 +35,43 @@ TUNED_CUS = 56
 GFX11 = os.environ.get('PTXC_LAYOUT') == 'gfx11'
 
 
+# Distance between the rows of a WMMA operand in LDS. On RDNA3 a lane of a coopMatLoad reads a whole row (16 halves) and
+# LDS has 32 banks of one 32-bit word: rows that lie a multiple of 8 words apart (dense B columns, A with 8 halves of
+# padding) meet in the same banks, so the load is served in 4 (B) or 2 (A) turns, and the WMMAs wait for LDS. A row
+# distance of 2 mod 4 words has no conflict: 4 halves of padding per input pixel, and the NT weight tiles of a step side by
+# side with 4 halves of padding per column. RDNA4 lanes read half a row, the dense layout has no conflict there.
+PAD = 4 if GFX11 else 8
+
+
+def b_stride(NT):
+    """halves between two columns of a staged weight tile"""
+    return 16 * NT + 4 if GFX11 else 16
+
+
+def b_halves(S, NT):
+    """halves that the staged weights take: S steps x NT tiles of 16 x 16"""
+    return S * 16 * b_stride(NT) if GFX11 else S * NT * 256
+
+
+def b_tile(NT, s, nt):
+    """GLSL: start of weight tile (step s, channel tile nt) relative to WOFF, halves"""
+    return '%s * %du + %s * 16u' % (s, 16 * b_stride(NT), nt) if GFX11 else '(%s * %du + %s) * 256u' % (s, NT, nt)
+
+
+def put8(dst, v):
+    """GLSL statement: the 8 halves of the uvec4 v to LDS at half offset dst (the RDNA3 padding leaves 8-byte alignment)"""
+    if not GFX11:
+        return 'smv[(%s) >> 3] = %s;' % (dst, v)
+    return ('{ uvec4 v_ = %s; uint d_ = (%s) >> 1; '
+            'smem[d_] = v_.x; smem[d_ + 1u] = v_.y; smem[d_ + 2u] = v_.z; smem[d_ + 3u] = v_.w; }' % (v, dst))
+
+
+def put_frag(WOFF, S, NT):
+    """GLSL statement: 8 halves (column n, k = 8 kh ..) of weight tile (s, nt) from NVIDIA's fragment layout of group z"""
+    return put8('%du + %s + n * %du + kh * 8u' % (WOFF, b_tile(NT, 's', 'nt'), b_stride(NT)),
+                'NvxU32x4(wp + uint64_t((z * %du * 128u + s * 128u + kh * 64u + (n & 7u) * 8u) * 2u)).v' % S)
+
+
 def fit_persistent(persistent, ngrp):
     cus = int(os.environ.get('NVXRT_CUS') or TUNED_CUS)
     if cus == TUNED_CUS:
@@ -45,6 +82,7 @@ def fit_persistent(persistent, ngrp):
 
 def header(smem_halves):
     words = (smem_halves + 7) // 8 * 4
+    assert words * 4 <= 65536, 'shared memory over the 64 KB of a workgroup: %d bytes' % (words * 4)
     return (ptxc.HEADER +
             '#extension GL_EXT_shared_memory_block : require\n'
             '#extension GL_EXT_control_flow_attributes : require\n'
@@ -63,16 +101,21 @@ def conv2(C, TH, NT, warps=8, NTALL=None):
     TW = 16
     CB = C // 16
     S = 9 * CB
-    CS = C + 8                       # pixel stride in the LDS tile (halves): rows of a coopMatLoad hit other banks
+    CS = C + PAD                     # pixel stride in the LDS tile (halves): rows of a coopMatLoad hit other banks
     TIN = (TW + 2) * (TH + 2) * CS   # input tile with halo
-    WOFF = TIN                       # weights: [s][nt][n 16][k 16] (column-major B)
-    BOFF = WOFF + S * NT * 256       # bias rows: [nt][16][16]
+    WOFF = TIN                       # weights: 16 x 16 tiles (column-major B), see b_tile
+    BOFF = WOFF + b_halves(S, NT)    # bias rows: [nt][16][16]
     STG = BOFF + NT * 256            # per-warp epilogue staging [16 pixels][16 channels]
     TOT = STG + warps * 256
+    if GFX11:                        # the staging reuses the input tile: two workgroups per CU have 32 KB each
+        TOT, STG = STG, 0
+        assert warps * 256 <= TIN
     assert TIN % 8 == 0
     g = dict(TW=TW, TH=TH, C=C, CB=CB, S=S, CS=CS, NT=NT, NTALL=NTALL, WOFF=WOFF, BOFF=BOFF, STG=STG, CM=CM,
              NIN=(TW + 2) * (TH + 2) * (C // 8), NW=S * NT * 32, NB=NT * 256,
-             ROUND=ROUND % {'m': 'acc'})
+             ROUND=ROUND % {'m': 'acc'}, BS=b_stride(NT), BT=b_tile(NT, 's', 'nt'),
+             PUTI=put8('p * %du + c8 * 8u' % CS, 'v'), PUTW=put_frag(WOFF, S, NT),
+             STGB='\n    barrier();                       // input tile dead: the staging below reuses its space' if GFX11 else '')
     body = r'''
 void main() {
     uint64_t wp = nvx_p64(0u), bp = nvx_p64(8u), ip = nvx_p64(32u), rp = nvx_p64(40u), op = nvx_p64(64u);
@@ -88,15 +131,14 @@ void main() {
         uvec4 v = uvec4(0u);
         if (gx >= 0 && gy >= 0 && gx < W && gy < H)
             v = NvxU32x4(ip + uint64_t((uint(gy * W + gx) * %(C)du + c8 * 8u) * 2u)).v;
-        smv[(p * %(CS)du + c8 * 8u) >> 3] = v;
+        %(PUTI)s
     }
     // weights: NVIDIA's layout per 8-channel group z, step s: halves z*S*128 + s*128 + kh*64 + n*8 + (0..7) hold
-    // B[k = 8kh + 0..7][n]; staged as [s][nt][16 columns][16 k]
+    // B[k = 8kh + 0..7][n]; staged as 16 columns of 16 k per (s, nt)
     for (uint e = lid; e < %(NW)du; e += gl_WorkGroupSize.x * gl_WorkGroupSize.y) {
         uint kh = e & 1u, n = (e >> 1) & 15u, q = e >> 5, nt = q %% %(NT)du, s = q / %(NT)du;
         uint z = (gl_WorkGroupID.z * %(NT)du + nt) * 2u + (n >> 3);
-        smv[(%(WOFF)du + (s * %(NT)du + nt) * 256u + n * 16u + kh * 8u) >> 3] =
-            NvxU32x4(wp + uint64_t((z * %(S)du * 128u + s * 128u + kh * 64u + (n & 7u) * 8u) * 2u)).v;
+        %(PUTW)s
     }
     // bias rows (the C operand of the first step, every row the same)
     for (uint e = lid; e < %(NB)du; e += gl_WorkGroupSize.x * gl_WorkGroupSize.y) {
@@ -114,10 +156,10 @@ void main() {
         coopmat<float16_t, %(CM)s, gl_MatrixUseA> a;
         coopMatLoad(a, smh, ((r + ky) * %(TW2)du + kx) * %(CS)du + cb * 16u, %(CS)du, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, %(CM)s, gl_MatrixUseB> b;
-        coopMatLoad(b, smh, %(WOFF)du + (s * %(NT)du + nt) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b, smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);
         acc = coopMatMulAdd(a, b, acc);
         %(ROUND)s
-    }
+    }%(STGB)s
     uint stg = %(STG)du + w * 256u;
     coopMatStore(coopmat<float16_t, %(CM)s, gl_MatrixUseAccumulator>(acc), smh, stg, 16u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared(); subgroupBarrier();
@@ -163,17 +205,18 @@ def conv_pool(CB, C_out, TH, NT, NTALL=None, warps=8, wl='frag', persistent=None
     TW = 16
     S = 9 * CB
     CIN = CB * 16
-    CS = CIN + 8
+    CS = CIN + PAD
     TIN = (TW + 2) * (TH + 2) * CS
     WOFF = TIN
-    BOFF = WOFF + S * NT * 256
+    BOFF = WOFF + b_halves(S, NT)
     CW = NT * 16                        # channels of this workgroup
     STG = BOFF + NT * 256               # conv results [TH][16][CW]
     TOT = STG + TH * TW * CW
     assert TIN % 8 == 0 and (BOFF % 8) == 0
     g = dict(TW=TW, TW2=TW + 2, TH=TH, CB=CB, CIN=CIN, C8=CIN // 8, S=S, CS=CS, NT=NT, WOFF=WOFF, BOFF=BOFF,
              STG=STG, CW=CW, CM=CM, NIN=(TW + 2) * (TH + 2) * (CIN // 8), NW=S * NT * 32, NB=NT * 256,
-             NP=(TW // 2) * (TH // 2) * (CW // 2), ROUND=ROUND % {'m': 'acc'})
+             NP=(TW // 2) * (TH // 2) * (CW // 2), ROUND=ROUND % {'m': 'acc'}, BS=b_stride(NT), BT=b_tile(NT, 's', 'nt'),
+             PUTW=put_frag(WOFF, S, NT))
     body = r'''
 void main() {
     uint64_t wp = nvx_p64(0u), bp = nvx_p64(8u), ip = nvx_p64(32u), op = nvx_p64(56u);
@@ -210,7 +253,7 @@ void main() {
         coopmat<float16_t, %(CM)s, gl_MatrixUseA> a;
         coopMatLoad(a, smh, ((r + ky) * %(TW2)du + kx) * %(CS)du + cb * 16u, %(CS)du, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, %(CM)s, gl_MatrixUseB> b;
-        coopMatLoad(b, smh, %(WOFF)du + (s * %(NT)du + nt) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b, smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);
         acc = coopMatMulAdd(a, b, acc);
         %(ROUND)s
     }
@@ -249,8 +292,7 @@ void main() {
         g['WSTAGE'] = ('''    for (uint e = lid; e < %(NW)du; e += nthr) {
         uint kh = e & 1u, n = (e >> 1) & 15u, q = e >> 5, nt = q %% %(NT)du, s = q / %(NT)du;
         uint z = (zt + nt) * 2u + (n >> 3);
-        smv[(%(WOFF)du + (s * %(NT)du + nt) * 256u + n * 16u + kh * 8u) >> 3] =
-            NvxU32x4(wp + uint64_t((z * %(S)du * 128u + s * 128u + kh * 64u + (n & 7u) * 8u) * 2u)).v;
+        %(PUTW)s
     }''' % g)
     elif wl == 'oihw18':
         # block1 conv0: W[oc][tap][18 channels] (u32 index oc*81 + 9*tap + pair); per tap a K=16 step (channels
@@ -263,7 +305,7 @@ void main() {
             v = NvxU32(wp + uint64_t((oc * 81u + t * 9u + kp) * 4u)).v;
         else if (kp == 0u)
             v = NvxU32(wp + uint64_t((oc * 81u + t * 9u + 8u) * 4u)).v;
-        smem[((%(WOFF)du + (s * %(NT)du + nt) * 256u + n * 16u) >> 1) + kp] = v;
+        smem[((%(WOFF)du + %(BT)s + n * %(BS)du) >> 1) + kp] = v;
     }''' % g)
     else:
         raise ValueError(wl)
@@ -399,7 +441,7 @@ UPSAMPLE = r'''
                 uint r246_ = packFloat2x16(unpackFloat2x16(r221_) * unpackFloat2x16(r243_));
                 o_[c_] = packFloat2x16(unpackFloat2x16(r234_) + unpackFloat2x16(r246_));
             }
-            smv[(p * %(CS)du + 8u * h_) >> 3] = o_;
+            %(PUTU)s
         }
     }
 '''
@@ -415,7 +457,7 @@ MMA = r'''
         coopmat<float16_t, %(CM)s, gl_MatrixUseA> a;
         coopMatLoad(a, smh, ((r + ky) * %(TW2)du + kx) * %(CS)du + cb * 16u, %(CS)du, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, %(CM)s, gl_MatrixUseB> b;
-        coopMatLoad(b, smh, %(WOFF)du + (s * %(NT)du + nt) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b, smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);
         acc = coopMatMulAdd(a, b, acc);
         %(ROUND)s
     }
@@ -428,15 +470,17 @@ MMA = r'''
 def _layout(CB, TH, NT, warps, TW=16):
     S = 9 * CB
     CIN = 16 * CB
-    CS = CIN + 8
+    CS = CIN + PAD
     TIN = (TW + 2) * (TH + 2) * CS
     WOFF = TIN
-    BOFF = WOFF + S * NT * 256
+    BOFF = WOFF + b_halves(S, NT)
     STG = BOFF + NT * 256
     TOT = STG + warps * 256
     assert TIN % 8 == 0
     return dict(TW=TW, TW2=TW + 2, TH=TH, CB=CB, CIN=CIN, CP=CIN // 2, CQ=CIN // 8, S=S, CS=CS, NT=NT, WOFF=WOFF,
-                BOFF=BOFF, STG=STG, TOT=TOT, CM=CM, NPIX=(TW + 2) * (TH + 2), ROUND=ROUND % {'m': 'acc'})
+                BOFF=BOFF, STG=STG, TOT=TOT, CM=CM, NPIX=(TW + 2) * (TH + 2), ROUND=ROUND % {'m': 'acc'},
+                BS=b_stride(NT), BT=b_tile(NT, 's', 'nt'), PUTU=put8('p * %du + 8u * h_' % CS, 'o_'),
+                PUTW=put_frag(WOFF, S, NT))
 
 
 def bot0(CB, CT, NTENS, TH, NT, warps, clamp_from, persistent=None):
@@ -459,8 +503,7 @@ void main() {
     for (uint e = lid; e < %(NW)du; e += nthr) {
         uint kh = e & 1u, n = (e >> 1) & 15u, q = e >> 5, nt = q %% %(NT)du, s = q / %(NT)du;
         uint z = (zt + nt) * 2u + (n >> 3);
-        smv[(%(WOFF)du + (s * %(NT)du + nt) * 256u + n * 16u + kh * 8u) >> 3] =
-            NvxU32x4(wp + uint64_t((z * %(S)du * 128u + s * 128u + kh * 64u + (n & 7u) * 8u) * 2u)).v;
+        %(PUTW)s
     }
     for (uint e = lid; e < %(NB)du; e += nthr) {
         uint col = e & 15u, nt = e >> 8;
@@ -524,7 +567,8 @@ def bot1(CB, TH, warps, variant, persistent=None):
        [base_z, base_z + cnt_z):  variant 'b0': z == 0 ? d : clamp(d, -6, 6)  -> out_z[(y*Wo+x)*cnt + c - base]
                                   variant 'b1': z == 0 ? d + 2*res : clamp(d) + 1*res -> out[(y*Wo+x)*8 + c]"""
     g = _layout(CB, TH, 1, warps)
-    g.update(NW=g['S'] * 32, NB=256)
+    g.update(NW=g['S'] * 32, NB=256,
+             PUTW1=put8('%du + s * %du + n * %du + kh * 8u' % (g['WOFF'], 16 * b_stride(1), b_stride(1)), 'v'))
     g['UPSAMPLE'] = UPSAMPLE % g
     if variant == 'b0':
         params = r'''
@@ -585,7 +629,7 @@ void main() {
         uvec4 v = uvec4(0u);
         if (n < 8u)
             v = NvxU32x4(wp + uint64_t((s * 128u + kh * 64u + n * 8u) * 2u)).v;
-        smv[(%(WOFF)du + s * 256u + n * 16u + kh * 8u) >> 3] = v;
+        %(PUTW1)s
     }
     for (uint e = lid; e < %(NB)du; e += nthr) {
         uint col = e & 15u;

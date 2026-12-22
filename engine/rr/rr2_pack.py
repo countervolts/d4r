@@ -20,7 +20,14 @@ from rr2_ref import STAGES, EXPAND, dll_weights, find_tables  # noqa: E402
 from rrmath import e4m3, q8  # noqa: E402
 
 
-def _q8_pack_float(v, group=1):
+# rr2_q8.comp RR_G10_LEAN (compile_rr2.py D4R_RR_G10_LEAN=1): the K order of a word's four bytes, and the factor of its cubic
+# softmax polynomial, which the shader folds into the position biases
+LEAN_BYTES = (0, 2, 1, 3)
+LEAN_CUBIC_SCALE = np.float32(0.017181396484375)
+
+
+def _q8_pack_float(v, group=1, order=(0, 1, 2, 3), largest=None):
+    """order: the K row in each byte of a word; largest: the columns' largest magnitudes, for a scale several matrices share"""
     k, n = v.shape
     if k % 16 or n % 16:
         raise SystemExit(f'q8_tiles: tensor shape {v.shape} is not 16-tile aligned')
@@ -31,12 +38,15 @@ def _q8_pack_float(v, group=1):
         mx = np.repeat(mxg, group)
     else:
         mx = np.max(np.abs(v), axis=0)
+    if largest is not None:
+        mx = np.asarray(largest, np.float32)
     scale = (mx / np.float32(127.0)).astype(np.float32)
     inv = np.where(mx > 0, np.float32(127.0) / mx, np.float32(0.0)).astype(np.float32)
     q = np.clip(np.rint(v * inv[None, :]), -127, 127).astype(np.int8)
     qu = q.view(np.uint8)
     kt, nt = k // 16, n // 16
     qr = qu.reshape(kt, 4, 4, nt, 16).transpose(3, 0, 4, 1, 2)   # [nt][kt][n_in][k_word][byte]
+    qr = qr[..., list(order)]
     qw = (qr[..., 0].astype(np.uint32) | (qr[..., 1].astype(np.uint32) << 8) |
           (qr[..., 2].astype(np.uint32) << 16) | (qr[..., 3].astype(np.uint32) << 24))
     words = qw.reshape(nt, kt * 16 * 4)
@@ -47,16 +57,16 @@ def _q8_pack_float(v, group=1):
     out[:, 16:16 + kt * 64] = words
     return out.reshape(-1).astype('<u4').tobytes()
 
-def q8_tiles(a, group=1):
+def q8_tiles(a, group=1, order=(0, 1, 2, 3)):
     """RDNA2 int8 DP4A copy of an A/B weight tensor a (K x N e4m3 codes in slot order).  Per output column n over
     full K: float scale, signed int8 values (group 8: one scale per 8 output columns, matching the eight elements of
     a lane's accumulator half so the dequant needs one multiply per lane).  Layout: [n_tile][16 float32
     scales][kt][16 rows (n%16) x 4 word of 4 consecutive K bytes], so one output tile's 16 scales are contiguous and
     each 16-deep K tile is 64 words (16 rows of 4 packed words).  Returned as little-endian uint32 bytes."""
-    return _q8_pack_float(e4m3(a).astype(np.float32), group)
+    return _q8_pack_float(e4m3(a).astype(np.float32), group, order)
 
-def q8_tiles_f(v, group=1):
-    return _q8_pack_float(np.asarray(v, np.float32), group)
+def q8_tiles_f(v, group=1, order=(0, 1, 2, 3)):
+    return _q8_pack_float(np.asarray(v, np.float32), group, order)
 
 
 def qk_rank_env():
@@ -174,8 +184,8 @@ def main():
     e = {}
     if kind == 1:
         e['w1'], e['b1'] = ('A', w['w1'][:, IC]), ('H', w['b1'][IC])
-    if kind == 4 and os.environ.get('D4R_RR_ULTRA') == '1' and os.environ.get('D4R_RR2_XF12', '1') != '0':
-        # ultra XF12 (gen_rr2_enc0.py): the gather puts features 48 + 4t + j (j = 0, 1) in slots 34 + 4t + j and drops
+    if kind == 4 and '1' in (os.environ.get('D4R_RR_ULTRA'), os.environ.get('D4R_RR2_LAYOUT')) and os.environ.get('D4R_RR2_XF12', '1') != '0':
+        # XF12 (gen_rr2_enc0.py): the gather puts features 48 + 4t + j (j = 0, 1) in slots 34 + 4t + j and drops
         # 50 + 4t + j; the embedding's input rows move with them (every slot involved must have zero weights)
         ewd = np.array(w['ewd'])
         for b in range(2):
@@ -225,13 +235,20 @@ def main():
         with np.errstate(all='ignore'):
             x = np.arange(65536, dtype=np.uint32).astype(np.uint16).view(np.float16).astype(np.float64)
             e['tanh'] = ('U', np.tanh(x).astype(np.float16).view(np.uint16))
-    e['cubic'] = ('U', cubic_table())
+    cubic = cubic_table()
+    if os.environ.get('D4R_RR2_LAYOUT') == '1' and os.environ.get('D4R_RR_ULTRA') != '1':
+        # the exact RDNA3 model: half of each numerator (rr2_m.comp g11_wid2p; the softmax does not depend on the scale)
+        half = (cubic.view(np.float16).astype(np.float32) * np.float32(0.5)).astype(np.float16)
+        assert np.array_equal(half.astype(np.float32) * 2, cubic.view(np.float16).astype(np.float32)), 'halved numerators'
+        cubic = half.view(np.uint16)
+    e['cubic'] = ('U', cubic)
     e['act'] = ('Y', act_table())
     # every binary16 vector and position bias also as float32 ("_f"), for the shaders' f32 accumulators: the same
     # values without a conversion per element (a bias table as 16 x 16 tiles [key tile][query tile], each column-major:
     # one accumulator's elements per lane are contiguous)
     int8_stages = set(os.environ.get('D4R_RR_GFX10_INT8_STAGES', 'all').split())
     int8_stage = os.environ.get('D4R_RR_GFX10_INT8') == '1' and ('all' in int8_stages or stage in int8_stages)
+    lean = int8_stage and os.environ.get('D4R_RR_G10_LEAN') == '1'
     f = {}
     for name, (kd, a) in e.items():
         f[name] = (kd, a)
@@ -242,6 +259,8 @@ def main():
                 # copy pre-scaled (a power of two, exact) and skip the multiply on every element load.  The int8
                 # shader (rr2_q8.comp) uses the unscaled table directly.
                 t = (t * np.float32(2.0 ** -16)).astype(np.float32)
+            if lean:
+                t = (t * LEAN_CUBIC_SCALE).astype(np.float32)
             f[name + '_f'] = ('F', t)
         elif kd == 'H':
             f[name + '_f'] = ('F', np.asarray(a, np.float32))
@@ -254,13 +273,27 @@ def main():
         pair_on = 'all' in pair8 or stage in pair8
         fold_on = C == 32 and ('all' in wofold or stage in wofold)
         grp_on = 'all' in grp8 or stage in grp8
+        order = LEAN_BYTES if lean else (0, 1, 2, 3)
+        if lean:
+            if grp_on or pair_on:
+                raise SystemExit(f'{stage}: D4R_RR_G10_LEAN does not combine with GRP8 or MLP_PAIR')
+            # the output projections of all heads share their column scales, and so do the MLP's second matrices of all
+            # branches: one integer sum over them; a head's query/key matrix has one scale for all its columns
+            tensor = lambda name: e4m3(np.asarray(e[name][1]).astype(np.uint8)).astype(np.float32)
+            for name, count in (('wo', NH), ('wu', NB)):
+                largest = np.max([np.abs(tensor(f'{name}{k}')).max(0) for k in range(count)], axis=0)
+                for k in range(count):
+                    m_over[f'q_{name}{k}'] = _q8_pack_float(tensor(f'{name}{k}'), 1, order, largest)
+            for h in range(NH):
+                v = tensor(f'wqk{h}')
+                m_over[f'q_wqk{h}'] = _q8_pack_float(v, 1, order, np.full(v.shape[1], np.abs(v).max(), np.float32))
         if fold_on:
             # C == 32 stages: fold each head's V and out-projection weights into one square C x C map (Wv Wo) so the
             # int8 kernel computes P (x Wv Wo) directly in its PV-shaped product and drops O quantisation/projection.
             for h in range(NH):
                 wvf = e4m3(e[f'wv{h}'][1].astype(np.uint8)).astype(np.float32)
                 wof = e4m3(e[f'wo{h}'][1].astype(np.uint8)).astype(np.float32)
-                m_over[f'q_wv{h}'] = q8_tiles_f(wvf @ wof, 1)
+                m_over[f'q_wv{h}'] = q8_tiles_f(wvf @ wof, 1, order)
         q = {}
         ewd_keep = list(range(34)) + [36, 37, 40, 41, 44, 45, 48, 49, 52]   # 43 live embedding feature rows
         for name, (kd, a) in e.items():
@@ -277,7 +310,8 @@ def main():
                         ac = np.zeros((48, a.shape[1]), dtype=a.dtype)
                         ac[:len(ewd_keep)] = a[ewd_keep]
                         a = ac
-                    q['q_' + name] = ('Q', q8_tiles(a, 8 if (kd == 'A' and grp_on) else 1))
+                    # (the embedding's rows are quantised one by one: their words keep the plain order)
+                    q['q_' + name] = ('Q', q8_tiles(a, 8 if (kd == 'A' and grp_on) else 1, (0, 1, 2, 3) if name.startswith('ewd') else order))
         if pair_on:
             if NB % 2 or NB < 2:
                 raise SystemExit(f'{stage}: MLP_PAIR needs an even NB (got {NB})')

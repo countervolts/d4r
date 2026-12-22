@@ -2,7 +2,11 @@
 // Included after ACC / HAC / RM / CM and the binding-1 views. W_WIDE (a -D of the build) is the f16 element at which
 // the weight file carries its widened copy: element W_WIDE + j is byte j of the image widened like an FP8 operand
 // (value * 2^-8), so a stage's byte offsets address it unchanged.
+#ifdef RR2_STEPS   // (not readonly: RADV then keeps each load where it is written, engine/rr/ultra/rr2_m.comp)
+layout(set = 0, binding = 1, std430) buffer W128 { uvec4 w[]; } w128;
+#else
 layout(set = 0, binding = 1, std430) readonly buffer W128 { uvec4 w[]; } w128;
+#endif
 #ifndef W_WIDE
 #error RR_GFX11 needs W_WIDE (the widened weight copy, engine/rr/widen_weights.py)
 #endif

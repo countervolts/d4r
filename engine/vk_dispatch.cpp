@@ -12,6 +12,8 @@ bool loadVulkan(PFN_vkGetInstanceProcAddr instanceProc, VkInstance instance, VkD
     ok &= (vkTable.DestroyEvent = reinterpret_cast<PFN_vkDestroyEvent>(deviceProc(device, "vkDestroyEvent"))) != nullptr;
     ok &= (vkTable.GetEventStatus = reinterpret_cast<PFN_vkGetEventStatus>(deviceProc(device, "vkGetEventStatus"))) != nullptr;
     ok &= (vkTable.ResetEvent = reinterpret_cast<PFN_vkResetEvent>(deviceProc(device, "vkResetEvent"))) != nullptr;
+    ok &= (vkTable.CmdResetEvent = reinterpret_cast<PFN_vkCmdResetEvent>(deviceProc(device, "vkCmdResetEvent"))) != nullptr;
+    ok &= (vkTable.CmdWaitEvents = reinterpret_cast<PFN_vkCmdWaitEvents>(deviceProc(device, "vkCmdWaitEvents"))) != nullptr;
     ok &= (vkTable.CmdSetEvent = reinterpret_cast<PFN_vkCmdSetEvent>(deviceProc(device, "vkCmdSetEvent"))) != nullptr;
     ok &= (vkTable.GetPhysicalDeviceQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instanceProc(instance, "vkGetPhysicalDeviceQueueFamilyProperties"))) != nullptr;
     ok &= (vkTable.GetPhysicalDeviceFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(instanceProc(instance, "vkGetPhysicalDeviceFormatProperties"))) != nullptr;

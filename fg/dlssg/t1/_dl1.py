@@ -23,17 +23,18 @@ def kconv(NCH, NT, BIAS, TH=16, R=4, warps=8, act='leaky', hooks=None):
     assert (TH // R) * NT == warps
     CIN = 16 * NCH
     COUT = 16 * NT
-    CS = 24                              # 16 channels of the current chunk + 8 halves padding per pixel
+    CS = 16 + _conv.PAD                  # 16 channels of the current chunk + padding per pixel
     TIN = (TW + 2) * (TH + 2) * CS       # current input chunk with halo
-    WOFF = TIN                           # weights of the chunk: [tap 9 (kx*3+ky)][nt][16 n][16 k]
-    BOFF = WOFF + 9 * NT * 256
+    WOFF = TIN                           # weights of the chunk: tiles (tap kx*3+ky, nt) of [16 n][16 k], _conv.b_tile
+    BOFF = WOFF + _conv.b_halves(9, NT)
     TOT1 = BOFF + NT * 256
     STG = 0                              # after the last chunk: [TH][16][COUT] results (reuses the tile)
     TOT = max(TOT1, TH * TW * COUT)
     g = dict(TW=TW, TW2=TW + 2, TH=TH, TH2=TH + 2, R=R, NCH=NCH, NT=NT, CIN=CIN, COUT=COUT, CS=CS, WOFF=WOFF,
              BOFF=BOFF, BIAS=BIAS, CM=CM, NG=2 * NT, NROW=TH // R,
              NIN=(TW + 2) * (TH + 2) * 2, NW=9 * NT * 32, NB=NT * 256, NOUT=TH * TW * (COUT // 2),
-             ROUND0=ROUND % {'m': 'acc[i]'})
+             ROUND0=ROUND % {'m': 'acc[i]'}, BS=_conv.b_stride(NT), BT=_conv.b_tile(NT, '(kx * 3u + ky)', 'nt'),
+             BTW=_conv.b_tile(NT, 'tap', 't'), PUTI=_conv.put8('(e >> 1) * %du + (e & 1u) * 8u' % CS, 'vin[it]'))
     body = r'''
 void main() {
     uint64_t wp = nvx_p64(0u), ip = nvx_p64(8u), op = nvx_p64(32u);
@@ -81,19 +82,19 @@ void main() {
         [[unroll]] for (uint it = 0u; it < %(NI)du; it++) {
             uint e = lid + it * %(NTHR)du;
             if (e < %(NIN)du)
-                smv[((e >> 1) * %(CS)du + (e & 1u) * 8u) >> 3] = vin[it];
+                %(PUTI)s
         }
         [[unroll]] for (uint it = 0u; it < %(NWI)du; it++) {
             uint e = lid + it * %(NTHR)du;
             uint kp = e & 7u, n = (e >> 3) & 15u, q = e >> 7, t = q %% %(NT)du, tap = q / %(NT)du;
             if (e < %(NW)du * 4u)
-                smem[((%(WOFF)du + (tap * %(NT)du + t) * 256u + n * 16u) >> 1) + kp] = wv[it];
+                smem[((%(WOFF)du + %(BTW)s + n * %(BS)du) >> 1) + kp] = wv[it];
         }
         barrier();
         [[unroll]] for (uint kx = 0u; kx < 3u; kx++) {
             [[unroll]] for (uint ky = 0u; ky < 3u; ky++) {
                 coopmat<float16_t, %(CM)s, gl_MatrixUseB> b;
-                coopMatLoad(b, smh, %(WOFF)du + ((kx * 3u + ky) * %(NT)du + nt) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b, smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint i = 0u; i < %(R)du; i++) {
                     uint row = rg * %(R)du + i;
                     coopmat<float16_t, %(CM)s, gl_MatrixUseA> a;
@@ -151,11 +152,11 @@ def kconv_g(KS, NCH, NT, NTALL, BIAS, order, TH=16, R=4, warps=8, act='leaky', C
     CW = 16 * NT
     HALO = 1 if KS == 3 else 0
     TW2, TH2 = TW + 2 * HALO, TH + 2 * HALO
-    CS = 24
+    CS = 16 + _conv.PAD
     TIN = TW2 * TH2 * CS
     NTAPS = KS * KS
     WOFF = TIN
-    BOFF = WOFF + NTAPS * NT * 256
+    BOFF = WOFF + _conv.b_halves(NTAPS, NT)
     TOT = max(BOFF + NT * 256, TH * TW * CW)
     if KS == 3:
         params = 'uint64_t wp = nvx_p64(0u), ip = nvx_p64(8u), op = nvx_p64(32u);\n    int W = int(nvx_p32(16u)), H = int(nvx_p32(20u)), Wo = int(nvx_p32(40u)), Ho = int(nvx_p32(44u));'
@@ -190,13 +191,13 @@ def kconv_g(KS, NCH, NT, NTALL, BIAS, order, TH=16, R=4, warps=8, act='leaky', C
         [[unroll]] for (uint it = 0u; it < %(NI)du; it++) {
             uint e = lid + it * %(NTHR)du;
             if (e < %(NIN)du)
-                smv[((e >> 1) * %(CS)du + (e & 1u) * 8u) >> 3] = vok[it] ? vin[it] : uvec4(0u);
+                %(PUTI)s
         }
         [[unroll]] for (uint it = 0u; it < %(NWI)du; it++) {
             uint e = lid + it * %(NTHR)du;
             uint kp = e & 7u, n = (e >> 3) & 15u, q = e >> 7, t = q %% %(NT)du, tap = q / %(NT)du;
             if (e < %(NTAPS)du * %(NT)du * 128u)
-                smem[((%(WOFF)du + (tap * %(NT)du + t) * 256u + n * 16u) >> 1) + kp] = wv[it];
+                smem[((%(WOFF)du + %(BTW)s + n * %(BS)du) >> 1) + kp] = wv[it];
         }
         barrier();'''
     if PF:
@@ -209,7 +210,7 @@ def kconv_g(KS, NCH, NT, NTALL, BIAS, order, TH=16, R=4, warps=8, act='leaky', C
     step = r'''
                 {
                     coopmat<float16_t, %(CM)s, gl_MatrixUseB> b;
-                    coopMatLoad(b, smh, %(WOFF)du + ((kx * %(KS)du + ky) * %(NT)du + nt) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(b, smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);
                     [[unroll]] for (uint i = 0u; i < %(R)du; i++) {
                         uint row = rg * %(R)du + i;
                         coopmat<float16_t, %(CM)s, gl_MatrixUseA> a;
@@ -244,7 +245,9 @@ def kconv_g(KS, NCH, NT, NTALL, BIAS, order, TH=16, R=4, warps=8, act='leaky', C
     g = dict(TW=TW, TW2=TW2, TH=TH, R=R, NCH=NCH, NT=NT, CIN=CIN, CINPIX=CINPIX, COUT=COUT, CW=CW, CS=CS,
              WOFF=WOFF, BOFF=BOFF, BIAS=BIAS, CM=CM, NROW=TH // R, HALO=HALO, KS=KS, NTAPS=NTAPS, BLK=blk,
              NIN=TW2 * TH2 * 2, NB=NT * 256, NOUT=TH * TW * (CW // 2), CW2=CW // 2, COUT2=COUT // 2,
-             ROUND0=ROUND % {'m': 'acc[i]'}, PARAMS=params, EPI=epi)
+             ROUND0=ROUND % {'m': 'acc[i]'}, PARAMS=params, EPI=epi, BS=_conv.b_stride(NT),
+             BT=_conv.b_tile(NT, '(kx * %du + ky)' % KS, 'nt'), BTW=_conv.b_tile(NT, 'tap', 't'),
+             PUTI=_conv.put8('(e >> 1) * %du + (e & 1u) * 8u' % CS, 'vok[it] ? vin[it] : uvec4(0u)'))
     g['NTHR'] = 32 * warps
     g['NI'] = -(-g['NIN'] // g['NTHR'])
     g['NWI'] = -(-(NTAPS * NT * 128) // g['NTHR'])

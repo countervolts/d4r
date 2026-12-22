@@ -122,6 +122,7 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     if (line.rfind("D4RR0002", 0) == 0) {
         m.preset = 6;
         m.v2 = std::make_unique<R2Model>();
+        m.v2->lightBarriers = Rdna2Tuning::load(physical, directory).lightBarriers;
         m.v2->load(m.device, directory, lines, cache, int64Atomics, specialization, amdProprietaryDriver(physical));
         return;
     }

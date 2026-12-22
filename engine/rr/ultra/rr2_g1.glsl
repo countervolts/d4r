@@ -20,7 +20,7 @@ void g1_x(uint wv, uint m, int x0, int y0, int ex, int ey, uint skOff, uint plan
     const uint r = uint(((ky >> 1) - Y0) * 4 + ((kx >> 1) - X0)), s = uint(2 * (ky & 1) + (kx & 1));
     [[unroll]] for (uint h2 = 0u; h2 < 2u; ++h2) {
         const uint wd = 4u * m + 2u * hl + h2;
-        const uint sk = arena.w[tb + (wd >> 3u) * (plane >> 2u) + (wd & 7u)];
+        const uint sk = TOK_IN(arena.w[tb + (wd >> 3u) * (plane >> 2u) + (wd & 7u)]);
         const uint ei = r * C + s * (C / 4u) + wd;
         [[unroll]] for (uint b = 0u; b < 4u; b += 2u) {
             MADD2(x, e4pair(sk, b >> 1u), s3, SHPAIR(EX, ei, b >> 1u))
@@ -51,7 +51,7 @@ void main()
         for (uint i = lane; i < 4u * CL; i += 32u) {
             const uint r = i / (CL / 4u), wd = i % (CL / 4u);
             const int X = mirror(X0 + int(r & 3u), hx), Y = mirror(Y0 + int(r >> 2u), hy);
-            SHPUT(LOW, i, arena.w[(inOff + (wd >> 3u) * lplane + uint(Y * hx + X) * 32u) / 4u + (wd & 7u)])
+            SHTOK(LOW, i, arena.w[(inOff + (wd >> 3u) * lplane + uint(Y * hx + X) * 32u) / 4u + (wd & 7u)])
         }
         barrier();
         B8 lb[CL / 16];
@@ -62,7 +62,7 @@ void main()
             [[unroll]] for (uint kt = 0u; kt < CL / 16; kt += 2u) {
                 A8 w0, w1;
                 LDA(w0, W_WE, CL, m, kt); LDA(w1, W_WE, CL, m, kt + 1u);
-                K32F(kt == 0u, a, w0, lb[kt], w1, lb[kt + 1u])
+                K32C(kt + 2u >= CL / 16, a, w0, lb[kt], w1, lb[kt + 1u])
             }
             SHQ8STB(a, EX, 4u * m, C)
         }
@@ -105,8 +105,8 @@ void main()
                 [[unroll]] for (uint c = 0u; c < 2u; ++c) {
                     RAC a = RAC(RV(float16_t(0.0))), v = RAC(RV(float16_t(0.0)));
                     [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
-                        K32F(kt == 0u, a, wk[c][kt], xb[kt], wk[c][kt + 1u], xb[kt + 1u])   // (from zero)
-                        K32F(kt == 0u, v, xa[kt], wvb[c][kt], xa[kt + 1u], wvb[c][kt + 1u])
+                        K32C(kt + 2u >= MT, a, wk[c][kt], xb[kt], wk[c][kt + 1u], xb[kt + 1u])   // (from zero)
+                        K32C(kt + 2u >= MT, v, xa[kt], wvb[c][kt], xa[kt + 1u], wvb[c][kt + 1u])
                     }
                     SHQ8STA(a, KVS, KVA(n * (16u * KQS) + 4u * c), KQS)
                     SHQ8STA(v, KVS, KVA(KVB + c * (16u * KVR) + 4u * n), KVR)
@@ -189,7 +189,7 @@ void main()
                     A8 v0, v1;
                     SH8A(v0, KVS, KVA(KVB + c * (16u * KVR) + 8u * ks), KVR);
                     SH8A(v1, KVS, KVA(KVB + c * (16u * KVR) + 8u * ks + 4u), KVR);
-                    K32F(ks == 0u, o, v0, Pb[2u * ks], v1, Pb[2u * ks + 1u])   // (from zero)
+                    K32C(ks == 1u, o, v0, Pb[2u * ks], v1, Pb[2u * ks + 1u])   // (from zero)
                 }
 #ifdef G11_RELAX
                 [[unroll]] for (int i_ = 0; i_ < 8; ++i_) o[i_] *= rsc;
@@ -238,7 +238,7 @@ void main()
                 [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
                     A8 a0, a1;
                     LDA(a0, w1, C, c, kt); LDA(a1, w1, C, c, kt + 1u);
-                    K32F(kt == 0u, h, a0, Nb[kt], a1, Nb[kt + 1u])
+                    K32C(kt + 2u >= MT, h, a0, Nb[kt], a1, Nb[kt + 1u])
                 }
                 ACT8(Hb[c], h)
             }
@@ -257,7 +257,7 @@ void main()
                 Q8R2(TbC, i, y0, y1)
             }
             const uint at = 4u * (m & 1u) + 2u * hl;
-            if (inside) { arena.w[o + (m >> 1u) * (plane >> 2u) + at] = TbC.x; arena.w[o + (m >> 1u) * (plane >> 2u) + at + 1u] = TbC.y; }
+            if (inside) { arena.w[o + (m >> 1u) * (plane >> 2u) + at] = TOK_OUT(TbC.x); arena.w[o + (m >> 1u) * (plane >> 2u) + at + 1u] = TOK_OUT(TbC.y); }
         }
     }
 }

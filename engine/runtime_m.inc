@@ -65,6 +65,7 @@ void traceStage(const std::string& file) {
 }
 struct MModel::Impl {
     Device device;
+    Rdna2Tuning rdna2;
     Buffer w8, w16;
     std::vector<char> bytes8, bytes16;   // until recordUpload
     bool dot2 = false;                   // the v_dot2 stages: the FP8 matrices widened (widenM) instead of w8
@@ -150,11 +151,11 @@ struct MModel::Impl {
             for (unsigned i = 0; i < MLayers; ++i) {
                 const std::string file = dot2 ? dot2File(directory, MShader[i] + variant) : matrixFile(directory, MShader[i]);
                 traceStage(file);
-                network[i].create(dev, file, {b,b,b,b,b,b,b}, 32, cache);
+                network[i].create(dev, file, {b,b,b,b,b,b,b}, 32, cache, rdna2.pipelineFlags());
             }
             if (dot2)
                 for (unsigned i = 0; i < 2; ++i)
-                    mergeDot2[i].create(dev, directory + "/m_merge" + std::to_string(i + 1) + "_dot2.spv", {b,b,b,b,b}, 32, cache);
+                    mergeDot2[i].create(dev, directory + "/m_merge" + std::to_string(i + 1) + "_dot2.spv", {b,b,b,b,b}, 32, cache, rdna2.pipelineFlags());
         });
     }
     // The front and expansion stages of the internal (Vulkan) network. An engine with an external network never
@@ -174,10 +175,10 @@ struct MModel::Impl {
         std::call_once(frontOnce, [this] {
             const auto b = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             const VkDevice dev = device.handle;
-            if (!front.merge.empty()) { traceStage(front.merge); mergeL.create(dev, front.merge, {b,b,b,b,b}, 32, cache); }
+            if (!front.merge.empty()) { traceStage(front.merge); mergeL.create(dev, front.merge, {b,b,b,b,b}, 32, cache, rdna2.pipelineFlags()); }
             if (!front.features.empty()) { traceStage(front.features); inputFeatures.create(dev, front.features, front.inTypes, 32, cache); }
-            traceStage(front.input); input.create(dev, front.input, front.inTypes, 32, cache);
-            traceStage(front.expand); expand.create(dev, front.expand, front.exTypes, 32, cache);
+            traceStage(front.input); input.create(dev, front.input, front.inTypes, 32, cache, rdna2.pipelineFlags());
+            traceStage(front.expand); expand.create(dev, front.expand, front.exTypes, 32, cache, rdna2.pipelineFlags());
         });
     }
     // the patch merge that writes the external network's token buffer in NGX's plane layout (preset L's dot2
@@ -226,6 +227,7 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     if (wide && dot2) throw std::runtime_error("the v_dot2 and f16 stage sets are exclusive");
     m.dot2 = dot2;
     m.llpc = driverId(physical) == VK_DRIVER_ID_AMD_PROPRIETARY;
+    if (m.dot2 && !m.llpc) m.rdna2 = Rdna2Tuning::load(physical, directory);   // (LLPC's *_dot2_llpc.spv are the plain dot2 stages)
     m.ldr = exists(directory + "/ldr");     // the stages were compiled for a game without the HDR flag: no exposure
     auto head = read(directory + "/offsets.bin");
     m.presetL = head.size() >= 8 && (!std::memcmp(head.data(), "D4RL0002", 8) || !std::memcmp(head.data(), "D4RL0001", 8));
@@ -312,6 +314,8 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     else if (m.dot2) {
         m.bytes8 = m.presetL ? widenM(b8, m.layers, m.enc0, m.dec0, true, true, &m.lEnc0, &m.lDec0, true)
                              : widenM(b8, m.layers, m.enc0, m.dec0, m.qvInt8, m.stageInt8, nullptr, nullptr, true);
+        foldRdna2Weights(m.bytes8, m.bytes16, b8, m.layers, m.rdna2.fixedRanges ? &m.rdna2.ranges : nullptr, &m.lEnc0, &m.lDec0,
+                         m.presetL && m.rdna2.foldedOuter);
         m.w16x.create(m.device, m.bytes8.size(), usage);
     }
     else { m.w8.create(m.device, b8.size(), usage); m.bytes8 = b8; }
@@ -350,7 +354,7 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
             traceStage(directory + "/" + ex + "_planes_wide.spv");
             m.expandPlanes.create(device, directory + "/" + ex + "_planes_wide.spv", exTypes, 32, cache);
         }
-    } else if ((m.planes = exists(directory + "/" + in + "_planes" + variant + ".spv") && exists(directory + "/" + ex + "_planes" + variant + ".spv"))) {
+    } else if ((m.planes = !m.rdna2.foldedOuter && exists(directory + "/" + in + "_planes" + variant + ".spv") && exists(directory + "/" + ex + "_planes" + variant + ".spv"))) {
         const std::string inPlanes = m.dot2 ? directory + "/" + in + "_planes" + variant + ".spv" : m.matrixFile(directory, in + "_planes");
         const std::string exPlanes = m.dot2 ? directory + "/" + ex + "_planes" + variant + ".spv" : m.matrixFile(directory, ex + "_planes");
         traceStage(inPlanes);
@@ -469,6 +473,15 @@ struct MEngine::Impl {
     Buffer enc0P, dec0P, postP, downP, expP, expSums, expState, dummy, packed;
     std::array<Buffer, MLayers> layerP;
     Buffer tokens, skip1, merged1, skip2, merged2, tubeA, tubeB, dec2Out, dec1Out;
+    // Rdna2Tuning::overlap: two layers in flight, so every tube block has an output buffer of its own
+    bool overlap = false;
+    Overlap bands;
+    std::array<Buffer, 4> tubeMore;
+    const Buffer& tube(unsigned block) const { return overlap && block > 1 ? tubeMore[block - 2] : block % 2 ? tubeB : tubeA; }
+    // one stage of the front, the network or the back: a dispatch, or with `overlap` two bands that wait for what they
+    // read themselves (then stageBarrier does nothing); packedX as Overlap::stage
+    void stage(VkCommandBuffer cb, const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t y, Overlap::Rows rows, uint32_t packedX = 0);
+    void stageBarrier(VkCommandBuffer cb) const;
     Buffer skipL, enc0LP, dec0LP;               // preset L: the input stage's pixel output and the two stages' layer blocks
     Buffer preparedFeatures;                  // optional per-block FP8 features across split input dispatches
     std::array<Tex, 2> mvA, feat, hist, half;
@@ -523,6 +536,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     // RADV on a GPU without FP8
     if (!external && e.model.wide) throw std::runtime_error("the M model's f16 stage set runs only around a vkhip network");
     e.external = external != nullptr;
+    e.overlap = e.model.rdna2.overlap && !e.external;
     if (!external) { e.model.createFrontStages(); e.model.createNetwork(); }   // the front first: it names missing LLPC stages
     else if (e.model.dot2 && e.model.presetL) {
         if (e.model.front.mergePlanes.empty())
@@ -559,6 +573,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     } else {
         tok(e.tokens, 1, 64); tok(e.skip1, 1, 64); tok(e.merged1, 2, 96); tok(e.skip2, 2, 96); tok(e.merged2, 4, 128);
         tok(e.tubeA, 4, 128); tok(e.tubeB, 4, 128); tok(e.dec2Out, 2, 96); tok(e.dec1Out, 1, 64);
+        if (e.overlap) for (auto& b : e.tubeMore) tok(b, 4, 128);
     }
     for (auto& t : e.mvA) t.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT);
     e.mvB.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT); e.mvC.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT);
@@ -579,9 +594,9 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     VKCHECK(vkCreateSampler(dev, &si, nullptr, &e.linear));
     auto& m = e.model;
     // the network: tokens -> enc1 -> enc2 -> six tube blocks (ping-pong) -> dec2 -> dec1
-    const Buffer* in[MLayers] = {&e.tokens, &e.merged1, &e.merged2, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.dec2Out};
+    const Buffer* in[MLayers] = {&e.tokens, &e.merged1, &e.merged2, &e.tube(0), &e.tube(1), &e.tube(2), &e.tube(3), &e.tube(4), &e.tube(5), &e.dec2Out};
     const Buffer* skip[MLayers] = {&e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.skip2, &e.skip1};
-    const Buffer* out[MLayers] = {&e.skip1, &e.skip2, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.dec2Out, &e.dec1Out};
+    const Buffer* out[MLayers] = {&e.skip1, &e.skip2, &e.tube(0), &e.tube(1), &e.tube(2), &e.tube(3), &e.tube(4), &e.tube(5), &e.dec2Out, &e.dec1Out};
     const Buffer* merged[MLayers] = {&e.merged1, &e.merged2, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy, &e.dummy};
     for (unsigned i = 0; i < MLayers && !external; ++i) {
         e.layerP[i].create(d, sizeof(MLayerParams), sbt, true);
@@ -824,9 +839,16 @@ void openStages(VkCommandBuffer cb) {
 }
 void closeStages(VkCommandBuffer cb) { memoryBarrier(cb, compute, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT); }
 }
+void MEngine::Impl::stage(VkCommandBuffer cb, const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t y, Overlap::Rows rows, uint32_t packedX) {
+    if (overlap) bands.stage(cb, p.handle, p.layout, set, x, y, 1, rows, packedX);
+    else if (packedX) dispatch(cb, p, set, (packedX * y + 3) / 4, 1);
+    else dispatch(cb, p, set, x, y);
+}
+void MEngine::Impl::stageBarrier(VkCommandBuffer cb) const { if (!overlap) nextStage(cb); }
 // exposure and the input stage; writes three stamps
 void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) {
     auto& e = *impl; auto& m = e.model;
+    const LightBarriers light(m.rdna2.lightBarriers);
     if (!e.initialized || !m.uploaded || !e.frameSet || e.frontDone) throw std::runtime_error("initialize/upload/setFrame before recording inference");
     if (e.outputNew) { clearNewImage(cb, e.outputCopy->handle); e.outputNew = false; }
     openStages(cb);
@@ -876,15 +898,17 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     // preset L's input block grid uses the frame's horizontal shift (2 / 0): with shift 0 the last 8-pixel block
     // column lies wholly outside the rounded grid and is skipped (its pixels write nothing)
     const uint32_t sxDispatch = (m.dot2 && m.presetL) ? (2u ^ ((e.frame & 1u) * 2u)) : 2u;
-    dispatch(cb, e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + sxDispatch + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks);
-    if (m.dot2 && m.presetL) { nextStage(cb); dispatch(cb, e.external ? m.mergePlanes : m.mergeL, e.mergeLSet, (e.gw / 2 + 7) / 8, (e.gh / 2 + 7) / 8); }
+    if (e.overlap) e.bands.begin(cb, m.device.handle);
+    e.stage(cb, e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + sxDispatch + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks, {8.0 * blocks, 2});
+    if (m.dot2 && m.presetL) { e.stageBarrier(cb); e.stage(cb, e.external ? m.mergePlanes : m.mergeL, e.mergeLSet, (e.gw / 2 + 7) / 8, (e.gh / 2 + 7) / 8, {16}); }
     stamp();
-    if (e.external) closeStages(cb); else nextStage(cb);
+    if (e.external) closeStages(cb); else e.stageBarrier(cb);
     e.frontDone = true;
 }
 // expansion, reconstruction and downsample; writes four stamps (the first before the expansion)
 void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) {
     auto& e = *impl; auto& m = e.model;
+    const LightBarriers light(m.rdna2.lightBarriers);
     if (!e.frontDone) throw std::runtime_error("recordFront before recordBack");
     if (e.external) openStages(cb);
     const unsigned i = e.current;
@@ -895,15 +919,15 @@ void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
         // the blocks with a pixel of the render size (the stage writes no other; a block's windows are its own): one
         // more in x on frames whose expansion shift is 2; dot2: workgroups of two blocks in x
         const uint32_t bx = (e.rw + (e.frame & 1u) * 2u + 7) / 8, by = (e.rh + 7) / 8;
-        dispatch(cb, e.external ? m.expandPlanes : m.expand, e.dec0Sets[i], m.dot2 ? (bx + 1) / 2 : bx, by);
+        e.stage(cb, e.external ? m.expandPlanes : m.expand, e.dec0Sets[i], m.dot2 ? (bx + 1) / 2 : bx, by, {8, 0, 8});
     }
     else if (m.dot2)    // workgroups of 2x2 blocks
-        dispatch(cb, m.expand, e.dec0Sets[i], (e.gw / 8 + 1) / 2, (e.gh / 8 + 1) / 2);
+        e.stage(cb, m.expand, e.dec0Sets[i], (e.gw / 8 + 1) / 2, (e.gh / 8 + 1) / 2, {16, 0, 8});
     else if (m.wide)    // the blocks with a pixel of the render size (the stage writes no other pixels)
         dispatch(cb, m.expandPlanes, e.dec0Sets[i], (e.rw + 7) / 8, (e.rh + 7) / 8);
     else
         dispatch(cb, e.external ? m.expandPlanes : m.expand, e.dec0Sets[i], e.gw / 8, e.gh / 8);
-    nextStage(cb);
+    if (e.overlap) e.bands.finish(cb); else nextStage(cb);
     stamp();
     // the tight tiles (the compact tier's, the fused quality build's) cover render offsets within [-0.5, 0.5]
     const bool offsets = e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f &&
@@ -930,6 +954,7 @@ void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
 }
 void MEngine::recordFrame(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) {
     auto& e = *impl; auto& m = e.model;
+    const LightBarriers light(m.rdna2.lightBarriers);
     if (e.external) throw std::runtime_error("this engine's network is external: record the front and the back");
     recordFront(cb, stamps, first);
     // timing only: D4R_ENGINE_M_LAYER_STAMPS=1 also stamps after every network layer, from query first + 7 on
@@ -937,11 +962,15 @@ void MEngine::recordFrame(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     // the dot2 network's layers read their inputs through the vector caches, which an execution-only dependency
     // (emptyStage) leaves stale: a ping-pong buffer read two layers earlier then serves old lines (one window in
     // about every second 720p frame, run to run)
-    auto layerBarrier = [&] { if (m.dot2) nextStage(cb); else emptyStage(cb); };
+    auto layerBarrier = [&] { if (m.dot2) e.stageBarrier(cb); else emptyStage(cb); };
     for (unsigned l = 0; l < MLayers; ++l) {
         const uint32_t w = e.gw / 2 / MScale[l], h = e.gh / 2 / MScale[l];
-        dispatch(cb, m.network[l], e.layerSets[l], (w + (MShift[l] ^ ((e.frame & 1u) * 2u)) + 7) / 8, (h + MShift[l] + 7) / 8); layerBarrier();
-        if (m.dot2 && l < 2) { dispatch(cb, m.mergeDot2[l], e.mergeSets[l], (w / 2 + 7) / 8, (h / 2 + 7) / 8); layerBarrier(); }
+        const uint32_t sx = MShift[l] ^ ((e.frame & 1u) * 2u), sy = MShift[l];
+        const double token = 2.0 * MScale[l];   // image rows per token
+        if (m.rdna2.fixedRanges) e.stage(cb, m.network[l], e.layerSets[l], 1, (h + sy + 3) / 4, {4 * token, sy * token}, (w + sx + 3) / 4);
+        else e.stage(cb, m.network[l], e.layerSets[l], (w + sx + 7) / 8, (h + sy + 7) / 8, {8 * token, sy * token});
+        layerBarrier();
+        if (m.dot2 && l < 2) { e.stage(cb, m.mergeDot2[l], e.mergeSets[l], (w / 2 + 7) / 8, (h / 2 + 7) / 8, {16 * token}); layerBarrier(); }
         if (stamps && layerStamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stamps, first + 7 + l);
     }
     recordBack(cb, stamps, stamps ? first + 3 : 0);

@@ -53,7 +53,14 @@ def find_rocm(given=None):
 
 
 def wide(weights):
-    """the f16 element where the weight file's widened copy starts (engine/rr/widen_weights.py appended it)"""
+    """the f16 element where the weight file's widened copy starts (engine/rr/widen_weights.py appended it): as
+    compile_rr2.py recorded it (the file may carry more copies after that one), else from the file's size"""
+    weights = Path(weights)
+    defs = weights.parent / 'native-work' / weights.name[len('weights-'):-len('m.bin')] / 'defs.json'
+    if defs.is_file():
+        for d in json.loads(defs.read_text())['defs']:
+            if d.startswith('-DW_WIDE='):
+                return int(d[len('-DW_WIDE='):].rstrip('u'))
     t = os.path.getsize(weights)
     return next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if (n + 511) // 512 * 512 + 2 * n == t)
 
@@ -118,9 +125,11 @@ def build(model, fast, arch, rocm, jobs):
         if stage[-3:-1] == '_p':
             base, phase = stage[:-3], ['-DRR2_GXW_PARAM', f'-DRR2_PHASE={stage[-1]}']
         inc, src = [f'-I{ENGINE_RR}'], ENGINE_RR / 'rr2_m.comp'
-        if fast:
-            d = json.loads((model / 'native-work' / base / 'defs.json').read_text())
-            defs, inc, src = d['defs'] + phase, d['include'], Path(d['source'])
+        recorded = model / 'native-work' / base / 'defs.json'
+        d = json.loads(recorded.read_text()) if recorded.is_file() else {'defs': []}
+        if fast or '-DRR2_WPOS' in d['defs']:   # (or an exact model with the same layouts: compile_rr2.py LAYOUT)
+            # without the defines of compile_rr2.py RADV_DEFS, as the D3D12 text (the engine may mix the two)
+            defs, inc, src = [x for x in d['defs'] if x not in ('-DRR2_RADV', '-DRR2_TOKP')] + phase, d['include'], Path(d['source'])
         else:
             widen = ['-DRR_G11_WIDE'] if not phase and stage == 'dec0_0' else []
             defs = ['-DRR_EXACT_CONVERT', '-DRR_GFX11', '-DRR_G11_FAST', *widen, *phase,

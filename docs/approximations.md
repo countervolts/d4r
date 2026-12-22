@@ -324,7 +324,7 @@ Neither of these is on by default:
 
 The K sources also have build-time switches that their comments call approximate (`D4R_FAST_MATH`, `PWIN_F16ACC_NATIVE`, `PWIN_NATIVE_F16ACC`, `PWIN_NATIVE_HRECIP`). Shipped builds define none of them.
 
-The `dot2` stages exist for RDNA2 and are the clearest example of what a real approximation looks like. Their matrices are re-encoded from FP8 to int8 with one scale per column, and activations use one scale per token. Repeating that encoding on the real weights changes 98% of them (median error 0.8%; 1% of weights are off by 26% in M and 34% in L; 0.17% and 0.60% of nonzero weights become exactly zero). `install.sh --exact` does not affect these stages.
+The `dot2` stages exist for RDNA2 and are the clearest example of what a real approximation looks like. Their matrices are re-encoded from FP8 to int8 with one scale per column, and activations use one scale per token. Repeating that encoding on the real weights changes 98% of them (median error 0.8%; 1% of weights are off by 26% in M and 34% in L; 0.17% and 0.60% of nonzero weights become exactly zero). `install.sh --exact` does not make these stages exact. On RDNA2 it does keep K, L and M off the faster RDNA2 build, which also gives activations fixed ranges ([rdna2-speedups.md](rdna2-speedups.md)).
 
 ## Measurements
 

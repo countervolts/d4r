@@ -217,6 +217,9 @@ RDNA3 where FP8 conversions dominate the instruction mix.
 
 ### Speed = fast on RDNA2 (`rr-f-gfx10-fast`)
 
+*The installer now also sets `D4R_RR_G10_LEAN=1`, about 12% faster than the build measured below:
+[rdna2-speedups.md](rdna2-speedups.md).*
+
 `[RayReconstruction] Speed = fast` (`D4R_RR_SPEED=fast`; `ultra` and `fastest` are old names normalized to `fast`)
 on RDNA2's **Vulkan engine route** (the model selection in `tools/d4r_nvngx_shim_native.cpp` via
 `d4r_rr_model_folder`) loads `engine/rr-f-gfx10-fast`, the reproducible no-prune int8 DP4A fast model: compiled with

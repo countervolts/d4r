@@ -116,7 +116,7 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
 #pragma unroll
                 for (int ks = 0; ks < KT; ++ks)
                     d = mma16p(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
-                op_img_store(&vsh1[nt][0][0], kt * 16 + m, ACC_OPERAND(d));
+                vsh_store(&vsh1[nt][0][0], kt, m, ACC_OPERAND(d));
             }
         block_sync();
         (void)vtop;
@@ -131,14 +131,14 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
 #pragma unroll
                 for (int ks = 0; ks < KT; ++ks)
                     d = mma16p(op_lds(&hb[16 * kt + m][16 * ks]), op_imgt(img, L::T_QKV + ((h * 3 + 2) * KT + ks) * 2 + nt), d);
-                op_img_store(&vsh[h][nt][0][0], kt * 16 + m, ACC_OPERAND(d));
+                vsh_store(&vsh[h][nt][0][0], kt, m, ACC_OPERAND(d));
             }
         block_sync();
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
             for (int kt = 0; kt < 4; ++kt)
-                vtop[nt][kt] = op_img(&vsh[h][nt][0][0], kt * 16 + m);
+                vtop[nt][kt] = vsh_load(&vsh[h][nt][0][0], kt, m);
 #else
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
@@ -169,7 +169,7 @@ __device__ void pos_recompute_core(const PwinParams& p, const u8v* __restrict__ 
                 for (int kt = 0; kt < 4; ++kt)
                 {
 #ifdef POS_VSHARE1
-                    d = mma16p(op_img(&vsh1[nt][0][0], kt * 16 + m), pop[kt], d);
+                    d = mma16p(vsh_load(&vsh1[nt][0][0], kt, m), pop[kt], d);
 #else
                     d = mma16p(vtop[nt][kt], pop[kt], d);
 #endif

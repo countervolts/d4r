@@ -24,10 +24,13 @@ if [[ "$ARCH" == gfx110[0-3] ]]; then
     TMP="$(mktemp -d)"
     trap 'rm -rf "$TMP"' EXIT
     mkdir -p "$MODEL/hip"
-    # the f16 element where the weight file's widened copy starts (engine/rr/widen_weights.py appended it)
-    wide() { python3 -c "import os,sys
+    # the f16 element where the weight file's widened copy starts (engine/rr/widen_weights.py appended it): as
+    # compile_rr2.py recorded it (the file may carry more copies after that one), else from the file's size
+    wide() { python3 -c "import json,os,sys
+d = os.path.join(os.path.dirname(sys.argv[1]), 'native-work', os.path.basename(sys.argv[1])[8:-5], 'defs.json')
+w = [x[9:].rstrip('u') for x in json.load(open(d))['defs'] if x.startswith('-DW_WIDE=')] if os.path.exists(d) else []
 t = os.path.getsize(sys.argv[1])
-print(next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if (n + 511) // 512 * 512 + 2 * n == t))" "$1"; }
+print(w[0] if w else next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if (n + 511) // 512 * 512 + 2 * n == t))" "$1"; }
     G11=(-mllvm -amdgpu-use-amdgpu-trackers=1)
     # D4R_RRVK_GFX11_D3DHIP=1: every network stage for d3dhip on native Windows D3D12 (engine/d3d12/hip_net_rr.cpp), where
     # they beat AMD's D3D12 compiler on the same stages' DXIL (RX 7700 XT, 26.10.1, harness, 2026-12-16: 19.70 -> 16.90 ms
@@ -75,14 +78,16 @@ print(next((n + 511) // 512 * 256 for n in range(t // 3 - 600, t // 3 + 600) if 
         if [[ "$STAGE" == *_p[1-5] ]]; then BASE="${STAGE%_p?}"; PHASE=(-DRR2_GXW_PARAM -DRR2_PHASE="${STAGE##*_p}"); fi
         WIDE=(); [[ -z "${PHASE[*]}" ]] && case " ${D4R_RR_G11_WIDE-} " in *" $STAGE "*) WIDE=(-DRR_G11_WIDE) ;; esac
         INC=(-I"$HERE/../../engine/rr"); SRC="$HERE/../../engine/rr/rr2_m.comp"
-        if [[ "${D4R_RR_ULTRA:-0}" != 1 ]]; then
+        if [[ "${D4R_RR_ULTRA:-0}" != 1 ]] && ! grep -qs -e '"-DRR2_WPOS"' "$MODEL/native-work/$BASE/defs.json"; then
             DEFS=(-DRR_EXACT_CONVERT -DRR_GFX11 -DRR_G11_FAST "${WIDE[@]}" "${PHASE[@]}" -DW_WIDE="$(wide "$MODEL/weights-${BASE}m.bin")u")
         else
-            # the fast model (compile_rr2.py D4R_RR_ULTRA=1): the stage's own compile as compile_rr2.py recorded it
-            # (native-work/<stage>/defs.json: its defines, engine/rr/ultra first on the include path, its source)
+            # the fast model (compile_rr2.py D4R_RR_ULTRA=1) and an exact one with its layouts (LAYOUT there): the stage's
+            # own compile as compile_rr2.py recorded it (native-work/<stage>/defs.json: its defines, engine/rr/ultra first
+            # on the include path, its source), without the forms for RADV's compiler. The token words' order
+            # (RR2_TOKP) is that of the stages around it: the model's SPIR-V for vkhip, the D3D12 text for d3dhip
             mapfile -t J < <(python3 -c "import json,sys
-d = json.load(open(sys.argv[1]))
-print(' '.join(d['defs'])); print(' '.join(d['include'])); print(d['source'])" "$MODEL/native-work/$BASE/defs.json" | tr -d '\r')
+d = json.load(open(sys.argv[1])); out = ['-DRR2_RADV'] + ['-DRR2_TOKP'] * (sys.argv[2] == '1')
+print(' '.join(x for x in d['defs'] if x not in out)); print(' '.join(d['include'])); print(d['source'])" "$MODEL/native-work/$BASE/defs.json" "$D3DHIP" | tr -d '\r')
             read -r -a DEFS <<< "${J[0]}"; DEFS+=("${PHASE[@]}"); read -r -a INC <<< "${J[1]}"; SRC="${J[2]}"
         fi
         if [[ "$STAGE" == enc0 || "$STAGE" == dec0_1 ]]; then   # the hybrid stages (dec0_1: d3dhip only, its image table in

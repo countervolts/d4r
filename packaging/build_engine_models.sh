@@ -14,7 +14,8 @@
 #                       the first run also compiles DLSS's kernels and creates a temporary Proton prefix)
 # Needs python3 with numpy, and for Super Resolution a Proton (D4R_PROTON=/path/to/proton-folder to choose one).
 # The models are the fastest builds (this GPU's own arithmetic; engine/README.md). --exact builds NVIDIA's roundings
-# instead: bit-identical to the CUDA path, about 20% slower (K is the same either way).
+# instead: bit-identical to the CUDA path, about 20% slower (K is the same either way, but on RDNA2, where the fastest
+# build of K, L and M is docs/rdna2-speedups.md's and --exact keeps the standard one).
 # Everything written is derived from NVIDIA's DLLs: it stays in this folder and must not be redistributed.
 set -euo pipefail
 
@@ -33,16 +34,16 @@ RR_COMPILER_VARS=(
   D4R_RR_POST_3_2 D4R_RR_G10_WIDE_XT D4R_RR_G10_WIDE_KVS D4R_RR_G10_PACK
   D4R_RR_G10_INT8_GRP8 D4R_RR_G10_MLP_PAIR D4R_RR_G10_TOKL D4R_RR_G10_TOKLW
   D4R_RR_G10_TOKLW_PARTS D4R_RR_G10_RV_OPAQUE D4R_RR_G10_DFENCE
-  D4R_RR_G10_MLPSPLIT D4R_RR_G10_ACC16 D4R_RR_G10_QK16 D4R_RR_G10_INT8_WOFOLD
+  D4R_RR_G10_LEAN D4R_RR_G10_MLPSPLIT D4R_RR_G10_ACC16 D4R_RR_G10_QK16 D4R_RR_G10_INT8_WOFOLD
   D4R_RR_G11_WIDE D4R_RR_G11_XT_HOIST D4R_RR_G11_WIDE_XT D4R_RR_G11_WIDE_KVS
   D4R_RR_G11_CODES D4R_RR_G11_CODE1 D4R_RR_G11_XA_SHUFFLE D4R_RR_G11_1W
-  D4R_RR_G11_QKV_ROLLED D4R_RR_G11_KPAD D4R_RR_G11_VPAD
+  D4R_RR_G11_QKV_ROLLED D4R_RR_G11_KPAD D4R_RR_G11_VPAD D4R_RR_G11_LAYOUT
   D4R_RR2_QK16 D4R_RR2_VO D4R_RR2_KMERGE D4R_RR2_BANDS D4R_RR2_BANDS_N
   D4R_RR2_G11_CODE2 D4R_RR2_MLPK D4R_RR2_MLPCAL D4R_RR2_HEADS D4R_RR2_HEADCAL
   D4R_RR2_XF12 D4R_RR2_ONE_WAVE_ENC0 D4R_RR2_ONE_WAVE_DEC0_1 D4R_RR2_PHASES
   D4R_RR2_PHASED D4R_RR2_TAIL_WAVES D4R_RR2_ENC0_TAIL_WAVES D4R_RR2_GROUP
   D4R_RR2_POOLED D4R_RR2_UNGUARDED D4R_RR2_SPLIT D4R_RR2_WPOS D4R_RR2_WU
-  D4R_RR2_BLOCK_DIR D4R_PTX2RR_NO_PAIR D4R_SPIRV_OPT
+  D4R_RR2_BLOCK_DIR D4R_RR2_LAYOUT D4R_RR2_RADV D4R_PTX2RR_NO_PAIR D4R_SPIRV_OPT
 )
 RR_ENV_CLEAR=()
 for _rr_name in "${RR_COMPILER_VARS[@]}"; do RR_ENV_CLEAR+=(-u "$_rr_name"); done
@@ -64,7 +65,7 @@ while [[ $# -gt 0 ]]; do
     --find-proton) FIND_PROTON=1; shift ;;
     --list-sr-models) LIST_SR=1; shift ;;
     --gpu-arch) LIST_ARCH=1; shift ;;
-    -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) break ;;
   esac
 done
@@ -119,11 +120,11 @@ RR_F_GFX11_FAST_FLAGS=(
 # Speed = fast on RDNA2's Vulkan engine route: the no-prune int8 DP4A fast model. Its arithmetic is the
 # D4R_RR_GFX10=1 + D4R_RR_GFX10_INT8=1 build with the reference QK16/ACC16 stage lists and the default
 # stage lists spelled out below; knobs not part of this recipe stay cleared by RR_ENV_CLEAR. Fast by definition,
-# so --exact keeps this reference recipe unchanged.
+# so --exact keeps this reference recipe unchanged. D4R_RR_G10_LEAN: docs/rdna2-speedups.md.
 RR_F_GFX10_FAST_FLAGS=(
   D4R_RR_GFX10=1 D4R_RR_GFX11=0 D4R_RR_ULTRA=0 D4R_RR_RELAXED=0
   D4R_RR_GFX10_RELAXED=0 D4R_RR_GFX10_DP4A=0 D4R_RR_GFX10_INT8=1
-  D4R_RR_GFX10_INT8_STAGES=all D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
+  D4R_RR_GFX10_INT8_STAGES=all D4R_RR_G10_LEAN=1 D4R_RR_FUSE=0 D4R_RR_MIX=0 D4R_RR_POST_3_2=0
   D4R_RR_G10_QK16="enc0 dec0_0 dec0_1"
   D4R_RR_G10_ACC16="enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1"
   D4R_RR_G10_MLPSPLIT= D4R_RR_G10_PACK= D4R_RR_G10_INT8_GRP8= D4R_RR_G10_MLP_PAIR=
@@ -310,7 +311,7 @@ if (( DO_RR )); then
   # native D3D12 only knows rr-f-gfx11-fast). No calibration or prune data is needed; the omitted prune-based
   # fastest preset is not source-reproducible. No host-dependent post-processing (e.g. spirv-opt) is run on it.
   run rr-f-gfx10-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX10_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx10-fast" --ptx-dir "$WORK/ptx-f"
-  place rr-f-gfx10-fast "$WORK/rr-f-gfx10-fast" $(model_files "$WORK/rr-f-gfx10-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
+  place rr-f-gfx10-fast "$WORK/rr-f-gfx10-fast" $(model_files "$WORK/rr-f-gfx10-fast") rdna2.txt enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
   rm -rf -- "$RUNTIME/engine/rr-f-gfx10-fastest" "$RUNTIME/engine/rr-f-gfx11-fastest"   # the trimmed model of 2026-12-16 was dropped: Speed = fastest is fast
 fi
 
@@ -403,9 +404,12 @@ if (( DO_SR )); then
       hip_args+=(--hip-accuracy "$k_accuracy")
     fi
   fi
+  # RDNA2: K, L and M with the v_dot2 network made for it (docs/rdna2-speedups.md); --exact keeps the standard builds
+  rdna2=()
+  [[ "$arch" != gfx103* ]] || (( RR_EXACT )) || rdna2=(--rdna2)
   for v in k k-ldr; do
     run "$v.log" python3 "$KIT/engine/compile_k.py" "$WORK/k/model" "$WORK/k/case/lut.bin" "$WORK/$v-out" \
-      "${hip_args[@]}" $([[ $v == k-ldr ]] && echo --ldr)
+      "${hip_args[@]}" "${rdna2[@]}" $([[ $v == k-ldr ]] && echo --ldr)
     place "$v" "$WORK/$v-out" $(ls "$WORK/$v-out")
   done
   rm -rf -- "$WORK/k"
@@ -422,7 +426,7 @@ if (( DO_SR )); then
       m_hip=()
       [[ "$arch" == gfx11[05][0-3] && -f "$m_set/rrlite_enc1_4x4.hsaco" &&
          ( $m == m || -f "$m_set/rrlite_enc0l_net.hsaco" ) ]] && m_hip=(--hip "$m_set")
-      run "$v.log" python3 "$KIT/engine/compile_m.py" "$WORK/$m" "$WORK/$v-out" "${m_hip[@]}" $([[ $v == *-ldr ]] && echo --ldr)
+      run "$v.log" python3 "$KIT/engine/compile_m.py" "$WORK/$m" "$WORK/$v-out" "${m_hip[@]}" "${rdna2[@]}" $([[ $v == *-ldr ]] && echo --ldr)
       place "$v" "$WORK/$v-out" $(ls "$WORK/$v-out")
     done
     rm -rf -- "${WORK:?}/$m"

@@ -98,11 +98,17 @@ FAST_RDNA4 = (not GFX11) and os.environ.get('D4R_RR_ULTRA') == '1'
 FAST_ANY = ULTRA or FAST_RDNA4
 _U_KVS = 'enc0 enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'
 _U_XS = 'enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0'
-# the ultra build's rr2_m.comp and rr2_g1.glsl (the RDNA3 operand layouts of 2026-12-14 and the relaxed attention) live in
-# engine/rr/ultra, first on its include path, so the exact build's shaders stay the files they were
-RRSRC = HERE / 'rr' / 'ultra' if ULTRA else HERE / 'rr'
-RRINC = ([f'-I{HERE / "rr" / "ultra"}'] if ULTRA else []) + [f'-I{HERE / "rr"}']
-if ULTRA:
+# engine/rr/ultra holds the RDNA3 forms of rr2_m.comp and rr2_g1.glsl: the operand layouts of 2026-12-14, and the relaxed
+# attention behind switches only ULTRA sets. The exact RDNA3 model takes the layouts alone (LAYOUT): each only moves where
+# an operand's values are kept, so every image and arena region is byte-identical to engine/rr/rr2_m.comp's. RDNA4 and
+# RDNA2 build engine/rr/rr2_m.comp. Windows keeps it for the exact model too: compile_rr_dxil.py translates its text.
+# D4R_RR_G11_LAYOUT=0 / 1 forces either.
+LAYOUT = ULTRA or (GFX11 and not GFX10 and
+                   os.environ.get('D4R_RR_G11_LAYOUT', '0' if sys.platform == 'win32' else '1') != '0')
+RRSRC = HERE / 'rr' / 'ultra' if LAYOUT else HERE / 'rr'
+RRINC = ([f'-I{HERE / "rr" / "ultra"}'] if LAYOUT else []) + [f'-I{HERE / "rr"}']
+os.environ['D4R_RR2_LAYOUT'] = '1' if LAYOUT else '0'   # (engine/rr/gen_rr2_enc0.py and rr2_pack.py: encoder 0's record)
+if LAYOUT:
     os.environ['D4R_RR2_BLOCK_DIR'] = str(RRSRC)   # (engine/rr/gen_rr2_enc0.py's block for the hybrid stages)
 # ultra / RDNA4 fast: rank-16 queries / keys in these stages (their Wqk have 98.5-99.6% of their energy in 16
 # dimensions; rr2_pack.py rotates the weights, rr2_w.comp / rr2_m.comp RR2_QK16 skips the other half).
@@ -111,7 +117,7 @@ if FAST_ANY:
 QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if FAST_ANY else set()
 # ultra / RDNA4 fast: encoder 0's gather and block dispatched in bands of window rows ("bN" stage option,
 # runtime_rr2.inc; gen_rr2_enc0.py reads D4R_RR2_BANDS=1 too: the block's grid from its parameters)
-BANDS = int(os.environ.get('D4R_RR2_BANDS_N', '4')) if FAST_ANY and os.environ.get('D4R_RR2_BANDS', '1') != '0' else 0
+BANDS = int(os.environ.get('D4R_RR2_BANDS_N', '4')) if (FAST_ANY or LAYOUT) and os.environ.get('D4R_RR2_BANDS', '1') != '0' else 0
 # ultra / RDNA4 fast: the C = 32 stages' value and out-projections folded into one matrix per head (rr2_pack.py
 # D4R_RR2_VO: Wv Wo; rr2_w.comp / rr2_m.comp RR2_VO adds P V' straight into the attention sum)
 if FAST_ANY:
@@ -157,14 +163,14 @@ GFX11_WIDE_XT = (set(os.environ.get('D4R_RR_G10_WIDE_XT', 'dec0_0 enc2 dec2_1').
                  set(os.environ.get('D4R_RR_G11_WIDE_XT', '').split()))
 # stages whose KVS alone holds widened binary16 (rr2_m.comp RR_G11_WIDE_KVS; KIND 1 and 5 unused there)
 GFX11_WIDE_KVS = (set(os.environ.get('D4R_RR_G10_WIDE_KVS', 'enc0 dec0_0 dec4_0 dec4_1 dec3_0 dec3_1').split()) if GFX10 else
-                  set(os.environ.get('D4R_RR_G11_WIDE_KVS', _U_KVS if ULTRA else '').split()))
-GFX11_XT_HOIST = set(os.environ.get('D4R_RR_G11_XT_HOIST', 'enc0 dec0_1' if ULTRA else '').split())
-GFX11_XA_SHUFFLE = set(os.environ.get('D4R_RR_G11_XA_SHUFFLE', _U_XS if ULTRA else '').split())
+                  set(os.environ.get('D4R_RR_G11_WIDE_KVS', _U_KVS if LAYOUT else '').split()))
+GFX11_XT_HOIST = set(os.environ.get('D4R_RR_G11_XT_HOIST', 'enc0 dec0_1' if LAYOUT else '').split())
+GFX11_XA_SHUFFLE = set(os.environ.get('D4R_RR_G11_XA_SHUFFLE', _U_XS if LAYOUT else '').split())
 # the decoders' first kernels on one wave per window (rr2_m.comp RR2_G11_1W, engine/rr/rr2_g1.glsl: the same values,
 # each FP8 operand widened once instead of on each of four waves): dec0_0 (C = 32) fits in 256 registers without
 # spilling; RX 7700 XT, 1440p output, 3 interleaved runs: Balanced 17.19 -> 17.08 ms, Performance 12.58 -> 12.56,
 # Ultra Performance 6.19 -> 6.15. D4R_RR_G11_1W overrides (space-separated)
-GFX11_1W = set() if GFX10 else set(os.environ.get('D4R_RR_G11_1W', '' if ULTRA else 'dec0_0').split())
+GFX11_1W = set() if GFX10 else set(os.environ.get('D4R_RR_G11_1W', '' if LAYOUT else 'dec0_0').split())
 # RDNA2 exact-build improvements (RX 6600 XT, 2026-12-16), all bit-identical to the reference on both phased and
 # single-window runs (zero spills and higher occupancy on the attention/MLP-heavy stages):
 #   RR_G10_P1LOOP: the non-unrolled kt loop of phase 1's attention (and the non-phased stages' attention loop);
@@ -249,6 +255,14 @@ G10_MLPSPLIT = set(os.environ.get('D4R_RR_G10_MLPSPLIT', '').split()) if G10_INT
 # Opt-in lossy: binary16 attention / MLP sums (rr2_q8.comp RR_G10_ACC16), for register pressure
 G10_ACC16 = set(os.environ.get('D4R_RR_G10_ACC16', '').split()) if G10_INT8 else set()
 G10_QK16 = set(os.environ.get('D4R_RR_G10_QK16', '').split()) if G10_INT8 else set()
+# Opt-in lossy: the lean form of the int8 model (docs/rdna2-speedups.md; the installer's F fast build on RDNA2): fewer
+# operations around the same products (rr2_q8.comp RR_G10_LEAN), encoder 0's gather in the block's own shader
+# (rr2_gather10.glsl) and a shorter output pass (rr_lean_post.py)
+G10_LEAN = G10_INT8 and os.environ.get('D4R_RR_G10_LEAN') == '1'
+if G10_LEAN and (G10_INT8_GRP8 or G10_MLP_PAIR):
+    raise SystemExit('D4R_RR_G10_LEAN does not combine with D4R_RR_G10_INT8_GRP8 or D4R_RR_G10_MLP_PAIR')
+# zero registers of their own for every product (rr_gfx10_int8.glsl RR_G10_VZERO): not where registers are short
+G10_VZERO_OFF = {'enc0', 'enc5'}
 G10_INT8_WOFOLD = set(os.environ.get('D4R_RR_G10_INT8_WOFOLD', 'enc0 dec0_0 dec0_1').split())
 def C32_FOLD(stage): return stage in {'enc0', 'dec0_0', 'dec0_1'}
 def gfx11_defs(stage, allow_int8=True):
@@ -287,6 +301,8 @@ def gfx11_defs(stage, allow_int8=True):
         ([f'-DRR_G10_TOKLW_NO{p.upper()}' for p in ('qk', 'mlp') if p not in toklw_parts] if toklw_on else []) + \
         (['-DRR_G10_RV_OPAQUE'] if int8_on and ('all' in G10_RV_OPAQUE or stage in G10_RV_OPAQUE) else []) + \
         (['-DRR_G10_DFENCE'] if int8_on and ('all' in G10_DFENCE or stage in G10_DFENCE) else []) + \
+        (['-DRR_G10_LEAN'] if G10_LEAN and int8_on else []) + \
+        (['-DRR_G10_VZERO'] if G10_LEAN and int8_on and stage not in G10_VZERO_OFF else []) + \
         (['-DRR_G10_GRP8'] if int8_on and ('all' in G10_INT8_GRP8 or stage in G10_INT8_GRP8) else []) + \
         (['-DRR_G10_QK16'] if int8_on and stage in G10_QK16 else []) + \
         (['-DRR_G10_ACC16'] if int8_on and stage in G10_ACC16 else []) + \
@@ -375,8 +391,8 @@ def glsl(capped, args, spv):
                    check=True, stdout=subprocess.DEVNULL)
     if GFX11:
         # without the decoders' one-wave form (RR2_G11_1W: the same values and weights): AMD's D3D12 compiler crashes
-        # on dec0_0's (26.10.1, RX 7700 XT)
-        pre = subprocess.run(['glslangValidator', '-E', *[x for x in args if x != '-DRR2_G11_1W']], check=True,
+        # on dec0_0's (26.10.1, RX 7700 XT); and without RADV_DEFS
+        pre = subprocess.run(['glslangValidator', '-E', *[x for x in args if x not in ('-DRR2_G11_1W', '-DRR2_RADV', '-DRR2_TOKP')]], check=True,
                              capture_output=True, text=True).stdout
         Path(spv).with_name(Path(spv).stem + '.preprocessed.comp').write_text(pre, newline='\n')
 
@@ -384,10 +400,15 @@ def glsl(capped, args, spv):
 # RDNA3: the weight files also carry the position copy of their A and B tiles (engine/rr/widen_weights.py --pos), which
 # rr2_m.comp loads its weight operands from (RR2_WPOS: two 16-byte loads per operand, no register moves and no strided
 # B loads; the same values). D4R_RR2_WPOS=0 builds without it
-WPOS = GFX11 and os.environ.get('D4R_RR2_WPOS', '1' if ULTRA else '0') != '0'
+WPOS = GFX11 and os.environ.get('D4R_RR2_WPOS', '1' if LAYOUT else '0') != '0'
 # ultra: the position copy holds the weights times 2^8 instead of 2^-8 (widen_weights.py --unscaled), so a weight
 # product carries no scale and its accumulators need no 2^-16 / 2^16 multiplies (rr2_m.comp RR2_WU). D4R_RR2_WU=0: off
 WU = ULTRA and WPOS and os.environ.get('D4R_RR2_WU', '1') != '0'
+# RR2_RADV: rr2_m.comp's forms for RADV's compiler (stepped weight loads, operands put together in shared memory, weight
+# addresses), the same values; RR2_TOKP: the arena's token words in the operands' byte order. Not on Windows hosts, and
+# the D3D12 text (glsl() below) and d3dhip's stages (packaging/build_rr_hip.py, kernels/rr/build_vkhip_f.sh) go without
+# both: exact and fast kernels meet there. D4R_RR2_RADV=0 / 1 forces either
+RADV_DEFS = ['-DRR2_RADV', '-DRR2_TOKP'] if WPOS and os.environ.get('D4R_RR2_RADV', '0' if sys.platform == 'win32' else '1') != '0' else []
 
 
 def widen(weights, header):
@@ -401,7 +422,8 @@ def widen(weights, header):
         return [f'-DW_WIDE={offset}u']
     offsets = subprocess.run([sys.executable, str(HERE / 'rr' / 'widen_weights.py')] + (['--pos', str(header)] if WPOS else []) + (['--unscaled'] if WU else []) +
                              [str(weights)], check=True, stdout=subprocess.PIPE, text=True).stdout.split()
-    return [f'-DW_WIDE={offsets[0]}u'] + ([f'-DW_WPOS={offsets[1]}u', f'-DW_FSC={offsets[2]}u', '-DRR2_WPOS'] if WPOS else []) + (['-DRR2_WU'] if WU else [])
+    return [f'-DW_WIDE={offsets[0]}u'] + ([f'-DW_WPOS={offsets[1]}u', f'-DW_FSC={offsets[2]}u', '-DRR2_WPOS', '-DRR2_ACT14'] if WPOS else []) + \
+        (['-DRR2_WU'] if WU else []) + RADV_DEFS
 
 
 def find_module(ptx_dir, kernel):
@@ -532,7 +554,8 @@ def main():
             split = stage == 'enc0' and SPLIT and GROUP == 1
             n_args = len(blocks[stage]) if launch is None else len(launch.args)
             how = ['--split', 'block', '--xf-word', str((n_args + 7) // 8 * 2)] if split else ['--group', str(GROUP)]
-            if split:
+            gather = split and G10_LEAN and int8_on     # the gather in the block's own shader: no first pass
+            if split and not gather:
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'gen_rr2_enc0.py'), str(find_module(a.ptx_dir, kernel)),
                                 str(generated), str(work / 'enc0_g.comp'), '--split', 'gather', *how[2:], *block_arg],
                                check=True, stdout=subprocess.DEVNULL)
@@ -543,7 +566,7 @@ def main():
                 record = int((work / 'enc0_g.record').read_text())
             hybrid_args = HYBRID[stage]
             if stage == 'enc0' and int8_on and G10_ENC0_TAIL_WAVES != '1':
-                hybrid_args = ['--tail-waves', G10_ENC0_TAIL_WAVES]
+                hybrid_args = ['--tail-waves', G10_ENC0_TAIL_WAVES] + (['--gather', 'rr2_gather10.glsl'] if gather else [])
             if RELAXED >= 3 and stage in ONE_WAVE and (split or GROUP == 1):
                 how = how + ['--one-wave']
                 if stage == 'dec0_1':   # the tail runs on the block's one wave
@@ -552,13 +575,17 @@ def main():
                             str(generated), str(work / f'{stage}_m.comp'), *hybrid_args, *how, *block_arg],
                            check=True, stdout=subprocess.DEVNULL)
             glsl(capped, [*defs, f'-I{work}', *RRINC, str(work / f'{stage}_m.comp')], out / f'{stage}.spv')
-            if not UNGUARDED and G10_RELAX_LEVEL < 2:
+            if not UNGUARDED and G10_RELAX_LEVEL < 2 and not gather:   # (rr2_gather10.glsl does not rely on exact conversions)
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
                                check=True, stdout=subprocess.DEVNULL)
         else:
             # the opt-in RDNA2 int8 downsampler is the native GLSL equivalent; the generated json above still supplies
             # the argument/surface/buffer metadata and the manifest line stays the ptx2rr.py one
             src = HERE / 'rr' / 'rr2_down_opt.comp' if stage == 'down' and G10_INT8 else generated
+            if stage == 'post' and G10_LEAN:
+                from rr_lean_post import lean_post
+                src = out / 'post.lean.comp'
+                src.write_text(lean_post(generated.read_text()))
             glsl(capped, [*GFX11_DEFS, str(src)], out / f'{stage}.spv')
             if exact:
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
@@ -613,11 +640,11 @@ def main():
         buf = ','.join(map(str, info['buffers'])) or '-'
         # the output passes have no 32-lane matrix products: 64-wide waves (their warp-level shuffles address the
         # lane's own half, engine/rr/ptx2rr.py)
-        wave = 32 if network else 64
+        wave = 32 if network or (stage == 'post' and G10_LEAN) else 64
         lines.append(f'stage {stage} {stage}.spv {wave} {weights} {stage}.args {tex} {surf} {buf} {",".join(ptrs) or "-"}' +
                      (f' x{GROUP}' if hybrid and GROUP > 1 else '') +   # windows per workgroup (engine/rr/gen_rr2_enc0.py)
                      (f' b{BANDS}' if hybrid and split and BANDS else ''))
-        if hybrid and split:   # the same block, bindings and regions; "rN": N words per window record, "s3": in three ranges
+        if hybrid and split and not gather:   # the same block, bindings and regions; "rN": N words per window record, "s3": in three ranges
             lines.append(f'stage enc0g enc0g.spv 32 - {stage}.args {tex} {surf} {buf} {",".join(ptrs) or "-"} r{record} s3' +
                          (f' b{BANDS}' if BANDS else ''))
         print(f'{stage}: {kernel}, {len(args)} argument bytes' + (' (native block)' if hybrid else ''))
@@ -655,6 +682,10 @@ def main():
         # the kernel truncates the exposure to binary16
         subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'exposure_f{p}.spv')],
                        check=True, stdout=subprocess.DEVNULL)
+    if G10_LEAN:   # for the runtime (runtime.cpp Rdna2Tuning)
+        (out / 'rdna2.txt').write_text('D4RRDNA2\nlight-barriers\n', newline='\n')
+    else:
+        (out / 'rdna2.txt').unlink(missing_ok=True)
     (out / 'rr.txt').write_text('\n'.join(lines) + '\n', newline='\n')   # the runtimes read LF (Windows too)
     print(f'Ray Reconstruction preset F model in {out}')
 

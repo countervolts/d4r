@@ -55,6 +55,58 @@ VkDriverId driverId(VkPhysicalDevice physical) {
     vkGetPhysicalDeviceProperties2(physical, &properties);
     return core ? v12.driverID : driver.driverID;
 }
+// rdna2.txt in a model folder (compile_k.py / compile_m.py --rdna2, compile_rr2.py D4R_RR_G10_LEAN=1): what the RDNA2 build
+// of the model needs from, or allows, the runtime (docs/rdna2-speedups.md). Words after the header line "D4RRDNA2":
+//   overlap          the layers of the v_dot2 network run in two overlapping bands (Overlap below)
+//   light-barriers   no L2 write-back between compute stages (LightBarriers below)
+//   fixed-ranges N   M / L: layer_m_rdna2.comp's int8 ranges, three numbers a layer (m_shared.h foldRdna2Weights)
+//   folded-outer     L: layer_l_rdna2.comp's folded matrices
+// The first two depend on how RADV implements events and barriers, so another driver ignores them. The overlap waits on
+// its events with a stage mask Vulkan does not allow (Overlap::wait) and is limited to the Mesa release it was checked
+// with; D4R_ENGINE_OVERLAP=0 turns it off, 1 allows it on any RADV.
+struct Rdna2Tuning {
+    bool overlap = false, lightBarriers = false, foldedOuter = false, fixedRanges = false;
+    std::array<std::array<double, 3>, m_detail::MLayers> ranges{};
+    static Rdna2Tuning load(VkPhysicalDevice physical, const std::string& directory) {
+        Rdna2Tuning t;
+        const std::string file = directory + "/rdna2.txt";
+        if (!exists(file)) return t;
+        const auto bytes = read(file);
+        std::istringstream in(std::string(bytes.begin(), bytes.end()));
+        std::string word;
+        if (!(in >> word) || word != "D4RRDNA2") throw std::runtime_error("unsupported " + file);
+        while (in >> word) {
+            if (word == "overlap") t.overlap = true;
+            else if (word == "light-barriers") t.lightBarriers = true;
+            else if (word == "folded-outer") t.foldedOuter = true;
+            else if (word == "fixed-ranges") {
+                t.fixedRanges = true;
+                for (auto& layer : t.ranges) for (double& r : layer)
+                    if (!(in >> r) || !(r > 0)) throw std::runtime_error("invalid fixed-ranges in " + file);
+            }
+            else throw std::runtime_error("unknown setting " + word + " in " + file);
+        }
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(physical, &p);
+        const bool radv = driverId(physical) == VK_DRIVER_ID_MESA_RADV;
+        const char* env = std::getenv("D4R_ENGINE_OVERLAP");
+        const bool checked = VK_API_VERSION_MAJOR(p.driverVersion) == 26 && VK_API_VERSION_MINOR(p.driverVersion) == 3;
+        t.lightBarriers = t.lightBarriers && radv;
+        t.overlap = t.overlap && radv && (env ? std::strcmp(env, "0") != 0 : checked);
+        return t;
+    }
+    // the bands are dispatched with a base workgroup
+    VkPipelineCreateFlags pipelineFlags() const { return overlap ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0; }
+};
+// While one is alive with `on`, memoryBarrier leaves out the source access between compute stages: RADV then skips the L2
+// write-back those barriers do not need (every stage reads through L2) and still waits and invalidates the L0 / L1 caches.
+thread_local bool lightBarriers = false;
+struct LightBarriers {
+    const bool before = lightBarriers;
+    explicit LightBarriers(bool on) { lightBarriers = on; }
+    ~LightBarriers() { lightBarriers = before; }
+    LightBarriers(const LightBarriers&) = delete;
+};
 using LayerParams = KLayerParams;
 constexpr const auto& Names = KLayerNames;
 constexpr const auto& Channels = KChannels;
@@ -196,7 +248,8 @@ void clearNewImage(VkCommandBuffer cb, VkImage image) {
 void memoryBarrier(VkCommandBuffer cb, VkPipelineStageFlags source, VkPipelineStageFlags destination,
                    VkAccessFlags src, VkAccessFlags dst) {
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    barrier.srcAccessMask = src; barrier.dstAccessMask = dst;
+    const bool light = lightBarriers && source == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && destination == source;
+    barrier.srcAccessMask = light ? 0 : src; barrier.dstAccessMask = dst;
     vkCmdPipelineBarrier(cb, source, destination, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 struct Pipeline {
@@ -315,12 +368,105 @@ void dispatch(VkCommandBuffer cb, const Pipeline& pipeline, VkDescriptorSet set,
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
     vkCmdDispatch(cb, x, y, z);
 }
+
+// The layers in two bands of window rows, about 70 % and 30 %: the next layer's first band, which reads only rows the
+// first band wrote, runs beside this layer's second band. A barrier between whole layers leaves the GPU half empty at
+// every layer change. The work and the values are the same; only the waits differ. The network's buffers must not be
+// reused within the two layers that can be in flight (Engine and MEngine then allocate more of them).
+struct Overlap {
+    struct Band { double end; VkEvent written; };        // every image row above `end` is written once the event is set
+    static constexpr double FirstShare = 0.7, LeastShare = 0.2;
+    static constexpr double All = 1e30;
+    // a stage's workgroup rows: `px` image rows each, the first one starting `off` above the image; `pad` is how many
+    // image rows a workgroup reads below its own
+    struct Rows { double px, off = 0, pad = 0; };
+    VkDevice device = VK_NULL_HANDLE;
+    std::vector<VkEvent> events;
+    size_t used = 0;
+    std::vector<Band> previous;
+
+    ~Overlap() { for (VkEvent e : events) vkDestroyEvent(device, e, nullptr); }
+    // All GPU work before this must be complete (a full barrier precedes). The previous frame's events are reset at
+    // DRAW_INDIRECT, which RADV writes from the micro engine, in order after that frame's waits; for TOP_OF_PIPE it
+    // writes them from the prefetch parser, which can run ahead of those waits.
+    void begin(VkCommandBuffer cb, VkDevice dev) {
+        device = dev;
+        previous.clear();
+        for (size_t i = 0; i < used; ++i) vkCmdResetEvent(cb, events[i], VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+        used = 0;
+    }
+    VkEvent signal(VkCommandBuffer cb) {
+        if (used == events.size()) {
+            VkEventCreateInfo ci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+            VkEvent e;
+            VKCHECK(vkCreateEvent(device, &ci, nullptr, &e));
+            events.push_back(e);
+        }
+        vkCmdSetEvent(cb, events[used], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        return events[used++];
+    }
+    // The source stage should be the one the event was set with, COMPUTE_SHADER. RADV then also waits for every compute
+    // dispatch before this point, the second band included, and nothing overlaps. With TOP_OF_PIPE it waits for the
+    // event alone (radv_CmdWaitEvents2, Mesa 26.3), which is why Rdna2Tuning::load limits this to checked releases.
+    static void wait(VkCommandBuffer cb, VkEvent e) {
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdWaitEvents(cb, 1, &e, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &b, 0, nullptr, 0, nullptr);
+    }
+    // One stage of x * rows * z workgroups. packedX: a row holds this many windows and a workgroup takes four
+    // consecutive ones of the frame's row-by-row list (layer_m_rdna2.comp); x and z are then unused.
+    void stage(VkCommandBuffer cb, VkPipeline pipeline, VkPipelineLayout layout, VkDescriptorSet set,
+               uint32_t x, uint32_t rows, uint32_t z, Rows at, uint32_t packedX = 0) {
+        const auto run = [&](uint32_t y0, uint32_t n) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+            if (packedX) {
+                const uint32_t a = y0 * packedX / 4, b = y0 + n == rows ? (rows * packedX + 3) / 4 : (y0 + n) * packedX / 4;
+                if (b > a) vkCmdDispatchBase(cb, a, 0, 0, b - a, 1, 1);
+            }
+            else if (y0) vkCmdDispatchBase(cb, 0, y0, 0, x, n, z);
+            else vkCmdDispatch(cb, x, n, z);
+        };
+        // the image row down to which the first r rows' workgroups have written everything (packed: whole rows only)
+        const auto end = [&](uint32_t r) { return double(packedX ? (r * packedX / 4 * 4) / packedX : r) * at.px - at.off; };
+        std::vector<Band> now;
+        uint32_t first = 0;
+        bool beside = false;
+        if (previous.size() > 1) {
+            first = uint32_t(std::clamp(std::floor((previous[0].end + at.off - at.pad) / at.px), 0.0, double(rows)));
+            // the mirrored rows at the top edge come from the first band as well
+            beside = first >= std::max(1.0, LeastShare * rows) && previous[0].end >= 2 * at.off + at.px / 8;
+        }
+        if (beside) {
+            wait(cb, previous[0].written);
+            run(0, first);
+            now.push_back({end(first), signal(cb)});
+            wait(cb, previous.back().written);
+            if (first < rows) run(first, rows - first);
+        } else {
+            if (!previous.empty()) wait(cb, previous.back().written);
+            first = rows < 2 ? rows : std::clamp<uint32_t>(uint32_t(std::lround(FirstShare * rows)), 1, rows - 1);
+            run(0, first);
+            if (first < rows) {
+                now.push_back({end(first), signal(cb)});
+                run(first, rows - first);
+            }
+        }
+        now.push_back({All, signal(cb)});
+        previous = std::move(now);
+    }
+    void finish(VkCommandBuffer cb) {
+        if (!previous.empty()) wait(cb, previous.back().written);
+        previous.clear();
+    }
+};
 } // namespace
 void setBufferRobustnessDisabled(bool disabled) { noBufferRobustness = disabled; }
 
 
 struct Model::Impl {
     Device device;
+    Rdna2Tuning rdna2;
     Buffer weights, lut;
     std::vector<char> weightBytes, lutBytes;   // until recordUpload
     std::array<std::array<uint32_t, 108>, KLayers> offsets{};
@@ -375,6 +521,10 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     // An int8 QKV/output-projection K package is only supported by the Vulkan dot2 (no cooperative matrices) network.
     const bool i8Package = exists(directory + "/int8_qkvwo.bin");
     if (i8Package && !m.dot2) throw std::runtime_error("this int8 QKV/WO K model needs the dot2 network (no cooperative matrices)");
+    if (m.dot2) m.rdna2 = Rdna2Tuning::load(physical, directory);
+    else if (exists(directory + "/rdna2.txt"))   // its weights are folded for the v_dot2 stages
+        throw std::runtime_error("this preset K model was built for RDNA2 (compile_k.py --rdna2): build the models again on this GPU");
+    const VkPipelineCreateFlags layerFlags = m.rdna2.pipelineFlags();
     auto data = loadKModel(directory, m.dot2);
     m.hasDirectOrigins = data.hasDirectOrigins; m.hasRegularDepth = data.hasRegularDepth;
     m.hasDisplayMotion = data.hasDisplayMotion; m.hasGameExposure = data.hasGameExposure;
@@ -414,7 +564,7 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
         if (m.dot2 && !exists(spv))
             throw std::runtime_error("the model has no network shaders for GPUs without cooperative matrices (" + spv +
                                      "): rebuild it with the current compile_k.py");
-        m.network[i].create(device, spv, {b,b,b,b,b,b}, 32, cache);
+        m.network[i].create(device, spv, {b,b,b,b,b,b}, 32, cache, layerFlags);
         const char* splitEnv = std::getenv("D4R_ENGINE_K_SPLIT");
         const std::string base = directory + "/" + Names[i] + "_dot2_s", zFile = directory + "/" + Names[i] + "_dot2_split.bin";
         // enc3 and dec3 have enough windows on RDNA2 (20-30 at 720p, 40-54 at 1080p) that the whole layer beats
@@ -432,7 +582,7 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
             for (unsigned ph = 0; all && ph < 7; ++ph)
                 all = !m.phaseZ[i][ph] || exists(base + std::to_string(ph + 1) + ".spv");
             for (unsigned ph = 0; all && ph < 7; ++ph)
-                if (m.phaseZ[i][ph]) m.phases[i][ph].create(device, base + std::to_string(ph + 1) + ".spv", {b,b,b,b,b,b,b}, 32, cache);
+                if (m.phaseZ[i][ph]) m.phases[i][ph].create(device, base + std::to_string(ph + 1) + ".spv", {b,b,b,b,b,b,b}, 32, cache, layerFlags);
             m.split[i] = all;
         }
     }
@@ -464,7 +614,7 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     // cooperative-matrix route loads the architecture-independent stages (upstream code).
     const std::string inputSpv = m.dot2 && !m.accuracyStages && exists(directory + "/input_k_dot2.spv")
                                      ? directory + "/input_k_dot2.spv" : directory + "/input_k.spv";
-    m.input.create(device, inputSpv, inTypes, stageWave, cache, 0, nullptr, true);
+    m.input.create(device, inputSpv, inTypes, stageWave, cache, layerFlags, nullptr, true);
     // [DLSS] LinearLighting (D4R_ENGINE_K_LINEAR_LIGHTING = 50 or 100): the fast HDR stages built with LIN_BLEND
     // (output_k*_lin50.spv, _lin100.spv) blend and resolve that share of the luma in linear light. A model folder
     // without them (LDR, older packages) keeps its own stages.
@@ -494,17 +644,17 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
     };
     // A package whose native layers include the compact-head dec0 gets the output stages for it as well.
     m.head32 = !m.accuracyStages && exists(directory + "/hip/dltss_pwin_dec0_layer_h32.hsaco");
-    m.output.create(device, outputFile("output_k"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
+    m.output.create(device, outputFile("output_k"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
     if (exists(outputFile("output_k_rgb10")))
-        m.outputRgb10.create(device, outputFile("output_k_rgb10"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
+        m.outputRgb10.create(device, outputFile("output_k_rgb10"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
     if (exists(outputFile("output_k_store_rgba8")))
-        m.outputRgba8.create(device, outputFile("output_k_store_rgba8"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
+        m.outputRgba8.create(device, outputFile("output_k_store_rgba8"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
     if (exists(outputFile("output_k_store_r11g11b10")))
-        m.outputR11.create(device, outputFile("output_k_store_r11g11b10"), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
+        m.outputR11.create(device, outputFile("output_k_store_r11g11b10"), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
     const std::pair<Pipeline*, const char*> copyStores[] = {{&m.outputRgba32, "output_k_store_rgba32f"},
         {&m.outputBgra8, "output_k_store_bgra8"}, {&m.outputE5, "output_k_store_e5b9g9r9"}};
     for (const auto& [pipeline, name] : copyStores)
-        if (exists(outputFile(name))) pipeline->create(device, outputFile(name), outTypes, stageWave, cache, 0, nullptr, true, m.head32);
+        if (exists(outputFile(name))) pipeline->create(device, outputFile(name), outTypes, stageWave, cache, layerFlags, nullptr, true, m.head32);
     if (exists(directory + "/exposure_k0.spv") && exists(directory + "/exposure_k1.spv")) {
         m.exposure[0].create(device, directory + "/exposure_k0.spv", {b,t,b}, wave, cache, 0, nullptr, true);
         const std::string update = directory + (m.accuracyStages && exists(directory + "/exposure_k1_accuracy.spv")
@@ -575,6 +725,14 @@ struct Engine::Impl {
     std::array<VkDescriptorSet, KLayers> phaseSets{};   // split layers: the six bindings + the scratch buffer
     std::array<bool, KLayers> runSplit{};               // this engine's selected split schedule (geometry-adaptive)
     Buffer scratch;
+    // Rdna2Tuning::overlap: two layers in flight, so three activation buffers in turn and a second split scratch
+    bool overlap = false;
+    Overlap bands;
+    Buffer main2, scratch2;
+    Buffer& activation(unsigned layer) {   // layer i's input (its output is layer i + 1's)
+        if (!overlap) return main[layer % 2];
+        return layer % 3 == 2 ? main2 : main[layer % 3];
+    }
     std::array<VkDescriptorSet, 2> inputSets{}, outputSets{};
     VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
     unsigned previous = 0;
@@ -635,6 +793,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         }
     }
     e.external = external != nullptr;
+    e.overlap = e.model.rdna2.overlap && !e.external;
     e.compactHead = external && external->compactHead;
     if (e.compactHead && !e.model.head32) throw std::runtime_error("the network writes the compact head but the model has no output stage for it");
     if (const char* trim = std::getenv("D4R_ENGINE_K_TRIM")) e.trim = std::strcmp(trim, "0") != 0;
@@ -657,8 +816,12 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
             continue;
         }
         if (capacity[i] > d.properties.limits.maxStorageBufferRange) throw std::runtime_error("activation buffer exceeds device range");
-        e.main[i].create(d, capacity[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        e.main[i].create(d, e.overlap ? std::max(capacity[0], capacity[1]) : capacity[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         e.activations += e.main[i].size;
+    }
+    if (e.overlap) {
+        e.main2.create(d, std::max(capacity[0], capacity[1]), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        e.activations += e.main2.size;
     }
     for (unsigned i = 0; i < 5 && !e.external; ++i) {
         VkDeviceSize bytes = kSkipBytes(shape, i);
@@ -676,9 +839,9 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         std::memcpy(e.layerParams[i].mapped, &params, sizeof(params));
         auto set = e.layerSets[i] = descriptorSet(dev, e.pool, e.model.network[i].descriptors);
         bindBuffer(dev, set, 0, e.layerParams[i]); bindBuffer(dev, set, 1, e.model.weights);
-        bindBuffer(dev, set, 2, e.main[i % 2]);
+        bindBuffer(dev, set, 2, e.activation(i));
         bindBuffer(dev, set, 3, i >= 6 ? e.skip[10 - i] : e.dummy);
-        bindBuffer(dev, set, 4, e.main[(i + 1) % 2]);
+        bindBuffer(dev, set, 4, e.activation(i + 1));
         bindBuffer(dev, set, 5, i < 5 ? e.skip[i] : e.dummy);
     }
     // the split layers' scratch (layer_dot2_split.comp), binary16, every window of the shifted grid: y, hidden, x0
@@ -698,17 +861,21 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         if (scratchBytes > d.properties.limits.maxStorageBufferRange) throw std::runtime_error("split scratch exceeds device range");
         e.scratch.create(d, scratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         e.activations += e.scratch.size;
+        if (e.overlap) {
+            e.scratch2.create(d, scratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            e.activations += e.scratch2.size;
+        }
         for (unsigned i = 0; i < KLayers; ++i) {
             if (!e.runSplit[i]) continue;
             unsigned first = 0;
             while (!e.model.phaseZ[i][first]) ++first;
             auto set = e.phaseSets[i] = descriptorSet(dev, e.pool, e.model.phases[i][first].descriptors);
             bindBuffer(dev, set, 0, e.layerParams[i]); bindBuffer(dev, set, 1, e.model.weights);
-            bindBuffer(dev, set, 2, e.main[i % 2]);
+            bindBuffer(dev, set, 2, e.activation(i));
             bindBuffer(dev, set, 3, i >= 6 ? e.skip[10 - i] : e.dummy);
-            bindBuffer(dev, set, 4, e.main[(i + 1) % 2]);
+            bindBuffer(dev, set, 4, e.activation(i + 1));
             bindBuffer(dev, set, 5, i < 5 ? e.skip[i] : e.dummy);
-            bindBuffer(dev, set, 6, e.scratch);
+            bindBuffer(dev, set, 6, e.overlap && i % 2 ? e.scratch2 : e.scratch);
         }
     }
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -751,7 +918,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         bindImage(dev, e.inputSets[i], 2, h.color.sample, e.linear);
         bindImage(dev, e.inputSets[i], 5, h.feature.sample, e.linear);
         auto out = e.outputSets[i]; auto& dest = e.history[1 - i];
-        bindBuffer(dev, out, 0, e.outParams); bindBuffer(dev, out, 10, e.main[1]); bindBuffer(dev, out, 11, e.model.lut);
+        bindBuffer(dev, out, 0, e.outParams); bindBuffer(dev, out, 10, e.external ? e.main[1] : e.activation(KLayers)); bindBuffer(dev, out, 11, e.model.lut);
         bindImage(dev, out, 2, h.color.sample, e.linear); bindImage(dev, out, 3, h.luma.sample, e.linear);
         bindImage(dev, out, 6, dest.color.storage); bindImage(dev, out, 7, dest.luma.storage);
         bindImage(dev, out, 8, dest.feature.storage);   // binding 9, the output: setFrame
@@ -866,7 +1033,7 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
                 bindImage(dev, in, 3, images.motion, e.nearest, images.motionLayout);
                 bindImage(dev, in, 4, images.depth, e.nearest, images.depthLayout);
                 bindImage(dev, in, 5, h.feature.sample, e.linear);
-                bindBuffer(dev, out, 0, e.outParams); bindBuffer(dev, out, 10, e.main[1]); bindBuffer(dev, out, 11, e.model.lut);
+                bindBuffer(dev, out, 0, e.outParams); bindBuffer(dev, out, 10, e.external ? e.main[1] : e.activation(KLayers)); bindBuffer(dev, out, 11, e.model.lut);
                 bindImage(dev, out, 1, images.color, e.nearest, images.colorLayout);
                 bindImage(dev, out, 2, h.color.sample, e.linear); bindImage(dev, out, 3, h.luma.sample, e.linear);
                 bindImage(dev, out, 4, images.motion, e.nearest, images.motionLayout);
@@ -895,6 +1062,7 @@ void Engine::recordFrame(VkCommandBuffer cb) {
 }
 void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     auto& e = *impl;
+    const LightBarriers light(e.model.rdna2.lightBarriers);
     if (e.external) throw std::runtime_error("this engine's network is external: record the front and the back");
     if (!e.initialized || !e.model.uploaded || !e.frameSet) throw std::runtime_error("initialize/upload/setFrame before recording inference");
     auto mark = [&](uint32_t boundary) { if (profiler.mark) profiler.mark(cb, boundary, profiler.user); };
@@ -928,31 +1096,43 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     }
     mark(2);
     auto base = e.shape.layers[0];
-    dispatch(cb, e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, e.f16Inputs);
+    // one stage: a dispatch, or with Rdna2Tuning::overlap two bands that wait for what they read themselves
+    const auto stage = [&](const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t y, uint32_t z, Overlap::Rows rows, bool f16 = false) {
+        if (e.overlap) e.bands.stage(cb, f16 && p.f16Inputs ? p.f16Inputs : p.handle, p.layout, set, x, y, z, rows);
+        else dispatch(cb, p, set, x, y, f16, z);
+    };
+    const auto layerBarrier = [&](VkAccessFlags src, VkAccessFlags dst) {
+        if (!e.overlap) memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, src, dst);
+    };
+    constexpr VkAccessFlags readWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    if (e.overlap) e.bands.begin(cb, e.model.device.handle);
+    stage(e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, 1, {8}, e.f16Inputs);
     mark(3);
     const auto groups = kLayerGroups(e.shape, e.trim);
     const unsigned layers = kRecordedLayers();
     for (unsigned i = 0; i < layers; ++i) {
-        memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        layerBarrier(readWrite, readWrite);
+        const double token = 1u << (i <= 5 ? i : 10 - i);   // image rows per token
+        const Overlap::Rows rows{8 * token, e.shape.layers[i].sy * token};
         if (e.runSplit[i] && e.scratch.handle) {
             const auto& ph = e.model.phases[i];
             bool first = true;
             for (unsigned k = 0; k < 7; ++k) {
                 if (!e.model.phaseZ[i][k]) continue;
-                if (!first) memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                if (!first) layerBarrier(readWrite, readWrite);
                 const uint32_t gx = k == 6 && e.model.pairMergeSplit ? (groups[i][0] + 1u) / 2u : groups[i][0];
-                dispatch(cb, ph[k], e.phaseSets[i], gx, groups[i][1], false, e.model.phaseZ[i][k]);
+                // (the first phase, which reads the layer before, with a window row of margin)
+                stage(ph[k], e.phaseSets[i], gx, groups[i][1], e.model.phaseZ[i][k], {rows.px, rows.off, first ? rows.px : 0});
                 first = false;
             }
         } else
-            dispatch(cb, e.model.network[i], e.layerSets[i], groups[i][0], groups[i][1]);
+            stage(e.model.network[i], e.layerSets[i], groups[i][0], groups[i][1], 1, rows);
         mark(4 + i);
     }
-    memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    dispatch(cb, *e.finalStore, e.outputSets[e.previous],
-             (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs, 1, e.compactHead);
+    layerBarrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    // (the network's grid is a quarter of the output: 16 output rows are four of its rows, and the stage filters past them)
+    stage(*e.finalStore, e.outputSets[e.previous], (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, 1, {4, 0, 4}, e.f16Inputs);
+    if (e.overlap) e.bands.finish(cb);
     mark(4 + KLayers);
     memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -1019,7 +1199,7 @@ HistoryImages Engine::historyImages() const {
 HistoryImages Engine::initialHistoryImages() const {
     auto& h = impl->history[0]; return {h.color.handle, h.luma.handle, h.feature.handle};
 }
-VkBuffer Engine::headBuffer() const { return impl->main[1].handle; }
+VkBuffer Engine::headBuffer() const { return (impl->external ? impl->main[1] : impl->activation(KLayers)).handle; }
 VkBuffer Engine::tokenBuffer() const { return impl->main[0].handle; }
 VkDeviceSize Engine::headBytes() const { auto s = impl->shape.layers[0]; return VkDeviceSize(s.w) * s.h * 40 * 2; }
 // The external network's buffers: the input stage's 16 f16 per token, the head's 40 f16 per token, both at the

@@ -133,13 +133,9 @@ const int TAP_LO = -1, TAP_HI = 1;
 #define BIG_N (3 * TILE_N > ROWS_N ? 3 * TILE_N : ROWS_N)
 shared uvec2 big[BIG_N];
 shared uint codes[REG * REG];
-uvec2 packTile(f16vec4 value) {
-    const u16vec4 bits = float16BitsToUint16(value);
-    return uvec2(uint(bits.x) | (uint(bits.y) << 16), uint(bits.z) | (uint(bits.w) << 16));
-}
-f16vec4 unpackTile(uvec2 value) {
-    return uint16BitsToFloat16(u16vec4(uint16_t(value.x), uint16_t(value.x >> 16), uint16_t(value.y), uint16_t(value.y >> 16)));
-}
+// bitcasts: assembled from 16-bit integers instead, RADV spends eight v_mov_b16 per tap on the same bytes
+uvec2 packTile(f16vec4 value) { return uvec2(packFloat2x16(value.xy), packFloat2x16(value.zw)); }
+f16vec4 unpackTile(uvec2 value) { return f16vec4(unpackFloat2x16(value.x), unpackFloat2x16(value.y)); }
 const float L10 = 3.3219281;
 #ifndef LDR
 #define LDR 0

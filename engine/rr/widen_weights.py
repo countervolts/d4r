@@ -17,8 +17,9 @@ operand lane's 16 values are consecutive and in ZLUDA's position order (rr_gfx11
 position 8 + 2q + j holds k 4q + 2 + j): an A tile row as it is, a B tile column (the tile transposed). An operand is
 then two 16-byte loads straight into its registers. Then, at the next multiple of 512 bytes, the image's float32 tensors
 (the 'F' entries) times 2^-16, the scale a gfx11 accumulator carries inside its products (exact: they are binary16
-values), at their own offsets; zero elsewhere. Prints the f16 element offsets of the two copies and the byte offset of
-the scaled one (W_WIDE W_WPOS W_FSC).
+values), at their own offsets; zero elsewhere. The widened copy's activation table (W_ACT) loses bit 14, which only its
+NaN code sets and every reader would mask off (rr2_m.comp RR2_ACT14). Prints the f16 element offsets of the two copies
+and the byte offset of the scaled one (W_WIDE W_WPOS W_FSC).
 --gfx10-header (RR_GFX10): the header rr2_pack.py wrote for the stage names each weight tensor and its byte range.
 The A/B weight matrices (except the guide head W_WH, whose values exceed 255) are stored scaled up by 2^8 (the
 binary16 of the e4m3 value * 2^8): the gfx10 K32 products then pair a weight operand (value * 2^8) with an
@@ -44,6 +45,16 @@ def widen(image):
     mag = b & 0x7f
     mag = mag | ((mag + 1) & 0x80)
     return ((mag << 7) | ((b & 0x80) << 8)).astype('<u2').tobytes()
+
+
+def act14(copy, header):
+    """the widened copy with bit 14 cleared in the activation table's 65,536 entries"""
+    at = re.search(r'#define W_ACT (\d+)u', Path(header).read_text())
+    if not at:
+        return copy
+    w = np.frombuffer(copy, '<u2').copy()
+    w[int(at.group(1)):int(at.group(1)) + 65536] &= 0xbfff
+    return w.tobytes()
 
 
 POS = np.array([0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15])
@@ -162,6 +173,8 @@ def main():
     image = src.read_bytes()
     base = (len(image) + 511) // 512 * 512
     copy = widen_gfx10(image, gfx10_header) if gfx10_header else widen(image)
+    if pos_header is not None:
+        copy = act14(copy, pos_header)
     out = image + bytes(base - len(image)) + copy
     if pos_header is None:
         dst.write_bytes(out)

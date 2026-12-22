@@ -1796,6 +1796,7 @@ Not useful:
 | `capture.py`, `prepare_k.py` | Capture decoding and complete-frame reference case preparation |
 | `prepare_frames.py` | Ordinary raw HDR frame preparation without NGX parameter blocks |
 | `input_k.comp`, `layer.comp`, `output_k.comp` | Own input, fused network, and reconstruction shaders |
+| `layer_m_rdna2.comp`, `merge_m_rdna2.comp`, `layer_l_rdna2.comp`, `k_offsets.glsl`, `rr/rr2_gather10.glsl`, `rr/rr_lean_post.py` | The installer's faster RDNA2 build of K, L, M and RR F fast ([docs/rdna2-speedups.md](../docs/rdna2-speedups.md)) |
 | `layer_dot2.comp` | Preset K's network without cooperative matrices (RDNA2), `<layer>_dot2.spv` |
 | `layer_m_dot2.comp`, `merge_m_dot2.comp`, `fp8_soft.glsl` | Preset M's network and the encoders' patch merges without cooperative matrices or FP8 (RDNA2): v_dot2 and v_dot4 (int8 MLP and patch merges), FP8 in binary16 and integer arithmetic |
 | `m_model.py`, `layer_m.comp`, `test_m.py` | Preset M: logical weights and numpy model, layer shader, tiled FP8 packer and per-layer test |

@@ -923,8 +923,9 @@ What the profile builds (`compile_rr2.py` `ULTRA`):
 - `ultra/rr2_m.comp`: softmax numerators from the cubic in packed binary16 (`g11_cubic2`, no table load per
   score), the probabilities enter P.V unnormalised, and 1/sum is applied to the output columns.
 - The translated gather and output passes without their exactness guards (`D4R_RR2_UNGUARDED=1`).
-- The operand layouts of the 2026-12-14 RDNA3 round (exact in themselves, so far only in this profile): weight position
-  copy (`RR2_WPOS`), wide K/V in every stage, XT hoisted in enc0/dec0_1, A operands by lane shuffle, dec0_0 on four waves.
+- The operand layouts of the 2026-12-14 RDNA3 round (exact in themselves; since 2026-12-21 the exact model on Linux has
+  them too, below): weight position copy (`RR2_WPOS`), wide K/V in every stage, XT hoisted in enc0/dec0_1, A operands by
+  lane shuffle, dec0_0 on four waves.
 
 RX 7700 XT, RADV, 2560x1440 output, `d4r-rr` replay of 6 synthetic frames, frames 3-6, 3 interleaved rounds (ms):
 
@@ -962,6 +963,58 @@ than f16 on the matrix units here (`v_wmma_i32_16x16x16_iu8`: 8.17 vs 7.91 ms fo
 microbenchmark, ~73 TOPS each; the doubled int8 rate is RDNA4's), so int8 would only save operand bytes and the FP8
 widening, against new quantisation work: not pursued.
 
+
+### RDNA3 preset F, exact and fast: byte-identical speed-ups (2026-12-21)
+
+RX 7700 XT, RADV (Mesa 26.3.2), `d4r-rr`, 2560x1440 output, robustImageAccess2 on as in a game
+(`D4R_RR_TEST_ROBUST2=1`), 3 interleaved rounds (ms):
+
+| mode | exact before | exact | | fast before | fast | |
+|---|---:|---:|---:|---:|---:|---:|
+| Quality (1707x960) | 21.93 | 16.55 | -24.5% | 14.41 | 13.77 | -4.5% |
+| Balanced (1485x835) | 17.25 | 13.08 | -24.2% | 11.55 | 10.93 | -5.4% |
+| Performance (1280x720) | 12.67 | 9.76 | -23.0% | 8.53 | 7.95 | -6.8% |
+| Ultra Performance (853x480) | 6.24 | 4.92 | -21.2% | 4.39 | 4.17 | -5.1% |
+
+Checked by hash, not by eye: every output and debug image and the whole network memory of six frames equal the previous
+builds' on the four modes' inputs and a stress input (zero, tiny, negative, NaN and 60000 colours), and on twelve Alan Wake 2
+frames. RDNA4, RDNA2, RDNA3 presets D / E and the Windows exact model build to the same SPIR-V and weights as before.
+
+- The exact model takes the fast one's operand layouts (`compile_rr2.py` `LAYOUT`, `D4R_RR_G11_LAYOUT=0`: off): it is
+  `ultra/rr2_m.comp` without the relaxed switches, encoder 0's short record (XF12) and its bands included. About -18%.
+  Its folder grows from 36 to 59 MB (the weights' position copy).
+- Exact FP8 conversions in 5 - 6 operations a pair instead of 8 (`g11_mag2h`, `g11_mag2v`; the softmax's in 3), and a
+  sum that ends in FP8 is rounded to binary16 once, inside that conversion (`RR2_HALF`). Checked for every input on the
+  CPU. Exact -1.7 to -2.8%.
+- Tokens stay in the matrix operands' byte order (c2 c0 c3 c1) in the arena as well (`RR2_TOKP`), the merge rows stay
+  widened (`RR2_MW`). Exact -0.5 to -1.8%, fast -1.7 to -3.9%.
+- `RR2_RADV`, three forms that only change what RADV's compiler (ACO) makes of the same values, about -3% on both.
+  `RR2_STEPS`: weight tiles are loaded one step ahead in a basic block of their own. ACO schedules within a block and
+  moves loads up as far as registers allow; the tiles' halves then land apart and are copied together (up to 38% of a deep
+  stage's vector instructions were such moves). `RR2_XL`: an operand whose halves sit in different half-waves is put
+  together in shared memory instead of by shuffles and selects. `RR2_ADDR`: a run-time zero keeps the addresses'
+  constants out of the per-lane part. Which stage takes which is in the comment at the top of `ultra/rr2_m.comp`.
+
+Things the hardware and the compiler do that the code has to respect:
+
+- `v_wmma_f32_16x16x16_f16` is not exact in the last binary32 place, and what it leaves there depends on the order of k
+  and on the operands' scale. A transformation that is exact on paper (unscaled weights, another k order, a rounding that
+  relies on short sums) still changes a few codes per frame, so the exact model keeps both.
+- RADV splits `fma(-x, k, c)` on f16vec2 into a product and a sum, which rounds twice; the minus sign goes on the constant.
+- RADV never makes 16-byte shared-memory loads, and shared rows whose stride is a multiple of 16 words collide in the banks.
+- More than 16 KB of shared memory per workgroup costs waves at 8 waves per SIMD (hence no `RR2_XL` in dec2_0).
+
+Windows: the token order must be the same in all stages that run, and the fast D3D12 model borrows its decoders' first
+kernels from the exact one (`exact_decoders`), so the D3D12 text and d3dhip's stages are built without `RR2_TOKP` and
+`RR2_RADV`. Tested here only on RADV and through vkhip (ROCm 7.2.4's clang; 11 of the 16 stages, the others need
+scratch): the fast HIP stages give the bytes they gave before and are 0.5 - 1.3% faster; the mixed D3D12 package was
+checked as SPIR-V, and DXC compiles every stage. The exact model keeps `rr2_m.comp` there. Its HIP network built from the
+layouts was 18 - 19% faster in the same test (Balanced 18.7 -> 15.2 ms), but AMD's D3D12 compiler crashes on the fast
+model's decoders from this source, so `D4R_RR_G11_LAYOUT=1` stays a choice until someone tries it on that driver.
+
+Measured and not kept: loads right before use (+1.2%), two or three steps ahead, a run-time zero in encoder 0 (+3%),
+row padding of 2, weight addresses split into 4 KB pages (encoder 0 -1%, the decoders +1 to +2%), cheaper store addresses
+in decoder 0 (nothing), exact roundings in two operations (3 of 350 million differ, for the reason above).
 
 ### RDNA2 preset F: software cooperative matrices on `v_dot2c_f32_f16` (2026-12-15)
 

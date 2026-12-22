@@ -7,6 +7,8 @@ namespace d4r {
 struct VkTable {
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
     PFN_vkCmdSetEvent CmdSetEvent = nullptr;
+    PFN_vkCmdResetEvent CmdResetEvent = nullptr;
+    PFN_vkCmdWaitEvents CmdWaitEvents = nullptr;
     PFN_vkResetEvent ResetEvent = nullptr;
     PFN_vkGetEventStatus GetEventStatus = nullptr;
     PFN_vkDestroyEvent DestroyEvent = nullptr;
@@ -127,5 +129,7 @@ bool loadVulkan(PFN_vkGetInstanceProcAddr instanceProc, VkInstance instance, VkD
 #define vkGetEventStatus ::d4r::vkTable.GetEventStatus
 #define vkResetEvent ::d4r::vkTable.ResetEvent
 #define vkCmdSetEvent ::d4r::vkTable.CmdSetEvent
+#define vkCmdResetEvent ::d4r::vkTable.CmdResetEvent
+#define vkCmdWaitEvents ::d4r::vkTable.CmdWaitEvents
 #define vkGetPhysicalDeviceQueueFamilyProperties ::d4r::vkTable.GetPhysicalDeviceQueueFamilyProperties
 #endif

@@ -179,4 +179,129 @@ inline std::vector<char> widenM(const std::vector<char>& b8, const std::array<st
     if (stageInt8) int8(dec0[0], 64, 80, SIZE_MAX, true); else plain(dec0[0], 64, 80);
     return out;
 }
+// finite binary16 values and back, rounded to nearest even (MSVC has no _Float16)
+inline double halfValue(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const double v = e ? std::ldexp(double(1024 + m), e - 25) : std::ldexp(double(m), -24);
+    return h & 0x8000 ? -v : v;
+}
+inline uint16_t halfBits(double v) {
+    const uint16_t sign = std::signbit(v) ? 0x8000 : 0;
+    v = std::abs(v);
+    if (!(v < 65520.0)) throw std::runtime_error("a weight is outside binary16");
+    if (v == 0) return sign;
+    const int e = std::max(std::ilogb(v), -14);
+    const int m = int(std::nearbyint(std::ldexp(v, 10 - e)));   // 1024 .. 2048, less for a subnormal; a carry moves the exponent
+    return uint16_t(sign | (((e + 14) << 10) + m));
+}
+// The RDNA2 build's changes to the v_dot2 stages' weights (compile_m.py --rdna2; docs/rdna2-speedups.md), applied to what
+// widenM(..., dot2Layout) made (wide) and to the f16 vectors (vectors); b8 are the FP8 matrices themselves.
+//  - ranges (layer_m_rdna2.comp): three fixed int8 ranges a layer, of the normalised tokens before the attention, the
+//    attention output and the normalised tokens before the MLP. The token scales they replace are folded into the
+//    matrices' column scales, the gains hold g / (2 range), and o[64] of the layer's parameters 1 / (2 output range).
+//  - foldedOuter (layer_l_rdna2.comp): the same for L's input and expansion stages, whose ranges were fixed already, and
+//    there each head's value and output projections are one matrix, their product, in the value matrix's place.
+//  - Both: an integer sum starts at the bits of 1.5 2^23 and is read as f32, which is 1.5 2^23 + sum, so the N constants
+//    behind a matrix's N column scales hold bias - 1.5 2^23 scale. The hidden values are kept halved (x / 2). The MLP's
+//    chunks form two groups; a group's w2 matrices share their column scales, stored behind the first of them.
+inline void foldRdna2Weights(std::vector<char>& wide, std::vector<char>& vectors, const std::vector<char>& b8,
+                             std::array<std::array<uint32_t, 74>, MLayers>& layers,
+                             const std::array<std::array<double, 3>, MLayers>* ranges,
+                             const std::array<uint32_t, 74>* lEnc0, const std::array<uint32_t, 74>* lDec0, bool foldedOuter) {
+    constexpr double Start = 12582912.0;      // 1.5 2^23
+    constexpr unsigned Groups = 2;
+    const auto at32 = [&](size_t dword) { if (4 * dword + 4 > wide.size()) throw std::runtime_error("M weights out of range"); return wide.data() + 4 * dword; };
+    const auto put = [&](size_t dword, uint32_t v) { std::memcpy(at32(dword), &v, 4); };
+    const auto putF = [&](size_t dword, double v) { const float f = float(v); std::memcpy(at32(dword), &f, 4); };
+    const auto getF = [&](size_t dword) { float f; std::memcpy(&f, at32(dword), 4); return double(f); };
+    const auto half = [&](size_t byte) { if (byte + 2 > vectors.size()) throw std::runtime_error("M vectors out of range"); return vectors.data() + byte; };
+    const auto getH = [&](size_t byte) { uint16_t h; std::memcpy(&h, half(byte), 2); return halfValue(h); };
+    const auto scaleH = [&](size_t byte, unsigned n, double by) {
+        for (unsigned i = 0; i < n; ++i) { const uint16_t h = halfBits(getH(byte + 2 * i) * by); std::memcpy(half(byte + 2 * i), &h, 2); }
+    };
+    // element [k][n] of the blocked FP8 matrix [K][N] at byte offset `off` (widenM's `value`)
+    const auto fp8 = [&](size_t off, unsigned N, unsigned k, unsigned n) {
+        const size_t i = off + 256 * ((k / 16) * (N / 16) + n / 16) + (n % 16) * 16 + k % 16;
+        if (i >= b8.size()) throw std::runtime_error("M weights out of range");
+        const uint8_t c = uint8_t(b8[i]);
+        const unsigned mag = c & 0x7f;
+        const double v = mag >= 8 ? std::ldexp(1.0 + (mag & 7) / 8.0, int(mag >> 3) - 7) : std::ldexp(double(mag), -9);
+        return c & 0x80 ? -v : v;
+    };
+    // column n of a [K][N] matrix, `element(k)`, as int8 words at dword `to`
+    const auto packColumn = [&](size_t to, unsigned K, unsigned N, unsigned n, double scale, auto element) {
+        for (unsigned k = 0; k < K; k += 4) {
+            uint32_t word = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                word |= uint32_t(uint8_t(int8_t(std::clamp(std::nearbyint(element(k + i) / scale), -127.0, 127.0)))) << (8 * i);
+            put(to + (k / 4) * N + n, word);
+        }
+    };
+    // the column scales of the int8 matrix [K][N] at byte offset `off` times `by`, and behind them the sums' constants
+    const auto foldScales = [&](size_t off, unsigned K, unsigned N, double by, auto bias) {
+        const size_t scales = off / 2 + size_t(K / 4) * N;
+        for (unsigned n = 0; n < N; ++n) {
+            const float s = float(getF(scales + n) * by);
+            putF(scales + n, s);
+            putF(scales + N + n, bias(n) - Start * double(s));
+        }
+    };
+    const auto noBias = [](unsigned) { return 0.0; };
+    // the w2 matrices [32][C] of a block's C / 8 chunks, in Groups groups with joint column scales
+    const auto groupW2 = [&](size_t base, const uint32_t* o, unsigned C, unsigned chunks) {
+        const unsigned per = chunks / Groups;
+        for (unsigned g = 0; g < Groups; ++g) for (unsigned n = 0; n < C; ++n) {
+            double largest = 0;
+            for (unsigned c = g * per; c < (g + 1) * per; ++c) for (unsigned k = 0; k < 32; ++k)
+                largest = std::max(largest, std::abs(fp8(base + o[22 + 3 * c], C, k, n)));
+            const double scale = largest > 0 ? largest / 127.0 : 1.0;
+            for (unsigned c = g * per; c < (g + 1) * per; ++c)
+                packColumn((base + o[22 + 3 * c]) / 2, 32, C, n, scale, [&](unsigned k) { return fp8(base + o[22 + 3 * c], C, k, n); });
+            putF((base + o[22 + 3 * g * per]) / 2 + 8 * C + n, scale);
+        }
+    };
+    if (ranges) for (unsigned i = 0; i < MLayers; ++i) {
+        const size_t base = layers[i][0], base16 = layers[i][1];
+        uint32_t* o = layers[i].data() + 2;
+        const unsigned C = MChannels[i];
+        const auto [norm1, output, norm2] = (*ranges)[i];
+        const auto vector = [&](unsigned slot) { return [&, slot](unsigned n) { return getH(base16 + 2 * size_t(o[slot] + n)); }; };
+        for (unsigned h = 0; h < MHeads[i]; ++h) for (unsigned j = 0; j < 2; ++j) foldScales(base + o[4 + 4 * h + j], C, 32, norm1 / 127.0, noBias);
+        foldScales(base + o[7], 32 * MHeads[i], C, output / 127.0, vector(1));
+        for (unsigned c = 0; c < C / 8; ++c)
+            foldScales(base + o[20 + 3 * c], C, 32, 0.5 * norm2 / 127.0, [&](unsigned n) { return 0.5 * vector(21 + 3 * c)(n); });
+        groupW2(base, o, C, C / 8);
+        for (unsigned n = 0; n < C; ++n) putF((base + o[22]) / 2 + 9 * C + n, vector(3)(n));
+        scaleH(base16 + 2 * size_t(o[0]), C, 0.5 / norm1);
+        scaleH(base16 + 2 * size_t(o[2]), C, 0.5 / norm2);
+        const float inverse = float(0.5 / output);
+        std::memcpy(&o[64], &inverse, 4);
+    }
+    if (foldedOuter) for (const auto* stage : {lEnc0, lDec0}) {
+        const size_t base = (*stage)[0], base16 = (*stage)[1];
+        const uint32_t* o = stage->data() + 2;
+        // the stages' fixed ranges (widenM has folded them into the q, v and w1 column scales)
+        const double norm1 = stage == lEnc0 ? 2.52 : 5.06, norm2 = stage == lEnc0 ? 5.09 : 7.74;
+        for (unsigned h = 0; h < 2; ++h) {
+            const size_t v = base + o[5 + 4 * h], out = base + o[7] + h * 1024;
+            std::vector<double> product(1024, 0.0);
+            for (unsigned k = 0; k < 32; ++k) for (unsigned j = 0; j < 32; ++j) for (unsigned n = 0; n < 32; ++n)
+                product[k * 32 + n] += fp8(v, 32, k, j) * fp8(out, 32, j, n);
+            for (unsigned n = 0; n < 32; ++n) {
+                double largest = 0;
+                for (unsigned k = 0; k < 32; ++k) largest = std::max(largest, std::abs(product[k * 32 + n]));
+                const double scale = largest > 0 ? largest / 127.0 : 1.0;
+                packColumn(v / 2, 32, 32, n, scale, [&](unsigned k) { return product[k * 32 + n]; });
+                putF(v / 2 + 256 + n, scale * (norm1 / 127.0));
+            }
+            foldScales(base + o[4 + 4 * h], 32, 32, 1.0, noBias);
+            foldScales(v, 32, 32, 1.0, noBias);
+        }
+        for (unsigned c = 0; c < 4; ++c)
+            foldScales(base + o[20 + 3 * c], 32, 32, 0.5, [&](unsigned n) { return 0.5 * getH(base16 + 2 * size_t(o[21 + 3 * c] + n)); });
+        groupW2(base, o, 32, 4);
+        scaleH(base16 + 2 * size_t(o[0]), 32, 0.5 / norm1);
+        scaleH(base16 + 2 * size_t(o[2]), 32, 0.5 / norm2);
+    }
+}
 } // namespace d4r::m_detail
