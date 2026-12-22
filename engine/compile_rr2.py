@@ -117,7 +117,9 @@ if FAST_ANY:
 QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if FAST_ANY else set()
 # ultra / RDNA4 fast: encoder 0's gather and block dispatched in bands of window rows ("bN" stage option,
 # runtime_rr2.inc; gen_rr2_enc0.py reads D4R_RR2_BANDS=1 too: the block's grid from its parameters)
-BANDS = int(os.environ.get('D4R_RR2_BANDS_N', '4')) if (FAST_ANY or LAYOUT) and os.environ.get('D4R_RR2_BANDS', '1') != '0' else 0
+# Both D4R_RR2_BANDS and the 12-word gather records (D4R_RR2_XF12) leave the values as they are: the exact RDNA3 build
+# (LAYOUT) and the default RDNA4 one for Vulkan (D4R_RR_RELAXED=3) have them too. Set below, once RELAXED is known.
+BANDS = 0
 # ultra / RDNA4 fast: the C = 32 stages' value and out-projections folded into one matrix per head (rr2_pack.py
 # D4R_RR2_VO: Wv Wo; rr2_w.comp / rr2_m.comp RR2_VO adds P V' straight into the attention sum)
 if FAST_ANY:
@@ -310,6 +312,14 @@ def gfx11_defs(stage, allow_int8=True):
         (['-DRR_G10_WO_FOLD'] if int8_on and C32_FOLD(stage) and ('all' in G10_INT8_WOFOLD or stage in G10_INT8_WOFOLD) else []) + \
         (['-DRR_G10_PACK'] if GFX10 and not int8_on and ('all' in G10_PACK or stage in G10_PACK) else [])
 RELAXED = int(os.environ.get('D4R_RR_RELAXED', ('2' if ULTRA else '0') if GFX11 else '3') or 0)
+_pack = FAST_ANY or LAYOUT or (RELAXED >= 3 and not GFX11 and sys.platform != 'win32')
+for _name in ('D4R_RR2_XF12', 'D4R_RR2_BANDS'):   # for gen_rr2_enc0.py and rr2_pack.py: 1, or not set
+    if _pack and os.environ.get(_name, '1') != '0':
+        os.environ[_name] = '1'
+    else:
+        os.environ.pop(_name, None)
+if 'D4R_RR2_BANDS' in os.environ:
+    BANDS = int(os.environ.get('D4R_RR2_BANDS_N', '4'))
 # the stages that have a one-wave shader for level 3 (engine/rr/rr2_w.comp: byte-identical to rr2_m.comp there, faster)
 ONE_WAVE = {'dec0_0'} if (sys.platform == 'win32' and os.environ.get('D4R_RR2_ONE_WAVE_ENC0') != '1') else {'dec0_0', 'enc0'}
 RELAX_DEFS = ([f'-DRR_RELAXED={min(RELAXED, 2)}'] if RELAXED else []) + (['-DRR_NATIVE'] if RELAXED >= 3 else [])
@@ -332,6 +342,18 @@ BUFFERS = {'enc0': [104, 256], 'post': [16, 256, 264], 'down': [72, 168, 176]}
 # NVIDIA; the reference this engine is checked against (ZLUDA) backs them with RGBA32F, and so does the engine.
 NATIVE = ['enc1', 'enc2', 'enc3', 'enc4', 'enc5', 'dec4_0', 'dec4_1', 'dec3_0', 'dec3_1', 'dec2_0', 'dec2_1', 'dec1_0',
           'dec1_1', 'dec0_0']
+# The stages with a shader for a 64-lane wave (RDNA4, D4R_RR_RELAXED=3), its source and defines: <stage>_w64.spv next to
+# the 32-lane one, with a "wave64" line in rr.txt. runtime_rr2.inc runs it on RADV, whose lane order it is written for
+# (byte-identical images; RX 9070 XT, 1920x1080 -> 3840x2160: network 5.23 -> 4.76 ms). The other stages are as fast or
+# faster with the 32-lane shader. The builds for Windows have no use for them; D4R_RR2_WAVE64=1 / 0 forces either.
+WAVE64 = ({s: ('rr2_x.comp', []) for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1')} |
+          {'dec0_0': ('rr2_w.comp', ['-DRR2_WAVE64', '-DRR2_TILE'])} |
+          {s: ('rr2_w.comp', None) for s in os.environ.get('D4R_RR2_WAVE64_HYBRID', 'enc0 dec0_1').split()})   # (gen_rr2_enc0.py --wave64)
+if RELAXED < 3 or GFX11 or FUSE_DEFS or os.environ.get('D4R_RR_MIX') == '1' or \
+        os.environ.get('D4R_RR2_WAVE64', '0' if sys.platform == 'win32' else '1') != '1':
+    WAVE64 = {}
+# the native downsampler (rr2_down_opt.comp) instead of the translated one
+NATIVE_DOWN = RELAXED >= 3 and not GFX11 and sys.platform != 'win32' and os.environ.get('D4R_RR2_NATIVE_DOWN', '1') != '0'
 # The deep stages that can also run split over several workgroups per window (rr2_m.comp RR2_PHASE 1 - 4, KIND 0 and 3):
 # <stage>_p1.spv ... _p4.spv and a "phases" line in rr.txt; the runtime uses them for a stage with fewer windows than
 # the GPU has compute units (enc5 at 1280x720) and the single shader otherwise. D4R_RR2_PHASES=0 builds none.
@@ -482,7 +504,8 @@ def main():
             work.mkdir(parents=True, exist_ok=True)
             weights = f'weights-{stage}m.bin'
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
-                            str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL)
+                            str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL,
+                           env={**os.environ, 'D4R_RR_WAVE64': '1' if stage in WAVE64 else '0'})
             wdef = widen(out / weights, work / 'rr2_stage.h')
             base_defs = ([] if G10_RELAX_LEVEL >= 2 else ['-DRR_EXACT_CONVERT']) + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS
             int8_on = G10_INT8 and ('all' in G10_INT8_STAGES or stage in G10_INT8_STAGES)
@@ -505,6 +528,10 @@ def main():
                 if RELAXED < 2 and G10_RELAX_LEVEL < 2:   # (the relaxed stages leave their conversions to the driver)
                     subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(spv)],
                                    check=True, stdout=subprocess.DEVNULL)
+            if stage in WAVE64:   # before the stage's own line, for the runtime to know it when it creates the pipeline
+                src, extra = WAVE64[stage]
+                glsl(capped, [*defs, *extra, f'-I{work}', *RRINC, str(HERE / 'rr' / src)], out / f'{stage}_w64.spv')
+                lines.append(f'wave64 {stage} {stage}_w64.spv')
             if launch is None:
                 (out / f'{stage}.args').write_bytes(blocks[stage])
                 ptrs = [ARENA[stage]]
@@ -520,7 +547,8 @@ def main():
                 words = phase_record_words(c, nh, nb, kind2, int8_on, '-DRR_G11_WIDE' in defs)
                 lines.append(f'phases{"x" if kind2 else ""} {stage} ' + ' '.join(f'{stage}_p{k}.spv' for k in (1, 2, 3, 4)) +
                              f' {nh} {nb} {words}' + (f' {stage}_p5.spv' if kind2 else ''))
-            print(f'{stage}: native (engine/rr/rr2_m.comp)' + (', also in four phases' if phased else ''))
+            print(f'{stage}: native (engine/rr/rr2_m.comp)' + (', also in four phases' if phased else '') +
+                  (', also on a 64-lane wave' if stage in WAVE64 else ''))
             continue
         generated = out / f'{stage}.generated.comp'
         cmd = [sys.executable, str(HERE / 'rr' / 'ptx2rr.py'), str(find_module(a.ptx_dir, kernel)), kernel, str(generated),
@@ -543,7 +571,8 @@ def main():
             work.mkdir(parents=True, exist_ok=True)
             weights = f'weights-{stage}m.bin'
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
-                            str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL)
+                            str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL,
+                           env={**os.environ, 'D4R_RR_WAVE64': '1' if stage in WAVE64 else '0'})
             defs = ([] if G10_RELAX_LEVEL >= 2 else ['-DRR_EXACT_CONVERT']) + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
             int8_on = G10_INT8 and ('all' in G10_INT8_STAGES or stage in G10_INT8_STAGES)
             block_arg = ['--block', 'rr2_q8.comp'] if int8_on else []
@@ -575,13 +604,20 @@ def main():
                             str(generated), str(work / f'{stage}_m.comp'), *hybrid_args, *how, *block_arg],
                            check=True, stdout=subprocess.DEVNULL)
             glsl(capped, [*defs, f'-I{work}', *RRINC, str(work / f'{stage}_m.comp')], out / f'{stage}.spv')
+            if stage in WAVE64 and '--one-wave' in how:
+                subprocess.run([sys.executable, str(HERE / 'rr' / 'gen_rr2_enc0.py'), str(find_module(a.ptx_dir, kernel)),
+                                str(generated), str(work / f'{stage}_x.comp'), *hybrid_args, *how, '--wave64'],
+                               check=True, stdout=subprocess.DEVNULL)
+                glsl(capped, [*defs, f'-I{work}', *RRINC, str(work / f'{stage}_x.comp')], out / f'{stage}_w64.spv')
+                lines.append(f'wave64 {stage} {stage}_w64.spv')
             if not UNGUARDED and G10_RELAX_LEVEL < 2 and not gather:   # (rr2_gather10.glsl does not rely on exact conversions)
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
                                check=True, stdout=subprocess.DEVNULL)
         else:
-            # the opt-in RDNA2 int8 downsampler is the native GLSL equivalent; the generated json above still supplies
-            # the argument/surface/buffer metadata and the manifest line stays the ptx2rr.py one
-            src = HERE / 'rr' / 'rr2_down_opt.comp' if stage == 'down' and G10_INT8 else generated
+            # the RDNA2 int8 model's and the default RDNA4 one's downsampler is the native GLSL equivalent (the same
+            # images; RX 9070 XT, 1920x1080 -> 3840x2160: the output passes 1.28 -> 1.14 ms); the generated json above
+            # still supplies the argument/surface/buffer metadata and the manifest line stays the ptx2rr.py one
+            src = HERE / 'rr' / 'rr2_down_opt.comp' if stage == 'down' and (G10_INT8 or NATIVE_DOWN) else generated
             if stage == 'post' and G10_LEAN:
                 from rr_lean_post import lean_post
                 src = out / 'post.lean.comp'

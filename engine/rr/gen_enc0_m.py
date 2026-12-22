@@ -2,7 +2,7 @@
 """Generate engine/rr/enc0_m.comp's source: encoder 0 with ptx2rr.py's translation of NVIDIA's per-pixel feature gather
 (run by wave 0, as NVIDIA runs it in one warp) and the native rest (engine/rr/enc0_m_decl.glsl, enc0_m_tail.glsl).
 
-usage: gen_enc0_m.py ENC0.generated.comp OUT.comp [--gather | --gather-hip]
+usage: gen_enc0_m.py ENC0.generated.comp OUT.comp [--gather | --gather-hip | --wave64]
 
 --gather: the feature gather alone (enc0_g.spv, for vkhip's encoder 0: kernels/rr/build_vkhip.sh), which writes sh to
 the scratch after the arena, window i (row-major) at the arena's end - (i + 1) x 4000 bytes (engine/runtime.h
@@ -10,6 +10,8 @@ RGatherBytes)
 --gather-hip: only the translated gather, then each window's shared buffer sh (1000 words: the noise grid, then the two
 feature planes) to the binding after the stage's last (23 for preset D) at word 1000 x (window), for engine/rr/hip/rr_enc0.hip's native
 rest (vkhip).
+--wave64: the gather and the native rest (swin_x.comp, SX 2) on one 64-lane wave: its two 32-lane halves are NVIDIA's
+warp at steps 0 and 1 of the pixel loop, the first half also runs step 2 and the corners
 
 The translation's main is cut at its first workgroup barrier: by then the 10 x 10 pixels' features and the noise grid
 are in its shared buffer sh and the state surfaces 304 / 1016 are written. Model data derived from the user's DLL is in
@@ -17,6 +19,7 @@ the translated part; do not commit the output.
 """
 import re
 import sys
+from pathlib import Path
 
 
 GATHER_TAIL = '''    memoryBarrierShared(); barrier();
@@ -50,7 +53,18 @@ def main():
     pre = [l.replace(f'{counter} = uint(0u);', f'{counter} = uint(32u * gl_SubgroupID);') for l in prologue[:do_ - 1]]
     post = prologue[end + 1:]
     head = head.replace('shared uint mms[384];', 'shared uint mms[384 * 4];')
-    if gather_hip:
+    if '--wave64' in sys.argv[3:]:
+        head = '\n'.join(lines[:m]).replace('layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;',
+                                            'layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;')
+        pre = [l.replace('gl_SubgroupID', '(gl_LocalInvocationIndex >> 5u)') for l in pre]
+        loop = loop.replace('+ 96u);', '+ 64u);', 1)
+        x = (Path(__file__).resolve().parent / 'swin_x.comp').read_text().split('\n', 1)[1]
+        decl, _, body = re.split(r'\nvoid main\(\)(.*)\n', x)
+        text = (head + '\n#define SX 2\n' + decl + '\nvoid main()\n{\n' + '\n'.join(decls) +
+                '\n    // the translated feature gather (NVIDIA\'s one warp on each half of the wave)\n' +
+                '\n'.join(pre) + '\n' + loop + '\n    if (gl_LocalInvocationIndex < 32u) {\n' + '\n'.join(post) +
+                '\n    }\n    WAVE_SYNC\n' + body + '}\n')
+    elif gather_hip:
         # after the stage's buffers, textures and surfaces, as engine/runtime_rr.inc binds it (23 for preset D; preset
         # E's encoder 0 has five more textures and one more surface: 29)
         binding = 1 + max(int(b) for b in re.findall(r'layout\(set = 0, binding = (\d+)', head))

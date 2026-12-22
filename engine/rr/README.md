@@ -1038,6 +1038,36 @@ omitted prune-calibrated `fastest` preset needs private calibration/prune data a
 (`Speed = fastest` is normalized to `fast`). Development history and rejected int8 experiments are in
 [`docs/rdna2-rr-int8-history.md`](../../docs/rdna2-rr-int8-history.md).
 
+## One 64-lane wave per window on RDNA4 (2026-12-22)
+
+The default relaxed builds of D, E and F have stages for one 64-lane wave per 8x8-token window, which RADV runs on
+RDNA4 (the `wave64` lines of the manifest). Their frames are byte-identical to the 32-lane stages'. They are
+built on Linux only; the exact, RDNA3, RDNA2 and Windows builds are unchanged.
+
+- **F**: `rr2_x.comp` (both kernels of dec2 and dec1, enc1, enc2) and `rr2_w.comp` (dec0_0, and with
+  `gen_rr2_enc0.py --wave64` the block in enc0 and dec0_1). The remaining stages were not faster this way.
+- **F** also uses three choices of the RDNA2 and fast models that do not change a value: encoder 0 in four bands of
+  window rows (`D4R_RR2_BANDS`), 12-word gather records (`D4R_RR2_XF12`) and the native downsampler
+  (`D4R_RR2_NATIVE_DOWN`).
+- **D and E**: `swin_x.comp`, for the Swin stages, decoder 0 and the native part of encoder 0. Games then use these
+  stages rather than vkhip's kernels, which take 6.37 ms for D at 1080p -> 4K.
+
+`D4R_RR2_WAVE64=0`, `D4R_RR2_BANDS=0`, `D4R_RR2_XF12=0` and `D4R_RR2_NATIVE_DOWN=0` build F without them.
+
+Median GPU milliseconds of the whole frame, RX 9070 XT (RADV, Mesa 26.3.2), synthetic scene, interleaved runs:
+
+| Preset | 1080p -> 4K | 960p -> 1440p |
+|---|---:|---:|
+| F | 6.49 -> 5.69 | 4.80 -> 4.23 |
+| F, `Speed = fast` | 6.10 -> 5.48 | 4.50 -> 4.04 |
+| D | 7.12 -> 5.31 | 5.40 -> 3.97 |
+| E | 7.14 -> 5.30 | 5.44 -> 3.98 |
+
+D's and E's "before" is the 32-lane Vulkan stages. Through the shim (`d3d12_dlss_harness`
+under Proton, models from the installer's builder, 1080p -> 4K, 10th percentile of five interleaved runs): F 7.80 ->
+6.94 ms, D 8.85 -> 6.52, E 8.89 -> 6.51, with byte-identical frames. No game has been measured yet. Dropping the barriers between the
+stages, as preset K does, could save 5% at most (measured without any, with wrong output) and is not done.
+
 ## RDNA4 fast: preset F's fast model for FP8 matrices (2026-12-21)
 
 `[RayReconstruction] Speed = fast` on RDNA4 (Vulkan engine route only) runs `engine/rr-f-fast`: the standard `rr-f`
@@ -1056,6 +1086,8 @@ RX 9070 XT, 10th percentile of the profiled GPU frame:
 |---|---|---|
 | 1080p -> 4K | 7.14 ms | 6.79 ms |
 | 960p -> 1440p | 5.24 ms | 4.91 ms |
+
+Both columns predate the 64-lane stages; the section above has the current times.
 
 The test app's synthetic scene, PSNR to the CUDA path (NVIDIA's kernels), mean of the first 8 frames:
 

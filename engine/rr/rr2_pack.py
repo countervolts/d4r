@@ -184,7 +184,7 @@ def main():
     e = {}
     if kind == 1:
         e['w1'], e['b1'] = ('A', w['w1'][:, IC]), ('H', w['b1'][IC])
-    if kind == 4 and '1' in (os.environ.get('D4R_RR_ULTRA'), os.environ.get('D4R_RR2_LAYOUT')) and os.environ.get('D4R_RR2_XF12', '1') != '0':
+    if kind == 4 and os.environ.get('D4R_RR2_XF12') == '1':   # (set by compile_rr2.py)
         # XF12 (gen_rr2_enc0.py): the gather puts features 48 + 4t + j (j = 0, 1) in slots 34 + 4t + j and drops
         # 50 + 4t + j; the embedding's input rows move with them (every slot involved must have zero weights)
         ewd = np.array(w['ewd'])
@@ -265,6 +265,12 @@ def main():
         elif kd == 'H':
             f[name + '_f'] = ('F', np.asarray(a, np.float32))
     e = f
+    # the value weights with every 16 x 16 tile transposed as well (compile_rr2.py WAVE64, the 64-lane shaders): they are
+    # the only weights that are the second factor of a product, whose elements a lane finds next to each other only so.
+    # After the other entries, which stay where they are
+    if os.environ.get('D4R_RR_WAVE64') == '1':
+        for h in range(NH):
+            e[f'wvt{h}'] = ('T', e[f'wv{h}'][1])
     if int8_stage:
         m_over = {}
         wofold = set(os.environ.get('D4R_RR_G10_INT8_WOFOLD', 'enc0 dec0_0 dec0_1').split())
@@ -329,6 +335,8 @@ def main():
             blob += a_tiles(a).tobytes()
         elif kd == 'B':
             blob += b_tiles(a).tobytes()
+        elif kd == 'T':
+            blob += b_tiles(a).reshape(-1, 16, 16).transpose(0, 2, 1).tobytes()
         elif kd == 'Y':
             blob += np.ascontiguousarray(a, np.uint8).tobytes()
         elif kd == 'U':

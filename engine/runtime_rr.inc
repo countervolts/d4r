@@ -19,7 +19,7 @@ bool amdProprietaryDriver(VkPhysicalDevice physical) { return driverId(physical)
 struct RModel::Impl {
     Device device;
     uint32_t preset = 0;
-    bool gfx11 = false;
+    bool gfx11 = false, wave64 = false;   // wave64: a stage runs as one 64-lane wave per window (rWave64)
     std::unique_ptr<R2Model> v2;   // preset F ("D4RR0002"): engine/runtime_rr2.inc
     std::unique_ptr<R3Model> v3;   // presets A - C ("D4RR0003"): engine/runtime_rr_cnn.inc
     // per stage, the shader's bindings after the three buffers (engine/rr/README.md): texture argument offsets, then
@@ -123,7 +123,7 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
         m.preset = 6;
         m.v2 = std::make_unique<R2Model>();
         m.v2->lightBarriers = Rdna2Tuning::load(physical, directory).lightBarriers;
-        m.v2->load(m.device, directory, lines, cache, int64Atomics, specialization, amdProprietaryDriver(physical));
+        m.v2->load(m.device, directory, lines, cache, int64Atomics, specialization, amdProprietaryDriver(physical), rWave64(physical));
         return;
     }
     if (line.rfind("D4RR0003", 0) == 0) {
@@ -144,10 +144,16 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
         for (std::string item; std::getline(in, item, ',');) items.push_back(item);
         return items;
     };
+    std::string wide;   // the next stage's shader for a 64-lane wave (rWave64)
     while (std::getline(lines, line)) {
         std::istringstream f(line);
         std::string key; f >> key;
         if (key == "preset") f >> m.preset;
+        else if (key == "wave64") {
+            std::string name, file;
+            if (f >> name >> file && stage < RStages && name == RNames[stage] && rWave64(physical) &&
+                std::ifstream(directory + "/" + file).good()) wide = file;
+        }
         else if (key == "arithmetic") {
             std::string arithmetic; f >> arithmetic;
             if (arithmetic != "gfx11" && arithmetic != "gfx12") throw std::runtime_error("rr.txt: unknown arithmetic " + arithmetic);
@@ -171,8 +177,11 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
             std::vector<VkDescriptorType> types{b, b, b};
             types.insert(types.end(), m.textures[stage].size(), t);
             types.insert(types.end(), m.surfaces[stage].size(), s);
-            traceStage(directory + "/" + shader);
-            m.stages[stage].create(device, directory + "/" + shader, types, subgroup, cache, flags, specialization);
+            const std::string file = directory + "/" + (wide.empty() ? shader : wide);
+            traceStage(file);
+            m.stages[stage].create(device, file, types, wide.empty() ? subgroup : 64, cache, flags, specialization);
+            m.wave64 |= !wide.empty();
+            wide.clear();
             if (stage == REnc0 && std::ifstream(directory + "/enc0_g.spv").good()) {
                 traceStage(directory + "/enc0_g.spv");
                 m.enc0Gather.create(device, directory + "/enc0_g.spv", types, subgroup, cache, flags, specialization);
@@ -249,6 +258,7 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
 RModel::~RModel() = default;
 bool RModel::uploadRecorded() const { return impl->uploaded; }
 uint32_t RModel::preset() const { return impl->preset; }
+bool RModel::wave64Network() const { return impl->wave64; }
 bool RModel::hasPost32() const { return impl->v2 && impl->v2->post32; }
 void RModel::recordUpload(VkCommandBuffer cb) {
     auto& m = *impl;

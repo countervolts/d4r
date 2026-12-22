@@ -54,6 +54,13 @@ struct R2Stage {
     bool deferred = false;
     std::once_flag once;
 };
+// "wave64 STAGE SHADER.spv" lines (before the stage's own): the stage's shader for a 64-lane wave, the same images faster on
+// RDNA4 (engine/rr/rr2_x.comp, swin_x.comp; in the FP8 models only). They are written for RADV's lane order: elsewhere,
+// and with D4R_ENGINE_RR_LAYER_WAVE=32, the stage's own shader runs.
+bool rWave64(VkPhysicalDevice physical) {
+    const char* wave = std::getenv("D4R_ENGINE_RR_LAYER_WAVE");
+    return wave64Matrices(physical) && !(wave && !std::strcmp(wave, "32"));
+}
 struct R2Model {
     std::array<R2Stage, R2Stages> stages;
     Buffer aux;                   // encoder 0's second table (argument 104)
@@ -97,7 +104,7 @@ struct R2Model {
     VkDevice deviceHandle = VK_NULL_HANDLE;
     std::string directory;
     void load(const Device& d, const std::string& directory, std::istringstream& lines, VkPipelineCache cache, bool int64Atomics,
-              const VkSpecializationInfo* specialization, bool amdProprietary) {
+              const VkSpecializationInfo* specialization, bool amdProprietary, bool wave64) {
         llpc = amdProprietary;
         this->cache = cache;
         this->specialization = specialization;
@@ -117,6 +124,7 @@ struct R2Model {
             pending = std::move(bytes);
         };
         std::array<bool, R2Stages> seen{};
+        std::map<std::string, std::string> wide;   // the stages' shaders for a 64-lane wave (rWave64)
         std::string line;
         while (std::getline(lines, line)) {
             std::istringstream f(line);
@@ -146,6 +154,11 @@ struct R2Model {
                     st.phases[k].create(d.handle, directory + "/" + st.phaseFile[k], {b, b, b}, 32, cache, 0, specialization);
                 }
                 st.heads = heads; st.branches = branches; st.recordWords = words;
+                continue;
+            }
+            if (key == "wave64") {
+                std::string name, file;
+                if (f >> name >> file && wave64 && exists(directory + "/" + file)) wide[name] = file;
                 continue;
             }
             if (key != "stage") continue;
@@ -180,6 +193,7 @@ struct R2Model {
             types.insert(types.end(), st.surfaces.size(), s);
             types.insert(types.end(), st.buffers.size(), b);
             st.file = shaderFile(directory, shader);
+            if (const auto w = wide.find(name); w != wide.end()) { st.file = w->second; subgroup = 64; }
             st.types = types; st.subgroup = subgroup;
             // a network stage the model has a HIP kernel for runs on a stage recorder (vkhip) on AMD's Windows
             // driver: it is compiled on the first frame that runs it here, not at load

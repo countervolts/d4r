@@ -42,7 +42,8 @@ RR_COMPILER_VARS=(
   D4R_RR2_G11_CODE2 D4R_RR2_MLPK D4R_RR2_MLPCAL D4R_RR2_HEADS D4R_RR2_HEADCAL
   D4R_RR2_XF12 D4R_RR2_ONE_WAVE_ENC0 D4R_RR2_ONE_WAVE_DEC0_1 D4R_RR2_PHASES
   D4R_RR2_PHASED D4R_RR2_TAIL_WAVES D4R_RR2_ENC0_TAIL_WAVES D4R_RR2_GROUP
-  D4R_RR2_POOLED D4R_RR2_UNGUARDED D4R_RR2_SPLIT D4R_RR2_WPOS D4R_RR2_WU
+  D4R_RR2_POOLED D4R_RR2_WAVE64 D4R_RR2_WAVE64_HYBRID D4R_RR2_NATIVE_DOWN D4R_RR_WAVE64 D4R_RR2_UNGUARDED
+  D4R_RR2_SPLIT D4R_RR2_WPOS D4R_RR2_WU
   D4R_RR2_BLOCK_DIR D4R_RR2_LAYOUT D4R_RR2_RADV D4R_PTX2RR_NO_PAIR D4R_SPIRV_OPT
 )
 RR_ENV_CLEAR=()
@@ -256,7 +257,7 @@ place() {   # place NAME DIR FILE...
 }
 model_files() {   # rr.txt and the files it names, for model directory $1
   echo rr.txt
-  awk '$1 == "stage" { print $3; if ($5 != "-") print $5; if ($6 ~ /\.args$/) print $6 } $1 == "template" { print $3 }
+  awk '$1 == "stage" { print $3; if ($5 != "-") print $5; if ($6 ~ /\.args$/) print $6 } $1 == "template" || $1 == "wave64" { print $3 }
        $1 == "phases" || $1 == "phasesx" { print $3; print $4; print $5; print $6 } $1 == "phasesx" { print $10 }' "$1/rr.txt" | sort -u
 }
 run() {   # run LOG COMMAND...: the command's output in WORK/LOG, shown when it fails

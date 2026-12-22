@@ -1696,7 +1696,7 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
     {
         if (feature.engineR == nullptr)
         {
-            const bool rrVkHip = engine_rr_vkhip_capable(slot);
+            const bool rrVkHip = engine_rr_vkhip_capable(slot, *model);
             feature.engineR = std::make_unique<d4r::GameDenoiser>(*model, g_vk.physical, g_vk.device, feature.outWidth,
                                                                   feature.outHeight, rw, rh, rrVkHip);
             if (rrVkHip)
@@ -1880,17 +1880,20 @@ static bool vkhip_load(const std::wstring& name, std::vector<uint8_t>& bytes)
 
 // The native network stages of every Ray Reconstruction preset, on by default where they are the faster route:
 // presets A - C (kernels/rr/build_vkhip_cnn.sh) are about 8x faster than their Vulkan shaders, presets D and E
-// (kernels/rr/build_vkhip.sh) about 8% faster. Preset F (kernels/rr/build_vkhip_f.sh) measures within 1% of its
+// (kernels/rr/build_vkhip.sh) about 10% faster than their 32-lane shaders. The 64-lane ones (RModel::wave64Network,
+// RADV) are faster than both (preset D, 1920x1080 -> 3840x2160: 5.30 ms, vkhip 6.37, 32 lanes 7.14), so vkhip then
+// needs D4R_ENGINE_RR_VKHIP=1. Preset F (kernels/rr/build_vkhip_f.sh) measures within 1% of its
 // Vulkan path on RADV, where it stays an explicit experiment (D4R_ENGINE_RR_VKHIP=1); on AMD's own driver (native
 // Windows) its Vulkan path is LLPC's compile and vkhip is 17% faster with byte-identical output (RX 9070 XT,
 // 1280x720 -> 2560x1440, frames back to back: 3.90 against 4.73 ms), so there F takes it by default too. All six need
 // RDNA4. On AMD's own driver (VK_KHR_pipeline_binary) the injector checks each code object against the driver's
 // compile for the GPU, which refuses a code object of another architecture.
 
-bool engine_rr_vkhip_capable(int slot)
+bool engine_rr_vkhip_capable(int slot, const d4r::RModel& model)
 {
     const unsigned requested = env_uint("D4R_ENGINE_RR_VKHIP", 2); // 2: not set (auto)
     if (requested == 0 || !env_uint("D4R_ENGINE_VKHIP", 1)) return false;
+    if (requested == 2 && model.wave64Network()) return false;
     std::string gfx, reason; uint32_t mach = 0; bool binaries = false; float period = 0;
     // preset F on RDNA3 (kernels/rr/build_vkhip_f.sh --gfx11): the stages it ships beat RADV's, so on by default
     const bool adapter = vkhip_adapter(true, true, mach, binaries, gfx, period, reason);
@@ -2001,9 +2004,6 @@ std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& dire
     return network;
 }
 
-// Preset K's eleven native layers on vkhip (D4RHIP, compile_k.py --hip) for a feature with this output size, or null
-// (logged) when the adapter, the model or the injection cannot run them. Both Vulkan frontends use it: vkd3d-proton's
-// adapter and the native Vulkan frontend (d4r_vulkan_frontend.inl).
 // Whether K's network runs on vkhip, where vkhip is available. On RDNA4 the engine's own network (layer_k64.comp,
 // layer_k64_split.comp) is the faster one: RX 9070 XT, RADV, whole frame, 1080p -> 4K 2.00 against vkhip's 2.19 ms,
 // 960p -> 1440p 0.99 against 1.03, 720p -> 1080p 0.62 for both. Their distance from NVIDIA's output is the same.
@@ -2014,6 +2014,9 @@ bool engine_k_wants_vkhip(const d4r::Model& model)
            env_string("D4R_ENGINE_K_NETWORK") == "vkhip";
 }
 
+// Preset K's eleven native layers on vkhip (D4RHIP, compile_k.py --hip) for a feature with this output size, or null
+// (logged) when the adapter, the model or the injection cannot run them. Both Vulkan frontends use it: vkd3d-proton's
+// adapter and the native Vulkan frontend (d4r_vulkan_frontend.inl).
 
 std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& directory, uint32_t outWidth,
                                                               uint32_t outHeight, size_t tokenBytes, size_t headBytes,

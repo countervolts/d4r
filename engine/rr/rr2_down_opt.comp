@@ -1,6 +1,6 @@
 #version 460
-// Opt-in RDNA2 (gfx10) int8 model: native downsampler (engine/rr/rr2_down_opt.comp), equivalent to the translated
-// rr2_downsample_kernel_static_hdr_no_transparency.  The same 16x16 output block per workgroup: load the 28x28
+// Native downsampler of the RDNA2 (gfx10) int8 model and of the default RDNA4 one (compile_rr2.py NATIVE_DOWN),
+// equivalent to the translated rr2_downsample_kernel_static_hdr_no_transparency.  The same 16x16 output block per workgroup: load the 28x28
 // source patch (clamped to the intermediate image and its tile rectangle) from the packed arena tiles, filter it
 // with the separable 5-tap 3->2 cubic weights in packed binary16 (weights by output parity, clamped to the taps'
 // range), then undo the HDR transfer curve and exposure into the output image.  No bounds branches in the filters:

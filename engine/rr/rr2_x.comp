@@ -1,0 +1,395 @@
+#version 460
+// Preset F's 64- and 96-channel stages (rr2_m.comp KIND 0 - 3) for D4R_RR_RELAXED=3 on RDNA4, with one 64-lane wave per
+// 8x8-token window where rr2_m.comp uses four 32-lane ones. Compared with those:
+//   - the window's tokens, keys, queries, values and scores stay in the wave's registers; four waves had to hand them
+//     to each other through shared memory, with barriers in between
+//   - every weight tile is read once per window instead of once per wave, with its constant offset in the load's
+//     immediate field (LDT), and the value weights from a transposed copy (rr2_pack.py "wvt"), a word at a time
+//   - the scores are symmetric: their cross quadrant is computed once and used again transposed
+//   - a lane holds four elements of a 16x16 matrix instead of eight, so the elementwise work takes half the
+//     instructions, and the f32 ones and the binary16 conversions issue on both of the SIMD's vector units at once
+// The arithmetic is rr2_m.comp's with -DRR_RELAXED=2 -DRR_NATIVE, in the same order: the arena comes out byte-identical.
+// 96 channels do not fit in the registers with the MLP of all four 16-token slices at once: GRP slices at a time.
+// compile_rr2.py builds a stage from this file next to its rr2_m.comp one (WAVE64).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#define NE 4
+layout(local_size_x = 64) in;
+#include "rr2_stage.h"
+#include "rr_exact.glsl"
+#if KIND > 3 || (C != 32 && C != 64 && C != 96 && C != 128)
+#error rr2_x.comp: a 64-, 96- or 128-channel stage
+#endif
+const uint MT = uint(C) / 16u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
+#ifndef GRP
+#if C == 128
+#define GRP 1
+#elif C <= 64
+#define GRP 4
+#else
+#define GRP 2
+#endif
+#endif
+layout(set = 0, binding = 0, std430) readonly buffer ParamBlock { uint p[]; } param;
+layout(set = 0, binding = 1, std430) readonly buffer W8V { fe4m3vec4 w[]; } w8v;
+layout(set = 0, binding = 1, std430) readonly buffer W16U { uint16_t w[]; } w16u;
+layout(set = 0, binding = 1, std430) readonly buffer W32V { vec4 w[]; } w32v;   // the biases' float32 copies ("_f")
+layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
+layout(set = 0, binding = 2, std430) readonly buffer Arena8 { fe4m3vec4 w[]; } arena8;
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define A8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B8 coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define FOR(i, n) [[unroll]] for (uint i = 0u; i < uint(n); ++i)
+#define EL(i) [[unroll]] for (int i = 0; i < 4; ++i)
+#define K32(acc, a0, b0, a1, b1) { (acc) = coopMatMulAdd((a1), (b1), coopMatMulAdd((a0), (b0), (acc))); }
+// A lane's elements of a 16x16 matrix on gfx12 (radv_nir_lower_cooperative_matrix.c): rows cb ... cb + 3 of column col for
+// an accumulator and a B operand, columns cb ... cb + 3 of row col for an A operand
+uint col, cb;
+// a tile's word of this lane. RW: the lane's word in a tile, or in a head's or branch's tiles; the tile's constant
+// offset is added to it last, so that it becomes the load's immediate field
+#define RW (4u * col + cb / 4u)
+#define TA(rw, base, k, mt, kt) tileA(w8v.w[(rw) + ((base) + 256u * ((mt) * (uint(k) / 16u) + (kt))) / 4u])
+#define TV(rw, kt, nt) tileB(w8v.w[(rw) + (W_WVT0 + 256u * ((kt) * 2u + (nt))) / 4u])
+A8 tileA(fe4m3vec4 v) { A8 a; EL(i) a[i] = v[i]; return a; }
+B8 tileB(fe4m3vec4 v) { B8 b; EL(i) b[i] = v[i]; return b; }
+A8 asA(B8 b) { A8 a; EL(i) a[i] = b[i]; return a; }   // the transposed matrix: the same elements per lane
+B8 asB(A8 a) { B8 b; EL(i) b[i] = a[i]; return b; }
+ACC biasAt(uint at) { const vec4 v = w32v.w[at]; ACC a; EL(i) a[i] = v[i]; return a; }
+ACC bias(uint at) { return biasAt(cb / 4u + at / 16u); }
+// the saturating FP8 conversion, two elements per instruction; an infinity becomes a NaN first (rr_exact.glsl Q8G)
+fe4m3vec2 q82(vec2 v) { fe4m3vec2 t; saturatedConvertEXT(t, FINITE2(v)); return t; }
+B8 q8b(ACC a) { B8 b; [[unroll]] for (int i = 0; i < 4; i += 2) { const fe4m3vec2 t = q82(vec2(a[i], a[i + 1])); b[i] = t.x; b[i + 1] = t.y; } return b; }
+A8 q8a(ACC a) { return asA(q8b(a)); }
+// the MLP's activation, in f32 straight into FP8 (rr_exact.glsl ACTQ8)
+B8 act8(ACC h)
+{
+    B8 b;
+    [[unroll]] for (int i = 0; i < 4; i += 2) {
+        const vec2 x = vec2(h[i], h[i + 1]), y = clamp(x, vec2(-2.0), vec2(2.0));
+        const fe4m3vec2 t = q82(x * fma(y, fma(-abs(y), vec2(0.0810546875), vec2(0.412109375)), vec2(0.5)));
+        b[i] = t.x; b[i + 1] = t.y;
+    }
+    return b;
+}
+uint pack4(fe4m3vec4 v) { return pack32(floate4m3BitsToUintEXT(v)); }
+f16vec2 e4pair(uint w, uint h) { return f16vec2(uintBitsToFloate4m3EXT(h == 0u ? unpack8(w).xy : unpack8(w).zw)); }
+f16vec4 guideAt(uint off, int x, int y, int w)
+{
+    const uint a = (off + uint(y * w + x) * 8u) >> 2u;
+    return f16vec4(unpackFloat2x16(arena.w[a]), unpackFloat2x16(arena.w[a + 1u]));
+}
+// The lanes of the wave hand values to one another through shared memory in two places; a subgroup barrier orders them
+// (RADV emits nothing for it: a wave's shared-memory accesses stay in order)
+#define WAVE_SYNC subgroupMemoryBarrierShared();
+shared uint SM[16 * C];        // KIND 2: the expansion; then the numerators of the cross quadrant; then the merge's rows
+#if KIND != 2
+shared vec4 HV[64];            // the guide head per token, then the guide output
+#endif
+
+void main()
+{
+    const uint lane = gl_SubgroupInvocationID;
+    col = lane & 15u; cb = ((lane & 16u) >> 1u) | ((lane & 32u) >> 3u);
+    RR_ZERO16 = uint16_t(gl_NumWorkGroups.z - 1u);
+    const int ex = int(param.p[0]), ey = int(param.p[1]), hx = ex / 2, hy = ey / 2;
+    const uint inOff = param.p[2], skOff = param.p[4], outOff = param.p[8], mrgOff = param.p[10], shift = param.p[20];
+    const uint gInOff = param.p[12], gEncOff = param.p[14], gOutOff = param.p[16], gHalfOff = param.p[18];
+    const float16_t s0 = hb(param.p[23] & 0xffffu), s1 = hb(param.p[23] >> 16u), s2 = hb(param.p[24] & 0xffffu), s3 = hb(param.p[24] >> 16u);
+    const int x0 = 8 * int(gl_WorkGroupID.x) - int(shift & 0xffffu), y0 = 8 * int(gl_WorkGroupID.y) - int(shift >> 16u);
+    const uint plane = uint(ex * ey) * 32u, lplane = uint(hx * hy) * 32u;
+
+    // ---------------------------------------------------------------- the block's input, [16-token slice][channel tile]
+    B8 x[4][MT];
+#if KIND == 0 || KIND == 3
+    FOR(wv, 4) {
+        const uint k = inter(16u * wv + col);
+        const uint tb = (inOff + uint(mirror(y0 + int(k >> 3u), ey) * ex + mirror(x0 + int(k & 7u), ex)) * 32u) / 4u + cb / 4u;
+        FOR(m, MT) x[wv][m] = tileB(arena8.w[tb + (m >> 1u) * (plane >> 2u) + 4u * (m & 1u)]);
+    }
+#elif KIND == 1
+    // enc1: the 2x2 group of encoder 0's 32-channel tokens, then x = W1 . group + b1
+    {
+        B8 g[4][8];
+        ACC a[4][MT];
+        FOR(wv, 4) {
+            const uint k = inter(16u * wv + col);
+            const int xx = mirror(x0 + int(k & 7u), ex), yy = mirror(y0 + int(k >> 3u), ey);
+            const uint tb = (inOff + uint(4 * yy * ex + 2 * xx) * 32u) / 4u + cb / 4u, row = uint(2 * ex) * 8u;
+            FOR(kt, 8) g[wv][kt] = tileB(arena8.w[tb + (kt >> 2u) * row + 4u * (kt & 3u)]);
+        }
+        FOR(m, MT) {
+            const ACC b = bias(W_B1_F + 64u * m);
+            FOR(wv, 4) a[wv][m] = b;
+            [[unroll]] for (uint kt = 0u; kt < 8u; kt += 2u) {
+                A8 w0 = TA(RW, W_W1, 128, m, kt), w1 = TA(RW, W_W1, 128, m, kt + 1u);
+                FOR(wv, 4) K32(a[wv][m], w0, g[wv][kt], w1, g[wv][kt + 1u])
+            }
+            FOR(wv, 4) x[wv][m] = q8b(a[wv][m]);
+        }
+    }
+#else
+    // a decoder's first kernel: the 16 low tokens expanded to four sub-positions, x = dq(e) + dq(skip) * s3
+    float16_t xr[4][MT][4];
+    {
+        const int X0 = x0 >> 1, Y0 = y0 >> 1;
+        B8 lb[CL / 16];
+        const uint lt = (inOff + uint(mirror(Y0 + int(col >> 2u), hy) * hx + mirror(X0 + int(col & 3u), hx)) * 32u) / 4u + cb / 4u;
+        FOR(kt, CL / 16) lb[kt] = tileB(arena8.w[lt + (kt >> 1u) * (lplane >> 2u) + 4u * (kt & 1u)]);
+        [[dont_unroll]] for (uint s = 0u; s < 4u; ++s) FOR(mm, MT) {
+            const uint m = MT * s + mm;
+            ACC a = bias(W_BE_F + 64u * m);
+            [[unroll]] for (uint kt = 0u; kt < CL / 16; kt += 2u) {
+                A8 w0 = TA(RW, W_WE, CL, m, kt), w1 = TA(RW, W_WE, CL, m, kt + 1u);
+                K32(a, w0, lb[kt], w1, lb[kt + 1u])
+            }
+            B8 q = q8b(a);
+            SM[col * uint(C) + 4u * m + cb / 4u] = pack4(fe4m3vec4(q[0], q[1], q[2], q[3]));
+        }
+        WAVE_SYNC
+        FOR(wv, 4) {
+            const uint k = inter(16u * wv + col);
+            const int kx = x0 + int(k & 7u), ky = y0 + int(k >> 3u);
+            const uint tb = (skOff + uint(mirror(ky, ey) * ex + mirror(kx, ex)) * 32u) / 4u + cb / 4u;
+            const uint r = uint(((ky >> 1) - Y0) * 4 + ((kx >> 1) - X0)), s = uint(2 * (ky & 1) + (kx & 1));
+            const uint eb = r * uint(C) + s * (uint(C) / 4u) + cb / 4u;
+            FOR(m, MT) {
+                const uint sk = arena.w[tb + (m >> 1u) * (plane >> 2u) + 4u * (m & 1u)], e = SM[eb + 4u * m];
+                FOR(h, 2) {
+                    precise f16vec2 p = e4pair(sk, h) * f16vec2(s3);
+                    precise f16vec2 v = e4pair(e, h) + p;
+                    xr[wv][m][2u * h] = v.x; xr[wv][m][2u * h + 1u] = v.y;
+                    const fe4m3vec2 t = q82(vec2(v));
+                    x[wv][m][2u * h] = t.x; x[wv][m][2u * h + 1u] = t.y;
+                }
+            }
+        }
+        WAVE_SYNC
+    }
+#endif
+
+    // ---------------------------------------------------------------- attention
+    ACC AT[4][MT];
+    FOR(m, MT) { const ACC b = bias(W_BO_F + 64u * m); FOR(wv, 4) AT[wv][m] = b; }
+    [[dont_unroll]] for (uint hd = 0u; hd < NH; ++hd) {
+        const uint hw = RW + HEAD * hd / 4u, hv = RW + HEADX * hd / 4u, hf = RW + HEAD * hd / 16u;
+        A8 key[4][2], val[2][4];
+        FOR(c, 2) {
+            ACC q[4], v[4];
+            FOR(n, 4) { q[n] = ACC(0.0); v[n] = ACC(0.0); }
+            [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
+                A8 k0 = TA(hw, W_WQK0, C, c, kt), k1 = TA(hw, W_WQK0, C, c, kt + 1u);
+                B8 v0 = TV(hv, kt, c), v1 = TV(hv, kt + 1u, c);
+                FOR(n, 4) {
+                    K32(q[n], k0, x[n][kt], k1, x[n][kt + 1u])
+                    K32(v[n], asA(x[n][kt]), v0, asA(x[n][kt + 1u]), v1)
+                }
+            }
+            FOR(n, 4) { key[n][c] = q8a(q[n]); val[c][n] = q8a(v[n]); }
+        }
+        A8 wo0[MT], wo1[MT];
+        FOR(m, MT) { wo0[m] = TA(hw, W_WO0, 32, m, 0u); wo1[m] = TA(hw, W_WO0, 32, m, 1u); }
+        FOR(wv, 4) {
+            if (wv == 2u) WAVE_SYNC
+            f16vec2 e[4][2];   // [key tile][this lane's keys, in pairs]
+            FOR(kt, 4) {
+                if (wv >= 2u && kt < 2u) {
+                    // the score of key k and query q is the one of key q and query k, which another lane holds
+                    FOR(h, 2) {
+                        const uint at = ((wv - 2u) * 2u + kt) * 128u + (cb + 2u * h) * 8u + (col >> 1u);
+                        const uint a = SM[at], b = SM[at + 8u];
+                        e[kt][h] = (col & 1u) == 0u ? f16vec2(unpackFloat2x16(a).x, unpackFloat2x16(b).x) : f16vec2(unpackFloat2x16(a).y, unpackFloat2x16(b).y);
+                    }
+                } else {
+                    const vec4 b = w32v.w[hf + (W_BIAS0_F / 16u + (kt * 4u + wv) * 64u)];
+                    ACC s;
+                    EL(i) s[i] = b[i];
+                    K32(s, key[kt][0], asB(key[wv][0]), key[kt][1], asB(key[wv][1]))
+                    EL(i) e[kt][i >> 1][i & 1] = hb(uint(w16u.w[W_CUBIC / 2u + bh(float16_t(s[i]))]));
+                    // [query tile - 2][key tile][query][key]: the mirrored tile's row is this lane's column
+                    if (wv < 2u && kt >= 2u)
+                        FOR(h, 2) SM[((kt - 2u) * 2u + wv) * 128u + col * 8u + (cb >> 1u) + h] = packFloat2x16(e[kt][h]);
+                }
+            }
+            precise f16vec2 ev = (e[0][0] + e[0][1]) + (e[2][0] + e[2][1]);
+            precise f16vec2 od = (e[1][0] + e[1][1]) + (e[3][0] + e[3][1]);
+            precise f16vec2 st = ev + od;
+            precise f16vec2 half_ = st + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(st), 32u));
+            precise f16vec2 all = half_ + unpackFloat2x16(subgroupShuffleXor(packFloat2x16(half_), 16u));
+            precise float16_t sum = all.x + all.y;
+            const float16_t r = float16_t(1.0 / float(sum));
+            B8 p[4];
+            FOR(kt, 4) FOR(h, 2) {
+                precise f16vec2 pv = e[kt][h] * f16vec2(r, r);
+                const fe4m3vec2 t = fe4m3vec2(pv);
+                p[kt][2u * h] = t.x; p[kt][2u * h + 1u] = t.y;
+            }
+            B8 o[2];
+            FOR(c, 2) {
+                ACC a = ACC(0.0);
+                K32(a, val[c][0], p[0], val[c][1], p[1])
+                K32(a, val[c][2], p[2], val[c][3], p[3])
+                o[c] = q8b(a);
+            }
+            FOR(m, MT) K32(AT[wv][m], wo0[m], o[0], wo1[m], o[1])
+        }
+        WAVE_SYNC
+    }
+
+    // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
+    const float f1 = float(s1), f2 = float(s2);
+    FOR(wv, 4) FOR(m, MT) {
+        EL(i) {
+#if KIND == 2
+            AT[wv][m][i] = fma(AT[wv][m][i], f1, float(xr[wv][m][i]));
+#else
+            AT[wv][m][i] = fma(AT[wv][m][i], f1, float(x[wv][m][i]));
+#endif
+        }
+        x[wv][m] = q8b(AT[wv][m]);
+    }
+    [[unroll]] for (uint g = 0u; g < 4u; g += GRP) {
+        ACC ML[GRP][MT];
+        FOR(m, MT) { const ACC b = bias(W_BU_F + 64u * m); FOR(j, GRP) ML[j][m] = b; }
+        [[dont_unroll]] for (uint br = 0u; br < NB; ++br) {
+            const uint bw = RW + BRANCH * br / 4u, bf = cb / 4u + BRANCH * br / 16u;
+            B8 h[GRP][2];
+            FOR(c, 2) {
+                ACC a[GRP];
+                const ACC b = biasAt(bf + (W_BD0_F + 64u * c) / 16u);
+                FOR(j, GRP) a[j] = b;
+                [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) {
+                    A8 a0 = TA(bw, W_WD0, C, c, kt), a1 = TA(bw, W_WD0, C, c, kt + 1u);
+                    FOR(j, GRP) K32(a[j], a0, x[g + j][kt], a1, x[g + j][kt + 1u])
+                }
+                FOR(j, GRP) h[j][c] = act8(a[j]);
+            }
+            FOR(m, MT) {
+                A8 a0 = TA(bw, W_WU0, 32, m, 0u), a1 = TA(bw, W_WU0, 32, m, 1u);
+                FOR(j, GRP) K32(ML[j][m], a0, h[j][0], a1, h[j][1])
+            }
+        }
+        FOR(j, GRP) FOR(m, MT) {
+            EL(i) ML[j][m][i] = fma(ML[j][m][i], f2, AT[g + j][m][i]);
+            x[g + j][m] = q8b(ML[j][m]);
+        }
+    }
+
+    // ---------------------------------------------------------------- the stage's tokens; the merge's rows
+#if KIND != 2
+    A8 wh[MT];
+    FOR(kt, MT) wh[kt] = TA(RW, W_WH, C, 0u, kt);
+#endif
+    FOR(wv, 4) {
+        const uint t = inter(16u * wv + col), tx2 = t & 7u, ty2 = t >> 3u;
+        const int tx = x0 + int(tx2), ty = y0 + int(ty2);
+        const bool inside = tx >= 0 && ty >= 0 && tx < ex && ty < ey;
+        const uint o = ((outOff + uint(ty * ex + tx) * 32u) >> 2u) + cb / 4u;
+        uint w[MT];
+        FOR(m, MT) w[m] = pack4(fe4m3vec4(x[wv][m][0], x[wv][m][1], x[wv][m][2], x[wv][m][3]));
+        if (inside) FOR(m, MT) arena.w[o + (m >> 1u) * (plane >> 2u) + 4u * (m & 1u)] = w[m];
+#if KIND < 2
+        const uint mr = (ty2 >> 1u) < 2u ? 2u * (tx2 >> 1u) + (ty2 >> 1u) : 8u + 2u * (tx2 >> 1u) + (ty2 >> 1u) - 2u;
+        const uint g = mr * uint(C) + (2u * (ty2 & 1u) + (tx2 & 1u)) * (uint(C) / 4u) + cb / 4u;
+        FOR(m, MT) SM[g + 4u * m] = w[m];
+#endif
+#if KIND != 2
+        ACC hv = bias(W_BH_F);
+        [[unroll]] for (uint kt = 0u; kt < MT; kt += 2u) K32(hv, wh[kt], x[wv][kt], wh[kt + 1u], x[wv][kt + 1u])
+        if (lane < 16u) HV[t] = vec4(hv[0], hv[1], hv[2], hv[3]);
+#endif
+    }
+
+#if KIND != 2
+    // ---------------------------------------------------------------- the guide image, one token per lane
+    WAVE_SYNC
+    {
+        const int tx = x0 + int(lane & 7u), ty = y0 + int(lane >> 3u);
+        f16vec4 o4 = f16vec4(0.0);
+        if (tx >= 0 && ty >= 0 && tx < ex && ty < ey) {
+            const vec4 h = HV[lane];
+            precise f16vec3 gate = f16vec3(sig(float16_t(h.x)), sig(float16_t(h.y)), sig(float16_t(h.z))) * s0;
+#if KIND == 3
+            const int bx = tx == 0 ? 0 : (tx - 1) >> 1, by = ty == 0 ? 0 : (ty - 1) >> 1;
+            const float16_t wx = tx == 0 ? float16_t(0.0) : ((tx & 1) != 0 ? float16_t(0.25) : float16_t(0.75));
+            const float16_t wy = ty == 0 ? float16_t(0.0) : ((ty & 1) != 0 ? float16_t(0.25) : float16_t(0.75));
+            const int x1 = min(bx + 1, hx - 1), y1 = min(by + 1, hy - 1);
+            precise float16_t ux = float16_t(1.0) - wx, uy = float16_t(1.0) - wy;
+            precise f16vec4 p00 = guideAt(gInOff, bx, by, hx) * ux, p10 = guideAt(gInOff, x1, by, hx) * wx;
+            precise f16vec4 p01 = guideAt(gInOff, bx, y1, hx) * ux, p11 = guideAt(gInOff, x1, y1, hx) * wx;
+            precise f16vec4 a10 = p10 * uy;
+            precise f16vec4 u0p = p00 * f16vec4(uy); precise f16vec4 u0 = u0p + a10;
+            precise f16vec4 u1p = p01 * f16vec4(wy); precise f16vec4 u1 = u1p + u0;
+            precise f16vec4 upp = p11 * f16vec4(wy); precise f16vec4 up = upp + u1;
+            const float16_t al = sig(float16_t(h.w));
+            precise f16vec4 gt = up * f16vec4(gate, float16_t(0.0));
+            precise float16_t ia = float16_t(1.0) - al;
+            precise f16vec4 pg = gt * al;
+            precise f16vec4 mxp = guideAt(gEncOff, tx, ty, ex) * f16vec4(ia); precise f16vec4 mx = mxp + pg;
+            o4 = min(mx, f16vec4(65504.0));
+#else
+            precise f16vec4 gg = guideAt(gInOff, tx, ty, ex) * f16vec4(gate, float16_t(0.0));
+            o4 = min(gg, f16vec4(65504.0));
+#endif
+            const uint a = (gOutOff + uint(ty * ex + tx) * 8u) >> 2u;
+            arena.w[a] = packFloat2x16(o4.xy);
+            arena.w[a + 1u] = packFloat2x16(o4.zw);
+        }
+#if KIND < 2
+        HV[lane] = vec4(o4);
+#endif
+    }
+#endif
+#if KIND < 2
+    WAVE_SYNC
+    // ---------------------------------------------------------------- the 2x2 merge to the next level; the guide halved
+    {
+        const uint MM = uint(CM) / 16u;
+        ACC a[MM];
+        FOR(m, MM) a[m] = bias(W_BM_F + 64u * m);
+        [[unroll]] for (uint ks = 0u; ks < uint(C) / 4u; ks += 2u) {
+            const uint at = col * uint(C) + cb / 4u + 4u * ks;
+            B8 g0 = tileB(uintBitsToFloate4m3EXT(unpack8(SM[at]))), g1 = tileB(uintBitsToFloate4m3EXT(unpack8(SM[at + 4u])));
+            FOR(m, MM) {
+                A8 w0 = TA(RW, W_WM, 4 * C, m, ks), w1 = TA(RW, W_WM, 4 * C, m, ks + 1u);
+                K32(a[m], w0, g0, w1, g1)
+            }
+        }
+        const uvec2 mxy = col < 8u ? uvec2(col >> 1u, col & 1u) : uvec2((col - 8u) >> 1u, 2u + (col & 1u));
+        const int X = x0 / 2 + int(mxy.x), Y = y0 / 2 + int(mxy.y);
+        if (X >= 0 && Y >= 0 && X < hx && Y < hy) {
+            const uint o = ((mrgOff + uint(Y * hx + X) * 32u) >> 2u) + cb / 4u;
+            FOR(m, MM) {
+                B8 q = q8b(a[m]);
+                arena.w[o + (m >> 1u) * (lplane >> 2u) + 4u * (m & 1u)] = pack4(fe4m3vec4(q[0], q[1], q[2], q[3]));
+            }
+        }
+        if (lane < 16u) {
+            const uint mx = lane & 3u, my = lane >> 2u;
+            const int gx = x0 + 2 * int(mx), gy = y0 + 2 * int(my);
+            if (gx >= 0 && gy >= 0 && gx < ex && gy < ey) {
+                const uint t00 = 16u * my + 2u * mx;
+                f16vec4 q4[4];
+                FOR(d, 4) {
+                    const uint tt = t00 + (d & 1u) + 8u * (d >> 1u);
+                    precise f16vec4 qv = f16vec4(HV[tt]) * float16_t(0.25);
+                    q4[d] = qv;
+                }
+                precise f16vec4 h0 = q4[0] + q4[1], h1 = q4[2] + q4[3];
+                precise f16vec4 hm = h0 + h1;
+                const uint ga = (gHalfOff + uint((gy / 2) * hx + gx / 2) * 8u) >> 2u;
+                arena.w[ga] = packFloat2x16(hm.xy);
+                arena.w[ga + 1u] = packFloat2x16(hm.zw);
+            }
+        }
+    }
+#endif
+}

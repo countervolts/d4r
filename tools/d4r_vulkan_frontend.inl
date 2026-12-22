@@ -1255,7 +1255,7 @@ static bool native_vk_engine_rr(NativeVkFeature& owner, VkCommandBuffer cmd, voi
     {
         if (!state.r)
         {
-            const bool rrVkHip = engine_rr_vkhip_capable(slot);
+            const bool rrVkHip = engine_rr_vkhip_capable(slot, *model);
             state.r = std::make_unique<d4r::GameDenoiser>(*model, g_vk.physical, g_vk.device, feature.outWidth,
                                                           feature.outHeight, rw, rh, rrVkHip);
             if (rrVkHip)
