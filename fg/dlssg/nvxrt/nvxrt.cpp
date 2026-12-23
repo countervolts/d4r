@@ -621,6 +621,8 @@ struct Device {
     std::unordered_map<VkCommandBuffer, CmdSlots> cmd_slots;
     std::atomic<uint32_t> n_cmd_slots{0};   // cmd_slots.size(), read without the mutex by the command buffer hooks
     std::unordered_map<VkCommandBuffer, VkCommandPool> cmd_pool;
+    // the command buffer whose last recorded work is a cubin launch: the next launch there only waits for compute
+    std::atomic<VkCommandBuffer> after_launch{VK_NULL_HANDLE};
     bool grp_full_logged = false, bp_full_logged = false;
 };
 
@@ -953,10 +955,34 @@ static void cmd_release(Device &dev, VkCommandBuffer cmd)
         pending_changed(dev);
 }
 
+static void launch_break(Device &dev, VkCommandBuffer cmd)
+{
+    if (dev.after_launch.load(std::memory_order_relaxed) == cmd)
+        dev.after_launch.store(VK_NULL_HANDLE, std::memory_order_relaxed);
+}
+
+// stream order: everything earlier in this command buffer is visible to the launch recorded next. Straight after
+// another launch only its shader writes are left to wait for, which spares the driver the L2 flush that transfer and
+// attachment writes need. caller holds dev.mutex
+static void launch_barrier(Device &dev, VkCommandBuffer cmd)
+{
+    static const bool light_on = !(getenv("NVXRT_LIGHT_WAIT") && atoi(getenv("NVXRT_LIGHT_WAIT")) == 0);
+    bool light = light_on && dev.after_launch.load(std::memory_order_relaxed) == cmd;
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    if (!light)
+        mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    dev.d.CmdPipelineBarrier(cmd, light ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    dev.after_launch.store(cmd, std::memory_order_relaxed);
+}
+
 // work other than a cubin launch recorded into cmd: an open launch group there must end, since its remaining members
 // would otherwise run (inside the fused dispatch) before this work instead of after it
 static void group_break(Device &dev, VkCommandBuffer cmd, const char *what)
 {
+    launch_break(dev, cmd);
     if (!dev.n_pending.load(std::memory_order_relaxed))
         return;
     std::lock_guard<std::mutex> lk(dev.mutex);
@@ -2269,13 +2295,8 @@ static bool launch_group(Device &dev, VkCommandBuffer cmd, CuFunction &fn, const
     memset(reg, 0, 256);                                          // count, grid-barrier counter
     write_member(reg, 0, pbuf, psize, li, (uint32_t)std::max(0, member_alt(g->members[0], fn.gkey)));
     *(volatile uint32_t *)reg = 1;
-    if (g_serialize) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        dev.d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
-                                 0, nullptr, 0, nullptr);
-    }
+    if (g_serialize)
+        launch_barrier(dev, cmd);
     uint32_t q0 = 0;
     bool timed = false;
     record_timed_dispatch_begin(dev, cmd, q0, timed);
@@ -2497,14 +2518,8 @@ static VKAPI_ATTR void VKAPI_CALL CmdCuLaunchKernelNVX(VkCommandBuffer cmd, cons
         }
         return;
     }
-    if (g_serialize) {
-        // stream order: everything earlier in this command buffer (any stage) is visible to this kernel
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        dev->d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
-                                  0, nullptr, 0, nullptr);
-    }
+    if (g_serialize)
+        launch_barrier(*dev, cmd);
     uint8_t pc[kPushBytes] = {};
     if (pbuf && fn.meta.big_params) {
         // the whole block into a ring slot; the kernel reads it through the address in pc words 60..61
@@ -3969,6 +3984,7 @@ static VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice device, VkCommandP
 
 static void cmd_reset(Device &dev, VkCommandBuffer cmd)
 {
+    launch_break(dev, cmd);
     if (!dev.n_cmd_slots.load(std::memory_order_relaxed) && !dev.n_pending.load(std::memory_order_relaxed))
         return;
     std::lock_guard<std::mutex> lk(dev.mutex);
