@@ -1817,7 +1817,10 @@ static bool load_kernel(Device &dev, CuFunction &fn)
     } else if (!read_file(base + ".spv", spv) || spv.size() < 20) {
         spv.clear();
     }
-    if (spv.size() < 20 || !read_file(base + ".meta", meta)) {
+    // a fast accumulation kernel of another shape than the plain one has its own dispatch
+    if (!(fn.fast_acc && read_file(base + ".fa.meta", meta)))
+        read_file(base + ".meta", meta);
+    if (spv.size() < 20 || meta.empty()) {
         logf("kernel %s (%s): no translation in cache (%s.spv) - run dlssg-setup", fn.name.c_str(),
              m.hash.substr(0, 16).c_str(), base.c_str());
         return false;

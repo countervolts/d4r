@@ -27,7 +27,7 @@ def restore_t0(base, meta_lines):
     os.replace(base + '.spv.tmp', base + '.spv')
     ptxc.compile_hw_variant(open(base + '.comp').read(), base)
 
-FA_EXTS = ('.fa.t1.comp', '.fa.spv', '.fa.hw.comp', '.fa.hw.spv')
+FA_EXTS = ('.fa.t1.comp', '.fa.spv', '.fa.hw.comp', '.fa.hw.spv', '.fa.meta')
 
 
 def drop_fa(base):
@@ -36,14 +36,20 @@ def drop_fa(base):
             os.remove(base + ext)
 
 
-def write_fa(base, out):
-    """fast-accumulation variant of a T1 kernel next to the plain one (only when the source differs)"""
+def write_fa(base, out, extra=None):
+    """fast-accumulation variant of a T1 kernel next to the plain one (only when the source differs); extra: the meta
+    lines of a full replacement, kept in ENTRY.fa.meta when its dispatch is not the plain kernel's"""
     if not os.path.exists(base + '.t1.comp') or open(base + '.t1.comp').read() == out:
         drop_fa(base)
         return False
     open(base + '.fa.t1.comp', 'w').write(out)
     ptxc.compile_glsl(base + '.fa.t1.comp', base + '.fa.spv.tmp')
     os.replace(base + '.fa.spv.tmp', base + '.fa.spv')
+    lines = open(base + '.meta').read().splitlines()
+    if extra is not None and sorted(extra) != sorted(l for l in lines if l.startswith('t1_')):
+        open(base + '.fa.meta', 'w').write('\n'.join([l for l in lines if not l.startswith('t1_')] + extra) + '\n')
+    elif os.path.exists(base + '.fa.meta'):
+        os.remove(base + '.fa.meta')
     # fast filtering variant of the fa kernel (same rule as ptxc.compile_hw_variant)
     if os.path.basename(base) in ptxc.HW_FILTER_ENTRIES and ptxc.uses_filtered_tex(out):
         open(base + '.fa.hw.comp', 'w').write(ptxc.hw_filter_source(out))
@@ -71,14 +77,14 @@ def main_fast(cache, t1dir):
         src = open(base + '.comp').read()
         if hasattr(m, 'build'):
             res = m.build(src)
-            out = None if res is None else res[0]
+            out, extra = (None, None) if res is None else (res[0], list(res[1]))
         else:
-            out = m.patch(src)
+            out, extra = m.patch(src), None
         if out is None:
             drop_fa(base)
             continue
         try:
-            if write_fa(base, out):
+            if write_fa(base, out, extra):
                 ok += 1
                 print('t1 fa: %s -> %s' % (fn, m.ENTRY))
             else:
