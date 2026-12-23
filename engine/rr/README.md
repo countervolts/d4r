@@ -317,7 +317,8 @@ address the lane's own half).
 Options (harness captures capFX*): encoder 0 byte 466 packed roughness, 568 inverted depth, 569 / texture 272
 `DLSSD.SpecularHitDistance`, 571 / texture 336 `DLSS.DisocclusionMask`, texture 288 the subsurface guide, 1028
 `DLSS.Use.HW.Depth`; `DLSSD.ColorBeforeParticles` selects the other reduction kernel (model stage `downp`, texture
-208, an output-size history 256 <-> 264, flag bytes 196-198). Encoder 0's surfaces 376 / 384 are the output filter's
+208, an output-size history 256 <-> 264 read along the motion in texture 80, encoder 0's surface 368, flag bytes
+196-198). Encoder 0's surfaces 376 / 384 are the output filter's
 textures 64 / 72. Pre-exposure does not reach these kernels.
 
 Checked (`d4r-rr` on `rr_inputs.py` inputs; every stage surface and the presented image against the CUDA path):

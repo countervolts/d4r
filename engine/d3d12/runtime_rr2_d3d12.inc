@@ -743,8 +743,9 @@ struct R2Engine
         {
             if (surface && offset == 40)
                 return Slot{output, 0, DXGI_FORMAT_UNKNOWN, true};
+            // encoder 0's motion of this frame, which moves the particle layer's history (runtime_rr2.inc)
             if (!surface && offset == 80)
-                return G(in.color);
+                return T(feat[par]);
             if (surface && offset == 264)
                 return T(pb[par]);
             if (!surface && offset == 208)

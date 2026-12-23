@@ -386,10 +386,9 @@ struct R2Engine {
             if (surface && offset == 40) return Resource{output, false, false};
         } else if (stage == R2DownP) {
             if (surface && offset == 40) return Resource{output, false, false};
-            // the game's colour, which this variant reads at the render rectangle (arguments 88 - 100) where it
-            // composites the particle layer. NGX binds it (a CUDA-path replay of a harness frame with
-            // ColorBeforeParticles, 2026-10-14); left null, the kernel's output is NaN (Cyberpunk 2077 showed black)
-            if (!surface && offset == 80) return G(in.color, false, in.colorLayout);
+            // encoder 0's motion of this frame (its surface 368): the kernel scales xy by arguments 112 / 116, adds the
+            // pixel and reads the particle layer's previous frame (texture 256) there. NGX binds that surface here
+            if (!surface && offset == 80) return T(feat[par]);
             if (surface && offset == 264) return T(pb[par]);
             if (!surface && offset == 208) return in.colorBeforeParticles ? G(in.colorBeforeParticles, false, in.colorBeforeParticlesLayout) : Resource{};
             if (!surface && offset == 256) return T(pb[par ^ 1], true);
