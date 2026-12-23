@@ -45,7 +45,14 @@ layout(set = 0, binding = 7) uniform sampler2D mvBTex;
 layout(set = 0, binding = 8) uniform sampler2D mvCTex;
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D histOut;
 layout(set = 0, binding = 10, rgb10_a2) uniform writeonly image2D halfOut;
+#ifdef ROWS_FLOW   // in turns with the downsample, without a barrier
+layout(set = 0, binding = 11, std430) coherent buffer Packed { uint w[]; } packed;
+#define ROWS_BUFFER packed.w
+#define ROWS_FIRST uint(p.hiSize.x * p.hiSize.y + 1)
+#include "rows64.glsl"
+#else
 layout(set = 0, binding = 11, std430) writeonly buffer Packed { uint w[]; } packed;
+#endif
 #if DISPLAY_MV
 layout(set = 0, binding = 12) uniform sampler2D motionTex;
 #endif
@@ -137,7 +144,9 @@ void main()
     // the first tap's texel; its range known to the compiler, the others are immediates of the loads
     const ivec2 first = ivec2(cell) - origin + TAP_LO;
     const uint k0 = uint(first.y * TILE_W + first.x) & 0xffu;
-    vec4 a0[2] = {vec4(0.0), vec4(0.0)}, a1[2] = {vec4(0.0), vec4(0.0)};
+    // (the texels' sums in packed binary16, as in NVIDIA's kernel: v_pk_fma_f16 adds two channels in the 2.1 cycles in which
+    // v_fma_mix_f32 adds one)
+    f16vec4 s0[2] = {f16vec4(0.0), f16vec4(0.0)}, s1[2] = {f16vec4(0.0), f16vec4(0.0)};
     float W[2] = {0.0, 0.0};
     [[unroll]] for (int i = TAP_LO; i <= TAP_HI; ++i)
     {
@@ -145,17 +154,19 @@ void main()
         [[unroll]] for (int j = TAP_LO; j <= TAP_HI; ++j)
         {
             const uint k = k0 + uint((j - TAP_LO) * TILE_W + i - TAP_LO);
-            const vec4 t0 = unpackTile(tile0[k]), t1 = unpackTile(tile1[k]), t2 = unpackTile(tile2[k]);
+            const f16vec4 t0 = f16vec4(unpackFloat2x16(tile0[k].x), unpackFloat2x16(tile0[k].y)), t1 = f16vec4(unpackFloat2x16(tile1[k].x), unpackFloat2x16(tile1[k].y));
+            const vec4 t2 = unpackTile(tile2[k]);
             const float ex = sq * t2.x, ey = dx * t2.z;
             const float dy[2] = {d0.y + float(j), d1 + float(j)};
             [[unroll]] for (int r = 0; r < 2; ++r)
             {
                 const float w = exp2(fma(dy[r], fma(dy[r], t2.y, ey), ex));
                 W[r] += w;
-                a0[r] = fma(vec4(w), t0, a0[r]); a1[r] = fma(vec4(w), t1, a1[r]);
+                s0[r] = fma(f16vec4(float16_t(w)), t0, s0[r]); s1[r] = fma(f16vec4(float16_t(w)), t1, s1[r]);
             }
         }
     }
+    const vec4 a0[2] = {vec4(s0[0]), vec4(s0[1])}, a1[2] = {vec4(s1[0]), vec4(s1[1])};
     const vec2 size = vec2(p.hiSize), inv2 = 2.0 / size, invSize = 1.0 / size;
     const bool reset = p.reset != 0u, insideX = gid.x < p.hiSize.x;
     const float ratio = e1 / e2;
@@ -242,4 +253,7 @@ void main()
         const float n = (y0 + 1 < p.hiSize.y ? 2.0 : 1.0) * (gid.x + 1 < p.hiSize.x ? 2.0 : 1.0);
         imageStore(halfOut, ivec2(gid.x, y0) >> 1, vec4(pack((sum + other) * (1.0 / n)) * PACK, 0.0));
     }
+#ifdef ROWS_FLOW
+    rowSignal(int(gl_WorkGroupID.y));
+#endif
 }

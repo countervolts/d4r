@@ -27,7 +27,14 @@ layout(set = 0, binding = 0, std430) readonly buffer Params
 } p;
 layout(set = 0, binding = 1) uniform sampler2D colorTex;
 layout(set = 0, binding = 2, FINAL_OUTPUT_FORMAT) uniform writeonly FINAL_OUTPUT_IMAGE outImg;
+#ifdef ROWS_FLOW   // in turns with the reconstruction, without a barrier
+layout(set = 0, binding = 3, std430) coherent buffer Src { uint w[]; } src;
+#define ROWS_BUFFER src.w
+#define ROWS_FIRST uint(p.srcSize.x * p.srcSize.y + 1)
+#include "rows64.glsl"
+#else
 layout(set = 0, binding = 3, std430) readonly buffer Src { uint w[]; } src;
+#endif
 shared float rows[TILE_H * BLOCK_X * 3];
 
 const float W0 = -0.041347627, W1 = 0.087289415, W2 = 0.6202144, W3 = 0.37212864, W4 = -0.038284853;
@@ -39,6 +46,9 @@ void main()
     const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
     const ivec2 base = ivec2(3 * BLOCK_X / 2, 3 * BLOCK_Y / 2) * ivec2(gl_WorkGroupID.xy) - 2;
     const int item = lid.y * BLOCK_X + lid.x;
+#ifdef ROWS_FLOW   // the reconstruction's rows of 16x16 pixels under the block's taps
+    rowWait(max(base.y, 0) / 16, min(base.y + TILE_H - 1, p.srcSize.y - 1) / 16, (p.srcSize.x + 15) / 16);
+#endif
     // (16 rows of 16 segments: every invocation has one)
     {
         const int seg = item & (BLOCK_X / 4 - 1), x0 = base.x + 6 * seg, row = clamp(base.y + item / (BLOCK_X / 4), 0, p.srcSize.y - 1) * p.srcSize.x;

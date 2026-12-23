@@ -100,6 +100,10 @@ struct MModel::Impl {
     uint32_t enc0[3]{}, dec0[2]{};
     std::array<std::array<uint32_t, 74>, MLayers> layers{};
     std::array<Pipeline, MLayers> network;      // one per layer (five distinct shaders); createNetwork
+    // the fast layers' shaders wait for the layer before themselves, window by window (flow64.glsl): no barrier between them
+    bool chained = false;
+    // the fast set's reconstruction and downsample take turns, without a barrier (rows64.glsl)
+    bool turns = false;
     std::string directory;
     VkPipelineCache cache = VK_NULL_HANDLE;
     std::once_flag networkOnce;
@@ -160,7 +164,8 @@ struct MModel::Impl {
             const std::string variant = dot2 ? "_dot2" : "";
             const VkDevice dev = device.handle;
             for (unsigned i = 0; i < MLayers; ++i) {
-                const std::string file = dot2 ? dot2File(directory, MShader[i] + variant) : layerFile(directory, MShader[i]);
+                const std::string file = dot2 ? dot2File(directory, MShader[i] + variant) :
+                    chained ? directory + "/" + MShader[i] + "_w64c.spv" : layerFile(directory, MShader[i]);
                 traceStage(file);
                 std::vector<VkDescriptorType> types(wave64 ? 8 : 7, b);
                 network[i].create(dev, file, types, wave64 ? 64 : 32, cache, rdna2.pipelineFlags());
@@ -370,6 +375,13 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
         for (const std::string& stem : {"enc0_" + l, "dec0_" + l, "enc0_" + l + "_planes", "dec0_" + l + "_planes", "post_" + l,
                                         "post_" + l + "_q", "post_" + l + "_c", std::string("down_m"), std::string("down_m_rgb10"), std::string("down_m_r11g11b10")})
             m.fast = m.fast && exists(directory + "/" + stem + "_w64f.spv");
+        // D4R_ENGINE_M_CHAIN=0: the barriers all the same
+        const char* chain = std::getenv("D4R_ENGINE_M_CHAIN");
+        m.chained = m.fast && !(chain && !std::strcmp(chain, "0"));
+        for (unsigned i = 0; i < MLayers; ++i) m.chained = m.chained && exists(directory + "/" + MShader[i] + "_w64c.spv");
+        m.turns = m.chained;
+        for (const std::string& stem : {"post_" + l, "post_" + l + "_q", "post_" + l + "_c", std::string("down_m"), std::string("down_m_rgb10"), std::string("down_m_r11g11b10")})
+            m.turns = m.turns && exists(directory + "/" + stem + "_w64c.spv");
         if (m.fast && !m.presetL) tileFront(m.bytes8, m.enc0[0], m.dec0[0]);
     }
     const std::string in = m.presetL ? "enc0_l" : "enc0_m", ex = m.presetL ? "dec0_l" : "dec0_m", po = m.presetL ? "post_l" : "post_m";
@@ -431,18 +443,20 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     const std::string pv = m.dot2 ? "_dot2" : m.wide ? "_wide" : m.fast ? "_w64f" : "";
     m.halfRgb10 = !pv.empty() && exists(directory + "/" + po + pv + ".spv");
     const std::string postSuffix = m.halfRgb10 ? pv : "";
-    traceStage(directory + "/" + po + postSuffix + ".spv");
-    m.post.create(device, directory + "/" + po + postSuffix + ".spv", postTypes, postWave, cache);
-    traceStage(directory + "/" + po + "_q" + postSuffix + ".spv");
-    m.postQuality.create(device, directory + "/" + po + "_q" + postSuffix + ".spv", postTypes, postWave, cache);
-    if (exists(directory + "/" + po + "_c" + postSuffix + ".spv")) {
-        traceStage(directory + "/" + po + "_c" + postSuffix + ".spv");
-        m.postCompact.create(device, directory + "/" + po + "_c" + postSuffix + ".spv", postTypes, postWave, cache);
+    const std::string postFile = m.turns ? "_w64c" : postSuffix;
+    const VkPipelineCreateFlags turnFlags = m.turns ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0;
+    traceStage(directory + "/" + po + postFile + ".spv");
+    m.post.create(device, directory + "/" + po + postFile + ".spv", postTypes, postWave, cache, turnFlags);
+    traceStage(directory + "/" + po + "_q" + postFile + ".spv");
+    m.postQuality.create(device, directory + "/" + po + "_q" + postFile + ".spv", postTypes, postWave, cache, turnFlags);
+    if (exists(directory + "/" + po + "_c" + postFile + ".spv")) {
+        traceStage(directory + "/" + po + "_c" + postFile + ".spv");
+        m.postCompact.create(device, directory + "/" + po + "_c" + postFile + ".spv", postTypes, postWave, cache, turnFlags);
     }
     // the dot2 models' downsample builds split its horizontal pass finer (down_m.comp SEG)
-    const std::string down = m.dot2 && exists(directory + "/down_m_dot2.spv") ? "_dot2" : m.fast ? "_w64f" : "";
+    const std::string down = m.dot2 && exists(directory + "/down_m_dot2.spv") ? "_dot2" : m.turns ? "_w64c" : m.fast ? "_w64f" : "";
     traceStage(directory + "/down_m" + down + ".spv");
-    m.down.create(device, directory + "/down_m" + down + ".spv", {b,t,s,b}, downWave, cache);
+    m.down.create(device, directory + "/down_m" + down + ".spv", {b,t,s,b}, downWave, cache, turnFlags);
     if (m.wide) {
         // the wide models' final stores, one per borrowed output format (downFor, ownStoreFor)
         const std::pair<Pipeline*, const char*> stores[] = {{&m.downRgb10, "rgb10"}, {&m.downRgba8, "rgba8"}, {&m.downR11, "r11g11b10"},
@@ -454,11 +468,11 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     } else {
         if (exists(directory + "/down_m_rgb10" + down + ".spv")) {
             traceStage(directory + "/down_m_rgb10" + down + ".spv");
-            m.downRgb10.create(device, directory + "/down_m_rgb10" + down + ".spv", {b,t,s,b}, wave, cache);
+            m.downRgb10.create(device, directory + "/down_m_rgb10" + down + ".spv", {b,t,s,b}, wave, cache, turnFlags);
         }
         if (exists(directory + "/down_m_r11g11b10" + down + ".spv")) {
             traceStage(directory + "/down_m_r11g11b10" + down + ".spv");
-            m.downR11.create(device, directory + "/down_m_r11g11b10" + down + ".spv", {b,t,s,b}, wave, cache);
+            m.downR11.create(device, directory + "/down_m_r11g11b10" + down + ".spv", {b,t,s,b}, wave, cache, turnFlags);
         }
     }
     if (m.wide || m.dot2) {
@@ -528,7 +542,10 @@ struct MEngine::Impl {
     bool overlap = false;
     Overlap bands;
     std::array<Buffer, 4> tubeMore;
-    const Buffer& tube(unsigned block) const { return overlap && block > 1 ? tubeMore[block - 2] : block % 2 ? tubeB : tubeA; }
+    // MModel::Impl::chained: a flag per window and layer, and a buffer for every tube block as well
+    Buffer flags;
+    std::array<uint32_t, MLayers> flagsAt{};
+    const Buffer& tube(unsigned block) const { return (overlap || model.chained) && block > 1 ? tubeMore[block - 2] : block % 2 ? tubeB : tubeA; }
     // one stage of the front, the network or the back: a dispatch, or with `overlap` two bands that wait for what they
     // read themselves (then stageBarrier does nothing); packedX as Overlap::stage
     void stage(VkCommandBuffer cb, const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t y, Overlap::Rows rows, uint32_t packedX = 0);
@@ -613,7 +630,8 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.expState.create(d, 8, sbt); e.dummy.create(d, 256, sb);
     // the fused stage's workgroups own MFusedOwn x MFusedOwn reconstruction pixels (postdown_m.comp OWN)
     e.exchangeAt = VkDeviceSize(e.hw) * e.hh * 4;
-    e.exchangeFlags = VkDeviceSize((e.hw + MFusedOwn - 1) / MFusedOwn) * ((e.hh + MFusedOwn - 1) / MFusedOwn) * 4;
+    e.exchangeFlags = e.model.turns ? VkDeviceSize((e.hh + 15) / 16) * 4 :   // (rows64.glsl: a counter per row of blocks)
+        VkDeviceSize((e.hw + MFusedOwn - 1) / MFusedOwn) * ((e.hh + MFusedOwn - 1) / MFusedOwn) * 4;
     e.packed.create(d, e.exchangeAt + 4 + e.exchangeFlags, sbt);
     e.exchangeNew = true;
     auto tok = [&](Buffer& b, unsigned scale, unsigned channels) { b.create(d, VkDeviceSize(tw / scale) * (th / scale) * channels + 64, sb); };
@@ -624,7 +642,12 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     } else {
         tok(e.tokens, 1, 64); tok(e.skip1, 1, 64); tok(e.merged1, 2, 96); tok(e.skip2, 2, 96); tok(e.merged2, 4, 128);
         tok(e.tubeA, 4, 128); tok(e.tubeB, 4, 128); tok(e.dec2Out, 2, 96); tok(e.dec1Out, 1, 64);
-        if (e.overlap) for (auto& b : e.tubeMore) tok(b, 4, 128);
+        if (e.overlap || e.model.chained) for (auto& b : e.tubeMore) tok(b, 4, 128);
+        if (e.model.chained) {
+            uint32_t words = 1;   // (0: no flag)
+            for (unsigned l = 0; l < MLayers; ++l) { e.flagsAt[l] = words; words += (tw / MScale[l] + 9) / 8 * ((th / MScale[l] + 9) / 8); }
+            e.flags.create(d, VkDeviceSize(words) * 4, sbt);
+        }
     }
     for (auto& t : e.mvA) t.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT);
     e.mvB.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT); e.mvC.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT);
@@ -657,7 +680,8 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         auto set = e.layerSets[i] = descriptorSet(dev, e.pool, m.network[i].descriptors);
         bindBuffer(dev, set, 0, e.layerP[i]); bindRange(dev, set, 1, m.weights(), m.weightsAt(m.layers[i][0])); bindRange(dev, set, 2, m.w16, m.layers[i][1]);
         bindBuffer(dev, set, 3, *in[i]); bindBuffer(dev, set, 4, *skip[i]); bindBuffer(dev, set, 5, *out[i]); bindBuffer(dev, set, 6, *merged[i]);
-        if (m.wave64) bindRange(dev, set, 7, m.w8, m.w8.size - MModel::Impl::GeluTable);
+        if (m.chained) bindBuffer(dev, set, 7, e.flags);   // (the fast layers do not read the table)
+        else if (m.wave64) bindRange(dev, set, 7, m.w8, m.w8.size - MModel::Impl::GeluTable);
         if (m.dot2 && i < 2) {
             // the merge reads the layer's parameter block, weights and block output
             auto ms = e.mergeSets[i] = descriptorSet(dev, e.pool, m.mergeDot2[i].descriptors);
@@ -737,6 +761,7 @@ void MEngine::recordInitialize(VkCommandBuffer cb) {
     }
     const float none[2] = {0, 0};
     vkCmdUpdateBuffer(cb, e.expState.handle, 0, sizeof(none), none);
+    if (e.flags.handle) vkCmdFillBuffer(cb, e.flags.handle, 0, VK_WHOLE_SIZE, 0);
     memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     e.initialized = true;
 }
@@ -909,6 +934,7 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     vkCmdUpdateBuffer(cb, e.enc0P.handle, 0, sizeof(e.enc0), &e.enc0); vkCmdUpdateBuffer(cb, e.dec0P.handle, 0, sizeof(e.dec0), &e.dec0);
     vkCmdUpdateBuffer(cb, e.postP.handle, 0, sizeof(e.post), &e.post); vkCmdUpdateBuffer(cb, e.downP.handle, 0, sizeof(e.down), &e.down);
     vkCmdUpdateBuffer(cb, e.expP.handle, 0, sizeof(e.exposure), &e.exposure);
+    if (m.turns) vkCmdFillBuffer(cb, e.packed.handle, e.exchangeAt + 4, e.exchangeFlags, 0);
     if (m.fused[0][MModel::Impl::FusedHalf].handle || m.fused[1][MModel::Impl::FusedHalf].handle) {
         // the fused stage's epoch: its workgroups' flags carry it once their strips are written (never 0, the flags'
         // initial value)
@@ -920,6 +946,18 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
         const int32_t grid[4] = {int32_t(e.gw / 2 / MScale[l]), int32_t(e.gh / 2 / MScale[l]),
                                 MShift[l] ^ int32_t((e.frame & 1u) * 2u), MShift[l]};
         vkCmdUpdateBuffer(cb, e.layerP[l].handle, 0, sizeof(grid), grid);
+        if (m.chained) {   // flow64.glsl's words
+            uint32_t flow[8] = {0, l + 1 < MLayers ? e.flagsAt[l] : 0u, 0, 0, 0, 0, uint32_t(grid[0] + grid[2] + 7) / 8, e.frame % 0xFFFFFFFFu + 1u};
+            if (l > 0) {
+                const unsigned from = l - 1;
+                const uint32_t sx = uint32_t(MShift[from]) ^ ((e.frame & 1u) * 2u), sy = uint32_t(MShift[from]);
+                flow[0] = e.flagsAt[from];
+                flow[2] = (e.gw / 2 / MScale[from] + sx + 7) / 8; flow[3] = (e.gh / 2 / MScale[from] + sy + 7) / 8;
+                flow[4] = sx | sy << 16;
+                flow[5] = MScale[from] < MScale[l] ? 1u : MScale[from] > MScale[l] ? 2u : 0u;
+            }
+            vkCmdUpdateBuffer(cb, e.layerP[l].handle, sizeof(grid), sizeof(flow), flow);
+        }
     }
     if (m.presetL && m.wide) {
         // the native stages' block grids follow NGX's alternating shift (below); these stages use the same blocks
@@ -995,6 +1033,21 @@ void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
         // downsample to (shifted by two: their taps reach the strips the earlier workgroups left of and above it wrote)
         dispatch(cb, *fused, e.fusedSets[i], (e.hw + MFusedOwn - 1) / MFusedOwn, (e.hh + MFusedOwn - 1) / MFusedOwn);
         stamp();
+    } else if (m.turns) {
+        // rows64.glsl. A band is 6 rows of 16 reconstruction pixels, then the 8 rows of 8 output pixels of the band before:
+        // with less between them the downsample's workgroups wait for rows still being written
+        const auto rows = [&](const Pipeline& p, VkDescriptorSet set, uint32_t x, uint32_t from, uint32_t count, uint32_t total) {
+            if (from >= total) return;
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, nullptr);
+            vkCmdDispatchBase(cb, 0, from, 0, x, std::min(count, total - from), 1);
+        };
+        const uint32_t postRows = (e.hh + 15) / 16, downRows = (e.oh + 7) / 8;
+        for (uint32_t band = 0; 6 * band < postRows + 6; ++band) {
+            rows(compact ? m.postCompact : e.quality ? m.postQuality : m.post, e.postSets[i], (e.hw + 15) / 16, 6 * band, 6, postRows);
+            if (band) rows(*e.downStore, e.downSet, (e.ow + 63) / 64, 8 * (band - 1), 8, downRows);
+        }
+        stamp();
     } else {
     dispatch(cb, compact ? m.postCompact : (e.quality ? m.postQuality : m.post),
              e.postSets[i], (e.hw + 15) / 16, (e.hh + 15) / 16); nextStage(cb);
@@ -1024,7 +1077,7 @@ void MEngine::recordFrame(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
         const double token = 2.0 * MScale[l];   // image rows per token
         if (m.rdna2.fixedRanges) e.stage(cb, m.network[l], e.layerSets[l], 1, (h + sy + 3) / 4, {4 * token, sy * token}, (w + sx + 3) / 4);
         else e.stage(cb, m.network[l], e.layerSets[l], (w + sx + 7) / 8, (h + sy + 7) / 8, {8 * token, sy * token});
-        layerBarrier();
+        if (!m.chained || l + 1 == MLayers) layerBarrier();
         if (m.dot2 && l < 2) { e.stage(cb, m.mergeDot2[l], e.mergeSets[l], (w / 2 + 7) / 8, (h / 2 + 7) / 8, {16 * token}); layerBarrier(); }
         if (stamps && layerStamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stamps, first + 7 + l);
     }

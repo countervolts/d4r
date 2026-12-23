@@ -205,11 +205,18 @@ def compile_fast_wave64(output, preset_l, ldr):
     the exact set stays beside it for [Kernels] PreferAccuracy (engine/README.md). M_EXACT=1 in the environment (the
     model builder's --exact) leaves the fast set out."""
     if not EXACT_FP8 or os.environ.get('M_EXACT') == '1':
-        for old in output.glob('*_w64f.spv'): old.unlink()   # (an earlier build's in the same folder: the runtime would take them)
+        for old in [*output.glob('*_w64f.spv'), *output.glob('*_w64c.spv')]: old.unlink()   # (an earlier build's in the same folder: the runtime would take them)
         return
     for stem, source, flags in fast_stages(preset_l, ldr):
         subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / source),
                         '-o', str(output / (stem + '_w64f.spv'))], check=True, stdout=subprocess.DEVNULL)
+    for name, stem in SHADERS.items():   # the network's layers once more, for a schedule without barriers (flow64.glsl)
+        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DTEXL=1', '-DM_FAST=1', '-DM_CHAIN=1', *defines(name),
+                        str(HERE / 'layer_m64.comp'), '-o', str(output / (stem + '_w64c.spv'))], check=True, stdout=subprocess.DEVNULL)
+    for stem, source, flags in fast_stages(preset_l, ldr):   # and the reconstruction and downsample, in turns (rows64.glsl)
+        if source in ('post_m64.comp', 'down_m64.comp'):
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DROWS_FLOW=1', *flags, str(HERE / source),
+                            '-o', str(output / (stem + '_w64c.spv'))], check=True, stdout=subprocess.DEVNULL)
 
 
 def build_dxil(output, ldr, preset_l=False, target='windows'):
