@@ -357,7 +357,10 @@ vec4 nvx_tex2d_level(uint64_t h, float u, float v, float lod)
 }
 
 // ---------------------------------------------------------------- surfaces (".zero": out-of-range accesses are dropped / read 0)
-uint nvx_sclass(uint64_t h) { return nvx_info.simg_class[uint(h) & 0xffffu] & 0xffu; }
+// the layer's specialization: every surface of this launch has a float or normalized format, so an access needs neither
+// the format class nor (stores: the hardware drops those outside the image) the image size
+layout(constant_id = 5) const bool NVX_SURF_FLOAT = false;
+uint nvx_sclass(uint64_t h) { return NVX_SURF_FLOAT ? 0u : nvx_info.simg_class[uint(h) & 0xffffu] & 0xffu; }
 void nvx_sust_p(uint64_t h, int x, int y, uvec4 d)
 {
     uint s = uint(h) & 0xfffffu;
@@ -378,7 +381,7 @@ void nvx_sust_p(uint64_t h, int x, int y, uvec4 d)
             imageStore(nvx_img[nonuniformEXT(s)], ivec2(x, y), v);
         }
 #else
-        if (x >= 0 && y >= 0 && x < sz.x && y < sz.y) imageStore(nvx_img[nonuniformEXT(s)], ivec2(x, y), uintBitsToFloat(d));
+        if (NVX_SURF_FLOAT || (x >= 0 && y >= 0 && x < sz.x && y < sz.y)) imageStore(nvx_img[nonuniformEXT(s)], ivec2(x, y), uintBitsToFloat(d));
 #endif
     }
 }
