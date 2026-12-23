@@ -955,6 +955,12 @@ static void cmd_release(Device &dev, VkCommandBuffer cmd)
         pending_changed(dev);
 }
 
+static bool light_wait()
+{
+    static const bool on = !(getenv("NVXRT_LIGHT_WAIT") && atoi(getenv("NVXRT_LIGHT_WAIT")) == 0);
+    return on;
+}
+
 static void launch_break(Device &dev, VkCommandBuffer cmd)
 {
     if (dev.after_launch.load(std::memory_order_relaxed) == cmd)
@@ -966,8 +972,7 @@ static void launch_break(Device &dev, VkCommandBuffer cmd)
 // attachment writes need. caller holds dev.mutex
 static void launch_barrier(Device &dev, VkCommandBuffer cmd)
 {
-    static const bool light_on = !(getenv("NVXRT_LIGHT_WAIT") && atoi(getenv("NVXRT_LIGHT_WAIT")) == 0);
-    bool light = light_on && dev.after_launch.load(std::memory_order_relaxed) == cmd;
+    bool light = light_wait() && dev.after_launch.load(std::memory_order_relaxed) == cmd;
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     if (!light)
@@ -4137,7 +4142,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice devic
         F(AllocateCommandBuffers) F(FreeCommandBuffers) F(ResetCommandPool) F(DestroyCommandPool)
         F(BeginCommandBuffer) F(EndCommandBuffer) F(ResetCommandBuffer)
 #undef F
-        if (!dev->groups.empty())
+        // launch groups and the light wait between launches both rely on seeing the work recorded in between
+        if (!dev->groups.empty() || light_wait())
             if (auto f = brk_func(*dev, name))
                 return f;
     }
