@@ -75,7 +75,7 @@ void main() {
     coopmat<float16_t, %(CM)s, gl_MatrixUseB> bw[%(S)d];
     [[unroll]] for (uint s = 0u; s < %(S)du; s++)
         coopMatLoad(bw[s], smh, %(WOFF)du + (wt * %(S)du + s) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-    float16_t k001 = float16_t(0.01);
+    f16vec2 k001 = unpackFloat2x16(0x211F211Fu);            // 0.01 rounded to nearest (glslang truncates a half literal)
     for (; tt < ntx * nty; tt = nx) {
         barrier();
         [[unroll]] for (uint i_ = 0u; i_ < %(NPF)du; i_++) {

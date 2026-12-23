@@ -37,7 +37,7 @@ void emit(int gx, int gy) {
     uvec4 v = smv[(stg >> 3) + gl_SubgroupInvocationID];
     [[unroll]] for (uint q = 0u; q < 4u; q++) {
         f16vec2 h = unpackFloat2x16(v[q]);
-        h = max(h * float16_t(0.01), h);
+        h = max(h * unpackFloat2x16(0x211F211Fu), h);     // 0.01 rounded to nearest (glslang truncates a half literal)
         if (doclamp)
             h = min(max(h, f16vec2(-6.0)), f16vec2(6.0));
         v[q] = packFloat2x16(h);
