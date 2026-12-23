@@ -1,8 +1,7 @@
 # Kernels that run faster as wave64 on RDNA4 (RX 9070 XT, DLSS-G 310.9.16 full and Lite, NVXRT_WAVE64=1 against 0,
 # interleaved). Format as in wave64-gfx11.txt. Left at wave32 because wave64 is slower or no faster here:
-# 76f335da5674 Kernel_BlendCandidatesFused (+5 %), 08ccdfa21f38 k_central_block (+2 %), 180d67518952 k_element_wise.
+# 08ccdfa21f38 k_central_block (+2 %), 180d67518952 k_element_wise. A T1 kernel says so itself (t1_wave).
 2b9970f95707 Kernel_EstimateIntermMvecsScatter
-940f071f868e Kernel_OutputPushFine
 c7af15508421 Kernel_DL1Net_Input
 a1000fe8bd03 k_pooling
 25b494d300b8 Kernel_InputMvecProcessing

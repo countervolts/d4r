@@ -4,6 +4,7 @@
 # loads per pixel. Here the window is 20 row bit masks, filled by one textureGather per 2x2 pixels, and the closing (every
 # 3x3 window inside the pixel's 5x5 neighbourhood has a set texel) is a few shifts. The pyramid adds the same values in the
 # same order (the lanes that store are the only ones whose sums matter), so the output is bit-identical.
+import _conv
 HASH = '6d656fea6ca8e6ebe9f3d31098a1c829f71c65a39c8cd0ab9e56af1750958e14'
 ENTRY = 'Kernel_OutputPull'
 T0_HANDLES = True
@@ -157,7 +158,7 @@ void main() {
 
 def patch(src):
     head, sep, _ = src.partition('\nvoid main() {')
-    if not sep or 'shared uint smem[196];' not in head:
+    if _conv.GFX11 or not sep or 'shared uint smem[196];' not in head:     # not measured on RDNA3
         return None
     head = head.replace('shared uint smem[196];\n', '', 1)
     return head.replace('#extension GL_KHR_shader_subgroup_shuffle : require',
