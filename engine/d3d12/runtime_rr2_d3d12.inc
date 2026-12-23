@@ -490,6 +490,7 @@ struct R2Engine
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
     float prevJitter[2] = {0, 0};
     float savedJitter[2] = {0, 0};
+    Mat4 prevView{}, prevClip{}, savedView{}, savedClip{};
     uint32_t frame = 0;
     bool frameSet = false;
     // an external network (the native HIP stages, d3d12/hip_net_rr.h): the front is recorded, the network runs, then
@@ -1279,6 +1280,8 @@ struct R2Engine
         }
         current = size_t(found - bindings.begin());
         std::copy_n(prevJitter, 2, savedJitter);
+        savedView = prevView;
+        savedClip = prevClip;
         const uint32_t f = frame;
         const float fr = float(rw), fh = float(rh), fiw = float(iw), fih = float(ih);
         const float fow = float(ow), foh = float(oh);
@@ -1304,16 +1307,19 @@ struct R2Engine
             view[i] = settings.worldToView[i];
             clip[i] = settings.viewToClip[i];
         }
+        const Mat4 last = mul(viewFromCamera(rst ? view : prevView, view), rst ? clip : prevClip);
+        prevView = view;
+        prevClip = clip;
         view[12] = view[13] = view[14] = 0.0;
         const Mat4 rc = mul(view, clip), inv = inverse(rc);
         const Mat4 toNdc{2.0 / rw, 0, 0, 0, 0, -2.0 / rh, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
         const Mat4 toPixels{rw / 2.0, 0, 0, 0, 0, -(rh / 2.0), 0, 0, 0, 0, 1, 0, rw / 2.0, rh / 2.0, 0, 1};
-        putMat(p, 644, rc);
+        putMat(p, 644, last);
         putMat(p, 708, clip);
         putMat(p, 772, clip);
         putMat(p, 836, inv);
         putMat(p, 900, mul(toNdc, inv));
-        putMat(p, 964, mul(rc, toPixels));
+        putMat(p, 964, mul(last, toPixels));
         putF(p, 804, settings.jitter[0] * (2.0f / fr));
         putF(p, 808, -settings.jitter[1] * (2.0f / fh));
         put32(p, 1032, f & 7u);
@@ -1659,6 +1665,8 @@ struct R2Engine
         frameSet = false;
         --frame;
         std::copy_n(savedJitter, 2, prevJitter);
+        prevView = savedView;
+        prevClip = savedClip;
     }
     bool idle() const
     {

@@ -319,6 +319,7 @@ struct R2Engine {
     std::vector<Bindings> bindings;
     Bindings* bound = nullptr;
     float prevJitter[2] = {0, 0};
+    Mat4 prevView{}, prevClip{};
     uint32_t frame = 0;
     bool reset = true;
 
@@ -706,12 +707,14 @@ struct R2Engine {
         // the camera, as presets D and E (runtime_rr.inc), 48 bytes further on
         Mat4 view, clip;
         for (int i = 0; i < 16; ++i) { view[i] = settings.worldToView[i]; clip[i] = settings.viewToClip[i]; }
+        const Mat4 last = mul(viewFromCamera(rst ? view : prevView, view), rst ? clip : prevClip);
+        prevView = view; prevClip = clip;
         view[12] = view[13] = view[14] = 0.0;
         const Mat4 rc = mul(view, clip), inv = inverse(rc);
         const Mat4 toNdc{2.0 / rw, 0, 0, 0, 0, -2.0 / rh, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
         const Mat4 toPixels{rw / 2.0, 0, 0, 0, 0, -(rh / 2.0), 0, 0, 0, 0, 1, 0, rw / 2.0, rh / 2.0, 0, 1};
-        putMat(p, 644, rc); putMat(p, 708, clip); putMat(p, 772, clip); putMat(p, 836, inv);
-        putMat(p, 900, mul(toNdc, inv)); putMat(p, 964, mul(rc, toPixels));
+        putMat(p, 644, last); putMat(p, 708, clip); putMat(p, 772, clip); putMat(p, 836, inv);
+        putMat(p, 900, mul(toNdc, inv)); putMat(p, 964, mul(last, toPixels));
         putF(p, 804, settings.jitter[0] * (2.0f / fr)); putF(p, 808, -settings.jitter[1] * (2.0f / fh));
         // byte 1032: NGX's frame index modulo 8 (0 - 7, then 0 again; 12-frame jitter capture, 2026-10-14). The raw
         // count matched the first eight frames only and made every later frame differ

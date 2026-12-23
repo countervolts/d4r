@@ -114,6 +114,16 @@ Mat4 inverse(const Mat4 &m)
     }
     return r;
 }
+// A view with the camera of another one as the origin, both given relative to the world's
+Mat4 viewFromCamera(const Mat4 &view, const Mat4 &origin)
+{
+    const Mat4 camera = inverse(origin);
+    Mat4 r = view;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            r[12 + i] += camera[12 + j] * view[4 * j + i];
+    return r;
+}
 void putMat(std::vector<uint8_t> &p, uint32_t offset, const Mat4 &m)
 {
     for (int i = 0; i < 16; ++i)
