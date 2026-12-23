@@ -322,7 +322,8 @@ def decoder_group(G, CIN, TH, ZS, conv_build, nofuse=False):
            '#extension GL_EXT_control_flow_attributes : require\n'
            'shared NvxSMU { uint smem[%d]; };\n'
            'shared NvxSMH { float16_t smh[%d]; };\n'
-           'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) + _fuse.group_rt(_conv.RT))
+           'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) +
+           ('' if _conv.GFX11 else 'shared NvxSMV2 { uvec2 smv2[%d]; };\n' % (words // 2)) + _fuse.group_rt(_conv.RT))
     src += HELPERS % g
     src += _fuse.member_fn(body, 'nvx_conv') + '\n'
     src += MAIN % g

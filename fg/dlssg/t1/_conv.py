@@ -38,33 +38,33 @@ GFX11 = os.environ.get('PTXC_LAYOUT') == 'gfx11'
 WIN11 = GFX11 and sys.platform == 'win32'
 
 
-# Distance between the rows of a WMMA operand in LDS. On RDNA3 a lane of a coopMatLoad reads a whole row (16 halves) and
-# LDS has 32 banks of one 32-bit word: rows that lie a multiple of 8 words apart (dense B columns, A with 8 halves of
-# padding) meet in the same banks, so the load is served in 4 (B) or 2 (A) turns, and the WMMAs wait for LDS. A row
-# distance of 2 mod 4 words has no conflict: 4 halves of padding per input pixel, and the NT weight tiles of a step side by
-# side with 4 halves of padding per column. RDNA4 lanes read half a row, the dense layout has no conflict there.
-PAD = 4 if GFX11 else 8
+# Distance between the rows of a WMMA operand in LDS. LDS has 32 banks of one 32-bit word: rows that lie a multiple of 8
+# words apart (dense B columns, A with 8 halves of padding) meet in the same banks, the load is served in 4 or 8 turns,
+# and the WMMAs wait for LDS. A lane reads a whole row (16 halves) on RDNA3 and half a row, as two 64-bit words, on RDNA4;
+# for both a row distance of 2 mod 4 words has no conflict: 4 halves of padding per input pixel, and the NT weight tiles of
+# a step side by side with 4 halves of padding per column. (RX 9070 XT: 3 to 36 % of the time of a kernel.)
+PAD = 4
 
 
 def b_stride(NT):
     """halves between two columns of a staged weight tile"""
-    return 16 * NT + 4 if GFX11 else 16
+    return 16 * NT + 4
 
 
 def b_halves(S, NT):
     """halves that the staged weights take: S steps x NT tiles of 16 x 16"""
-    return S * 16 * b_stride(NT) if GFX11 else S * NT * 256
+    return S * 16 * b_stride(NT)
 
 
 def b_tile(NT, s, nt):
     """GLSL: start of weight tile (step s, channel tile nt) relative to WOFF, halves"""
-    return '%s * %du + %s * 16u' % (s, 16 * b_stride(NT), nt) if GFX11 else '(%s * %du + %s) * 256u' % (s, NT, nt)
+    return '%s * %du + %s * 16u' % (s, 16 * b_stride(NT), nt)
 
 
 def put8(dst, v):
-    """GLSL statement: the 8 halves of the uvec4 v to LDS at half offset dst (the RDNA3 padding leaves 8-byte alignment)"""
+    """GLSL statement: the 8 halves of the uvec4 v to LDS at half offset dst (the padding leaves 8-byte alignment)"""
     if not GFX11:
-        return 'smv[(%s) >> 3] = %s;' % (dst, v)
+        return '{ uvec4 v_ = %s; uint d_ = (%s) >> 2; smv2[d_] = v_.xy; smv2[d_ + 1u] = v_.zw; }' % (v, dst)
     return ('{ uvec4 v_ = %s; uint d_ = (%s) >> 1; '
             'smem[d_] = v_.x; smem[d_ + 1u] = v_.y; smem[d_ + 2u] = v_.z; smem[d_ + 3u] = v_.w; }' % (v, dst))
 
@@ -83,6 +83,14 @@ def fit_persistent(persistent, ngrp):
     return max(ngrp, per_cu * cus // ngrp * ngrp)
 
 
+def fit_tiles(tiles, per_cu, ngrp=1):
+    """workgroups of a persistent grid for a layer of `tiles` tiles (each of the ngrp channel groups), at most per_cu per
+    CU: as many as give the fewest tiles to the busiest one, and no more, so that all of them finish together"""
+    n = max(1, per_cu * int(os.environ.get('NVXRT_CUS') or TUNED_CUS) // ngrp)
+    rounds = -(-tiles // n)
+    return -(-tiles // rounds) * ngrp
+
+
 def header(smem_halves):
     words = (smem_halves + 7) // 8 * 4
     assert words * 4 <= 65536, 'shared memory over the 64 KB of a workgroup: %d bytes' % (words * 4)
@@ -91,7 +99,8 @@ def header(smem_halves):
             '#extension GL_EXT_control_flow_attributes : require\n'
             'shared NvxSMU { uint smem[%d]; };\n'
             'shared NvxSMH { float16_t smh[%d]; };\n'
-            'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) + RT)
+            'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) +
+            ('' if GFX11 else 'shared NvxSMV2 { uvec2 smv2[%d]; };\n' % (words // 2)) + RT)
 
 
 def conv2(C, TH, NT, warps=8, NTALL=None):
@@ -110,15 +119,14 @@ def conv2(C, TH, NT, warps=8, NTALL=None):
     BOFF = WOFF + b_halves(S, NT)    # bias rows: [nt][16][16]
     STG = BOFF + NT * 256            # per-warp epilogue staging [16 pixels][16 channels]
     TOT = STG + warps * 256
-    if GFX11:                        # the staging reuses the input tile: two workgroups per CU have 32 KB each
+    if warps * 256 <= TIN:           # the staging reuses the input tile: two workgroups per CU have 32 KB each
         TOT, STG = STG, 0
-        assert warps * 256 <= TIN
     assert TIN % 8 == 0
     g = dict(TW=TW, TH=TH, C=C, CB=CB, S=S, CS=CS, NT=NT, NTALL=NTALL, WOFF=WOFF, BOFF=BOFF, STG=STG, CM=CM,
              NIN=(TW + 2) * (TH + 2) * (C // 8), NW=S * NT * 32, NB=NT * 256,
              ROUND=ROUND % {'m': 'acc'}, BS=b_stride(NT), BT=b_tile(NT, 's', 'nt'),
              PUTI=put8('p * %du + c8 * 8u' % CS, 'v'), PUTW=put_frag(WOFF, S, NT),
-             STGB='\n    barrier();                       // input tile dead: the staging below reuses its space' if GFX11 else '')
+             STGB='\n    barrier();                       // input tile dead: the staging below reuses its space' if STG == 0 else '')
     body = r'''
 void main() {
     uint64_t wp = nvx_p64(0u), bp = nvx_p64(8u), ip = nvx_p64(32u), rp = nvx_p64(40u), op = nvx_p64(64u);
@@ -196,14 +204,17 @@ void main() {
     return header(TOT) + body % g, ['t1_block 32 %d 1' % warps]
 
 
-def conv_pool(CB, C_out, TH, NT, NTALL=None, warps=8, wl='frag', persistent=None):
+def conv_pool(CB, C_out, TH, NT, NTALL=None, warps=8, wl='frag', persistent=None, breg=False):
     """custom_block*_conv* kernels that end in a 2x2 average pool (convPre, block0 conv0_c8/conv1, block1 conv1):
          per conv pixel: v = acc; v = max(v * 0.01, v); v = min(max(v, -6), 6)   (stored to C_smem in the PTX)
          per pooled pixel: o = (((v00 + v10) + v01) + v11) * 0.25, out[(Y*(W/2) + X)*(C_out/2) + pair]
        params: 0 weights (fragment layout, S = 9*CB steps of 16 K), 8 bias, 16 C_out, 32 input, 44 H, 48 W,
        52 C (input pixel stride; channels >= 2*(C/2) read as 0), 56 output, 68 H2, 72 W2.
-       Workgroup: 16 x TH conv pixels (8 x TH/2 pooled), NT of the NTALL 16-channel tiles (grid z picks them)."""
+       Workgroup: 16 x TH conv pixels (8 x TH/2 pooled), NT of the NTALL 16-channel tiles (grid z picks them).
+       breg (persistent only): every warp keeps the S weight tiles of its 16 channels in registers (4 VGPRs each) over
+       all its conv tiles instead of loading them from LDS again for each one."""
     assert TH * NT == warps and TH % 2 == 0
+    assert persistent or not breg
     NTALL = NTALL or NT
     TW = 16
     S = 9 * CB
@@ -215,6 +226,10 @@ def conv_pool(CB, C_out, TH, NT, NTALL=None, warps=8, wl='frag', persistent=None
     CW = NT * 16                        # channels of this workgroup
     STG = BOFF + NT * 256               # conv results [TH][16][CW]
     TOT = STG + TH * TW * CW
+    if breg:                            # the staged weights are dead once every warp has loaded them: tiles reuse the space
+        WOFF, STG = 0, TIN
+        BOFF = max(b_halves(S, NT), STG + TH * TW * CW)
+        TOT = BOFF + NT * 256
     assert TIN % 8 == 0 and (BOFF % 8) == 0
     g = dict(TW=TW, TW2=TW + 2, TH=TH, CB=CB, CIN=CIN, C8=CIN // 8, S=S, CS=CS, NT=NT, WOFF=WOFF, BOFF=BOFF,
              STG=STG, CW=CW, CM=CM, NIN=(TW + 2) * (TH + 2) * (CIN // 8), NW=S * NT * 32, NB=NT * 256,
@@ -321,10 +336,25 @@ void main() {
         # and bias once and loop over the conv tiles of their channel group
         g['NGRPP'] = NTALL // NT
         assert persistent % g['NGRPP'] == 0
-        persistent = fit_persistent(persistent, g['NGRPP'])
+        persistent = fit_persistent(persistent, g['NGRPP']) if GFX11 else persistent
         body = _persist(body, '    // input tile with halo', '%(WSTAGE)s', '    barrier();\n    uint w = gl_SubgroupID')
+        if breg:
+            body = _weights_in_registers(body)
         return header(TOT) + body % g, ['t1_block 32 %d 1' % warps, 't1_fixed %d 1 1' % persistent]
     return header(TOT) + body % g, ['t1_block 32 %d 1' % warps]
+
+
+def _weights_in_registers(body):
+    """persistent template whose warps load their weight tiles once, before the tile loop"""
+    load = ('        coopmat<float16_t, %(CM)s, gl_MatrixUseB> b;\n'
+            '        coopMatLoad(b, smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);\n')
+    w = '    uint w = gl_SubgroupID, r = w %% %(TH)du, nt = w / %(TH)du;\n'
+    loop = '    const uint NPF_ = '
+    assert body.count(load) == 1 and body.count(w) == 1 and body.count(loop) == 1
+    body = body.replace(load, '', 1).replace('coopMatMulAdd(a, b, acc)', 'coopMatMulAdd(a, bw_[s], acc)', 1).replace(w, '', 1)
+    return body.replace(loop, '    barrier();\n' + w + '    coopmat<float16_t, %(CM)s, gl_MatrixUseB> bw_[%(S)d];\n'
+                        '    [[unroll]] for (uint s = 0u; s < %(S)du; s++)\n'
+                        '        coopMatLoad(bw_[s], smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);\n' + loop, 1)
 
 
 def _persist(body, in_start, in_end, compute_start):
@@ -547,7 +577,7 @@ void main() {
         # group's weights and bias once and loops over the conv tiles (same per-tile code: upsample, MMA, epilogue)
         g['NGRP'] = NTENS * CT // 16 // NT
         assert persistent % g['NGRP'] == 0
-        persistent = fit_persistent(persistent, g['NGRP'])
+        persistent = fit_persistent(persistent, g['NGRP']) if GFX11 else persistent
         head = ('    int x0 = int(gl_WorkGroupID.x) * %(TW)d, y0 = int(gl_WorkGroupID.y) * %(TH)d;\n'
                 '    uint zt = gl_WorkGroupID.z * %(NT)du;\n%(UPSAMPLE)s\n')
         assert head in body

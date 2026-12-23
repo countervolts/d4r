@@ -57,7 +57,8 @@ def conv2_chain(C, BW, BH, NTW, bmode, n_members):
            + ('#extension GL_EXT_shader_realtime_clock : require\n' if PROF else '') +
            'shared NvxSMU { uint smem[%d]; };\n'
            'shared NvxSMH { float16_t smh[%d]; };\n'
-           'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) + rt)
+           'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) +
+           ('' if _conv.GFX11 else 'shared NvxSMV2 { uvec2 smv2[%d]; };\n' % (words // 2)) + rt)
     if bmode == 'reg':
         bdecl = 'coopmat<float16_t, %(CM)s, gl_MatrixUseB> bw[%(S)d];' % g
         bload = r'''

@@ -9,6 +9,7 @@
 #   [256 + 256k] member k's parameter block, [GRIDOFF + 16k] member k's launch grid (x, y, z).
 import re
 import ptxc
+import _conv
 
 GRIDOFF = 256 + 48 * 256
 SPIN = 20000           # bounded spin per grid barrier (~10-20 ms; in game late workgroups may wait for free CUs)
@@ -114,7 +115,8 @@ def fuse(members, rt):
            '#extension GL_EXT_control_flow_attributes : require\n'
            'shared NvxSMU { uint smem[%d]; };\n'
            'shared NvxSMH { float16_t smh[%d]; };\n'
-           'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) + group_rt(rt))
+           'shared NvxSMV { uvec4 smv[%d]; };\n' % (words, words * 2, words // 4) +
+           ('' if _conv.GFX11 else 'shared NvxSMV2 { uvec2 smv2[%d]; };\n' % (words // 2)) + group_rt(rt))
     src += GSYNC % {'SPIN': SPIN, 'SPIN0': SPIN0}
     for body, fname in bodies.items():
         src += member_fn(body, fname) + '\n'
