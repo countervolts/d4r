@@ -173,7 +173,9 @@ def main():
             print('t1: %s: fast filtering variant failed to compile (%s): T0 kept' % (fn, ex))
             skipped += 1
             continue
-        open(base + '.meta', 'w').write(ptxc.with_handle_meta('\n'.join(meta_lines + extra) + '\n', out))
+        # a full replacement reads the same handles as the translation it replaces, in code the scan does not follow
+        handles = src if getattr(m, 'T0_HANDLES', False) else out
+        open(base + '.meta', 'w').write(ptxc.with_handle_meta('\n'.join(meta_lines + extra) + '\n', handles))
         ok += 1
         print('t1: %s -> %s' % (fn, m.ENTRY))
     print('t1 applied %d, skipped %d' % (ok, skipped))
