@@ -79,7 +79,12 @@ layout(set = 0, binding = 1, std430) readonly buffer W16 { float16_t w[]; } w16;
 layout(set = 0, binding = 1, std430) readonly buffer W16U { uint16_t w[]; } w16u;
 layout(set = 0, binding = 1, std430) readonly buffer W8U { uint8_t w[]; } w8u;
 layout(set = 0, binding = 1, std430) readonly buffer W32F { float w[]; } w32f;
+#ifdef RR2_FLOW
+layout(set = 0, binding = 2, std430) coherent buffer Arena { uint w[]; } arena;
+#include "rr2_flow.glsl"
+#else
 layout(set = 0, binding = 2, std430) buffer Arena { uint w[]; } arena;
+#endif
 
 #ifndef RR_GFX10
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -559,6 +564,10 @@ void main()
     const uint t = inter(16u * wv + col);
     const int tx = x0 + int(t & 7u), ty = y0 + int(t >> 3u);
     const bool inside = tx >= 0 && ty >= 0 && tx < ex && ty < ey;
+
+#ifdef RR2_FLOW
+    flowWait(x0, y0);
+#endif
 
     // ---------------------------------------------------------------- the block's input x: one token per thread
 #if RR2_PHASE == 3 || RR2_PHASE == 4   // (phases 3 and 4 start from the record)
@@ -1920,5 +1929,8 @@ void main()
 #endif   // RR2_PHASE != 2
 #endif   // RR2_PHASE != 1
 #endif   // RR2_PHASE != 5
+#ifdef RR2_FLOW
+    flowSignal();
+#endif
 }
 #endif   // RR2_G11_1W

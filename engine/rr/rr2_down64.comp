@@ -6,13 +6,24 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(set = 0, binding = 0, std430) readonly buffer ParamBlock { uint w[]; } param;
+#ifdef ROWS_ARG   // in turns with the output filter, without a barrier (rows64.glsl)
+layout(set = 0, binding = 2, std430) coherent buffer Arena16 { uint16_t h[]; } arena16;
+layout(set = 0, binding = 2, std430) coherent buffer Arena32 { uint w[]; } arena;
+#else
 layout(set = 0, binding = 2, std430) readonly buffer Arena16 { uint16_t h[]; } arena16;
 layout(set = 0, binding = 2, std430) readonly buffer Arena32 { uint w[]; } arena;
+#endif
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D S40;
 layout(set = 0, binding = 5, std430) readonly buffer ValBuf { float exposure; } values;
 #define PI(o) int(param.w[(o) >> 2])
+#ifdef ROWS_ARG
+#define ROWS_BUFFER arena.w
+#define ROWS_FIRST param.w[ROWS_ARG]
+#include "../rows64.glsl"
+#endif
 shared float rows[32 * 16 * 3];
 
 // the five taps of an even output coordinate; an odd one takes them mirrored
@@ -28,6 +39,9 @@ void main()
     const int stride = PI(144);
     const ivec2 block = dst0 + 16 * ivec2(gl_WorkGroupID.xy), base = 3 * block / 2 - 2;
     const int item = 16 * lid.y + lid.x;
+#ifdef ROWS_ARG   // the filter's rows of 32 pixels under the block's taps
+    rowWait((max(base.y, src0.y) - src0.y) >> 5, (min(base.y + 27, last.y) - src0.y) >> 5, (stride + 15) >> 4);
+#endif
     [[branch]] if (item < 112) {
         const int x0 = base.x + 6 * (item & 3), row = stride * (clamp(base.y + (item >> 2), src0.y, last.y) - src0.y) - src0.x;
         const uint rgAt = param.w[6] >> 2, bAt = param.w[8] >> 1;

@@ -353,7 +353,7 @@ NATIVE = ['enc1', 'enc2', 'enc3', 'enc4', 'enc5', 'dec4_0', 'dec4_1', 'dec3_0', 
 # the 32-lane one, with a "wave64" line in rr.txt. runtime_rr2.inc runs it on RADV, whose lane order it is written for
 # (byte-identical images; RX 9070 XT, 1920x1080 -> 3840x2160: network 5.23 -> 4.76 ms). The other stages are as fast or
 # faster with the 32-lane shader. The builds for Windows have no use for them; D4R_RR2_WAVE64=1 / 0 forces either.
-WAVE64 = ({s: ('rr2_x.comp', []) for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1')} |
+WAVE64 = ({s: ('rr2_x.comp', []) for s in os.environ.get('D4R_RR2_WAVE64_NATIVE', 'enc1 enc2 enc3 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1').split()} |
           {'dec0_0': ('rr2_w.comp', ['-DRR2_WAVE64', '-DRR2_TILE'])} |
           {s: ('rr2_w.comp', None) for s in os.environ.get('D4R_RR2_WAVE64_HYBRID', 'enc0 dec0_1').split()})   # (gen_rr2_enc0.py --wave64)
 if RELAXED < 3 or GFX11 or FUSE_DEFS or os.environ.get('D4R_RR_MIX') == '1' or \
@@ -362,6 +362,10 @@ if RELAXED < 3 or GFX11 or FUSE_DEFS or os.environ.get('D4R_RR_MIX') == '1' or \
 # ... with the activation and the softmax in f32 and the symmetric score tiles computed once (w64_math.glsl, rr2_x.comp and
 # rr2_w.comp RR2_LEAN); D4R_RR2_LEAN=0: the arithmetic of the 32-lane shaders, byte-identical to them
 LEAN_DEFS = ['-DRR2_LEAN'] if os.environ.get('D4R_RR2_LEAN', '1') != '0' else []
+# and a shader per network stage that waits for the previous stage's windows itself instead of behind a barrier
+# (rr2_flow.glsl), "chain STAGE SHADER.spv SUBGROUP WORD" in rr.txt, and the output filter and downsampler in turns;
+# D4R_RR2_CHAIN=0: none
+CHAIN = os.environ.get('D4R_RR2_CHAIN', '1') == '1' and bool(WAVE64) and bool(LEAN_DEFS)
 # the native downsampler (rr2_down_opt.comp) instead of the translated one
 NATIVE_DOWN = RELAXED >= 3 and not GFX11 and sys.platform != 'win32' and os.environ.get('D4R_RR2_NATIVE_DOWN', '1') != '0'
 # ... and, with the lean arithmetic, the native output filter and downsampler for a 64-lane wave (rr2_post64.comp,
@@ -550,6 +554,10 @@ def main():
                 src, extra = WAVE64[stage]
                 glsl(capped, [*defs, *extra, *LEAN_DEFS, f'-I{work}', *RRINC, str(HERE / 'rr' / src)], out / f'{stage}_w64.spv')
                 lines.append(f'wave64 {stage} {stage}_w64.spv')
+            if CHAIN:
+                src, extra = WAVE64.get(stage, ('rr2_m.comp', None))
+                glsl(capped, [*defs, *([*extra, *LEAN_DEFS] if extra is not None else []), '-DRR2_FLOW', '-DFLOW_ARG=28', f'-I{work}', *RRINC, str(HERE / 'rr' / src)], out / f'{stage}_c64.spv')
+                lines.append(f'chain {stage} {stage}_c64.spv {64 if stage in WAVE64 else 32} 28')
             if launch is None:
                 (out / f'{stage}.args').write_bytes(blocks[stage])
                 ptrs = [ARENA[stage]]
@@ -635,6 +643,10 @@ def main():
                                     str(generated), str(work / f'{stage}_a.comp'), '--one-wave', '--merged',
                                     *(['--dec0_1'] if stage == 'dec0_1' else [])], check=True, stdout=subprocess.DEVNULL)
                     glsl(capped, [*defs, *LEAN_DEFS, f'-I{work}', *RRINC, str(work / f'{stage}_a.comp')], out / f'{stage}_a64.spv')
+                    if CHAIN:   # (the words after the arguments and, in encoder 0's block, the six of its gather pass)
+                        flow_arg = (n_args + 7) // 8 * 2 + 6
+                        glsl(capped, [*defs, *LEAN_DEFS, '-DRR2_FLOW', f'-DFLOW_ARG={flow_arg}', f'-I{work}', *RRINC, str(work / f'{stage}_a.comp')], out / f'{stage}_c64.spv')
+                        lines.append(f'chain {stage} {stage}_c64.spv 64 {flow_arg}')
                 lines.append(f'wave64 {stage} {stage}_w64.spv' + (f' {stage}_a64.spv' if merged else ''))
             if not UNGUARDED and G10_RELAX_LEVEL < 2 and not gather:   # (rr2_gather10.glsl does not rely on exact conversions)
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
@@ -696,6 +708,10 @@ def main():
         if hybrid and split:
             args = args + bytes(-len(args) % 8) + bytes(24)   # the gather records' three ranges (the runtime's)
         (out / f'{stage}.args').write_bytes(args)
+        if CHAIN and stage in ('post', 'down') and not network and src.name in ('rr2_post64.comp', 'rr2_down64.comp'):
+            # the two in turns, without a barrier (../rows64.glsl); the word after the arguments: the rows' counters
+            glsl(capped, [f'-DROWS_ARG={(len(args) + 3) // 4}', str(src)], out / f'{stage}_c64.spv')
+            lines.append(f'chain {stage} {stage}_c64.spv 64 {(len(args) + 3) // 4}')
         # the stage's arena regions, in units of 1/3152 of NGX's arena (W0 * H0 / 32 bytes: the regions scale with it)
         if launch is None:
             ptrs = [ARENA[stage]] if network else []

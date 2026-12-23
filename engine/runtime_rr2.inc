@@ -20,6 +20,10 @@ constexpr const char* R2Names[R2Stages] = {"enc0", "enc1", "enc2", "enc3", "enc4
                                            "dec2_0", "dec2_1", "dec1_0", "dec1_1", "dec0_0", "dec0_1", "post", "down", "pooled", "downp", "enc0g", "post32"};
 constexpr int R2Level[R2Network] = {0, 1, 2, 3, 4, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0};
 constexpr uint32_t R2ArenaUnits = 3152;
+// The stages without a barrier before them where the model has their "chain" shaders (R2Engine::planChains): enc1 to dec1_1.
+// Decoder 0's two keep theirs: nothing is gained there (the stages are long and as wide as the GPU), the arena would grow by
+// another 1024 units, and encoder 0, which reads the last frame's image that dec0_1 writes, is surely done.
+constexpr uint32_t R2ChainMask = 0x3ffe;
 // The window shift of a network stage (x | y << 16, argument 80): it alternates every frame
 uint32_t r2Shift(unsigned stage, uint32_t frame) {
     const bool even = (frame & 1u) == 0;
@@ -42,6 +46,9 @@ struct R2Stage {
     // "phases": the stage split over several workgroups per window (engine/rr/rr2_m.comp RR2_PHASE 1 - 4): one head per
     // workgroup, the heads' sum and r, one MLP branch per workgroup, the rest; a window's values pass through a record
     // of recordWords 32-bit words in the arena. Null pipelines: the model has none (or not all four files)
+    // "chain": the stage's shader that waits for the previous stage's windows itself (engine/rr/rr2_flow.glsl); optional
+    Pipeline chained;
+    uint32_t flowWord = 0;   // its eight words' place in the parameter block
     std::array<Pipeline, 5> phases;   // [4]: a decoder's first kernel's input pass ("phasesx"), run before the others
     uint32_t heads = 0, branches = 0, recordWords = 0;
     // AMD's Windows driver (LLPC) crashes on some of preset F's stage shaders and compiles the network's FP8
@@ -126,6 +133,8 @@ struct R2Model {
         };
         std::array<bool, R2Stages> seen{};
         std::map<std::string, std::string> wide;   // the stages' shaders for a 64-lane wave (rWave64)
+        struct Flow { std::string file; uint32_t lanes = 64, word = 0; };
+        std::map<std::string, Flow> flow;   // the shaders that need no barrier
         std::string line;
         while (std::getline(lines, line)) {
             std::istringstream f(line);
@@ -165,6 +174,12 @@ struct R2Model {
                 if (wave64 && !file.empty() && exists(directory + "/" + file)) wide[name] = file;
                 const char* translated = std::getenv("D4R_ENGINE_RR_TRANSLATED");
                 if (wave64 && !whole.empty() && !(translated && *translated == '1') && exists(directory + "/" + whole)) { wide[name] = whole; merged = merged || name == "enc0"; }
+                continue;
+            }
+            if (key == "chain") {   // "chain STAGE SHADER.spv SUBGROUP WORD" (before the stage's own line)
+                std::string name; Flow w;
+                f >> name >> w.file >> w.lanes >> w.word;
+                if (wave64 && w.word && exists(directory + "/" + w.file)) flow[name] = w;
                 continue;
             }
             if (key != "stage") continue;
@@ -208,6 +223,12 @@ struct R2Model {
             if (!st.deferred) {
                 traceStage(directory + "/" + st.file);
                 st.pipeline.create(d.handle, directory + "/" + st.file, types, subgroup, cache, st.bands ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
+                if (const auto w = flow.find(name); w != flow.end() && (stage < R2Network || stage == R2Post || stage == R2Down)) {
+                    traceStage(directory + "/" + w->second.file);
+                    st.chained.create(d.handle, directory + "/" + w->second.file, types, w->second.lanes, cache,
+                                      stage < R2Network ? 0 : VK_PIPELINE_CREATE_DISPATCH_BASE_BIT, specialization);
+                    st.flowWord = w->second.word;
+                }
             }
             { const auto bytes = read(directory + "/" + argsFile); st.args.assign(bytes.begin(), bytes.end()); }
             blob(st.weights, st.pending, weightFile == "-" ? std::vector<char>(16) : read(directory + "/" + weightFile));
@@ -252,6 +273,10 @@ struct R2Engine {
     // next group's post passes, which write the other half of the slots (NGX overlaps one post with one down the same
     // way, on two slots). Serialising all 32 passes of a 4K frame cost 0.17 ms in the gaps (RX 9070 XT, 2026-10-13).
     static constexpr uint32_t R2TileSlots = 8;
+    // the output filter and the downsampler in turns, some rows of the whole picture each, without a barrier
+    // (../rows64.glsl): one tile. A group of tiles is 17 MB at 2560x1440, more than the L2 cache; two bands are a tenth
+    bool turns = false;
+    uint32_t rowsAt = 0;   // the filter's counters, one per row of workgroups: a word index into the arena
     uint32_t tileGroup = 1;
     // the gather pass's records (R2Gather): byte address of range 0, its rows of windows, range 1, its rows, range 2
     std::array<uint32_t, 5> gatherWords{};
@@ -265,6 +290,71 @@ struct R2Engine {
     // the levels 3 - 5 keep per-thread arrays in their window's record) every one at a level with phases
     std::array<bool, R2Network> records{};
     uint64_t recordsAt = 0;
+    // the stages without a barrier before them: their windows wait for the previous stage's (rr2_flow.glsl, RDNA4 on RADV)
+    std::array<bool, R2Network> chained{};
+    std::array<uint32_t, R2Network> flagsAt{};   // a stage's flags, one per window: a word index into the arena
+    // the network's arena regions (argument, units): the model's, or a layout for the chains (chainRegions)
+    std::array<std::vector<std::pair<uint32_t, double>>, R2Network> regions;
+    uint32_t arenaUnits = R2ArenaUnits;
+    static constexpr uint32_t R2FlagStride = 1;   // words (rr2_flow.glsl FLOW_STRIDE)
+    // NGX's regions hold one stage's output where the stage before still reads its input. Without a barrier between the two,
+    // every region a chain writes needs memory of its own from the chain's first stage to the last one of the chain that
+    // reads it. Reads take the region the latest stage before wrote at the same place in NGX's layout.
+    void chainRegions() {
+        struct Region { uint32_t units, first, last, at = 0; std::vector<std::pair<unsigned, size_t>> uses; bool output = false; };
+        static constexpr uint32_t channels[] = {32, 64, 96, 128, 160, 160};
+        std::vector<Region> all;
+        std::map<uint32_t, size_t> latest;   // NGX's place: the region last written there
+        std::array<uint32_t, R2Network> begin{}, end{};   // of the stage's chain
+        for (unsigned i = 0; i < R2Network; ++i) begin[i] = chained[i] ? begin[i - 1] : i;
+        for (unsigned i = R2Network; i-- > 0;) end[i] = i + 1 < R2Network && chained[i + 1] ? end[i + 1] : i;
+        for (unsigned stage = 0; stage < R2Network; ++stage) {
+            const auto& pointers = model.stages[stage].pointers;
+            for (const bool write : {false, true})
+                for (size_t k = 0; k < pointers.size(); ++k) {
+                    const auto [offset, units] = pointers[k];
+                    const uint32_t place = static_cast<uint32_t>(std::lround(units)), l = uint32_t(R2Level[stage]);
+                    const bool writes = offset == 32 || offset == 40 || offset == 64 || offset == 72;
+                    if (writes != write) continue;
+                    if (!write) {
+                        const auto r = latest.find(place);
+                        if (r == latest.end()) throw std::runtime_error("rr.txt: a network stage reads a region no stage writes");
+                        all[r->second].last = std::max(all[r->second].last, end[stage]);
+                        all[r->second].uses.push_back({stage, k});
+                        continue;
+                    }
+                    const uint32_t down = offset == 40 || offset == 72 ? l + 1 : l;   // (the merge's, the halved guide)
+                    const uint32_t bytes = offset == 32 || offset == 40 ? channels[std::min(down, 5u)] * 32 : 256;
+                    latest[place] = all.size();
+                    all.push_back({std::max(1u, bytes >> (2 * down)), begin[stage], end[stage], 0, {{stage, k}}, offset == 64 && R2Dec0B == stage});
+                }
+        }
+        std::vector<size_t> order(all.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return all[a].output != all[b].output ? all[b].output : all[a].units > all[b].units; });
+        arenaUnits = 0;
+        std::vector<const Region*> placed;
+        for (size_t i : order) {
+            Region& r = all[i];
+            auto free = [&](uint32_t at) {
+                for (const Region* o : placed)
+                    if (o->first <= r.last && r.first <= o->last && at < o->at + o->units && o->at < at + r.units) return false;
+                return true;
+            };
+            std::vector<uint32_t> starts{0};
+            for (const Region* o : placed) starts.push_back(o->at + o->units);
+            std::sort(starts.begin(), starts.end());
+            for (uint32_t at : starts) if (free(at)) { r.at = at; break; }
+            // the network's output goes as high as it can: the tile slots of the output stage lie before it
+            if (r.output && arenaUnits >= r.units)
+                for (uint32_t at = arenaUnits - r.units; at > r.at; --at) if (free(at)) { r.at = at; break; }
+            arenaUnits = std::max(arenaUnits, r.at + r.units);
+            placed.push_back(&r);
+        }
+        for (const Region& r : all)
+            for (const auto& [stage, k] : r.uses) regions[stage][k].second = r.at;
+    }
     struct Rect { uint32_t x0, y0, x1, y1; };
     std::vector<Rect> src, dst;               // per tile: intermediate rectangle (with overlap), output rectangle
     std::vector<VkDeviceSize> downPAt;
@@ -346,6 +436,28 @@ struct R2Engine {
     }
     uint32_t lw(int level) const { return w0 >> level; }
     uint32_t lh(int level) const { return h0 >> level; }
+    uint32_t stageWindows(unsigned stage) const {   // the most windows of a stage in a frame (the shift alternates)
+        const int l = R2Level[stage];
+        uint32_t windows = 0;
+        for (uint32_t f = 0; f < 2; ++f) {
+            const uint32_t shift = r2Shift(stage, f), sx = shift & 0xffffu, sy = shift >> 16;
+            windows = std::max(windows, ((lw(l) + sx + 7) / 8) * ((lh(l) + sy + 7) / 8));
+        }
+        return windows;
+    }
+    bool chains(unsigned stage) const { return chained[stage] || (stage + 1 < R2Network && chained[stage + 1]); }   // runs the "chain" shader
+    // Which stages wait for their input window by window instead of behind a barrier. D4R_ENGINE_RR_CHAIN: a hexadecimal mask
+    // of the stages without the barrier before them (0: every barrier)
+    void planChains(bool never) {
+        for (unsigned stage = 0; stage < R2Network; ++stage) regions[stage] = model.stages[stage].pointers;
+        const char* mask = std::getenv("D4R_ENGINE_RR_CHAIN");
+        const uint32_t wanted = mask ? static_cast<uint32_t>(std::strtoul(mask, nullptr, 16)) : R2ChainMask;
+        if (never || !model.merged || std::getenv("D4R_ENGINE_RR_ARENA_SNAP")) return;
+        bool any = false;
+        for (unsigned stage = 1; stage < R2Network; ++stage)
+            any |= chained[stage] = (wanted >> stage & 1u) && model.stages[stage].chained.handle && model.stages[stage - 1].chained.handle;
+        if (any) chainRegions();
+    }
     struct Resource { VkImageView view = VK_NULL_HANDLE; bool linear = false; bool game = false; VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL; };
     // what a stage's texture or surface at an argument offset is, for frame parity `par` (the capture's wiring;
     // filter modes are NGX's texture objects'); null view: NGX leaves it unbound
@@ -407,12 +519,22 @@ struct R2Engine {
         cw = iw / 2; ch = ih / 2; qw = (cw + 1) / 2; qh = (ch + 1) / 2;
         // tiles: columns of at most 720 and rows of at most 1620 intermediate pixels, 4 pixels of overlap inside
         nx = (iw + 719) / 720; ny = (ih + 1619) / 1620;
-        for (uint32_t ty = 0; ty < ny; ++ty)
-            for (uint32_t tx = 0; tx < nx; ++tx) {
-                const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx, y0 = ty * ih / ny, y1 = (ty + 1) * ih / ny;
-                src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? y0 - 4 : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
-                dst.push_back({tx * ow / nx, ty * oh / ny, (tx + 1) * ow / nx, (ty + 1) * oh / ny});
-            }
+        const auto cut = [&] {
+            for (uint32_t ty = 0; ty < ny; ++ty)
+                for (uint32_t tx = 0; tx < nx; ++tx) {
+                    const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx, y0 = ty * ih / ny, y1 = (ty + 1) * ih / ny;
+                    src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? y0 - 4 : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
+                    dst.push_back({tx * ow / nx, ty * oh / ny, (tx + 1) * ow / nx, (ty + 1) * oh / ny});
+                }
+        };
+        cut();
+        // The filter does its pixels in twos from the tile's corner on, so a tile that starts at an odd pixel (3440x1440)
+        // pairs them differently from one tile for everything: such sizes keep the tiles
+        const char* chain = std::getenv("D4R_ENGINE_RR_CHAIN");
+        turns = model.stages[R2Post].chained.handle && model.stages[R2Down].chained.handle && !post32 && !arenaAddress &&
+            !(chain && !(std::strtoul(chain, nullptr, 16) >> R2Post & 1u)) &&
+            std::all_of(src.begin(), src.end(), [](const auto& r) { return r.x0 % 2 == 0 && r.y0 % 2 == 0; });
+        if (turns) { nx = ny = 1; src.clear(); dst.clear(); cut(); }
         maxW = maxH = 0;
         for (const auto& r : src) { maxW = std::max(maxW, r.x1 - r.x0); maxH = std::max(maxH, r.y1 - r.y0); }
         unit = static_cast<uint64_t>(w0) * h0 / 32;
@@ -433,17 +555,18 @@ struct R2Engine {
         // encoder 0's regions ("s3" models) and from the end of its last region on (a region ends at the next region's
         // start). Saves 105 MB at 720p -> 4K. D4R_ENGINE_RR_ARENA keeps the regions apart, so that dumps show the
         // network's regions as NGX leaves them.
-        std::vector<uint32_t> starts{R2ArenaUnits};
+        planChains(arenaAddress || debug);
+        std::vector<uint32_t> starts{arenaUnits};
         for (unsigned stage = 0; stage < R2Network; ++stage)
-            for (const auto& [offset, units] : model.stages[stage].pointers) starts.push_back(static_cast<uint32_t>(std::lround(units)));
+            for (const auto& [offset, units] : regions[stage]) starts.push_back(static_cast<uint32_t>(std::lround(units)));
         std::sort(starts.begin(), starts.end());
         auto regionEnd = [&](uint32_t start) { return *std::upper_bound(starts.begin(), starts.end(), start); };
         uint32_t netOutStart = 0, enc0End = 0;
-        for (const auto& [offset, units] : model.stages[R2Dec0B].pointers)
+        for (const auto& [offset, units] : regions[R2Dec0B])
             if (offset == 64) netOutStart = static_cast<uint32_t>(std::lround(units));
-        for (unsigned stage : {R2Enc0, R2Gather})
+        if (model.gather) for (unsigned stage : {R2Enc0, R2Gather})
             for (const auto& [offset, units] : model.stages[stage].pointers) enc0End = std::max(enc0End, regionEnd(static_cast<uint32_t>(std::lround(units))));
-        const uint64_t arenaBytes = unit * R2ArenaUnits;
+        const uint64_t arenaBytes = unit * arenaUnits;
         const uint32_t before = debug ? 0 : static_cast<uint32_t>(std::min<uint64_t>(slots, unit * netOutStart / tileBytes));
         for (uint32_t k = 0; k < slots; ++k) slotAt.push_back(k < before ? tileBytes * k : arenaBytes + tileBytes * (k - before));
         tileB = tilePixels * 4;
@@ -491,13 +614,8 @@ struct R2Engine {
         for (unsigned stage = 0; stage < R2Network; ++stage) {
             const auto& st = model.stages[stage];
             if (st.phaseFile[0].empty()) continue;   // the model has no four-phase form of this stage
-            const int l = R2Level[stage];
-            uint32_t windows = 0;
-            for (uint32_t f = 0; f < 2; ++f) {
-                const uint32_t shift = r2Shift(stage, f), sx = shift & 0xffffu, sy = shift >> 16;
-                windows = std::max(windows, ((lw(l) + sx + 7) / 8) * ((lh(l) + sy + 7) / 8));
-            }
-            split[stage] = windows <= splitWindows;
+            const uint32_t windows = stageWindows(stage);
+            split[stage] = windows <= splitWindows && !chained[stage] && !(stage + 1 < R2Network && chained[stage + 1]);
             records[stage] = split[stage] || arenaAddress;
             if (records[stage]) recordBytes = std::max(recordBytes, uint64_t(windows) * st.recordWords * 4);
         }
@@ -507,7 +625,18 @@ struct R2Engine {
             for (unsigned stage = 0; stage < R2Network; ++stage)
                 for (unsigned other = 0; other < R2Network && !records[stage]; ++other)
                     records[stage] = records[other] && R2Level[other] == R2Level[stage];
-        const uint64_t arenaTotal = std::max({tileEnd, model.gather ? tail + gatherTail : 0, recordsAt + recordBytes});
+        uint64_t arenaTotal = std::max({tileEnd, model.gather ? tail + gatherTail : 0, recordsAt + recordBytes});
+        for (unsigned stage = 0; stage + 1 < R2Network; ++stage)
+            if (chained[stage + 1]) {
+                arenaTotal = (arenaTotal + 255) & ~uint64_t(255);
+                flagsAt[stage] = static_cast<uint32_t>(arenaTotal / 4);
+                arenaTotal += uint64_t(stageWindows(stage)) * R2FlagStride * 4;
+            }
+        if (turns) {
+            arenaTotal = (arenaTotal + 255) & ~uint64_t(255);
+            rowsAt = static_cast<uint32_t>(arenaTotal / 4);
+            arenaTotal += (maxH + 31) / 32 * 4;
+        }
         if (arenaTotal > 0xffffffffull) throw std::runtime_error("Ray Reconstruction: the render size is too large for the arena");
         arena.create(d, arenaTotal, storage | (std::getenv("D4R_ENGINE_RR_ARENA_SNAP") ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u), debug, arenaAddress);
         // debugging: D4R_ENGINE_RR_ARENA_SNAP=1, the arena after every network stage (host-visible)
@@ -523,10 +652,16 @@ struct R2Engine {
         for (unsigned i = 0; i < R2Network; ++i) {
             blocks[i] = model.stages[i].args;
             if (records[i]) blocks[i].resize(std::max<size_t>(blocks[i].size(), 108));   // argument 104: the phases' records
+            if (chains(i)) blocks[i].resize(std::max<size_t>(blocks[i].size(), 4 * model.stages[i].flowWord + 32));   // rr2_flow.glsl
             paramAt[i] = place(blocks[i].size());
         }
         postBlocks.assign(tiles, model.stages[post32 ? R2Post32 : R2Post].args); downBlocks.assign(tiles, model.stages[R2Down].args);
         if (model.particles) downPBlocks.assign(tiles, model.stages[R2DownP].args);
+        if (turns)
+            for (const auto& [stage, block] : {std::pair{R2Post, &postBlocks[0]}, std::pair{R2Down, &downBlocks[0]}}) {
+                block->resize(std::max<size_t>(block->size(), 4 * model.stages[stage].flowWord + 4));
+                put32(*block, 4 * model.stages[stage].flowWord, rowsAt);
+            }
         for (size_t i = 0; i < tiles; ++i) {
             postAt.push_back(place(postBlocks[i].size())); downAt.push_back(place(downBlocks[i].size()));
             if (model.particles) downPAt.push_back(place(downPBlocks[i].size()));
@@ -559,7 +694,7 @@ struct R2Engine {
             if (records[stage]) put32(p, 104, static_cast<uint32_t>(recordsAt));
             put32(p, 0, lw(l)); put32(p, 4, lh(l));
             putF(p, 84, 1.0f / static_cast<float>(lw(l))); putF(p, 88, 1.0f / static_cast<float>(lh(l)));
-            for (const auto& [offset, units] : model.stages[stage].pointers)
+            for (const auto& [offset, units] : regions[stage])
                 put64(p, offset, static_cast<uint64_t>(std::llround(units * static_cast<double>(unit))));
         }
         const float fr = static_cast<float>(rw), fh = static_cast<float>(rh), fiw = static_cast<float>(iw), fih = static_cast<float>(ih);
@@ -578,7 +713,7 @@ struct R2Engine {
         put32(p, 1076, rw); put32(p, 1080, rh);
         // the network's output for the output stage: dec0_1's argument 64
         uint64_t netOut = 0;
-        for (const auto& [offset, units] : model.stages[R2Dec0B].pointers)
+        for (const auto& [offset, units] : regions[R2Dec0B])
             if (offset == 64) netOut = static_cast<uint64_t>(std::llround(units * static_cast<double>(unit)));
         const uint32_t postCount = ((maxW + 15) / 16) * ((maxH + 31) / 32);
         for (size_t i = 0; i < tiles; ++i) {
@@ -693,6 +828,23 @@ struct R2Engine {
         const float fow = static_cast<float>(ow), foh = static_cast<float>(oh);
         const float pj[2] = {rst ? 0.0f : prevJitter[0], rst ? 0.0f : prevJitter[1]};
         for (unsigned stage = 0; stage < R2Network; ++stage) put32(blocks[stage], 80, r2Shift(stage, f));
+        for (unsigned stage = 0; stage < R2Network; ++stage) {
+            if (!chains(stage)) continue;
+            auto& p = blocks[stage];
+            auto grid = [&](unsigned i) {
+                const int l = R2Level[i];
+                const uint32_t shift = r2Shift(i, f);
+                return std::pair<uint32_t, uint32_t>{(lw(l) + (shift & 0xffffu) + 7) / 8, (lh(l) + (shift >> 16) + 7) / 8};
+            };
+            const uint32_t at = 4 * model.stages[stage].flowWord;
+            put32(p, at, chained[stage] ? flagsAt[stage - 1] : 0u);
+            put32(p, at + 4, stage + 1 < R2Network && chained[stage + 1] ? flagsAt[stage] : 0u);
+            put32(p, at + 24, grid(stage).first); put32(p, at + 28, f + 1);
+            if (!chained[stage]) continue;
+            const int from = R2Level[stage - 1], to = R2Level[stage];
+            put32(p, at + 8, grid(stage - 1).first); put32(p, at + 12, grid(stage - 1).second);
+            put32(p, at + 16, r2Shift(stage - 1, f)); put32(p, at + 20, from < to ? 1u : from > to ? 2u : 0u);
+        }
         auto& p = blocks[R2Enc0];
         putF(p, 392, pj[0]); putF(p, 396, pj[1]); putF(p, 400, settings.jitter[0]); putF(p, 404, settings.jitter[1]);
         putF(p, 440, pj[0] / fr); putF(p, 444, pj[1] / fh);
@@ -867,6 +1019,7 @@ struct R2Engine {
         }
         stamp(0);
         memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (turns) vkCmdFillBuffer(cb, arena.handle, VkDeviceSize(rowsAt) * 4, (maxH + 31) / 32 * 4, 0);
         std::vector<uint8_t> all(paramBytes);
         auto put = [&](VkDeviceSize at, const void* data, size_t bytes) { std::memcpy(all.data() + at, data, bytes); };
         for (unsigned i = 0; i < R2Network; ++i) put(paramAt[i], blocks[i].data(), blocks[i].size());
@@ -945,8 +1098,8 @@ struct R2Engine {
                     step();
                 }
             } else {
-                dispatch(cb, st.pipeline, b.network[stage][cur], (gx + st.group - 1) / st.group, gy);
-                step();
+                dispatch(cb, chains(stage) ? st.chained : st.pipeline, b.network[stage][cur], (gx + st.group - 1) / st.group, gy);
+                if (stage + 1 == R2Network || !chained[stage + 1]) step();
             }
             stageStamp();
             snapArena(cb, stage);
@@ -959,7 +1112,27 @@ struct R2Engine {
         // group g: its post passes, then (after one barrier) its down passes together with group g + 1's post passes
         const bool particles = b.images.colorBeforeParticles != VK_NULL_HANDLE;
         const size_t tiles = src.size(), groups = (tiles + tileGroup - 1) / tileGroup;
-        for (size_t g = 0; g <= groups; ++g) {
+        if (turns && !particles) {
+            // a band: 6 rows of 32 filtered pixels, then the 8 rows of 16 output pixels of the band before. The last ones
+            // run beside the pooling pass, after a barrier, which that needs
+            const uint32_t postRows = (maxH + 31) / 32, downRows = (oh + 15) / 16;
+            const auto rows = [&](unsigned stage, VkDescriptorSet set, uint32_t x, uint32_t from, uint32_t count, uint32_t total) {
+                if (from >= total) return;
+                const Pipeline& p = model.stages[stage].chained;
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, nullptr);
+                vkCmdDispatchBase(cb, 0, from, 0, x, std::min(count, total - from), 1);
+            };
+            const uint32_t bands = (postRows + 5) / 6;
+            for (uint32_t band = 0; band < bands; ++band) {
+                rows(R2Post, b.post[0][cur], (maxW + 15) / 16, 6 * band, 6, postRows);
+                if (band) rows(R2Down, b.down[0], (ow + 15) / 16, 8 * (band - 1), 8, downRows);
+            }
+            step();
+            rows(R2Down, b.down[0], (ow + 15) / 16, 8 * (bands - 1), downRows, downRows);
+            stageStamp();
+        }
+        else for (size_t g = 0; g <= groups; ++g) {
             if (g > 0)
                 for (size_t i = (g - 1) * tileGroup; i < std::min(tiles, g * tileGroup); ++i) {
                     if (!noDown) dispatch(cb, model.stages[particles ? R2DownP : R2Down].pipeline, particles ? b.downP[i][cur] : b.down[i],

@@ -13,10 +13,19 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_quad : require
+#extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer ParamBlock { uint w[]; } param;
+#ifdef ROWS_ARG   // in turns with the downsampler, without a barrier (rows64.glsl)
+layout(set = 0, binding = 2, std430) coherent buffer Arena16 { uint16_t h[]; } arena16;
+layout(set = 0, binding = 2, std430) coherent buffer Arena32 { uint w[]; } arena;
+#define ROWS_BUFFER arena.w
+#define ROWS_FIRST param.w[ROWS_ARG]
+#include "../rows64.glsl"
+#else
 layout(set = 0, binding = 2, std430) buffer Arena16 { uint16_t h[]; } arena16;
 layout(set = 0, binding = 2, std430) buffer Arena32 { uint w[]; } arena;
+#endif
 layout(set = 0, binding = 3) uniform sampler2D FEAT;      // the network's three features
 layout(set = 0, binding = 4) uniform sampler2D MVW;       // the four motion vectors' weights
 layout(set = 0, binding = 5) uniform sampler2D KERNEL;    // the texels' Gaussians
@@ -150,7 +159,9 @@ void main()
     const float dx0 = b0.x + 0.5 - s0.x;
     const vec2 dy = b0.y + 0.5 - vec2(s0.y, s1.y);   // (the lower pixel uses the upper one's rows)
     const uint tex0 = uint(12 * (int(b0.y) + 1 - first.y) + int(b0.x) + 1 - first.x);
-    vec3 col0 = vec3(0.0), col1 = vec3(0.0), feat0 = vec3(0.0), feat1 = vec3(0.0);
+    // colour r g, colour b and feature 0, features 1 and 2: the sums in packed binary16, as the kernel's (v_pk_fma_f16 adds
+    // two channels in the 2.1 cycles in which v_fma_mix_f32 adds one)
+    f16vec2 a0 = f16vec2(0.0), b_0 = f16vec2(0.0), c0 = f16vec2(0.0), a1 = f16vec2(0.0), b_1 = f16vec2(0.0), c1 = f16vec2(0.0);
     float ws0 = 0.0, ws1 = 0.0;
     [[unroll]] for (int i = 0; i < 4; ++i) {
         const float dx = dx0 + float(i - 1), dxx = dx * dx;
@@ -162,12 +173,12 @@ void main()
             const float u = dx * XY[t], q = dxx * float(k.x);
             const float g0 = exp2(fma(dy0, fma(dy0, float(k.y), u), q)), g1 = exp2(fma(dy1, fma(dy1, float(k.y), u), q));
             ws0 += g0; ws1 += g1;
-            col0 = vec3(fma(float(rg.x), g0, col0.x), fma(float(rg.y), g0, col0.y), fma(float(bf.x), g0, col0.z));
-            col1 = vec3(fma(float(rg.x), g1, col1.x), fma(float(rg.y), g1, col1.y), fma(float(bf.x), g1, col1.z));
-            feat0 = vec3(fma(float(bf.y), g0, feat0.x), fma(float(ff.x), g0, feat0.y), fma(float(ff.y), g0, feat0.z));
-            feat1 = vec3(fma(float(bf.y), g1, feat1.x), fma(float(ff.x), g1, feat1.y), fma(float(ff.y), g1, feat1.z));
+            const f16vec2 h0 = f16vec2(float16_t(g0)), h1 = f16vec2(float16_t(g1));
+            a0 = fma(rg, h0, a0); b_0 = fma(bf, h0, b_0); c0 = fma(ff, h0, c0);
+            a1 = fma(rg, h1, a1); b_1 = fma(bf, h1, b_1); c1 = fma(ff, h1, c1);
         }
     }
+    const vec3 col0 = vec3(a0, b_0.x), col1 = vec3(a1, b_1.x), feat0 = vec3(b_0.y, c0), feat1 = vec3(b_1.y, c1);
 
     const ivec2 size = ivec2(PI(148), PI(152)), end = min(size, ivec2(PI(184), PI(188))), tile = ivec2(PI(192), PI(196));
     const bool x_ = px0.x < end.x, in0 = x_ && px0.y < end.y, in1 = x_ && px1.y < end.y;
@@ -198,4 +209,7 @@ void main()
     sum += subgroupQuadSwapHorizontal(sum); cnt += subgroupQuadSwapHorizontal(cnt);
     [[branch]] if ((px0.x & 1) == 0 && cnt > 0.0 && all(lessThan(px0 >> 1, (size + 1) >> 1)))
         imageStore(HALF_OUT, px0 >> 1, vec4(curve3(sum / cnt) * 0.40816324949264526, 1.0));
+#ifdef ROWS_ARG
+    rowSignal(int(gl_WorkGroupID.y));
+#endif
 }
