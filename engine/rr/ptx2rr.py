@@ -83,18 +83,9 @@ float lg2_ftz(float x) { return log2(abs(x) < 1.17549435e-38 ? 0.0 : x); }
 // PTX .relu: negative results become +0, NaN stays NaN
 f16vec2 relu2(f16vec2 v) { return f16vec2(v.x < 0.0hf ? 0.0hf : v.x, v.y < 0.0hf ? 0.0hf : v.y); }
 float16_t relu1(float16_t v) { return v < 0.0hf ? 0.0hf : v; }
-// An integer fetch outside the image returns zero (one unsigned comparison per axis: a negative coordinate is above
-// every size). With robustImageAccess2 the image load returns zero there itself, except for a w component the format
-// lacks, which it returns as one: the runtime sets RR_ROBUST_IMAGES when the device has it enabled (vkd3d-proton
-// always does), and only a fetch whose w is used still needs the image's size. The runtime sets constant 0 on every
-// stage of a Ray Reconstruction model (engine/runtime_rr.inc), so no other RR shader may use that id.
-layout(constant_id = 0) const bool RR_ROBUST_IMAGES = false;
-vec4 fetch0(sampler2D t, ivec2 c)
-{
-    const bool out_ = any(greaterThanEqual(uvec2(c), uvec2(textureSize(t, 0))));
-    if (RR_ROBUST_IMAGES) { const vec4 v = texelFetch(t, c, 0); return vec4(v.xyz, out_ ? 0.0 : v.w); }
-    return out_ ? vec4(0.0) : texelFetch(t, c, 0);
-}
+// An integer fetch outside the image returns the nearest texel inside it: CUDA applies the texture's address mode, and
+// NGX creates every texture of the denoiser with clamp.
+vec4 fetch0(sampler2D t, ivec2 c) { return texelFetch(t, clamp(c, ivec2(0), textureSize(t, 0) - 1), 0); }
 // x + copysign(0.5, x) rounded toward zero and then truncated: round half away from zero, exactly
 float round_half_away(float x) { float t = trunc(x); return abs(x - t) >= 0.5 ? t + sign(x) : t; }
 uint PARAM32(uint o) { return param.w[o >> 2]; }
@@ -853,10 +844,7 @@ class RRT(base.T):
         off = self.handle_off(h)
         self.textures.add(off)
         if 'base' in o and o[-1] == 's32':
-            # an integer fetch outside the image: CUDA applies the texture's address mode (clamp for every denoiser
-            # texture), but the reference this engine is checked against is ZLUDA, whose image load returns zero there
-            # (zluda_ptx_impl.cpp fetch_2D). The output stage's specular reprojection reads such neighbours at the image
-            # border: with clamp its surfaces were 99.92% identical to the capture, with zero 99.997% (capDX, 2026-10-12)
+            # clamped to the image, the address mode NGX gives every texture here (ZLUDA's image load returns zero)
             fetch = f'fetch0(T{off}, ivec2({self.val(c[0], "s32")}, {self.val(c[1], "s32")}))'
         elif ('base' in o or o[0] == '2d') and o[-1] == 'f32':   # tex.2d: no derivatives in a kernel, level 0
             fetch = f'textureLod(T{off}, vec2({self.val(c[0], "f32")}, {self.val(c[1], "f32")}), 0.0)'

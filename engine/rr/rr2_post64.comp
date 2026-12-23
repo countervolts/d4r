@@ -48,13 +48,6 @@ vec3 uncurve3(vec3 y, float n)   // y * n, limited to [LOW, HIGH] -> L
 {
     return exp2(clamp(y * (n * UNCURVE), vec3(LOW * UNCURVE), vec3(HIGH * UNCURVE))) - 1.0;
 }
-// an integer fetch outside the image is zero (constant 0: the image load does that itself, engine/runtime_rr.inc)
-layout(constant_id = 0) const bool RR_ROBUST_IMAGES = false;
-vec4 fetch0(sampler2D t, ivec2 c)
-{
-    if (RR_ROBUST_IMAGES) return texelFetch(t, c, 0);   // (w: see MV03's use)
-    return any(greaterThanEqual(uvec2(c), uvec2(textureSize(t, 0)))) ? vec4(0.0) : texelFetch(t, c, 0);
-}
 
 struct Cand { float w; vec2 mv; };
 void order(inout Cand a, inout Cand b)   // the larger weight first
@@ -91,10 +84,10 @@ void blend(ivec2 px, vec2 src, vec2 invIn, float ws, vec3 col, vec3 feat, out ve
     const float e0 = expo.e[0], e1 = expo.e[1], e2 = expo.e[2];
     const float n = 1.0 / max(ws, EPS);
     const vec3 cur = uncurve3(col, n);
-    const ivec2 at = ivec2(floor(src));
+    const ivec2 at = clamp(ivec2(floor(src)), ivec2(0), ivec2(PI(168), PI(172)) - 1);   // (the jitter can leave the image)
     const vec2 uv = src * invIn;
-    const vec4 mvw = textureLod(MVW, uv, 0.0), m03 = fetch0(MV03, at);
-    Cand c0 = Cand(mvw.x, m03.xy), c1 = Cand(mvw.y, textureLod(MV1, uv, 0.0).xy), c2 = Cand(mvw.z, fetch0(MV2, at).xy),
+    const vec4 mvw = textureLod(MVW, uv, 0.0), m03 = texelFetch(MV03, at, 0);
+    Cand c0 = Cand(mvw.x, m03.xy), c1 = Cand(mvw.y, textureLod(MV1, uv, 0.0).xy), c2 = Cand(mvw.z, texelFetch(MV2, at, 0).xy),
          c3 = Cand(mvw.w, m03.zw);
     order(c0, c1); order(c2, c3); order(c0, c2); order(c1, c3); order(c1, c2);
     const float w0 = clamp(c0.w, 0.0, 1.0), w1 = clamp(c1.w, 0.0, 1.0), w2 = clamp(c2.w, 0.0, 1.0), w3 = clamp(c3.w, 0.0, 1.0);

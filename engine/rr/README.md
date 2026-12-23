@@ -191,7 +191,7 @@ handles' presence. With both bound the network is identical to the capture on ev
 stage then differs from the CUDA path on the image's border pixels only (63-67 dB on temporal frames): NVIDIA's
 kernel fetches neighbours outside the image there, CUDA clamps such integer fetches to the edge (every denoiser
 texture's address mode is clamp; the translation and rrsim do the same), and ZLUDA's image load returns zero. With
-zero outside the image the stage matches the capture like before (99.997%); the engine keeps CUDA's clamp.
+zero outside the image the stage matches the capture like before (99.997%); the engine keeps CUDA's clamp (`fetch0`).
 
 Exact speed-ups since the first native build, all bit-identical per stage: conversions kept by NoContraction instead of
 an opaque OR, the MLP activation and its FP8 conversion from a 64 KiB table (`enc1_pack.act_table`), FP8 conversions in
@@ -233,7 +233,8 @@ Found on harness captures (`D4R_HARNESS_RR_EXTRA=particles,sss`, `D4R_HARNESS_RR
 | `DLSS.Use.HW.Depth = 1` | encoder 0 byte 980, output stage byte 443 |
 | preset hint | 5 runs preset E; every other value (0-4, 6, 0x80000002, 0x80000005) runs preset D |
 
-Integer texture fetches outside the image return zero (`fetch0`), which is what the reference does; CUDA would clamp.
+Integer texture fetches outside the image returned zero for this comparison, which is what the reference (ZLUDA) does.
+They clamp to the image now, as with CUDA, so the border pixels differ from that reference.
 With Cyberpunk's set (hit distance, particles, subsurface guide, hardware depth) the engine's presented image is
 byte-identical to the CUDA path through the shim on the frames the harness can compare (640x360 -> 1920x1080), and
 with RE Requiem's set the network is identical on every frame (output 107-109 dB). At 1280x720 and 1920x1080 -> 4K
@@ -689,11 +690,9 @@ The steps above were measured one after another before the RDNA2 preset E / F ch
 models built from the branch these changes sit on, 6 interleaved runs: opt-in build 3.128 -> 3.024 ms, default build
 3.256 -> 3.147, exact build 4.080 -> 4.004 (4 runs); presets D / E at level 3 3.383 -> 3.320 / 3.390 -> 3.287.
 
-- The fetch: the reference reads an integer texel outside the image as zero. With `robustImageAccess2` the image load
-  already returns zero there, except for a w component the format lacks, which comes back as one. The runtime sets
-  specialization constant 0 (`RR_ROBUST_IMAGES`) when the device has the feature enabled: the shim reads it from
-  vkd3d-proton's device features (vkd3d-proton requires robustness2; the shim logs `robustImageAccess2 enabled`),
-  `d4r-rr` with `D4R_RR_TEST_ROBUST2=1`. Otherwise, and with models built before this change, nothing changes.
+- The fetch: the reference reads an integer texel outside the image as zero, and with `robustImageAccess2` the image
+  load does that itself (specialization constant 0, `RR_ROBUST_IMAGES`). No longer used: the fetches clamp to the image
+  as NGX's textures do. The runtime still sets the constant, for models built before that.
 - Decoder 0's second kernel on one wave hands r and the MLP sum to the translated tail through 4 KiB of shared
   memory, half the window's tokens at a time. Only the opt-in build uses it: in the guarded build the tail's `kc[2]`
   comes out as a NaN of the other sign on the stress inputs, because the sign of a product of two NaNs follows the
