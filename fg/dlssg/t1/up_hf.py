@@ -29,7 +29,7 @@ void main() {
     uint z = gl_WorkGroupID.z;
     if (z > 2u)
         return;     // never launched so (the PTX would use undefined registers)
-    uint b = 24u * z;
+    uint b = 24u * z;               // pointer parameters: 0 24 48 72 96 120
     uint64_t op = nvx_p64(72u + b), ip = nvx_p64(0u + b);
     uint r117 = nvx_p32(12u + b), r116 = nvx_p32(16u + b), r115 = nvx_p32(20u + b);
     uint r114 = nvx_p32(84u + b), r118 = nvx_p32(88u + b), r119 = nvx_p32(92u + b);

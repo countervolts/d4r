@@ -287,7 +287,9 @@ void setupCubin(const std::wstring& dir)
     c.accFast = !exact && iniUInt(L"AccFast", 1) != 0;
     c.texHw = !exact && iniUInt(L"TexHw", 1) != 0;
     c.groups = iniUInt(L"Groups", 1) != 0;
-    c.groupsFirst = iniUInt(L"GroupsFirst", fgCacheRdna4(c.cacheDir) ? 1 : 0) != 0;
+    // off: a launch group (Vulkan only) costs the DXIL route two hand-offs, more than the group saves. RX 9070 XT, 1440p,
+    // GPU ms per real frame with / without: full 2x 3.52 / 2.80, 4x 7.09 / 5.90; Lite 2x 2.07 / 1.56, 4x 2.58 / 2.08
+    c.groupsFirst = iniUInt(L"GroupsFirst", 0) != 0;
     c.trace = iniUInt(L"Trace", 0) != 0;
     c.gpuSync = iniUInt(L"GpuSync", 1) != 0;
     c.splitBarriers = iniUInt(L"SplitBarriers", 0) != 0;

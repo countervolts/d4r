@@ -265,6 +265,7 @@ struct PipeKey {
 };
 
 struct CuFunction {
+    std::string tlabel;   // [Host] KernelTiming: name and module
     CuModule* module = nullptr;
     std::string name, gkey;
     KernelMeta meta;
@@ -1313,7 +1314,7 @@ uint64_t g_ptrHeapBytes = 256ull << 20;
 // Buffers on the game's device that are not in a pointer heap (any thread, any creator): the DXIL route must not run
 // a launch that reaches one (rt.hlsl clamps every offset into the heap: such an access reads or writes the wrong
 // memory). In the harness DLSS-G creates every buffer itself, inside its calls, so there are none; in a game there are.
-struct OutsideBuf { uint64_t end; std::string how; };
+struct OutsideBuf { uint64_t end; std::string how; bool bindable; };   // bindable: a committed default-heap UAV buffer
 thread_local int t_inCommitted = 0;   // inside pCommitted: its own placed buffers and spans are not noted (lock held)
 std::map<uint64_t, OutsideBuf> g_outside;   // start VA -> buffer
 std::mutex g_outsideLock;
@@ -1366,7 +1367,8 @@ void noteBuffer(HRESULT hr, REFIID riid, void** ppv, const D3D12_RESOURCE_DESC* 
                  t_fg ? " inside DLSS-G's call" : " outside DLSS-G's calls");
     else
         snprintf(b, sizeof b, "%s buffer of %llu bytes", how, (unsigned long long)d->Width);
-    g_outside[va] = OutsideBuf{va + d->Width, b};
+    g_outside[va] = OutsideBuf{va + d->Width, b, heapType == D3D12_HEAP_TYPE_DEFAULT && !strcmp(how, "committed") &&
+                                                    (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)};
     if (logged++ < 48) logf("outside the pointer heap: 0x%llx: %s", (unsigned long long)va, b);
 }
 
@@ -2866,6 +2868,96 @@ bool dxWanted(const CuFunction& fn)
     return list.find("," + fn.name + ",") != std::string::npos || list.find(",*,") != std::string::npos;
 }
 
+// [Host] KernelTiming on the DXIL route: a timestamp after every dispatch. A segment starts wherever the route binds its
+// state (once per evaluate, again after other D3D12 work in the list); the next segment's list resolves it, and it is
+// read 256 segments later, when its list has long finished. A summary every 1000 segments, as on the Vulkan route.
+struct DxTiming {
+    static const uint32_t kQ = 65536;
+    struct Seg { uint64_t first, end; };
+    bool tried = false;
+    ID3D12QueryHeap* heap = nullptr;
+    ID3D12Resource* rb = nullptr;
+    const uint64_t* map = nullptr;
+    double msPerTick = 0, total = 0;
+    uint64_t next = 0, done = 0;
+    std::vector<std::string> label;
+    std::vector<Seg> open;          // resolved in order, read from the front
+    std::map<std::string, std::pair<double, uint64_t>> t;
+};
+DxTiming g_dxt;
+
+void dxStamp(List* t, const CuFunction* fn)
+{
+    using EndQ = void(STDMETHODCALLTYPE*)(List*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT);
+    using Resolve = void(STDMETHODCALLTYPE*)(List*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT, UINT, ID3D12Resource*, UINT64);
+    DxTiming& x = g_dxt;
+    if (!x.tried) {
+        x.tried = true;
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, DxTiming::kQ, 0};
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = DxTiming::kQ * 8ull;
+        rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_COMMAND_QUEUE_DESC cq{t->GetType()};
+        ID3D12CommandQueue* q = nullptr;
+        UINT64 f = 0;
+        if (SUCCEEDED(g.d3d->CreateCommandQueue(&cq, __uuidof(ID3D12CommandQueue), (void**)&q))) {
+            q->GetTimestampFrequency(&f);
+            q->Release();
+        }
+        if (f && SUCCEEDED(g.d3d->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void**)&x.heap)) &&
+            SUCCEEDED(g.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                     __uuidof(ID3D12Resource), (void**)&x.rb)))
+            x.rb->Map(0, nullptr, (void**)&x.map);
+        x.msPerTick = f ? 1000.0 / (double)f : 0;
+        x.label.resize(DxTiming::kQ);
+        logf("DXIL route: kernel timing %s", x.map ? "on" : "unavailable");
+    }
+    if (!x.map) return;
+    if (!fn) {
+        if (!x.open.empty() && x.open.back().end > x.open.back().first) {
+            const DxTiming::Seg& p = x.open.back();
+            const UINT at = (UINT)(p.first % DxTiming::kQ);
+            orig<Resolve>(t, 54)(t, x.heap, D3D12_QUERY_TYPE_TIMESTAMP, at, (UINT)(p.end - p.first), x.rb, at * 8ull);
+        }
+        while (x.open.size() > 256) {
+            const DxTiming::Seg p = x.open.front();
+            x.open.erase(x.open.begin());
+            for (uint64_t i = p.first + 1; i < p.end; i++) {
+                const uint64_t a = x.map[(i - 1) % DxTiming::kQ], b = x.map[i % DxTiming::kQ];
+                if (b < a || b - a > (uint64_t)(100 / x.msPerTick)) continue;
+                auto& e = x.t[x.label[i % DxTiming::kQ]];
+                e.first += (double)(b - a) * x.msPerTick;
+                e.second++;
+                x.total += (double)(b - a) * x.msPerTick;
+            }
+            if (++x.done % 1000) continue;
+            std::vector<std::pair<double, std::string>> v;
+            for (auto& k : x.t) v.push_back({k.second.first, k.first});
+            std::sort(v.rbegin(), v.rend());
+            std::string out;
+            char buf[256];
+            for (auto& e : v) {
+                snprintf(buf, sizeof buf, "\n  %8.4f ms  %6.2f  %s", e.first / 1000, (double)x.t[e.second].second / 1000, e.second.c_str());
+                out += buf;
+            }
+            logf("DXIL kernel timing, last 1000 segments: %.4f ms per segment (ms, dispatches per segment)%s", x.total / 1000, out.c_str());
+            x.t.clear();
+            x.total = 0;
+        }
+        if (x.next % DxTiming::kQ + 1024 > DxTiming::kQ) x.next += DxTiming::kQ - x.next % DxTiming::kQ;   // no segment wraps
+        x.open.push_back({x.next, x.next});
+    }
+    if (x.open.empty() || x.open.back().end - x.open.back().first >= 1000) return;
+    const UINT q = (UINT)(x.next % DxTiming::kQ);
+    if (fn) x.label[q] = fn->name + "[" + fn->module->hash.substr(0, 8) + "]";
+    orig<EndQ>(t, 53)(t, x.heap, D3D12_QUERY_TYPE_TIMESTAMP, q);
+    x.open.back().end = ++x.next;
+}
+
 // records fn as a D3D12 dispatch into the list (the Vulkan batch ends before it); false: the Vulkan route runs it
 bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize);
 
@@ -2971,6 +3063,15 @@ static void dxCollectExactP64Offsets(CuFunction& fn, std::string_view sv)
     std::vector<uint32_t> offsets;
     bool exact = true;
     size_t pos = 0;
+    // a T1 kernel that computes its offsets (a tensor per grid slice) lists them in a comment
+    constexpr std::string_view kList = "// pointer parameters:";
+    const size_t listed = sv.find(kList);
+    if (listed != std::string_view::npos) {
+        const std::string_view line = sv.substr(listed + kList.size(), sv.find('\n', listed) - listed - kList.size());
+        uint64_t v = 0;
+        for (size_t p = 0; dxParseUintLit(line, p, v);) offsets.push_back((uint32_t)v);
+        pos = sv.size();
+    }
     constexpr std::string_view kNeedle = "nvx_p64(";
     while ((pos = sv.find(kNeedle, pos)) != std::string_view::npos) {
         if (pos > 0 && dxIsIdentChar(sv[pos - 1])) {
@@ -3115,6 +3216,29 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     }
     uint64_t span = ptrHeapSpanVa(first, &spanRes, &spanSize);
     if (!span) return false;
+    // A kernel whose pointers all lie in one buffer of the game's side (DLSS-G's flag that turns interpolation off for a
+    // frame is a 16-byte buffer of Streamline's): that buffer takes the pointer heap's place for this launch. Without it
+    // every evaluate had two hand-offs to the Vulkan route for one 32-bit store. A committed buffer owns at least 64 KB
+    // of memory, so the clamp (rt.hlsl: the last address is the size less 16) may round its size up to that.
+    if (first && fn.dxHasExactP64 && (first < span || first >= span + spanSize)) {
+        uint64_t start = 0;
+        const OutsideBuf* ob = outsideBuf(first, &start);
+        bool all = ob && ob->bindable;
+        for (uint32_t i : fn.dxP64Offsets) {
+            uint64_t v = 0;
+            if (i + 8 <= psize) memcpy(&v, pbuf + i, 8);
+            if (all && v >= (1ull << 32) && v < (1ull << 40) && (v < start || v >= ob->end)) all = false;
+        }
+        if (all) {
+            span = start;
+            spanSize = std::min<uint64_t>((ob->end - start + 65535) & ~65535ull, 1ull << 32);
+            spanRes = nullptr;
+            static std::set<std::string> told;
+            if (told.insert(fn.module->hash + fn.name).second)
+                logf("DXIL route: %s runs on a buffer of the game's side, 0x%llx: %s", fn.name.c_str(),
+                     (unsigned long long)start, ob->how.c_str());
+        }
+    }
     // A real pointer outside the pointer heap (a buffer not created through the redirection): this launch keeps the
     // Vulkan route, which reaches any address. Pointers have large low halves; packed integer pairs (0x50_00000002)
     // do not. Kernels whose translation names its nvx_p64 offsets exactly check only those parameters.
@@ -3182,6 +3306,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
     if (!c->dxBound || c->dxNeedsBarrier) dxUavBarrier(t, spanRes);
     if (!c->dxBound) {
+        if (g_cfg.kernelTiming) dxStamp(t, nullptr);
         ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
         orig<SetHeaps>(t, 28)(t, 2, heaps);
         orig<SetRs>(t, 29)(t, g.dxRs);
@@ -3203,6 +3328,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     }
     orig<SetView>(t, 37)(t, 0, g.dxCb->GetGPUVirtualAddress() + off);
     orig<Disp>(t, 14)(t, grid[0], grid[1], grid[2]);
+    if (g_cfg.kernelTiming) dxStamp(t, &fn);
     c->dxNeedsBarrier = true;
     if (g_splitLog) c->trace += " D:" + fn.name.substr(0, 40);
     if (g_cfg.trace || g.dxLaunches < 4)   // [Host] Trace: every launch, not only the first four
@@ -3692,7 +3818,8 @@ void launch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t b
     vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vk.CmdPushConstants(cmd, g.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes, pc);
     vk.CmdDispatch(cmd, gx, gy, gz);
-    stamp(b, &fn.name);
+    if (fn.tlabel.empty()) fn.tlabel = fn.name + "[" + fn.module->hash.substr(0, 8) + "]";
+    stamp(b, &fn.tlabel);
 }
 
 // ------------------------------------------------------------------------------------------------ clears, resolves
