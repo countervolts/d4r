@@ -193,6 +193,13 @@ try
                              DXGI_FORMAT_R16_FLOAT,          DXGI_FORMAT_R16G16B16A16_FLOAT};
     if (std::getenv("D4R_RR_TMP_MOTION4")) // TMP: the game's RGBA16F motion
         formats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // an albedo the game keeps in a float format is stored as RGBA16F (told by its size), others as RGBA8
+    for (int i : {5, 6})
+    {
+        std::error_code ec;
+        if (std::filesystem::file_size(input + "/0-" + names[i] + ".bin", ec) == uint64_t(rw) * rh * 8 && !ec)
+            formats[i] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
     std::vector<Res> textureSets[4]; // TMP: D4R_RR_TMP_ROTATE input sets, as a game's ping-pong targets
     const int rotate = std::getenv("D4R_RR_TMP_ROTATE") ? std::atoi(std::getenv("D4R_RR_TMP_ROTATE")) : 1;
     for (int k = 0; k < rotate; ++k)
@@ -282,6 +289,8 @@ try
             f >> x;
         if (!f || key != "frame")
             throw std::runtime_error("invalid RR frame");
+        if (float ms; f >> ms) // optional: the game's FrameTimeDeltaInMsec
+            s.frameTimeMs = ms;
         s.reset = reset != 0;
         s.depthInverted = (flags & 1) != 0;
         s.hardwareDepth = (flags & 2) != 0;
