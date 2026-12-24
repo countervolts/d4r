@@ -34,10 +34,23 @@ layout(set = 0, binding = 0, std430) readonly buffer Pb { int W; int Hh; int sx;
 layout(set = 0, binding = 1, std430) readonly buffer W8 { fe4m3vec4 w[]; } w8;
 layout(set = 0, binding = 2, std430) readonly buffer W16 { f16vec4 w[]; } w16;
 layout(set = 0, binding = 2, std430) readonly buffer W16P { f16vec2 w[]; } w16p;
+#ifdef M_CHAIN   // no barrier between the layers (flow64.glsl): its words where the exact shaders' weight offsets are
+layout(set = 0, binding = 3, std430) coherent buffer Ib { fe4m3vec4 a[]; } inb;
+layout(set = 0, binding = 4, std430) coherent buffer Sb { fe4m3vec4 a[]; } skb;
+layout(set = 0, binding = 5, std430) coherent buffer O0 { fe4m3vec4 a[]; } out0;
+layout(set = 0, binding = 6, std430) coherent buffer O1 { fe4m3vec4 a[]; } out1;
+layout(set = 0, binding = 7, std430) coherent buffer Flags { uint w[]; } flow_;
+#define FLOW_WORD(i) p.o[i]
+#define FLOW_W p.W
+#define FLOW_H p.Hh
+#define FLOW_FLAG(i) flow_.w[i]
+#include "flow64.glsl"
+#else
 layout(set = 0, binding = 3, std430) readonly buffer Ib { fe4m3vec4 a[]; } inb;
 layout(set = 0, binding = 4, std430) readonly buffer Sb { fe4m3vec4 a[]; } skb;
 layout(set = 0, binding = 5, std430) writeonly buffer O0 { fe4m3vec4 a[]; } out0;
 layout(set = 0, binding = 6, std430) writeonly buffer O1 { fe4m3vec4 a[]; } out1;
+#endif
 #if KIND == 3
 #define TABLE_AT 18
 layout(set = 0, binding = 7, std430) readonly buffer Ep
@@ -267,6 +280,9 @@ void main()
     const uint tk = (col & 1u) | ((col & 0xCu) >> 1) | ((col & 2u) << 2);
     const uint key0 = (cb >> 1);                // the token of the keys cb, cb + 1; cb + 2 and cb + 3 are 8 further
     const int X0 = 8 * int(gl_WorkGroupID.x) - p.sx, Y0 = 8 * int(gl_WorkGroupID.y) - p.sy;
+#ifdef M_CHAIN
+    flowWait(X0, Y0);
+#endif
     // window w: the lane's token in the block and in the frame, and the position its mirrored input comes from
 #define WINV const uint bxr = 4u * (w & 1u) + (tk & 3u), byr = 4u * (w >> 1) + (tk >> 2); \
     const int tx = X0 + int(bxr), ty = Y0 + int(byr); \
@@ -604,5 +620,8 @@ void main()
 #endif
         }
     }
+#endif
+#ifdef M_CHAIN
+    flowSignal();
 #endif
 }

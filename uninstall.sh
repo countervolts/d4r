@@ -64,6 +64,7 @@ sha() { sha256sum -- "$1" | cut -d' ' -f1; }
 
 # The plan: paths to remove, files to restore (backup -> destination), INIs whose d4r route is reset, and notes.
 REMOVE=() RESTORE_FROM=() RESTORE_TO=() INIS=() NOTES=()
+UNDO=()   # ASI: OptiScaler.ini keys to set back, "FILE<TAB>SECTION<TAB>KEY<TAB>d4r's value<TAB>value before"
 declare -A PLANNED=()
 remove() {
   [[ -e "$1" || -L "$1" ]] || return 0
@@ -71,6 +72,21 @@ remove() {
   PLANNED[$1]=1; REMOVE+=("$1")
 }
 note() { NOTES+=("$*"); }
+ini_value() {   # ini_value FILE SECTION KEY: its last value, which is the one OptiScaler uses
+  awk -v s="$2" -v k="$3" '
+    { sub(/\r$/, ""); if (NR == 1) sub(/^\357\273\277/, "") }
+    /^[[:space:]]*\[/ { t = $0; sub(/^[[:space:]]*\[/, "", t); sub(/\].*$/, "", t); in_s = (tolower(t) == tolower(s)); next }
+    in_s && /=/ && !/^[[:space:]]*[;#]/ {
+      n = v = $0; sub(/=.*$/, "", n); gsub(/^[[:space:]]+|[[:space:]]+$/, "", n)
+      if (tolower(n) == tolower(k)) { sub(/^[^=]*=/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); value = v } }
+    END { print value }' "$1"
+}
+plan_undo() {   # plan_undo FILE SECTION KEY OURS BEFORE: only where the value is still OURS, and once per key
+  local now
+  now=$(ini_value "$1" "$2" "$3")
+  [[ -n "$now" && "${now,,}" == "${4,,}" && -z "${PLANNED[$1 $2.$3]:-}" ]] || return 0
+  PLANNED["$1 $2.$3"]=1; UNDO+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\t'"$5")
+}
 
 if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; then
   # --- ASI: d4r.asi + d4r/ in OptiScaler's plugin folder; install.sh put the D3D12 pair beside the game -----------
@@ -125,7 +141,24 @@ if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; t
       INIS+=("$f")
     fi
   done
-  (( ${#INIS[@]} )) || note 'no OptiScaler.ini routes to this d4r.asi (if OptiScaler fails to find DLSS, set [Libraries] NvngxPath=auto)'
+  # OptiScaler v10's plugin route: the keys the installer changed (d4r/plugin-install.txt), and any upscaler choice that
+  # names d4r, which is gone after this. Proton prefixes hold other games' INIs too: there only what the record names.
+  if [[ -f "$RUNTIME/plugin-install.txt" ]]; then
+    while IFS=$'\t' read -r kind f name ours before; do
+      [[ "$kind" == ini && -n "$before" ]] || continue
+      # a game folder that was moved since: the INI found from here
+      if [[ ! -f "$f" ]]; then
+        for f in "${candidates[@]}"; do [[ -f "$f" && "$f" != */compatdata/* ]] && break; done
+        [[ -f "$f" && "$f" != */compatdata/* ]] || continue
+      fi
+      plan_undo "$(realpath -- "$f")" "${name%%.*}" "${name#*.}" "$ours" "$before"
+    done < "$RUNTIME/plugin-install.txt"
+  fi
+  for f in "${!seen[@]}"; do
+    [[ "$f" != */compatdata/* ]] || continue
+    for name in Dx11Upscaler Dx12Upscaler VulkanUpscaler RRUpscaler; do plan_undo "$f" Upscalers "$name" d4r auto; done
+  done
+  (( ${#INIS[@]} + ${#UNDO[@]} )) || note 'no OptiScaler.ini routes to this d4r.asi (if OptiScaler fails to find DLSS, set [Libraries] NvngxPath=auto)'
   remove "$RUNTIME"
 else
   # --- proxy: OptiScaler as dxgi.dll, d4r's vkd3d-proton pair and d4r/ in the game folder ----------------------
@@ -233,6 +266,10 @@ echo
 (( ${#REMOVE[@]} )) && { echo 'Remove:'; printf '  %s\n' "${REMOVE[@]}"; }
 for i in "${!RESTORE_TO[@]}"; do printf 'Restore the game'"'"'s own %s\n  from %s\n' "${RESTORE_TO[$i]}" "${RESTORE_FROM[$i]}"; done
 (( ${#INIS[@]} )) && { echo 'Set [Libraries] NvngxPath=auto (a backup is kept beside it) in:'; printf '  %s\n' "${INIS[@]}"; }
+(( ${#UNDO[@]} )) && {
+  echo 'Set back in OptiScaler.ini (a backup is kept beside it):'
+  for u in "${UNDO[@]}"; do IFS=$'\t' read -r f section key ours before <<< "$u"; echo "  [$section] $key: $ours -> $before  ($f)"; done
+}
 (( ${#CACHES[@]} )) && { echo 'Remove the shared cache:'; printf '  %s\n' "${CACHES[@]}"; }
 (( ${#NOTES[@]} )) && printf 'Note: %s\n' "${NOTES[@]}"
 if (( DRY )); then echo 'Dry run: nothing changed.'; exit 0; fi
@@ -252,6 +289,27 @@ for f in "${INIS[@]}"; do
   # Frame Generation as install.sh set it (OptiScaler's DLSS-G output through d4r's host): back to OptiScaler's own
   (( dlssg == 0 )) || for k in Enabled FGInput FGOutput; do ini_reset "$f" FrameGen "$k"; done
   echo "Reset d4r's route: $f"
+done
+declare -A SAVED=()
+for f in "${INIS[@]}"; do SAVED[$(realpath -- "$f")]=1; done   # the loop above has backed these up
+for u in "${UNDO[@]}"; do
+  IFS=$'\t' read -r f section key ours before <<< "$u"
+  [[ -n "${SAVED[$f]:-}" ]] || cp -p -- "$f" "$f.d4r-uninstall-backup"
+  SAVED[$f]=1
+  # through the environment: awk -v would read the backslashes of a Windows path as escapes. BINMODE: awk on Windows
+  # (Git Bash, MSYS2) keeps the CRs too; elsewhere it is a variable nothing reads
+  OURS=$ours BEFORE=$before awk -v BINMODE=3 -v s="$section" -v k="$key" '
+    { line = $0; cr = (sub(/\r$/, "", line) ? "\r" : "") }
+    { t = line; if (NR == 1) sub(/^\357\273\277/, "", t) }
+    t ~ /^[[:space:]]*\[/ { sub(/^[[:space:]]*\[/, "", t); sub(/\].*$/, "", t); in_s = (tolower(t) == tolower(s)) }
+    in_s && line ~ /=/ && line !~ /^[[:space:]]*[;#]/ {
+      n = v = line; sub(/=.*$/, "", n); gsub(/^[[:space:]]+|[[:space:]]+$/, "", n)
+      sub(/^[^=]*=/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (tolower(n) == tolower(k) && tolower(v) == tolower(ENVIRON["OURS"])) {
+        if (ENVIRON["BEFORE"] != "<missing>") print k "=" ENVIRON["BEFORE"] cr
+        next } }
+    { print }' "$f" > "$f.d4r-tmp" && mv -f -- "$f.d4r-tmp" "$f"
+  echo "Set back: [$section] $key ($f)"
 done
 for i in "${!RESTORE_TO[@]}"; do
   mv -f -- "${RESTORE_FROM[$i]}" "${RESTORE_TO[$i]}"

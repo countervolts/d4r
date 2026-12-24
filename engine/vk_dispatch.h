@@ -70,6 +70,8 @@ struct VkTable {
 extern VkTable vkTable;
 // False when an entry point is missing. Call before constructing a Model.
 bool loadVulkan(PFN_vkGetInstanceProcAddr instanceProc, VkInstance instance, VkDevice device);
+// False on a game's device older than Vulkan 1.1 without VK_KHR_device_group: no stage may be dispatched in bands there.
+inline bool hasDispatchBase() { return vkTable.CmdDispatchBase != nullptr; }
 } // namespace d4r
 #define vkGetDeviceProcAddr ::d4r::vkTable.GetDeviceProcAddr
 #define vkGetPhysicalDeviceFormatProperties ::d4r::vkTable.GetPhysicalDeviceFormatProperties
@@ -132,4 +134,6 @@ bool loadVulkan(PFN_vkGetInstanceProcAddr instanceProc, VkInstance instance, VkD
 #define vkCmdResetEvent ::d4r::vkTable.CmdResetEvent
 #define vkCmdWaitEvents ::d4r::vkTable.CmdWaitEvents
 #define vkGetPhysicalDeviceQueueFamilyProperties ::d4r::vkTable.GetPhysicalDeviceQueueFamilyProperties
+#else
+namespace d4r { inline bool hasDispatchBase() { return true; } }   // the loader exports it
 #endif

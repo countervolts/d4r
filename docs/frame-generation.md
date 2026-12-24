@@ -1,7 +1,7 @@
 # Frame generation and latency reduction (Linux/Proton)
 
 d4r's full proxy package includes OptiScaler **10.0.0-pre1**, pinned to
-[nightly-20261029](https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261029).
+[nightly-20261224](https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261224).
 This is a prerelease. Its complete `OptiScaler/` dependency folder ships with the
 package, including XeFG, XeLL, AMD FSR frame generation and Nukem's
 `dlssg_to_fsr3_amd_is_better.dll`. Upstream license files are preserved in
@@ -106,4 +106,4 @@ Upstream references:
 
 - [OptiScaler v10 changes](https://github.com/optiscaler/OptiScaler/releases/tag/nightly)
 - [OptiScaler FG setup](https://github.com/optiscaler/OptiScaler/wiki/Frame-Generation-Options)
-- [Pinned source configuration](https://github.com/optiscaler/OptiScaler/blob/e57377fc75831d5c2fbb58d6a057a75702d78a95/OptiScaler.ini)
+- [Pinned source configuration](https://github.com/optiscaler/OptiScaler/blob/d2fd6af9882fe1207a6ebf215c3fc630a380b868/OptiScaler.ini)

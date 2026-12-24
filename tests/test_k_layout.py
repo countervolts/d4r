@@ -52,7 +52,8 @@ class KLayoutTests(unittest.TestCase):
 
     def test_the_installer_passes_the_gpu_target(self):
         builder = (ROOT / 'packaging/build_engine_models.py').read_text()
-        self.assertIn("'--gpu-arch', arch", builder)
+        self.assertIn("'--gpu-arch', self.arch", builder)   # (Builder.arch: what hip_device_only() read)
+        self.assertIn('b.arch = arch', builder)
 
 
 class KInt8EnvTests(unittest.TestCase):

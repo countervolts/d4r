@@ -24,6 +24,13 @@ Built from source by d4r (GPL-3.0-only, d4r/licenses/d4r-LICENSE.txt), d4r commi
                          Microsoft DirectX Shader Compiler @DXC_VERSION@ (unmodified release build),
                          https://github.com/microsoft/DirectXShaderCompiler
                          Licenses: d4r/licenses/dxc-LICENSE-*.txt, d4r/licenses/dxc-LICENCE-MIT.txt
+  d4r/python/python-@PYTHON_VERSION@-embed-amd64.zip
+                         Python @PYTHON_VERSION@ (unmodified, python.org's Windows embeddable package), for the model builder
+                         and the installer's other scripts; install.ps1 unpacks it into %LOCALAPPDATA%\d4r.
+                         Its URL and SHA-256 are pinned in install.ps1. License: d4r/licenses/Python-LICENSE.txt
+  d4r/python/numpy-@NUMPY_VERSION@-*.whl
+                         NumPy @NUMPY_VERSION@ (unmodified wheel from PyPI), unpacked beside that Python.
+                         License, with those of the libraries in it: d4r/licenses/numpy-LICENSE.txt
   d4r/fg/dlssg/bin/spirv-val.exe
                          Khronos SPIRV-Tools (unmodified release build, from the Vulkan SDK),
                          https://github.com/KhronosGroup/SPIRV-Tools. License: d4r/licenses/SPIRV-Tools-LICENSE.txt

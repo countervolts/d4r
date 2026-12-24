@@ -20,7 +20,6 @@ share the weights, so one hipnet.bin serves both variants.
 # shader and dispatch assume the render grid, so a K1 offsets blob is not interchangeable with this runtime.
 # Nothing else in the package changed meaning: the tensor offsets and the layer/input/output stages are the same.
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
@@ -35,6 +34,7 @@ import numpy as np
 from extract_k import LAYERS
 from test_k import defines, params
 import hlsl_build
+import shader_pool
 
 HERE = Path(__file__).resolve().parent
 MAGIC = b'D4RK0002'
@@ -590,9 +590,9 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
             extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
                      f'-DPREFETCH_K={pk}', f'-DPREFETCH_N={pn}'] + kt_extra +
                      (['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' else []) + layer_ov)
-            subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
-                            '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra),
-                            str(HERE / 'd3d12' / 'layer_k_t.hlsl'), '-Fo', str(output / (name + '.dxil'))], check=True)
+            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                             '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra),
+                             str(HERE / 'd3d12' / 'layer_k_t.hlsl'), '-Fo', str(output / (name + '.dxil'))])
             continue
         tpw = 2 if vkd3d and e['C'] == 32 and e['kind'] != 'dec0' else 1
         if e['C'] == 128:
@@ -623,9 +623,9 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
                     continue
                 sp_extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
                             f'-DK_SPLIT_PHASE={p}', f'-DCH_PER_WG={chpw}', f'-DN_PER_WG={npw}'] + layer_ov)
-                subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
-                                *sp_flags, '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, sp_extra),
-                                str(HERE / 'd3d12' / 'layer_k_t_split.hlsl'), '-Fo', str(output / f'{name}_s{p}.dxil')], check=True)
+                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                 *sp_flags, '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, sp_extra),
+                                 str(HERE / 'd3d12' / 'layer_k_t_split.hlsl'), '-Fo', str(output / f'{name}_s{p}.dxil')])
         if name in portable_groups:
             # (K_GROUPS_PHASE, groups per window): patch expand, attention per head, projection and MLP per token tile, merge
             phases = ([(2, 4)] if e['kind'] == 'dec' else []) + [(0, e['H']), (1, 4)] + ([(3, 2)] if e['kind'] == 'enc' else [])
@@ -633,14 +633,13 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
             for n, (phase, _) in enumerate(phases):
                 # -Gis: layer.comp's sums keep their order because gelu's precise reaches them through shared memory;
                 # only phase 1 has a gelu here
-                subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
-                                *([] if phase == 1 else ['-Gis']), '-I', str(HERE), '-I', str(HERE / 'd3d12'),
-                                *defines(e, ['-DD4R_WAVE_SIZE=32', f'-DK_GROUPS_PHASE={phase}', '-DMERGE_GROUPS=2', f'-DD4R_ACCUMULATE_F16={acc_f16}',
-                                             '-DD4R_WEIGHT_TILES_COLMAJOR=1'] + rounding + layer_ov),
-                                str(HERE / 'd3d12' / 'layer_k_groups.hlsl'), '-Fo', str(output / f'{name}_s{n}.dxil')], check=True)
-    # DXC takes one to two minutes for a deep layer whose weights pass through the queue: four compilers at a time
-    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
-        list(pool.map(lambda job: hlsl_build.build(HERE / 'layer.comp', *job, wave=32, unroll=True), layer_builds))
+                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                 *([] if phase == 1 else ['-Gis']), '-I', str(HERE), '-I', str(HERE / 'd3d12'),
+                                 *defines(e, ['-DD4R_WAVE_SIZE=32', f'-DK_GROUPS_PHASE={phase}', '-DMERGE_GROUPS=2', f'-DD4R_ACCUMULATE_F16={acc_f16}',
+                                              '-DD4R_WEIGHT_TILES_COLMAJOR=1'] + rounding + layer_ov),
+                                 str(HERE / 'd3d12' / 'layer_k_groups.hlsl'), '-Fo', str(output / f'{name}_s{n}.dxil')])
+    for job in layer_builds:
+        shader_pool.submit(hlsl_build.build, HERE / 'layer.comp', *job, wave=32, unroll=True)
     out_approx = ['-DK_AMD_HIRES_BILINEAR=1'] if fast_approx else []
     hires_def = ['-DD4R_HIRES_R16G16=1'] if use_r16g16 else []
     win_out_base = ['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=0',
@@ -654,27 +653,27 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
         (output / 'd3d12_history_planes.bin').write_bytes(b'D4RH0001')
     else:
         (output / 'd3d12_history_planes.bin').unlink(missing_ok=True)
-    hlsl_build.build(HERE / 'input_k.comp', output / 'input_k.dxil',
-                     hist + ldr_define + ['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else []) +
-                     os.environ.get('K_DEFS_INPUT_K', '').split(), wave=64, profile='cs_6_6')
+    shader_pool.submit(hlsl_build.build, HERE / 'input_k.comp', output / 'input_k.dxil',
+                       hist + ldr_define + ['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else []) +
+                       os.environ.get('K_DEFS_INPUT_K', '').split(), wave=64, profile='cs_6_6')
 
     def output_stages(opt, tag=''):
         # Four lanes share each token's input feature reduction. On RADV and
         # RDNA4 Windows D3D12, wave64 SM6.6 cuts input-stage latency cleanly.
         base = hist + out_ldr_define + reconstruction + out_approx + hires_def + (opt if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1'])
         base += ['-DD4R_OUTPUT_UNROLL=1'] if portable else []
-        hlsl_build.build(HERE / 'output_k.comp', output / f'output_k{tag}.dxil',
-                         base + os.environ.get('K_DEFS_OUTPUT_K', '').split(), wave=64, profile=stage_profile)
-        hlsl_build.build(HERE / 'output_k.comp', output / f'output_k_rgb10{tag}.dxil', ['-DOUTPUT_RGB10=1'] + base,
-                         wave=64, profile=stage_profile)
+        shader_pool.submit(hlsl_build.build, HERE / 'output_k.comp', output / f'output_k{tag}.dxil',
+                           base + os.environ.get('K_DEFS_OUTPUT_K', '').split(), wave=64, profile=stage_profile)
+        shader_pool.submit(hlsl_build.build, HERE / 'output_k.comp', output / f'output_k_rgb10{tag}.dxil', ['-DOUTPUT_RGB10=1'] + base,
+                           wave=64, profile=stage_profile)
         # [DLSS] LinearLighting (half = 0.5, full = 1.0): HDR only; LDR models keep reference output_k to avoid
         # Reinhard-inverse clipping/distortion on display-referred inputs.
         if not k_exact and not ldr:
             for blend, suffix in (('0.5', '_lin50'), ('1.0', '_lin100')):
-                hlsl_build.build(HERE / 'output_k.comp', output / f'output_k{suffix}{tag}.dxil',
-                                 [f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
-                hlsl_build.build(HERE / 'output_k.comp', output / f'output_k_rgb10{suffix}{tag}.dxil',
-                                 ['-DOUTPUT_RGB10=1', f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
+                shader_pool.submit(hlsl_build.build, HERE / 'output_k.comp', output / f'output_k{suffix}{tag}.dxil',
+                                   [f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
+                shader_pool.submit(hlsl_build.build, HERE / 'output_k.comp', output / f'output_k_rgb10{suffix}{tag}.dxil',
+                                   ['-DOUTPUT_RGB10=1', f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
     output_stages(win_out_opt)
     # The compact head is the DXIL dec0's: an external network (d3dhip, d3daco: the HIP layers) writes all 40 values,
     # which these read (runtime_d3d12.cpp takes them for an engine with an external network)
@@ -682,12 +681,12 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
     if not vkd3d:
         output_stages(win_out_h40, '_h40')
     for stage in '01':
-        hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_k{stage}.dxil', ['-DPASS=' + stage, '-DD4R_NATIVE_HALF=1'],
-                         wave=64 if vkd3d else 32)
+        shader_pool.submit(hlsl_build.build, HERE / 'exposure_k.comp', output / f'exposure_k{stage}.dxil', ['-DPASS=' + stage, '-DD4R_NATIVE_HALF=1'],
+                           wave=64 if vkd3d else 32)
     if not vkd3d:
-        subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
-                        '-I', str(HERE), '-I', str(HERE / 'd3d12'), '-DD4R_WAVE_SIZE=32', '-DD4R_NATIVE_HALF=1',
-                        str(HERE / 'd3d12' / 'exposure_k2.hlsl'), '-Fo', str(output / 'exposure_k2.dxil')], check=True)
+        shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                         '-I', str(HERE), '-I', str(HERE / 'd3d12'), '-DD4R_WAVE_SIZE=32', '-DD4R_NATIVE_HALF=1',
+                         str(HERE / 'd3d12' / 'exposure_k2.hlsl'), '-Fo', str(output / 'exposure_k2.dxil')])
     if not vkd3d:
         (output / 'd3d12_k_layout.bin').write_bytes(b'D4RKLY01' + (b'gfx12\0\0\0' if gfx12 else b'portable'))
     # d3d12_k_relu.bin: portable layers whose enc0 is right on RDNA3 (coopmat_ags.hlsli d4rReluAcc). Portable packages from
@@ -764,9 +763,9 @@ def compile_split(output, name, e, extra, i8_mlp=False, fuse_qa=False, fuse_mlp=
         if groups:
             ph = '-DPHASE=8' if fuse and phase == 2 else ('-DPHASE=9' if fmlp and phase == 4 else f'-DPHASE={phase}')
             extra_f = [f'-DMLP_NW={FUSE_MLP_NW[name]}'] if fmlp and phase == 4 else []
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3',
-                            *defines(e, [*extra, ph, *extra_f, *tuning, *offs]),
-                            str(HERE / 'layer_dot2_split.comp'), '-o', str(output / f'{name}_dot2_s{phase}.spv')], check=True)
+            shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3',
+                             *defines(e, [*extra, ph, *extra_f, *tuning, *offs]),
+                             str(HERE / 'layer_dot2_split.comp'), '-o', str(output / f'{name}_dot2_s{phase}.spv')])
     (output / f'{name}_dot2_split.bin').write_bytes(struct.pack('<7I', *z))
 
 
@@ -859,8 +858,8 @@ def main():
     offsets = b''.join(params(ZeroShape(), e)[0][16:] for e in index.values())
     (a.output / 'offsets.bin').write_bytes(MAGIC + struct.pack('<II', 11, weights.stat().st_size) + offsets)
     for name, e in index.items():
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, os.environ.get('K_DEFS_' + name.upper(), '').split()),   # per layer, e.g. K_DEFS_DEC0=-DTPW=2
-                        str(HERE / 'layer.comp'), '-o', str(a.output / (name + '.spv'))], check=True)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, os.environ.get('K_DEFS_' + name.upper(), '').split()),   # per layer, e.g. K_DEFS_DEC0=-DTPW=2
+                         str(HERE / 'layer.comp'), '-o', str(a.output / (name + '.spv'))])
         # the same layer without cooperative matrices (RDNA2: v_dot2_f32_f16); the runtime interleaves the weights.
         # The deep layers (C >= 96) have few windows: up to eight waves per window instead of one per head
         # (Steam Deck, 1920x1080 output: enc3 485 -> 435, enc4 306 -> 259, dec5 182 -> 94, dec4 257 -> 215,
@@ -883,12 +882,12 @@ def main():
             extra = os.environ.get('K_DOT2_DEFS', '').split() + os.environ.get('K_DOT2_DEFS_' + name.upper(), '').split()
             given = {d.split('=')[0] for d in extra}
             nw = [d for d in nw + DOT2_DEFS.get(name, []) if d.split('=')[0] not in given]
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + i8),
-                            str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2.spv'))], check=True)
+            shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + i8),
+                             str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2.spv'))])
             # AMD's Windows driver (LLPC) rejects SPV_VALVE_mixed_float_dot_product (capability 6912): the same layer
             # with the f16 pair products as two f32 FMAs (runtime.cpp loads it on that driver only)
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + ['-DD4R_PORTABLE_DOT2=1'] + i8),
-                            str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2_llpc.spv'))], check=True)
+            shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, nw + extra + ['-DD4R_PORTABLE_DOT2=1'] + i8),
+                             str(HERE / 'layer_dot2.comp'), '-o', str(a.output / (name + '_dot2_llpc.spv'))])
             if name in DOT2_SPLIT and os.environ.get('K_DOT2_SPLIT', '1') != '0':
                 compile_split(a.output, name, e, nw + extra + i8, i8_mlp=i8_mlp,
                               fuse_qa=i8_qkv and i8_wo and os.environ.get('K_DOT2_FUSE_QA', '1') != '0',
@@ -917,26 +916,26 @@ def main():
     else:
         (a.output / 'history_planes.bin').unlink(missing_ok=True)
     for name in ('input_k', 'output_k'):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *(['-DLDR=1'] if a.ldr else []),
-                        *(OUT if name == 'output_k' else []), str(HERE / (name + '.comp')), '-o', str(a.output / (name + '.spv'))], check=True)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *(['-DLDR=1'] if a.ldr else []),
+                         *(OUT if name == 'output_k' else []), str(HERE / (name + '.comp')), '-o', str(a.output / (name + '.spv'))])
     # final stores straight into the game's packed output textures (output_store.glsl); RGBA16F is output_k.spv
     # (output_k_rgb10.spv keeps its name; the newer stores are output_k_store_*.spv, so a stale output_k_rgba8.spv
     # left in a model folder by older experimental builds is never picked up)
     # The last three have no accuracy build: the accuracy stages keep the CUDA backend's half store and blit
     for define, store in (('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'store_rgba8'), ('OUTPUT_R11G11B10', 'store_r11g11b10'),
                           ('OUTPUT_RGBA32F', 'store_rgba32f'), ('OUTPUT_BGRA8', 'store_bgra8'), ('OUTPUT_E5B9G9R9', 'store_e5b9g9r9')):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-D{define}=1',
-                        *(['-DLDR=1'] if a.ldr else []), *OUT, str(HERE / 'output_k.comp'),
-                        '-o', str(a.output / f'output_k_{store}.spv')], check=True)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-D{define}=1',
+                         *(['-DLDR=1'] if a.ldr else []), *OUT, str(HERE / 'output_k.comp'),
+                         '-o', str(a.output / f'output_k_{store}.spv')])
     # [DLSS] LinearLighting: the fast HDR stages with half and all of the blend in linear light (output_k.comp LIN_BLEND)
     if not a.ldr:
         for blend, suffix in (('0.5', '_lin50'), ('1.0', '_lin100')):
             for define, store in ((None, 'output_k'), ('OUTPUT_RGB10', 'output_k_rgb10'), ('OUTPUT_RGBA8', 'output_k_store_rgba8'),
                                   ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),
                                   ('OUTPUT_BGRA8', 'output_k_store_bgra8'), ('OUTPUT_E5B9G9R9', 'output_k_store_e5b9g9r9')):
-                subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-DLIN_BLEND={blend}',
-                                *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), *OUT, str(HERE / 'output_k.comp'),
-                                '-o', str(a.output / f'{store}{suffix}.spv')], check=True)
+                shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, f'-DLIN_BLEND={blend}',
+                                 *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), *OUT, str(HERE / 'output_k.comp'),
+                                 '-o', str(a.output / f'{store}{suffix}.spv')])
     # RDNA2 (dot2) stage set: the history/head/input-tile optimisations are compiled only into the *_dot2.spv stages
     # the runtime takes for the dot2 network. The architecture-independent stages above keep the upstream code for
     # the cooperative-matrix network (RDNA3/RDNA4). The dot2 output/input stages are intentionally relaxed relative
@@ -946,33 +945,33 @@ def main():
     K_DOT2 = ['-DD4R_K_DOT2_STAGE=1']
     dot2_stages = os.environ.get('K_DOT2_RELAXED', '0') == '1'
     for name in (('input_k', 'output_k') if dot2_stages else ()):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *K_DOT2, *(['-DLDR=1'] if a.ldr else []),
-                        str(HERE / (name + '.comp')), '-o', str(a.output / (name + '_dot2.spv'))], check=True)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *K_DOT2, *(['-DLDR=1'] if a.ldr else []),
+                         str(HERE / (name + '.comp')), '-o', str(a.output / (name + '_dot2.spv'))])
     for define, store in ((('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'store_rgba8'), ('OUTPUT_R11G11B10', 'store_r11g11b10'),
                            ('OUTPUT_RGBA32F', 'store_rgba32f'), ('OUTPUT_BGRA8', 'store_bgra8'), ('OUTPUT_E5B9G9R9', 'store_e5b9g9r9'))
                           if dot2_stages else ()):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *K_DOT2, f'-D{define}=1',
-                        *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
-                        '-o', str(a.output / f'output_k_{store}_dot2.spv')], check=True)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *K_DOT2, f'-D{define}=1',
+                         *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
+                         '-o', str(a.output / f'output_k_{store}_dot2.spv')])
     if dot2_stages and not a.ldr:
         for blend, suffix in (('0.5', '_lin50'), ('1.0', '_lin100')):
             for define, store in ((None, 'output_k'), ('OUTPUT_RGB10', 'output_k_rgb10'), ('OUTPUT_RGBA8', 'output_k_store_rgba8'),
                                   ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),
                                   ('OUTPUT_BGRA8', 'output_k_store_bgra8'), ('OUTPUT_E5B9G9R9', 'output_k_store_e5b9g9r9')):
-                subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *K_DOT2, f'-DLIN_BLEND={blend}',
-                                *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
-                                '-o', str(a.output / f'{store}{suffix}_dot2.spv')], check=True)
+                shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, *K_DOT2, f'-DLIN_BLEND={blend}',
+                                 *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
+                                 '-o', str(a.output / f'{store}{suffix}_dot2.spv')])
     if a.hip_accuracy:
         for define, store in ((None, ''), ('OUTPUT_RGB10', '_rgb10'), ('OUTPUT_RGBA8', '_store_rgba8'),
                               ('OUTPUT_R11G11B10', '_store_r11g11b10')):
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, '-DD4R_ACCURACY=1',
-                            *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []),
-                            str(HERE / 'output_k.comp'), '-o', str(a.output / f'output_k{store}_accuracy.spv')], check=True)
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DD4R_ACCURACY=1', '-DPASS=1',
-                        str(HERE / 'exposure_k.comp'), '-o', str(a.output / 'exposure_k1_accuracy.spv')], check=True)
+            shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *HIST, '-DD4R_ACCURACY=1',
+                             *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []),
+                             str(HERE / 'output_k.comp'), '-o', str(a.output / f'output_k{store}_accuracy.spv')])
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DD4R_ACCURACY=1', '-DPASS=1',
+                         str(HERE / 'exposure_k.comp'), '-o', str(a.output / 'exposure_k1_accuracy.spv')])
     for stage in '01':
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DPASS=' + stage, str(HERE / 'exposure_k.comp'),
-                        '-o', str(a.output / f'exposure_k{stage}.spv')], check=True)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DPASS=' + stage, str(HERE / 'exposure_k.comp'),
+                         '-o', str(a.output / f'exposure_k{stage}.spv')])
     # Shader revision marker. Packages without it double-added the motion origin (the adapter uses copies for
     # their nonzero rectangles); revision 1 shaders ignore the frame flags, so they cannot take regular depth.
     # Revision 2 reads the frame flags; revision 3 also reads the display-motion flag and the game's exposure
@@ -986,10 +985,10 @@ def main():
         # runtime.cpp takes these on that driver only, with the same output.
         (a.output / 'weights_llpc.bin').write_bytes(b'D4RWTL01' + d3d12_weight_tiles(index, (a.output / 'weights.bin').read_bytes(), llpc=True))
         for name, e in index.items():
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3',
-                            *defines(e, os.environ.get('K_DEFS_' + name.upper(), '').split() +
-                                     ['-DD4R_WEIGHT_TILES_COLMAJOR=1', '-DD4R_LLPC_LOADS=1']),
-                            str(HERE / 'layer.comp'), '-o', str(a.output / (name + '_llpc.spv'))], check=True)
+            shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3',
+                             *defines(e, os.environ.get('K_DEFS_' + name.upper(), '').split() +
+                                      ['-DD4R_WEIGHT_TILES_COLMAJOR=1', '-DD4R_LLPC_LOADS=1']),
+                             str(HERE / 'layer.comp'), '-o', str(a.output / (name + '_llpc.spv'))])
     # (not from weights packed for the v_dot2 network: --rdna2 and K_I8_*)
     if os.name != 'nt' and not (a.rdna2 or i8_qkv or i8_wo or i8_mlp) and all(e.get('fold_gains', True) for e in index.values()):
         # RDNA4 on RADV (runtime.cpp MatrixRdna4): the layers for a 64-lane wave, their weights and the stages around them
@@ -1001,6 +1000,7 @@ def main():
             else:
                 wave64_split(a.output, name, e)
         wave64_stages(a.output, a.ldr, bool(HIST))
+    shader_pool.wait()
     if a.hip:
         package_hip(a.output, a.hip, a.capture, a.hip_accuracy)
     files = sorted(a.output.glob('*.bin')) + sorted(a.output.glob('*.spv')) + sorted(a.output.glob('*.dxil'))

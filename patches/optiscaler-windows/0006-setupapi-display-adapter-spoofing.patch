@@ -14,7 +14,7 @@ device classes are untouched, and so are calls from the game's d4r folder (d4r r
 spoof is logged.
 ---
 diff --git a/OptiScaler/spoofing/User32_Spoofing.cpp b/OptiScaler/spoofing/User32_Spoofing.cpp
-index f4702ccf..af66d7ac 100644
+index b76ddcc4..e4867475 100644
 --- a/OptiScaler/spoofing/User32_Spoofing.cpp
 +++ b/OptiScaler/spoofing/User32_Spoofing.cpp
 @@ -5,6 +5,10 @@
@@ -239,7 +239,7 @@ index f4702ccf..af66d7ac 100644
      DetourTransactionBegin();
      DetourUpdateThread(GetCurrentThread());
  
-@@ -129,12 +330,24 @@ void User32Spoofing::Hook()
+@@ -129,11 +330,23 @@ void User32Spoofing::Hook()
      if (o_EnumDisplayDevicesW)
          DetourAttach(&(PVOID&) o_EnumDisplayDevicesW, hkEnumDisplayDevicesW);
  
@@ -263,20 +263,3 @@ index f4702ccf..af66d7ac 100644
 +        o_SetupDiGetDevicePropertyW = nullptr;
      }
  }
- 
-@@ -149,6 +362,15 @@ void User32Spoofing::Unhook()
-     if (o_EnumDisplayDevicesW)
-         DetourDetach(&(PVOID&) o_EnumDisplayDevicesW, hkEnumDisplayDevicesW);
- 
-+    if (o_SetupDiGetDeviceRegistryPropertyW)
-+        DetourDetach(&(PVOID&) o_SetupDiGetDeviceRegistryPropertyW, hkSetupDiGetDeviceRegistryPropertyW);
-+
-+    if (o_SetupDiGetDeviceInstanceIdW)
-+        DetourDetach(&(PVOID&) o_SetupDiGetDeviceInstanceIdW, hkSetupDiGetDeviceInstanceIdW);
-+
-+    if (o_SetupDiGetDevicePropertyW)
-+        DetourDetach(&(PVOID&) o_SetupDiGetDevicePropertyW, hkSetupDiGetDevicePropertyW);
-+
-     auto detourResult = DetourTransactionCommit();
-     if (detourResult != NO_ERROR)
-     {

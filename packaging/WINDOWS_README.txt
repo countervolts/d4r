@@ -24,9 +24,9 @@ What you need
 - Windows 10 or 11 with AMD's current Adrenalin driver. It includes the HIP runtime ZLUDA runs on; ROCm
   and the HIP SDK are not needed.
 - Internet access for install.cmd, which downloads NVIDIA's DLLs under NVIDIA's terms (about 1 GiB once,
-  mostly the NVIDIA driver package NGX is extracted from). Nothing else needs installing: the model
-  builder uses your Python 3.14 (or a Python with numpy and zstandard) if you have one, and otherwise sets
-  up a private Python 3.14 with numpy in %LOCALAPPDATA%\d4r (about 25 MiB); its other tools are in the zip.
+  mostly the NVIDIA driver package NGX is extracted from). Nothing else needs installing: the zip has the
+  model builder's tools and its own Python 3.14 with numpy (d4r\python), which install.cmd unpacks into
+  %LOCALAPPDATA%\d4r. A Python on your PC is neither needed nor used.
 
 
 Install
@@ -40,10 +40,13 @@ Install
    from official NVIDIA sources, checks their SHA-256, and installs d4r\nvngx_dlss.dll,
    d4r\nvngx_dlssd.dll and d4r\ngx\_nvngx.dll. The driver package is extracted, never executed. It then
    builds the engine's models in d4r\engine from those DLLs:
-   - Ray Reconstruction D, E and F straight from nvngx_dlssd.dll (about half a minute each);
+   - Ray Reconstruction D, E and F straight from nvngx_dlssd.dll;
    - Super Resolution K, M and L (with their LDR variants) by rendering one test frame per model through
-     d4r (a few minutes; on RDNA2 the first build can take about half an hour while ZLUDA compiles
-     DLSS's kernels).
+     d4r.
+   This takes a few minutes and is mostly work for the processor: the models are built side by side, at
+   low priority, as many as the free memory allows (about 2 GB each). Closing other programs first makes
+   it faster on a PC with 16 GB or less. To set the number yourself: set D4R_MODEL_JOBS=2 before
+   install.cmd in a command prompt.
    The DLLs and models are kept in %LOCALAPPDATA%\d4r, so installing d4r in the next game takes seconds.
    Failed builds keep their logs in %LOCALAPPDATA%\d4r\model-builds. Options: install.cmd -Yes accepts
    every question, -NoEngine only installs the DLLs, -EngineOnly only builds the models, -RebuildEngine
@@ -119,7 +122,7 @@ cache and can be deleted by hand.
 Licenses
 --------
 d4r is GNU General Public License, version 3 only (GPL-3.0-only). The release also contains ZLUDA (Apache
-2.0 or MIT, patched), OptiScaler 10.0.0-pre1 (GPL 3.0, unmodified; pinned nightly-20261029 prerelease),
+2.0 or MIT, patched), OptiScaler 10.0.0-pre1 (GPL 3.0, unmodified; pinned nightly-20261224 prerelease),
 Khronos' glslangValidator, Microsoft's DirectX Shader Compiler and Visual C++ runtime (for the model
 builder). d4r\source\SOURCES.txt says where each file comes from, and d4r\licenses has the license texts.
 d4r is not affiliated with NVIDIA, AMD or the OptiScaler project, and is provided "as is", without

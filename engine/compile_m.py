@@ -31,6 +31,7 @@ import swin_model as sm
 import m_d3d12_build
 from test_m import pack_layer, defines, dot2_defines, dot2_merge_defines
 import hlsl_build
+import shader_pool
 
 # Default to NVIDIA's roundings. M_EXACT=0 or M_RELAXED=1 selects the relaxed arithmetic.
 EXACT = os.environ.get('M_RELAXED', '0') != '1' and os.environ.get('M_EXACT', '1') != '0'
@@ -121,19 +122,17 @@ def compile_fp8_layers(output, ldr=None):
             flags.append('-DM_EXACT_FP8')
             if not any(f.startswith('-DWPW=') for f in flags):
                 flags.append('-DWPW=2')
-        spv = output / (stem + '.spv')
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags,
-                        str(HERE / 'layer_m.comp'), '-o', str(spv)], check=True, stdout=subprocess.DEVNULL)
+        def compile(source, spv):
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags,
+                            str(HERE / source), '-o', str(spv)], check=True, stdout=subprocess.DEVNULL)
+            if exact_fp8:
+                subprocess.run([sys.executable, str(HERE / 'rr/spv_exact_convert.py'), str(spv)],
+                               check=True, stdout=subprocess.DEVNULL)
+        shader_pool.submit(compile, 'layer_m.comp', output / (stem + '.spv'))
         if exact_fp8:
-            subprocess.run([sys.executable, str(HERE / 'rr/spv_exact_convert.py'), str(spv)],
-                           check=True, stdout=subprocess.DEVNULL)
             # the same layer for a 64-lane wave (layer_m64.comp): the same values, faster on RDNA4; the runtime takes
             # these when the model has them all
-            wave64 = output / (stem + '_w64.spv')
-            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags,
-                            str(HERE / 'layer_m64.comp'), '-o', str(wave64)], check=True, stdout=subprocess.DEVNULL)
-            subprocess.run([sys.executable, str(HERE / 'rr/spv_exact_convert.py'), str(wave64)],
-                           check=True, stdout=subprocess.DEVNULL)
+            shader_pool.submit(compile, 'layer_m64.comp', output / (stem + '_w64.spv'))
 
     for name, stem in SHADERS.items():
         layer(name, stem, ['-DTEXL=1'] + FAST_WPW)
@@ -142,6 +141,7 @@ def compile_fp8_layers(output, ldr=None):
             flags = [f'-DPLANES={planes}'] + L_FAST
             layer('enc0l', 'enc0_l' + suffix, ldr + flags + L_WPW_ENC0)
             layer('dec0l', 'dec0_l' + suffix, flags + L_WPW)
+    shader_pool.wait()   # (compile_l optimizes these)
 
 
 def shader_offsets(name):
@@ -205,11 +205,18 @@ def compile_fast_wave64(output, preset_l, ldr):
     the exact set stays beside it for [Kernels] PreferAccuracy (engine/README.md). M_EXACT=1 in the environment (the
     model builder's --exact) leaves the fast set out."""
     if not EXACT_FP8 or os.environ.get('M_EXACT') == '1':
-        for old in output.glob('*_w64f.spv'): old.unlink()   # (an earlier build's in the same folder: the runtime would take them)
+        for old in [*output.glob('*_w64f.spv'), *output.glob('*_w64c.spv')]: old.unlink()   # (an earlier build's in the same folder: the runtime would take them)
         return
     for stem, source, flags in fast_stages(preset_l, ldr):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / source),
-                        '-o', str(output / (stem + '_w64f.spv'))], check=True, stdout=subprocess.DEVNULL)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / source),
+                         '-o', str(output / (stem + '_w64f.spv'))], stdout=subprocess.DEVNULL)
+    for name, stem in SHADERS.items():   # the network's layers once more, for a schedule without barriers (flow64.glsl)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DTEXL=1', '-DM_FAST=1', '-DM_CHAIN=1', *defines(name),
+                         str(HERE / 'layer_m64.comp'), '-o', str(output / (stem + '_w64c.spv'))], stdout=subprocess.DEVNULL)
+    for stem, source, flags in fast_stages(preset_l, ldr):   # and the reconstruction and downsample, in turns (rows64.glsl)
+        if source in ('post_m64.comp', 'down_m64.comp'):
+            shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DROWS_FLOW=1', *flags, str(HERE / source),
+                             '-o', str(output / (stem + '_w64c.spv'))], stdout=subprocess.DEVNULL)
 
 
 def build_dxil(output, ldr, preset_l=False, target='windows'):
@@ -273,7 +280,7 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
                 opt_flag,
                 '-I', str(HERE / 'd3d12'), f'-DC={C}', f'-DNH={heads}', f'-DKIND={kind}', f'-DXC={NPM or CIN or 16}',
                 *exact, *ags, *schedule, *os.environ.get('M_D3D12_DEFS', '').split(), str(HERE / 'd3d12' / 'layer_m.hlsl')]
-        subprocess.run(args + ['-Fo', str(output / (out + '.dxil'))], check=True)
+        shader_pool.run(args + ['-Fo', str(output / (out + '.dxil'))])
         # L's input and expansion stages again with the token buffers in NGX's plane layout, for the native HIP network
         # (layer_m.hlsl PLANES; the same flags as the stage above, as the SPIR-V plane builds are layer_m.comp's)
         if preset_l and name in ('enc0l', 'dec0l'):
@@ -285,7 +292,7 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
             # (1280x720 -> 2560x1440) and 5.238 -> 5.133 (1920x1080 -> 3840x2160), output byte-identical.
             # M_D3D12_DEFS still overrides it; the non-planes L stages keep one window (not measured there).
             lwpw = [] if tuned or 'WPW=' in os.environ.get('M_D3D12_DEFS', '') else ['-DWPW=2']
-            subprocess.run(args + lwpw + ['-DPLANES=1', '-Fo', str(output / (out + '_planes.dxil'))], check=True)
+            shader_pool.run(args + lwpw + ['-DPLANES=1', '-Fo', str(output / (out + '_planes.dxil'))])
     ldr_define = ['-DLDR=1'] if ldr else []
     if preset_l and (tuned or target == 'windows'):
         # L's input stage in one dispatch (enc0_lx, layer_m.hlsl KIND 3 with L_FUSED and d3d12/enc0_l_fused.hlsli):
@@ -295,15 +302,17 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
         C, heads, NPM, CIN = mm.LAYERS['enc0l']
         lx_flags = (['-DM_ACC32=1'] if (tuned and not EXACT) else
                     [*exact, '-DD4R_RNE16_EXTERNAL=1', '-DD4R_RNE16_AGS_SCALAR=1'])
-        with tempfile.TemporaryDirectory(prefix='d4r-enc0lx.') as tmp:
-            features = HERE / 'enc0_features.glsl'
-            lines, _ = hlsl_build.translate(features.read_text(), False, HERE, features.as_posix())
-            (Path(tmp) / 'enc0_features_hlsl.hlsli').write_text('\n'.join(lines) + '\n')
-            subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'main', '-HV', '2021', '-enable-16bit-types', '-O1',
-                            '-I', str(HERE / 'd3d12'), '-I', str(HERE), '-I', tmp, f'-DC={C}', f'-DNH={heads}', '-DKIND=3',
-                            f'-DXC={NPM or CIN or 16}', '-DD4R_WAVE_SIZE=32', '-DL_FUSED=1', '-DWPW=2',
-                            *lx_flags, *ags, *ldr_define, *os.environ.get('M_D3D12_DEFS', '').split(),
-                            str(HERE / 'd3d12' / 'layer_m.hlsl'), '-Fo', str(output / 'enc0_lx.dxil')], check=True)
+        def fused():
+            with tempfile.TemporaryDirectory(prefix='d4r-enc0lx.') as tmp:
+                features = HERE / 'enc0_features.glsl'
+                lines, _ = hlsl_build.translate(features.read_text(), False, HERE, features.as_posix())
+                (Path(tmp) / 'enc0_features_hlsl.hlsli').write_text('\n'.join(lines) + '\n')
+                subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'main', '-HV', '2021', '-enable-16bit-types', '-O1',
+                                '-I', str(HERE / 'd3d12'), '-I', str(HERE), '-I', tmp, f'-DC={C}', f'-DNH={heads}', '-DKIND=3',
+                                f'-DXC={NPM or CIN or 16}', '-DD4R_WAVE_SIZE=32', '-DL_FUSED=1', '-DWPW=2',
+                                *lx_flags, *ags, *ldr_define, *os.environ.get('M_D3D12_DEFS', '').split(),
+                                str(HERE / 'd3d12' / 'layer_m.hlsl'), '-Fo', str(output / 'enc0_lx.dxil')], check=True)
+        shader_pool.submit(fused)
     # the reconstruction and the downsample convert to binary16 on the hardware (round to nearest even through f32tof16,
     # dialect_hlsl.h D4R_NATIVE_HALF) instead of the emulated rounding: RX 9070 XT, 854x480 -> 2560x1440, 326 -> 304 us
     # and 107 -> 91 us, the same PSNR against the ZLUDA capture. The input and expansion stages keep the emulation (0.1 dB
@@ -315,35 +324,35 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
     if preset_l:
         marker = output / 'l_display_mv.bin'
         marker.unlink(missing_ok=True)
-        hlsl_build.build(HERE / 'enc0_m.comp', output / 'enc0_lf.dxil', ['-DL_FEATURES=1'] + ldr_define + ags + rne_ags_front, wave=32)
+        shader_pool.submit(hlsl_build.build, HERE / 'enc0_m.comp', output / 'enc0_lf.dxil', ['-DL_FEATURES=1'] + ldr_define + ags + rne_ags_front, wave=32)
         # the reconstruction one render texel wider per tier than M's (compile_l). DISPLAY_MV: the game's
         # display-resolution motion (binding 12) when mvSize is set, as post_l_dot2 and the RDNA 3 stages take it; the
         # input stage (enc0_lf, enc0_lx) reads it through enc0_features.glsl. l_display_mv.bin tells the runtime
         # (runtime_m_d3d12.cpp) that these stages have it; an older L package keeps render-resolution motion only
         tiers = (('post_l', 11), ('post_l_q', 16), ('post_l_c', 12))
         for out, tile in tiers:
-            hlsl_build.build(HERE / 'post_m.comp', output / (out + '.dxil'),
-                             ['-DPRESET_L=1', '-DDISPLAY_MV=1', f'-DTILE_W={tile}', f'-DTILE_H={tile}'] + ldr_define + exact + native + rne_ags, wave=64)
+            shader_pool.submit(hlsl_build.build, HERE / 'post_m.comp', output / (out + '.dxil'),
+                               ['-DPRESET_L=1', '-DDISPLAY_MV=1', f'-DTILE_W={tile}', f'-DTILE_H={tile}'] + ldr_define + exact + native + rne_ags, wave=64)
         marker.write_bytes(b'D4RLDMV1')
     else:
-        hlsl_build.build(HERE / 'enc0_m.comp', output / 'enc0_m.dxil', ldr_define + ags + rne_ags_front, wave=32)
-        hlsl_build.build(HERE / 'dec0_m.comp', output / 'dec0_m.dxil', ags + rne_ags_front, wave=32)
+        shader_pool.submit(hlsl_build.build, HERE / 'enc0_m.comp', output / 'enc0_m.dxil', ldr_define + ags + rne_ags_front, wave=32)
+        shader_pool.submit(hlsl_build.build, HERE / 'dec0_m.comp', output / 'dec0_m.dxil', ags + rne_ags_front, wave=32)
         # the same stages with the token buffers in NGX's plane layout, for the native HIP network (runtime_m_d3d12.cpp)
-        hlsl_build.build(HERE / 'enc0_m.comp', output / 'enc0_m_planes.dxil', ['-DPLANES=1'] + ldr_define + ags + rne_ags_front, wave=32)
-        hlsl_build.build(HERE / 'dec0_m.comp', output / 'dec0_m_planes.dxil', ['-DPLANES=1'] + ags + rne_ags_front, wave=32)
+        shader_pool.submit(hlsl_build.build, HERE / 'enc0_m.comp', output / 'enc0_m_planes.dxil', ['-DPLANES=1'] + ldr_define + ags + rne_ags_front, wave=32)
+        shader_pool.submit(hlsl_build.build, HERE / 'dec0_m.comp', output / 'dec0_m_planes.dxil', ['-DPLANES=1'] + ags + rne_ags_front, wave=32)
         post_approx = ['-DM_AMD_POST_MATH=1', '-DM_AMD_HISTORY_HYBRID=1'] if fast_approx else []
         for out, flags in (('post_m', []), ('post_m_q', ['-DTILE_W=15', '-DTILE_H=15']), ('post_m_c', ['-DTILE_W=11', '-DTILE_H=11'])):
-            hlsl_build.build(HERE / 'post_m.comp', output / (out + '.dxil'), flags + ldr_define + exact + native + rne_ags + post_approx, wave=64)
+            shader_pool.submit(hlsl_build.build, HERE / 'post_m.comp', output / (out + '.dxil'), flags + ldr_define + exact + native + rne_ags + post_approx, wave=64)
     # down_m_e5: R9G9B9E5 outputs, encoded into R32_UINT and copied raw (runtime_m_d3d12.cpp; AMD's typed RGB9E5 store loses green)
     for out, flags in (('down_m', []), ('down_m_rgb10', ['-DOUTPUT_RGB10=1']), ('down_m_e5', ['-DOUTPUT_E5B9G9R9=1'])):
-        hlsl_build.build(HERE / 'down_m.comp', output / (out + '.dxil'), flags + ldr_define + native + rne_ags, wave=64)
+        shader_pool.submit(hlsl_build.build, HERE / 'down_m.comp', output / (out + '.dxil'), flags + ldr_define + native + rne_ags, wave=64)
     for p in '01':
-        hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_m{p}.dxil', ['-DMODE=1', '-DPASS=' + p] + rne_ags,
-                         wave=32 if target == 'windows' else 64)
+        shader_pool.submit(hlsl_build.build, HERE / 'exposure_k.comp', output / f'exposure_m{p}.dxil', ['-DMODE=1', '-DPASS=' + p] + rne_ags,
+                           wave=32 if target == 'windows' else 64)
     if target == 'windows':
-        subprocess.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
-                        '-I', str(HERE), '-I', str(HERE / 'd3d12'), str(HERE / 'd3d12' / 'exposure_m2.hlsl'),
-                        '-Fo', str(output / 'exposure_m2.dxil')], check=True)
+        shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
+                         '-I', str(HERE), '-I', str(HERE / 'd3d12'), str(HERE / 'd3d12' / 'exposure_m2.hlsl'),
+                         '-Fo', str(output / 'exposure_m2.dxil')])
 
 
 def blob_of(directory, ptr_offset=0):
@@ -434,7 +443,7 @@ def main():
     for o8, o16, o in layers: head += struct.pack('<2I72I', o8, o16, *o)
     (a.output / 'offsets.bin').write_bytes(head)
     def glsl(src, out, flags=()):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / src), '-o', str(a.output / out)], check=True, stdout=subprocess.DEVNULL)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / src), '-o', str(a.output / out)], stdout=subprocess.DEVNULL)
     # the network in the arithmetic of ZLUDA's lowering of NVIDIA's PTX (TEXL): byte-identical to the CUDA backend
     # with NVIDIA's translated kernels in the harness (2026-10-11), where the native accuracy kernels' K32_MIX order
     # drifted to 36-41 dB through the FP8 tube
@@ -497,6 +506,7 @@ def main():
     for p in '01': glsl('exposure_k.comp', f'exposure_m{p}.spv', ['-DMODE=1', '-DPASS=' + p])
     if a.dxil: build_dxil(a.output, a.ldr, target=a.d3d12_target)
     package_rdna3(a)
+    shader_pool.wait()
     files = (sorted(a.output.glob('*.bin')) + sorted(a.output.glob('*.spv')) + sorted(a.output.glob('*.dxil')) + sorted(a.output.glob('rdna3/*.dxil')) + sorted(a.output.glob('rdna3/*.bin')) +
              sorted(a.output.glob('hip/*.hsaco')))
     (a.output / 'model.json').write_text(json.dumps({'format': 'D4RM0007', 'preset': 'M', 'files': {str(f.relative_to(a.output)): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}}, indent=1))
@@ -537,7 +547,7 @@ def compile_l(a, one, R):
     for o8, o16, o in blocks: head += struct.pack('<2I72I', o8, o16, *o)
     (a.output / 'offsets.bin').write_bytes(head)
     def glsl(src, out, flags=()):
-        subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / src), '-o', str(a.output / out)], check=True, stdout=subprocess.DEVNULL)
+        shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / src), '-o', str(a.output / out)], stdout=subprocess.DEVNULL)
     ldr = ['-DLDR=1'] if a.ldr else []
     # the network in the arithmetic of ZLUDA's lowering of NVIDIA's PTX (TEXL), as for preset M (L_NOTES.md)
     compile_fp8_layers(a.output, ldr)
@@ -553,16 +563,20 @@ def compile_l(a, one, R):
     # compiles without the per-element compare and select: the same images (a NaN gives +-448 instead of the NaN code).
     llpc_sat = os.environ.get('D4R_M_LLPC_SAT', '1' if os.name == 'nt' else '0') == '1'
     if opt:
-        for stem in [*SHADERS.values(), 'enc0_l', 'dec0_l', 'enc0_l_planes', 'dec0_l_planes']:
+        def optimized(stem):
             src = a.output / f'{stem}.spv'
             if llpc_sat and stem in ('enc0_l_planes', 'dec0_l_planes'):   # (the runtime's matrix stages on that driver)
                 kind, planes = ('enc0l', 'dec0l')[stem.startswith('dec0_l')], 1
                 src = a.output / f'{stem}_llpc_sat.spv'
-                glsl('layer_m.comp', src.name, defines(kind) + (ldr if kind == 'enc0l' else []) + [f'-DPLANES={planes}'] + FAST +
-                     (L_WPW_ENC0 if kind == 'enc0l' else L_WPW) + RESF32 + L_FAST + ['-DM_LLPC_SAT'])
+                flags = (defines(kind) + (ldr if kind == 'enc0l' else []) + [f'-DPLANES={planes}'] + FAST +
+                         (L_WPW_ENC0 if kind == 'enc0l' else L_WPW) + RESF32 + L_FAST + ['-DM_LLPC_SAT'])
+                subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *flags, str(HERE / 'layer_m.comp'), '-o', str(src)],
+                               check=True, stdout=subprocess.DEVNULL)
             subprocess.run([opt, '-O', str(src), '-o', str(a.output / f'{stem}_llpc.spv')], check=True)
             if src.name.endswith('_llpc_sat.spv'):
                 src.unlink()
+        for stem in [*SHADERS.values(), 'enc0_l', 'dec0_l', 'enc0_l_planes', 'dec0_l_planes']:
+            shader_pool.submit(optimized, stem)
     else:
         print("no spirv-opt: AMD's Windows driver runs preset L's soft-dot2 stages (D4R_SPIRV_OPT)")
     # the reconstruction one render texel wider per tier than M's (4x4 taps): 11 (reconstruction/render >= 3),
@@ -630,6 +644,7 @@ def compile_l(a, one, R):
     for p in '01': glsl('exposure_k.comp', f'exposure_m{p}.spv', ['-DMODE=1', '-DPASS=' + p])
     if a.dxil: build_dxil(a.output, a.ldr, preset_l=True, target=a.d3d12_target)
     package_rdna3(a)
+    shader_pool.wait()
     for stale in ('enc0_m.spv', 'dec0_m.spv', 'post_m.spv', 'post_m_q.spv', 'post_m_c.spv', 'enc0_m_planes.spv', 'dec0_m_planes.spv',
                   'enc0_m_dot2.spv', 'dec0_m_dot2.spv', 'post_m_dot2.spv', 'post_m_q_dot2.spv', 'post_m_c_dot2.spv',
                   'enc0_m.dxil', 'dec0_m.dxil', 'post_m.dxil', 'post_m_q.dxil', 'post_m_c.dxil'):

@@ -16,9 +16,9 @@
 // GetModuleHandleEx), hence this DLL's name. The name must not end in "nvngx.dll": OptiScaler answers such loads.
 //
 // Config: dlssg_host.ini next to this DLL, section [Host]: Next=<next core | none> (default: d4r\d4r_dlssg_next.dll
-// when present, else none), FG=<DLSS-G DLL> (default nvngx_dlssg.dll; relative paths are taken from this DLL's
-// folder when the file is there, else from the game's executable folder), ArchID=0x1b0, FlipMeterBridge=1 (see
-// EvalFixup),
+// when present, else none; none as d4r.asi's DLSS-G provider, D4R_DLSSG_PLUGIN=1), FG=<DLSS-G DLL> (default
+// nvngx_dlssg.dll; relative paths are taken from this DLL's folder when the file is there, else from the game's
+// executable folder), ArchID=0x1b0, FlipMeterBridge=1 (see EvalFixup),
 // FGEnabled=1, LogLevel=1 (0 off, 1 on, 2 verbose), Timing=1, Log=1, Lite=0 (1: FG Lite, DLSS-G >= 310.9.16, UI
 // recomposition off), RrCreateMatrices=1 (see rrCreateMatrices), DumpDir/DumpAt/DumpReal (test captures).
 // Log: dlssg_host.log next to this DLL.
@@ -178,7 +178,7 @@ unsigned iniUInt(const wchar_t* key, unsigned def)
 }
 
 // The player's settings: d4r.ini [FrameGeneration] (Backend, Model, Exact, KernelCache; env D4R_FG_BACKEND,
-// D4R_FG_MODEL). dlssg_host.ini [Host] keys are developer overrides and win when present.
+// D4R_FG_MODEL, D4R_FG_EXACT). dlssg_host.ini [Host] keys are developer overrides and win when present.
 std::wstring g_d4rIni;
 std::wstring d4rString(const wchar_t* key, const wchar_t* env, const wchar_t* def)
 {
@@ -193,10 +193,17 @@ std::wstring d4rString(const wchar_t* key, const wchar_t* env, const wchar_t* de
     while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
     return s.empty() ? def : s;
 }
-bool d4rBool(const wchar_t* key, bool def)
+bool d4rBool(const wchar_t* key, const wchar_t* env, bool def)
 {
-    std::wstring s = d4rString(key, nullptr, def ? L"true" : L"false");
+    std::wstring s = d4rString(key, env, def ? L"true" : L"false");
     return !_wcsicmp(s.c_str(), L"true") || !_wcsicmp(s.c_str(), L"1") || !_wcsicmp(s.c_str(), L"on") || !_wcsicmp(s.c_str(), L"yes");
+}
+
+// d4r.ini [Debug] Logging or the switch in OptiScaler's menu, both through d4r's shim (D4R_LOG)
+bool loggingOn()
+{
+    wchar_t value[4] = {};
+    return !GetEnvironmentVariableW(L"D4R_LOG", value, 4) || value[0] != L'0';
 }
 
 bool wrapGetProcAddress(HMODULE module);
@@ -282,8 +289,8 @@ void setupCubin(const std::wstring& dir)
     if (!g_cubin) return;
     cux::Config c;
     c.cacheDir = fgCacheDir();
-    c.logPath = dir + L"nvxrt.log";
-    bool exact = iniUInt(L"Exact", d4rBool(L"Exact", false) ? 1 : 0) != 0;
+    if (loggingOn()) c.logPath = dir + L"nvxrt.log";
+    bool exact = iniUInt(L"Exact", d4rBool(L"Exact", L"D4R_FG_EXACT", false) ? 1 : 0) != 0;
     c.accFast = !exact && iniUInt(L"AccFast", 1) != 0;
     c.texHw = !exact && iniUInt(L"TexHw", 1) != 0;
     c.groups = iniUInt(L"Groups", 1) != 0;
@@ -338,7 +345,7 @@ void load()
     std::wstring self_path = path;
     std::wstring dir = self_path.substr(0, self_path.find_last_of(L"\\/") + 1);
     g_base = dir + L"dlssg_host";
-    if (iniUInt(L"Log", 1))
+    if (iniUInt(L"Log", 1) && loggingOn())
         g_log = CreateFileW((g_base + L".log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     // relative Next/FG paths: next to this DLL when the file is there (a host deployed in OptiScaler's
@@ -355,11 +362,17 @@ void load()
     };
     // default next core: d4r's shim under a name OptiScaler's nvngx.dll load hook leaves alone (dlssg-install
     // keeps that copy in sync), else none
+    // As d4r.asi's DLSS-G provider in OptiScaler (it sets D4R_DLSSG_PLUGIN=1) there is no next core: the plugin serves
+    // DLSS SR and RR, and an older install's d4r folder beside the game must not add a second d4r to the process.
+    wchar_t plugin_env[4] = {};
+    const bool plugin = GetEnvironmentVariableW(L"D4R_DLSSG_PLUGIN", plugin_env, 4) && plugin_env[0] == L'1';
     std::wstring d4r_core = exe_dir + L"d4r\\d4r_dlssg_next.dll";
     std::wstring next = resolve(iniString(L"Next",
-        GetFileAttributesW(d4r_core.c_str()) != INVALID_FILE_ATTRIBUTES ? d4r_core.c_str() : L"none"));
+        !plugin && GetFileAttributesW(d4r_core.c_str()) != INVALID_FILE_ATTRIBUTES ? d4r_core.c_str() : L"none"));
     // d4r.ini: next to this DLL (#76), the game's d4r folder, or two levels above this DLL (d4r\fg\dlssg)
-    for (std::wstring p : {dir + L"d4r.ini", exe_dir + L"d4r\\d4r.ini", dir + L"..\\..\\d4r.ini"})
+    // (the plugin's own d4r folder first, for the same reason as above)
+    const std::wstring game_ini = exe_dir + L"d4r\\d4r.ini", own_ini = dir + L"..\\..\\d4r.ini";
+    for (std::wstring p : {dir + L"d4r.ini", plugin ? own_ini : game_ini, plugin ? game_ini : own_ini})
         if (g_d4rIni.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) g_d4rIni = p;
     // Model: full (DLSS-G's full model) or lite (NVIDIA FG Lite, DLSS-G >= 310.9.16); auto: Lite on RDNA3, full on
     // RDNA4 (as on Linux), by the GPU in the PnP tree, else by the kernel cache's generation. Each model has its DLL:

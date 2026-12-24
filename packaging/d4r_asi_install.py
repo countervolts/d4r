@@ -7,8 +7,9 @@ PLUGIN_DIR holds d4r.asi and d4r/. The game folder (the one with OptiScaler.ini 
 walking up from there. Does three things, all repeatable:
   - copies d4r/d3d12.dll and d4r/d4r12core.dll beside the game's exe (if the release has them), keeping a
     .d4r-backup copy of a file it replaces;
-  - points OptiScaler.ini at d4r.asi ([Libraries] NvngxPath, [Plugins] Path, LoadAsiPlugins);
-  - sets the d4r defaults OptiScaler.ini lacks, never touching a value the user already chose.
+  - points OptiScaler.ini at d4r.asi ([Plugins] Path, LoadAsiPlugins; OptiScaler 0.9: [Libraries] NvngxPath);
+  - sets the d4r defaults OptiScaler.ini lacks, never touching a value the user already chose. For OptiScaler v10 the
+    keys come from plugin.settings beside this file, and d4r/plugin-install.txt records them for uninstall.sh.
 """
 import argparse
 import os
@@ -32,14 +33,45 @@ DEFAULTS_LEGACY = [
     ('Libraries', 'NvngxPath', None, True),
 ]
 
-# OptiScaler v10 with OptiPluginApi v3 RegisterProvider: d4r.asi registers itself as the "d4r" DLSS SR, DLSS RR,
-# and DLSS-G provider without replacing OptiScaler's NvngxPath or shipping a custom OptiScaler.ini.
-DEFAULTS_V10 = [
-    ('Upscalers', 'Dx12Upscaler', 'd4r', False),
-    ('Upscalers', 'RRUpscaler', 'd4r', False),
-    ('Plugins', 'LoadAsiPlugins', 'true', True),
-    ('Plugins', 'Path', None, True),
-]
+RECORD = 'plugin-install.txt'   # in d4r/: "ini<TAB>FILE<TAB>Section.Key<TAB>our value<TAB>value before"
+MISSING = '<missing>'
+
+
+def plugin_table():
+    """OptiScaler v10 with OptiPluginApi v3 RegisterProvider: d4r.asi registers itself as the "d4r" DLSS SR and DLSS RR
+    provider, so it needs no NvngxPath. The keys are in plugin.settings beside this file, which the Windows installer
+    reads too; its "fg" lines are for Windows only."""
+    rows = []
+    for line in Path(__file__).resolve().with_name('plugin.settings').read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        when, setting = line.split(None, 1)
+        name, value = setting.split('=', 1)
+        section, key = name.split('.', 1)
+        if when in ('need', 'default'):
+            rows.append((section, key, value, when == 'need'))
+    return rows + [('Plugins', 'Path', None, True)]
+
+
+def ini_value(lines, section, key):
+    """KEY's last value in [SECTION], the one OptiScaler uses; None when missing"""
+    current = value = None
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith('['):
+            current = line[1:].split(']', 1)[0].strip().lower()
+        elif current == section.lower() and '=' in line and not line.startswith((';', '#')):
+            name, text = line.split('=', 1)
+            if name.strip().lower() == key.lower():
+                value = text.strip()
+    return value
+
+
+def is_d4r_route(value) -> bool:
+    """[Libraries] NvngxPath names d4r's shim, its ASI or its DLSS-G host: how installs without the Plugin API ran d4r"""
+    path = '/' + (value or '').strip().strip('"').replace('\\', '/').lower()
+    return path.endswith(('/d4r.asi', '/d4r/nvngx.dll')) or '/d4r/fg/dlssg/' in path
 
 
 def is_optiscaler_v10(text: str) -> bool:
@@ -82,16 +114,24 @@ def find_game(plugin_dir: Path, game, ini):
          'or pass --game DIR / --ini FILE.')
 
 
-def merge(text: str, plugin: Path, asi: Path) -> str:
+def merge(text: str, plugin: Path, asi: Path):
+    """The merged INI, and for OptiScaler v10 the changes to record: (Section.Key, our value, value before)"""
     bom = '﻿' if text.startswith('﻿') else ''
     text = text[len(bom):]
     newline = '\r\n' if '\r\n' in text else '\n'
     lines = text.splitlines(keepends=True)
     v10 = is_optiscaler_v10(text)
-    defaults = DEFAULTS_V10 if v10 else DEFAULTS_LEGACY
+    defaults = plugin_table() if v10 else DEFAULTS_LEGACY
+    changes = []
+    # From a d4r proxy install, or an ASI install from before the Plugin API: NvngxPath's route to d4r goes, and "dlss",
+    # which meant d4r through that route, becomes the plugin's name
+    moved = v10 and is_d4r_route(ini_value(lines, 'Libraries', 'NvngxPath'))
+    if moved:
+        defaults = defaults + [('Libraries', 'NvngxPath', 'auto', True)]
     values = {('Plugins', 'Path'): windows_path(plugin), ('Libraries', 'NvngxPath'): windows_path(asi)}
     for section, key, value, always in defaults:
-        value = values.get((section, key), value)
+        if value is None:   # a path of this install (NvngxPath=auto, the way back from the old route, is not one)
+            value = values[section, key]
         starts = [i for i, l in enumerate(lines) if l.strip().lower() == f'[{section.lower()}]']
         if len(starts) > 1:
             fail(f'OptiScaler.ini has [{section}] twice; remove one')
@@ -99,6 +139,7 @@ def merge(text: str, plugin: Path, asi: Path) -> str:
             if lines and not lines[-1].endswith('\n'):
                 lines[-1] += newline
             lines += [f'[{section}]{newline}', f'{key}={value}{newline}']
+            changes.append((f'{section}.{key}', value, MISSING))
             continue
         end = len(lines)
         match = None
@@ -114,13 +155,15 @@ def merge(text: str, plugin: Path, asi: Path) -> str:
         if match is not None:
             current_val = lines[match].split('=', 1)[1].strip()
             # In v10 mode, keep Plugins.Path=auto when d4r.asi is already in the default OptiScaler\plugins folder,
-            # and promote auto Dx12Upscaler/RRUpscaler to d4r without overriding an explicit user choice.
+            # and write the defaults over auto without overriding an explicit user choice.
             if v10 and (section, key) == ('Plugins', 'Path') and current_val.lower() == 'auto' and \
                     plugin.name.lower() == 'plugins' and plugin.parent.name.lower() == 'optiscaler':
                 continue
-            should_update = (always and current_val != value) or \
-                            (v10 and section == 'Upscalers' and current_val.lower() == 'auto')
+            from_dlss = moved and key == 'Dx12Upscaler' and current_val.lower() == 'dlss'
+            should_update = (always and current_val != value) or from_dlss or \
+                            (v10 and not always and current_val.lower() in ('', 'auto'))
             if should_update:
+                changes.append((f'{section}.{key}', value, 'auto' if from_dlss else current_val))
                 ending = '\r\n' if lines[match].endswith('\r\n') else '\n' if lines[match].endswith('\n') else ''
                 lines[match] = f'{key}={value}{ending}'
         else:
@@ -131,7 +174,26 @@ def merge(text: str, plugin: Path, asi: Path) -> str:
             if not lines[at - 1].endswith('\n'):
                 lines[at - 1] += newline
             lines.insert(at, f'{key}={value}{newline}')
-    return bom + ''.join(lines)
+            changes.append((f'{section}.{key}', value, MISSING))
+    # NvngxPath only ever goes back to auto: nothing to undo
+    return bom + ''.join(lines), [c for c in changes if v10 and c[0] != 'Libraries.NvngxPath']
+
+
+def record(path: Path, ini: Path, changes):
+    """Adds CHANGES to the install record; the value from before the first install stays"""
+    rows = {}
+    others = []
+    if path.is_file():
+        for line in path.read_text(encoding='utf-8').splitlines():
+            cells = line.split('\t')
+            if len(cells) == 5 and cells[0] == 'ini':
+                rows[cells[1], cells[2]] = (cells[3], cells[4])
+            elif line:
+                others.append(line)
+    for name, value, before in changes:
+        rows[str(ini), name] = (value, rows.get((str(ini), name), (None, before))[1])
+    lines = others + ['\t'.join(('ini', *key, *values)) for key, values in rows.items()]
+    write_atomic(path, ''.join(line + '\n' for line in lines).encode('utf-8'))
 
 
 def write_atomic(path: Path, data: bytes):
@@ -172,7 +234,8 @@ def main():
         fail('OptiScaler is installed as d3d12.dll. Use another loader name (dxgi.dll or winmm.dll), then run this again')
 
     raw = ini.read_bytes()
-    encoded = merge(raw.decode('utf-8'), plugin_dir, asi).encode('utf-8')
+    text, ini_changes = merge(raw.decode('utf-8'), plugin_dir, asi)
+    encoded = text.encode('utf-8')
 
     changed = []
     for name in pair:
@@ -187,6 +250,8 @@ def main():
         print(f'installed {dst}')
     if encoded != raw:
         backup(ini)
+        if ini_changes:
+            record(runtime / RECORD, ini, ini_changes)
         write_atomic(ini, encoded)
         print(f'updated {ini}')
     if not changed and encoded == raw:

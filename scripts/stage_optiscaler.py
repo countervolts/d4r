@@ -61,12 +61,14 @@ def stage(source, destination, *settings, patched=None, boot=None, stock_ini=Fal
     # Keep all of upstream's providers, including nested interop DLLs, together.
     shutil.copytree(source / 'OptiScaler', destination / 'OptiScaler', dirs_exist_ok=True)
     shutil.copy2(built / 'OptiScaler.dll', destination / 'dxgi.dll')
-    # Its LdrUnloadDll hook must not touch TLS on threads that have none (Overwatch's loader threads).
+    # Its LdrUnloadDll hook must not touch TLS on threads that have none (Overwatch's loader threads). OptiScaler does
+    # this itself since its commit 5237984a (2026-12-15), so only older builds are patched here.
     dxgi = destination / 'dxgi.dll'
     data, status = patch_tls(dxgi.read_bytes())
     dxgi.write_bytes(data)
     if status == 'not found':
-        print('note: OptiScaler LdrUnloadDll hook not recognised; TLS guard not applied', file=sys.stderr)
+        print('note: no old LdrUnloadDll hook to patch (OptiScaler builds since 2026-12-15 need no TLS guard)',
+              file=sys.stderr)
     if boot:
         dxgi.write_bytes(add_import(dxgi.read_bytes(), 'd4r_boot.dll', 'd4r_boot')[0])
         shutil.copy2(boot, destination / 'd4r_boot.dll')

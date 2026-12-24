@@ -106,7 +106,7 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     : impl(std::make_unique<Impl>(physical, device)) {
     auto& m = *impl;
     const std::string hipDir = rHipDirectory(directory);
-    // the translated stages' specialization constant 0 (engine/rr/ptx2rr.py RR_ROBUST_IMAGES), set for every stage of the
+    // specialization constant 0 of models whose fetches outside an image still returned zero, set for every stage of the
     // model; shaders without it ignore it. Constant 0 is reserved for this: an RR shader must not declare it otherwise.
     const VkBool32 robust = VK_TRUE;
     const VkSpecializationMapEntry robustEntry{0, 0, sizeof(VkBool32)};

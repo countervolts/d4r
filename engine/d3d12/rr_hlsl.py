@@ -732,7 +732,6 @@ def translate(source,weight_bytes=0,relaxed=False,speed=False,loop_zero_offset=N
     def image(m):
         bind,fmt,name=int_expr(m[1]),m[2],m[3]; resources.append(f'RWTexture2D<float4> {name} : register(u{bind});'); return ''
     source=re.sub(r'layout\s*\(set\s*=\s*0,\s*binding\s*=\s*([^,)]+),\s*(\w+)\)\s*uniform writeonly image2D\s+(\w+)\s*;',image,source)
-    source=re.sub(r'layout\(constant_id\s*=\s*0\)\s*const bool RR_ROBUST_IMAGES\s*=\s*false;', 'const bool RR_ROBUST_IMAGES = false;',source)
     source=re.sub(r'spirv_instruction\([^\n]+?\)\s+(\w+)\s+(\w+)\(([^;]+)\);', lambda m:f'{m[1]} {m[2]}({m[3]}) {{ return {"min" if "min" in m[2] else "max"}(a,b); }}',source)
     source=re.sub(r'(\d+(?:\.\d*)?(?:e[-+]?\d+)?)hf\b',r'\1h',source)
     source=re.sub(r'^uint16_t RR_ZERO16;', 'static uint16_t RR_ZERO16;',source,flags=re.M)

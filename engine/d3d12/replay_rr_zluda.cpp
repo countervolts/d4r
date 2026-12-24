@@ -234,7 +234,8 @@ try
     ui("OutWidth", ow);
     ui("OutHeight", oh);
     si("PerfQualityValue", 2);
-    si("DLSS.Feature.Create.Flags", 3 | ((flags & 1) ? 8 : 0));
+    const char *extra = std::getenv("RR_ZLUDA_CREATE_FLAGS"); // more of the game's creation flags, e.g. 64: auto exposure
+    si("DLSS.Feature.Create.Flags", 3 | ((flags & 1) ? 8 : 0) | (extra ? std::atoi(extra) : 0));
     si("DLSS.Enable.Output.Subrects", 0);
     ui("CreationNodeMask", 1);
     ui("VisibilityNodeMask", 1);
@@ -264,8 +265,15 @@ try
                               "DLSS.DisocclusionMask",
                               "DLSSD.ScreenSpaceSubsurfaceScatteringGuide",
                               "DLSSD.ColorBeforeParticles"};
-    const unsigned formats[] = {16, 16, 32, 16, 16, 1, 1, 32, 16, 16, 16},
+    unsigned formats[] = {16, 16, 32, 16, 16, 1, 1, 32, 16, 16, 16},
                    channels[] = {4, 2, 1, 4, 4, 4, 4, 1, 1, 1, 4};
+    // an albedo the game keeps in a float format is stored as RGBA16F (told by its size), others as RGBA8
+    for (int i : {5, 6})
+    {
+        std::error_code ec;
+        if (std::filesystem::file_size(input / (std::string("0-") + names[i] + ".bin"), ec) == size_t(rw) * rh * 8 && !ec)
+            formats[i] = 16;
+    }
     std::array<Image, 11> images;
     for (size_t i = 0; i < images.size(); ++i)
         images[i].create(d, rw, rh, formats[i], channels[i], false, i == 0);
@@ -289,6 +297,10 @@ try
             f >> x;
         if (key != "frame" || !f)
             throw std::runtime_error("invalid frame: " + line);
+        float ms = 16.666667f; // optional: the game's FrameTimeDeltaInMsec
+        f >> ms;
+        if (!f)
+            ms = 16.666667f;
         for (size_t i = 0; i < images.size(); ++i)
         {
             auto path = input / (std::to_string(fid) + "-" + names[i] + ".bin");
@@ -306,7 +318,7 @@ try
         sf("MV.Scale.Y", my);
         sf("DLSS.Pre.Exposure", pre);
         sf("DLSS.Exposure.Scale", 1);
-        sf("FrameTimeDeltaInMsec", 16.666667f);
+        sf("FrameTimeDeltaInMsec", ms);
         sf("Sharpness", 0);
         si("Reset", reset);
         ui("DLSS.Render.Subrect.Dimensions.Width", rw);

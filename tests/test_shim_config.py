@@ -208,7 +208,7 @@ class RRPost32PolicyTests(unittest.TestCase):
         unsupported = frame.index('if (feature->engineUnsupportedFrame)')
         fallback = frame.index('if (feature->cudaCreationDeferred)', unsupported)
         self.assertLess(unsupported, fallback)
-        # the native D3D12 RR path has the same guard (it has no post32 implementation)
+        # the native D3D12 RR path has the same guard, for a model without the larger cache
         d3d12 = source[source.index('static bool engine_evaluate_d3d12_rr('):]
         self.assertIn('d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight)',
                       d3d12[:d3d12.index('GameFrameR game;')])

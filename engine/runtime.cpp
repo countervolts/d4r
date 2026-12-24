@@ -92,7 +92,7 @@ struct Rdna2Tuning {
         const char* env = std::getenv("D4R_ENGINE_OVERLAP");
         const bool checked = VK_API_VERSION_MAJOR(p.driverVersion) == 26 && VK_API_VERSION_MINOR(p.driverVersion) == 3;
         t.lightBarriers = t.lightBarriers && radv;
-        t.overlap = t.overlap && radv && (env ? std::strcmp(env, "0") != 0 : checked);
+        t.overlap = t.overlap && radv && hasDispatchBase() && (env ? std::strcmp(env, "0") != 0 : checked);
         return t;
     }
     // the bands are dispatched with a base workgroup

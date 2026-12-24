@@ -1152,6 +1152,7 @@ const char* fsr_rr_denial_reason();
 void fsr_rr_prepare_runtime();
 d4r::dx::RModel* native_engine_rr(unsigned preset);
 bool native_engine_rr_present(unsigned preset);
+bool native_engine_rr_fast_offered();
 std::string rr_model_directory(int slot);
 bool engine_requested();
 // The render GPU cannot run the engine's shaders (initialize: older than RDNA 3 on native Windows): the CUDA route
@@ -1767,6 +1768,7 @@ struct Feature
     unsigned int cudaWidth = 0, cudaHeight = 0; // render size the NGX feature was created with (worker only)
     unsigned int refusedWidth = 0, refusedHeight = 0; // render size NGX would not create a feature for (worker only)
     int quality = 0, flags = 0, subrects = 0;
+    std::string loggedGuides; // log_guides: the last set of guides written to the log
     int cudaFlags = 0; // flags the NGX CUDA feature currently exists with (worker only; live native MV clears MVLowRes)
     std::array<unsigned int, 6> creationPresets{};
     bool cudaCreationDeferred = false;

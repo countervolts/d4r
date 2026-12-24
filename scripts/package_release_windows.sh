@@ -8,7 +8,12 @@
 #
 # usage: scripts/package_release_windows.sh [OUT_DIR]          (default: dist/)
 #
+# D4R_INSTALL_MODE=asi builds d4r-<version>-windows-asi.zip instead: d4r as a plugin (d4r.asi) for a stock OptiScaler
+# nightly the user already has. It holds d4r.asi, d4r/, install/uninstall.cmd/.ps1 and D4R_README.txt, nothing of
+# OptiScaler, and needs none of the D4R_OPTISCALER* inputs.
+#
 # Inputs (environment):
+#   D4R_INSTALL_MODE proxy (default), or asi
 #   D4R_OPTISCALER   OptiScaler v10 archive (.7z/.zip) or extracted folder;
 #                    default: checksum-pinned packaging/optiscaler-release.json
 #   D4R_OPTISCALER_LICENSE  OptiScaler's LICENSE (GPL-3.0) text                     (required)
@@ -20,6 +25,8 @@
 #   D4R_GLSLANG_LICENSE  its LICENSE.txt                                             (scripts/stage_engine_kit.sh)
 #   D4R_DXC          DirectX Shader Compiler release archive or folder              (scripts/stage_engine_kit.sh)
 #   D4R_VCRUNTIME_DIR  Visual C++ runtime for glslangValidator.exe                  (scripts/stage_engine_kit.sh)
+#   D4R_PYTHON_DIR   the installer's Python: python.org's embeddable zip and numpy's wheel, which install.ps1 pins;
+#                    those it lacks are downloaded into it              default: ~/.cache/d4r-python
 # DLSS Frame Generation (d4r\fg\dlssg; install.ps1 downloads NVIDIA's DLLs and translates their kernels):
 #   D4R_SPIRV_VAL    SPIRV-Tools' spirv-val.exe for the kernel translator     default: $VULKAN_SDK/Bin/spirv-val.exe
 #   D4R_SPIRV_OPT    SPIRV-Tools' spirv-opt.exe for the engine model builder     default: spirv-val.exe's folder
@@ -49,13 +56,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$(realpath -m "${1:-$ROOT/dist}")"
 VERSION="${D4R_VERSION:-$(cat "$ROOT/packaging/VERSION")}"
 NAME="d4r-$VERSION-windows"
+INSTALL_MODE="${D4R_INSTALL_MODE:-proxy}"
+case "$INSTALL_MODE" in
+  proxy) ;;
+  asi) NAME="$NAME-asi" ;;
+  *) echo "D4R_INSTALL_MODE must be proxy or asi" >&2; exit 2 ;;
+esac
 STAGE="$OUT/$NAME"
 : "${D4R_ZLUDA_DIR:?set D4R_ZLUDA_DIR to the Windows ZLUDA build (target/release with nvcuda.dll)}"
-: "${D4R_OPTISCALER_LICENSE:?set D4R_OPTISCALER_LICENSE to OptiScaler\'s GPL-3.0 license text}"
+[[ "$INSTALL_MODE" == asi ]] || : "${D4R_OPTISCALER_LICENSE:?set D4R_OPTISCALER_LICENSE to OptiScaler\'s GPL-3.0 license text}"
 ZLUDA_SRC="${D4R_ZLUDA_SRC:-$D4R_ZLUDA_DIR/../..}"
 PYTHON="$(command -v python3 || command -v python)"
 export PYTHON
-D4R_OPTISCALER="${D4R_OPTISCALER:-$("$PYTHON" "$ROOT/scripts/fetch_optiscaler.py")}"
+[[ "$INSTALL_MODE" == asi ]] || D4R_OPTISCALER="${D4R_OPTISCALER:-$("$PYTHON" "$ROOT/scripts/fetch_optiscaler.py")}"
 newest() { ls -d $1 2>/dev/null | sort -V | tail -1; }   # newest PATTERN: the last match by version order
 # MSYS2's MinGW toolchain, which the build scripts and BUILD_INFO use, when this shell does not have it
 command -v "${MINGW_CXX:-x86_64-w64-mingw32-g++}" >/dev/null || PATH="/c/msys64/mingw64/bin:$PATH"
@@ -76,10 +89,11 @@ if [[ "${D4R_SKIP_BUILD:-0}" != 1 ]]; then
   "$ROOT/fg/dlssg/host/build.sh" >/dev/null
 fi
 for f in "$ROOT/build/d4r_nvngx.dll" "$ROOT/build/windows-nvcuda/nvcuda.dll" "$ROOT/build/windows-nvapi/nvapi64.dll" \
-         "$ROOT/build/vulkan_dlss_harness.exe" "$D4R_ZLUDA_DIR/nvcuda.dll" "$D4R_OPTISCALER_LICENSE" "$D4R_ZLUDA_EMIT" \
+         "$ROOT/build/vulkan_dlss_harness.exe" "$D4R_ZLUDA_DIR/nvcuda.dll" "$D4R_ZLUDA_EMIT" \
          "$D4R_LLVM_AS" "$ROCM/lib/llvm/bin/clang++.exe" "$STRIP" "$D4R_BUNDLE_DLSS" "$D4R_BUNDLE_DLSSD"; do
   [[ -f "$f" ]] || { echo "missing $f" >&2; exit 2; }
 done
+[[ "$INSTALL_MODE" == asi || -f "$D4R_OPTISCALER_LICENSE" ]] || { echo "missing $D4R_OPTISCALER_LICENSE" >&2; exit 2; }
 # The kernels are built from, and their manifest accepts, the DLLs install.ps1 downloads: refuse others.
 pinned() { sed -n "s/^\$$1 = '\([0-9a-f]*\)'.*/\1/p" "$ROOT/install.ps1"; }
 # hashed from stdin: sha256sum escapes a file name with a backslash (a Windows path) by prefixing the hash with "\"
@@ -88,12 +102,32 @@ pinned() { sed -n "s/^\$$1 = '\([0-9a-f]*\)'.*/\1/p" "$ROOT/install.ps1"; }
 [[ "$(sha256sum < "$D4R_BUNDLE_DLSSD" | cut -d' ' -f1)" == "$(pinned DlssdSha256)" ]] ||
   { echo "D4R_BUNDLE_DLSSD must be the DLSS Ray Reconstruction DLL pinned in install.ps1" >&2; exit 2; }
 
+# The installer's Python, unmodified, by install.ps1's pins (its URLs name the files)
+PYTHON_DIR="${D4R_PYTHON_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/d4r-python}"
+PYTHON_VERSION="$(sed -n "s/^\$PythonVersion = '\([0-9.]*\)'.*/\1/p" "$ROOT/install.ps1")"
+python_file() {   # python_file PIN: the path of PIN's archive (Python, Numpy), downloaded when missing, verified
+  local url file
+  url="$(sed -n "s/^\$$1Url = [\"']\(.*\)[\"'].*/\1/p" "$ROOT/install.ps1" | tr -d '\r')"
+  url="${url//\$PythonVersion/$PYTHON_VERSION}"
+  file="$PYTHON_DIR/${url##*/}"
+  if [[ ! -f "$file" ]]; then
+    mkdir -p "$PYTHON_DIR"
+    curl -fsSL --retry 3 -o "$file.part" "$url" && mv "$file.part" "$file" || { echo "could not download $url" >&2; return 1; }
+  fi
+  [[ "$(sha256sum < "$file" | cut -d' ' -f1)" == "$(pinned "$1Sha256")" ]] ||
+    { echo "$file is not the file pinned in install.ps1" >&2; return 1; }
+  printf '%s\n' "$file"
+}
+PYTHON_ZIP="$(python_file Python)" || exit 2
+NUMPY_WHEEL="$(python_file Numpy)" || exit 2
+
 rm -rf "$STAGE"
 mkdir -p "$STAGE/d4r/zluda" "$STAGE/d4r/nvapi" "$STAGE/d4r/ngx" "$STAGE/d4r/licenses" "$STAGE/d4r/source"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 # OptiScaler, as dxgi.dll with its INI preconfigured for d4r
+if [[ "$INSTALL_MODE" == proxy ]]; then
 if [[ -d "$D4R_OPTISCALER" ]]; then
   OPTI="$D4R_OPTISCALER"
 else
@@ -112,12 +146,17 @@ OPTI_BUILD="${D4R_OPTISCALER_BUILD:-$("$ROOT/scripts/build_optiscaler_windows.sh
 # OptiScaler.ini stays the release's own; install.ps1 writes d4r's values (d4r\optiscaler.settings) into it
 "$PYTHON" "$ROOT/scripts/stage_optiscaler.py" --patched "$OPTI_BUILD" --stock-ini "$OPTI" "$STAGE" \
   "$ROOT/packaging/optiscaler-windows.settings"
+fi
 
 # d4r itself: the shim, which runs the native D3D12 engine in the game; the CUDA bridge, ZLUDA and NVAPI, which
 # run NGX's CUDA backend for what the engine does not cover and for the model builder's test frames. Their debug
 # information stays out of the release (the shim's is most of its size).
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct)}"   # strip stamps PE files with it
 "$STRIP" -o "$STAGE/d4r/nvngx.dll" "$ROOT/build/d4r_nvngx.dll"
+if [[ "$INSTALL_MODE" == asi ]]; then
+  cp "$STAGE/d4r/nvngx.dll" "$STAGE/d4r.asi"   # the same DLL: OptiScaler loads the .asi, NGX and the model builder nvngx.dll
+  cp "$ROOT/packaging/windows/optiscaler_plugin.ps1" "$ROOT/packaging/plugin.settings" "$STAGE/d4r/"
+fi
 # d3dhip's network (built with the shim when a HIP SDK is present); the shim loads it on first use
 if [[ -f "$ROOT/build/d4r_hip_net.dll" ]]; then
   "$STRIP" -o "$STAGE/d4r/d4r_hip_net.dll" "$ROOT/build/d4r_hip_net.dll"
@@ -130,10 +169,14 @@ for runtime in libc++.dll libunwind.dll; do
   [[ -f "$D4R_ZLUDA_DIR/$runtime" ]] && cp "$D4R_ZLUDA_DIR/$runtime" "$STAGE/d4r/zluda/$runtime"
 done
 cp "$ROOT/packaging/d4r.ini" "$STAGE/d4r/d4r.ini"
-cp "$ROOT/packaging/d4r-check.ps1" "$ROOT/packaging/d4r-check.cmd" "$STAGE/d4r/"
+# d4r-check looks for the full release's dxgi.dll and NvngxPath; the plugin's installer checks its OptiScaler itself
+[[ "$INSTALL_MODE" == asi ]] || cp "$ROOT/packaging/d4r-check.ps1" "$ROOT/packaging/d4r-check.cmd" "$STAGE/d4r/"
 printf 'install.cmd puts NVIDIA'"'"'s NGX runtime, _nvngx.dll, in this folder.\r\n' > "$STAGE/d4r/ngx/README.txt"
 cp "$ROOT/install.ps1" "$ROOT/install.cmd" "$ROOT/uninstall.ps1" "$ROOT/uninstall.cmd" "$STAGE/"
 D4R_KIT_PLATFORM=windows "$ROOT/scripts/stage_engine_kit.sh" "$STAGE/d4r"
+# the installer's Python (install.ps1 unpacks it into its cache); not in d4r/tools, whose files key the built models
+mkdir -p "$STAGE/d4r/python"
+cp "$PYTHON_ZIP" "$NUMPY_WHEEL" "$STAGE/d4r/python/"
 
 # DLSS Frame Generation on RDNA3 / RDNA4: the DLSS-G host with its native D3D12 cubin executor, the PTX scanner, the
 # kernel translator with its T1 kernels and spirv-val; install.ps1 (d4r\tools\fg_install.py) downloads NVIDIA's DLSS-G
@@ -159,7 +202,7 @@ cp "$ROOT"/fg/dlssg/translator/*.hlsl "$ROOT"/fg/dlssg/translator/*.hlsli "$ROOT
 # rdna4_opt.py's hand-written kernel replacements (NVX_HLSL_FAST=1 on RDNA 4, #88)
 mkdir -p "$FG/translator/overrides"
 cp "$ROOT"/fg/dlssg/translator/overrides/*.hlsl "$FG/translator/overrides/"
-cp "$ROOT"/fg/dlssg/t1/*.py "$FG/t1/"
+cp "$ROOT"/fg/dlssg/t1/*.py "$ROOT"/fg/dlssg/t1/wave64-*.txt "$FG/t1/"
 cp "$ROOT/fg/dlssg/LICENSE" "$STAGE/d4r/licenses/dlssg-LICENSE.txt"
 cp "$D4R_SPIRV_TOOLS_LICENSE" "$STAGE/d4r/licenses/SPIRV-Tools-LICENSE.txt"
 cp "$ROOT/packaging/windows/fg_install.py" "$STAGE/d4r/tools/fg_install.py"
@@ -217,17 +260,30 @@ done
 L="$STAGE/d4r/licenses"
 cp "$ROOT/LICENSE" "$L/d4r-LICENSE.txt"
 cp "$ROOT/NOTICE" "$L/d4r-NOTICE.txt"
+unzip -p "$PYTHON_ZIP" LICENSE.txt > "$L/Python-LICENSE.txt"
+unzip -p "$NUMPY_WHEEL" 'numpy-*.dist-info/licenses/LICENSE.txt' > "$L/numpy-LICENSE.txt"
 cp "$ZLUDA_SRC/LICENSE-APACHE" "$L/ZLUDA-LICENSE-APACHE.txt"
 cp "$ZLUDA_SRC/LICENSE-MIT" "$L/ZLUDA-LICENSE-MIT.txt"
 cp "$ZLUDA_SRC/ext/llvm-project/llvm/LICENSE.TXT" "$L/LLVM-LICENSE.txt"
-cp "$D4R_OPTISCALER_LICENSE" "$L/OptiScaler-LICENSE-GPL-3.0.txt"
 mkdir -p "$STAGE/d4r/source/patches"
-cp -r "$ROOT/patches/zluda" "$ROOT/patches/zluda-windows" "$ROOT/patches/optiscaler-windows" "$STAGE/d4r/source/patches/"
+cp -r "$ROOT/patches/zluda" "$ROOT/patches/zluda-windows" "$STAGE/d4r/source/patches/"
+if [[ "$INSTALL_MODE" == proxy ]]; then
+  cp "$D4R_OPTISCALER_LICENSE" "$L/OptiScaler-LICENSE-GPL-3.0.txt"
+  cp -r "$ROOT/patches/optiscaler-windows" "$STAGE/d4r/source/patches/"
+fi
 ZLUDA_COMMIT="$(git -C "$ZLUDA_SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
 patches=("$ROOT"/patches/zluda/*.patch)
 first="$(basename "${patches[0]}")" last="$(basename "${patches[-1]}")"
 version_of() { command -v "$1" >/dev/null || return 0; "$@" 2>&1 | head -1 | tr -d '\r'; }
 optiscaler() { "$PYTHON" -c "import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$ROOT/packaging/optiscaler-release.json" "$1"; }
+# plugin: without the entries (a name at column 3 and the lines below it) of files that are only in the full release
+plugin_sources() {
+  if [[ "$INSTALL_MODE" == proxy ]]; then cat; return; fi
+  awk '/^  [^ ]/ { skip = ($1 ~ /^(OptiScaler\/|dxgi\.dll|OptiScaler\.ini)$/) } /^[^ ]/ || /^$/ { skip = 0 } !skip' |
+    sed -e 's|d4r/d4r-check\.cmd, d4r/d4r-check\.ps1, D4R_README\.txt|d4r/plugin.settings, d4r/optiscaler_plugin.ps1, D4R_README.txt|'
+  printf '%s\n' '' 'This is the plugin package. d4r.asi is d4r/nvngx.dll under another name, built against the plugin API header of' \
+    'OptiScaler (plugin_sdk/optiscaler_plugin.h, MIT). It holds no file of OptiScaler: the user brings a stock nightly.'
+}
 CRT_VERSION="$(basename "$(dirname "$(dirname "$(newest "/c/Program Files/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT")")")")"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@D4R_COMMIT@/$(git -C "$ROOT" rev-parse HEAD)$(git -C "$ROOT" diff --quiet HEAD -- || echo ' with uncommitted changes')/g" \
   -e "s/@ZLUDA_COMMIT@/$ZLUDA_COMMIT/g" -e "s/@ZLUDA_PATCHES@/${first%%-*} to ${last%%-*}/g" \
@@ -235,10 +291,11 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@D4R_COMMIT@/$(git -C "$ROOT" rev-parse HE
   -e "s|@ROCM_CLANG@|$(version_of "$ROCM/lib/llvm/bin/clang++.exe" --version | sed 's/.*clang version \([^ ]*\).*/\1/')|g" \
   -e "s|@GLSLANG_VERSION@|$(version_of "$STAGE/d4r/tools/models/bin/glslangValidator.exe" --version | sed 's/.*:\([0-9.]*\)$/\1/')|g" \
   -e "s|@DXC_VERSION@|$(version_of "$STAGE/d4r/tools/models/bin/dxc.exe" --version | sed 's/.*- \([0-9.]*\) .*/\1/')|g" \
+  -e "s|@PYTHON_VERSION@|$PYTHON_VERSION|g" -e "s|@NUMPY_VERSION@|$(basename "$NUMPY_WHEEL" | cut -d- -f2)|g" \
   -e "s|@VCRUNTIME_VERSION@|${D4R_VCRUNTIME_DIR:+from $D4R_VCRUNTIME_DIR}${D4R_VCRUNTIME_DIR:-$CRT_VERSION}|g" \
   -e "s|@OPTISCALER_VERSION@|$(optiscaler version)|g" -e "s|@OPTISCALER_TAG@|$(optiscaler tag)|g"   -e "s|@OPTISCALER_COMMIT@|$(optiscaler source_commit)|g" \
   -e "s|@OPTISCALER_RELEASE@|https://github.com/optiscaler/OptiScaler-nightly/releases/tag/$(optiscaler tag)|g" \
-  "$ROOT/packaging/WINDOWS_SOURCES.txt" | sed 's/$/\r/' > "$STAGE/d4r/source/SOURCES.txt"
+  "$ROOT/packaging/WINDOWS_SOURCES.txt" | plugin_sources | sed 's/$/\r/' > "$STAGE/d4r/source/SOURCES.txt"
 if [[ -n "${D4R_BUILD_INFO:-}" ]]; then
   cp "$D4R_BUILD_INFO" "$STAGE/d4r/source/BUILD_INFO.txt"
 else
@@ -250,18 +307,23 @@ else
     version_of cargo --version
     version_of "$ROCM/lib/llvm/bin/clang++.exe" --version
     version_of "$PYTHON" --version
-    for msvc in "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/MSVC/*; do
+    [[ "$INSTALL_MODE" == asi ]] || for msvc in "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/MSVC/*; do
       [[ -d "$msvc" ]] && echo "MSVC $(basename "$msvc") (Visual Studio 2022, OptiScaler)"
     done | sort -V | tail -1
   } | sed 's/$/\r/' > "$STAGE/d4r/source/BUILD_INFO.txt"
 fi
-sed -e "s/@VERSION@/$VERSION/g" -e 's/$/\r/' "$ROOT/packaging/WINDOWS_README.txt" > "$STAGE/D4R_README.txt"
+README="$ROOT/packaging/WINDOWS_README.txt"
+[[ "$INSTALL_MODE" == proxy ]] || README="$ROOT/packaging/ASI_README.txt"
+sed -e "s/@VERSION@/$VERSION/g" -e 's/$/\r/' "$README" > "$STAGE/D4R_README.txt"
+[[ "$INSTALL_MODE" == proxy ]] || cp "$STAGE/D4R_README.txt" "$STAGE/d4r/README.txt"   # stays with the installed plugin
 
 # Last line of defence for the published zip: what the installer variant may contain, never values read from DLSS.
 # Every packaged file's SHA-256, paths relative to the zip's root: uninstall.sh / uninstall.ps1 remove a file outside
 # d4r/ only while it still has the content it was shipped with (install.sh / install.ps1 log what they add beside it)
 (cd "$STAGE" && find . -type f ! -path ./d4r/package-files.sha256 | LC_ALL=C sort | sed 's|^\./||' | tr '\n' '\0' |
   xargs -0 sha256sum) > "$STAGE/d4r/package-files.sha256"
+# Git Bash's sha256sum marks files as binary ("HASH *name"); the installers read "HASH  name"
+[[ "$INSTALL_MODE" == proxy ]] || sed -i 's/^\([0-9a-f]\{64\}\) \*/\1  /' "$STAGE/d4r/package-files.sha256"
 "$PYTHON" "$ROOT/scripts/check_redistributable.py" release installer "$STAGE" ||
   { echo "refusing to build $NAME.zip" >&2; exit 2; }
 

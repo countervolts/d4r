@@ -9,7 +9,7 @@ DLSSG's constants (cameraAspectRatio) with all-zero projection matrices, every f
 frames. Use the context's display size, then the swapchain size, when the rect is empty.
 ---
 diff --git a/OptiScaler/inputs/FG/FfxApi_Dx12_FG.cpp b/OptiScaler/inputs/FG/FfxApi_Dx12_FG.cpp
-index b303eebd..dffa6b85 100644
+index 72f01733..d72d87db 100644
 --- a/OptiScaler/inputs/FG/FfxApi_Dx12_FG.cpp
 +++ b/OptiScaler/inputs/FG/FfxApi_Dx12_FG.cpp
 @@ -1088,7 +1088,14 @@ ffxReturnCode_t ffxDispatch_Dx12FG(ffxContext* context, ffxDispatchDescHeader* d

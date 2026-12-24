@@ -68,9 +68,9 @@ F batches FP8 encodes and binary16 RNE conversions, removes redundant codec
 round trips, and combines adjacent halfword accesses without increasing their
 alignment requirement. Pixel gathers retain software FP8 encoding: AGS
 conversions in divergent flow are unsafe on this driver. The hybrid decoder
-uses native float `tanh` instead of the FP64 OCML polynomial.
-[D3D texture loads return zero outside the texture](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-load),
-so F's zero-border fetches need no extra dimension queries or bounds branches.
+uses native float `tanh` instead of the FP64 OCML polynomial. Integer fetches
+clamp to the image (`fetch0`); the times below are from before that, when they
+returned zero there without a dimension query.
 
 RX 9070 XT, driver 32.0.32015.7029, three interleaved trials; 120 repeats per
 input, retaining the final 60. Times are GPU medians, including F's exposure,

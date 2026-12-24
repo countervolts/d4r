@@ -6,7 +6,8 @@ set -euo pipefail
 # turns DLSS off on every non-NVIDIA GPU under native Windows). Prints the output folder, which holds
 # OptiScaler.dll, the patched OptiScaler.ini and the applied patches; it is reused while the commit and patches
 # are unchanged. Needs Git for Windows and Visual Studio 2022 with the C++ workload (toolset v143).
-# Env: OPTISCALER_SRC (clone, default build/optiscaler-src), MSBUILD (default: found with vswhere)
+# Env: OPTISCALER_SRC (clone, default build/optiscaler-src), MSBUILD (default: found with vswhere),
+# OPTISCALER_JOBS (most compiler processes at once, to limit the RAM; default: one for every core)
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-$(command -v python3 || command -v python)}"
 SRC="${OPTISCALER_SRC:-$ROOT/build/optiscaler-src}"
@@ -39,7 +40,9 @@ git -C "$SRC" submodule update --init --recursive --depth 1 -q
 git -C "$SRC" submodule foreach -q --recursive 'git config core.longpaths true; git checkout -q -f -- .'
 git -C "$SRC" apply "${PATCHES[@]}"
 
-"$MSBUILD" -m -nologo -verbosity:minimal -p:Configuration=Release -p:Platform=x64 "$(cygpath -w "$SRC/OptiScaler.sln")" >&2
+JOBS=(-m)
+[[ -z "${OPTISCALER_JOBS:-}" ]] || JOBS=(-m:1 "-p:CL_MPCount=$OPTISCALER_JOBS")
+"$MSBUILD" "${JOBS[@]}" -nologo -verbosity:minimal -p:Configuration=Release -p:Platform=x64 "$(cygpath -w "$SRC/OptiScaler.sln")" >&2
 
 mkdir -p "$OUT.tmp"
 cp "$SRC/x64/Release/a/OptiScaler.dll" "$SRC/OptiScaler.ini" "$OUT.tmp/"

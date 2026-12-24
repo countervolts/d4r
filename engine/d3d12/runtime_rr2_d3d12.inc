@@ -398,12 +398,10 @@ struct R2Model
         exposure[1].create(device, directory + "/exposure_f1.dxil", exp1B);
         if (std::filesystem::exists(directory + "/exposure_f2.dxil"))
             exposureOne.create(device, directory + "/exposure_f2.dxil", exp2B);
-        if (std::filesystem::exists(directory + "/post_1x.dxil") &&
-            std::filesystem::exists(directory + "/down_1x.dxil"))
-        {
+        if (std::filesystem::exists(directory + "/post_1x.dxil"))
             post1x.create(device, directory + "/post_1x.dxil", stages[R2Post].layout);
+        if (std::filesystem::exists(directory + "/down_1x.dxil"))
             down1x.create(device, directory + "/down_1x.dxil", stages[R2Down].layout);
-        }
     }
 };
 
@@ -421,6 +419,9 @@ struct R2Engine
     ID3D12Device *device;
     uint32_t rw, rh, ow, oh, w0, h0, iw, ih, cw, ch, qw, qh;
     bool postScale1x = false;
+    // NGX runs rr2_post_kernel_3_2 below 4/3 scaling (DLAA and near-native): rr2_post_kernel with a 15x27 cache of render
+    // pixels instead of 12x21, which holds a group's reach up to render/internal 0.75. post_1x.dxil's is 16x28.
+    bool postWide = false;
     uint32_t nx, ny, maxW, maxH;
     uint64_t unit, tileB, tileBytes = 0;
     std::vector<uint64_t> slotAt;
@@ -490,6 +491,7 @@ struct R2Engine
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
     float prevJitter[2] = {0, 0};
     float savedJitter[2] = {0, 0};
+    Mat4 prevView{}, prevClip{}, savedView{}, savedClip{};
     uint32_t frame = 0;
     bool frameSet = false;
     // an external network (the native HIP stages, d3d12/hip_net_rr.h): the front is recorded, the network runs, then
@@ -743,8 +745,9 @@ struct R2Engine
         {
             if (surface && offset == 40)
                 return Slot{output, 0, DXGI_FORMAT_UNKNOWN, true};
+            // encoder 0's motion of this frame, which moves the particle layer's history (runtime_rr2.inc)
             if (!surface && offset == 80)
-                return G(in.color);
+                return T(feat[par]);
             if (surface && offset == 264)
                 return T(pb[par]);
             if (!surface && offset == 208)
@@ -839,14 +842,19 @@ struct R2Engine
                 }
             }
         }
+        postWide = postScale1x || (model.post1x && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh));
         cw = iw / 2;
         ch = ih / 2;
         qw = (cw + 1) / 2;
         qh = (ch + 1) / 2;
         const char *twEnv = std::getenv("D4R_RR2_TILE_W");
         const char *thEnv = std::getenv("D4R_RR2_TILE_H");
-        const uint32_t tileMaxW = (twEnv && *twEnv) ? std::max(64u, uint32_t(std::strtoul(twEnv, nullptr, 10))) : 3840u;
-        const uint32_t tileMaxH = (thEnv && *thEnv) ? std::max(64u, uint32_t(std::strtoul(thEnv, nullptr, 10))) : 2160u;
+        // RDNA4, output above 1440p: strips of the whole width and up to 1080 rows, one after the other, so that the
+        // downsampler finds a strip in the cache (RX 9070 XT, 4K output: 1041 -> 915 us against four 3840x2160 tiles).
+        // Up to 1440p one tile is as fast.
+        const bool strips = !model.gfx11 && ih > 2160 && iw <= 7680;
+        const uint32_t tileMaxW = (twEnv && *twEnv) ? std::max(64u, uint32_t(std::strtoul(twEnv, nullptr, 10))) : strips ? 7680u : 3840u;
+        const uint32_t tileMaxH = (thEnv && *thEnv) ? std::max(64u, uint32_t(std::strtoul(thEnv, nullptr, 10))) : strips ? 1080u : 2160u;
         nx = (iw + tileMaxW - 1u) / tileMaxW;
         ny = (ih + tileMaxH - 1u) / tileMaxH;
         for (uint32_t ty = 0; ty < ny; ++ty)
@@ -871,7 +879,7 @@ struct R2Engine
         if (tgEnv && *tgEnv)
             tileGroup = std::clamp(uint32_t(std::strtoul(tgEnv, nullptr, 10)), 1u, std::max(1u, tileCount));
         else
-            tileGroup = tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
+            tileGroup = strips ? 1 : tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
         const uint32_t slots = std::min(tileCount, 2u * tileGroup);
         const uint64_t arenaBytes = unit * R2ArenaUnits;
         // arena regions: the tile slots fit in dead space before the network's output, the gather records in the gaps
@@ -1279,6 +1287,8 @@ struct R2Engine
         }
         current = size_t(found - bindings.begin());
         std::copy_n(prevJitter, 2, savedJitter);
+        savedView = prevView;
+        savedClip = prevClip;
         const uint32_t f = frame;
         const float fr = float(rw), fh = float(rh), fiw = float(iw), fih = float(ih);
         const float fow = float(ow), foh = float(oh);
@@ -1304,16 +1314,19 @@ struct R2Engine
             view[i] = settings.worldToView[i];
             clip[i] = settings.viewToClip[i];
         }
+        const Mat4 last = mul(viewFromCamera(rst ? view : prevView, view), rst ? clip : prevClip);
+        prevView = view;
+        prevClip = clip;
         view[12] = view[13] = view[14] = 0.0;
         const Mat4 rc = mul(view, clip), inv = inverse(rc);
         const Mat4 toNdc{2.0 / rw, 0, 0, 0, 0, -2.0 / rh, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
         const Mat4 toPixels{rw / 2.0, 0, 0, 0, 0, -(rh / 2.0), 0, 0, 0, 0, 1, 0, rw / 2.0, rh / 2.0, 0, 1};
-        putMat(p, 644, rc);
+        putMat(p, 644, last);
         putMat(p, 708, clip);
         putMat(p, 772, clip);
         putMat(p, 836, inv);
         putMat(p, 900, mul(toNdc, inv));
-        putMat(p, 964, mul(rc, toPixels));
+        putMat(p, 964, mul(last, toPixels));
         putF(p, 804, settings.jitter[0] * (2.0f / fr));
         putF(p, 808, -settings.jitter[1] * (2.0f / fh));
         put32(p, 1032, f & 7u);
@@ -1514,7 +1527,7 @@ struct R2Engine
                              particles ? b.downP[i][cur] : b.down[i], (dst[i].x1 - dst[i].x0 + 15) / 16,
                              (dst[i].y1 - dst[i].y0 + 15) / 16, false);
             for (size_t i = g * tileGroup; i < std::min(tiles, (g + 1) * tileGroup); ++i)
-                dispatch(list, postScale1x ? model.post1x : model.stages[R2Post].pipeline, b.post[i][cur],
+                dispatch(list, postWide ? model.post1x : model.stages[R2Post].pipeline, b.post[i][cur],
                          (maxW + 15) / 16, (maxH + 31) / 32, false);
             if (g < groups)
                 uav(arena.Get());
@@ -1659,6 +1672,8 @@ struct R2Engine
         frameSet = false;
         --frame;
         std::copy_n(savedJitter, 2, prevJitter);
+        prevView = savedView;
+        prevClip = savedClip;
     }
     bool idle() const
     {

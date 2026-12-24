@@ -11,22 +11,23 @@ is rejected. Under Proton the GPU is reported as NVIDIA, so this only shows up
 natively.
 
 ForceNvidia=true (default false) keeps DLSS enabled at startup and marks the
-GPU as DLSS capable, so an explicitly configured NvngxPath (d4r's nvngx.dll)
-serves DLSS and DLSSD. Game quirks keep the real vendor, so AMD-only
-workarounds still apply.
+GPU as DLSS capable, also in the answer other hooks get while the GPU detection
+still runs, so an explicitly configured NvngxPath (d4r's nvngx.dll) serves DLSS
+and DLSSD. Game quirks keep the real vendor, so AMD-only workarounds still
+apply.
 ---
  OptiScaler.ini                  | 4 ++++
  OptiScaler/Config.cpp           | 2 ++
  OptiScaler/Config.h             | 1 +
  OptiScaler/dllmain.cpp          | 3 ++-
- OptiScaler/misc/IdentifyGpu.cpp | 3 +++
- 5 files changed, 12 insertions(+), 1 deletion(-)
+ OptiScaler/misc/IdentifyGpu.cpp | 8 ++++++++
+ 5 files changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/OptiScaler.ini b/OptiScaler.ini
-index 9d044430..f204ecab 100644
+index cb3b449b..cd174e40 100644
 --- a/OptiScaler.ini
 +++ b/OptiScaler.ini
-@@ -979,6 +979,10 @@ BlurStrength=auto
+@@ -1204,6 +1204,10 @@ BlurStrength=auto
  ; -------------------------------------------------------
  [Spoofing]
  ; -------------------------------------------------------
@@ -38,43 +39,43 @@ index 9d044430..f204ecab 100644
  ; 0x10de = Nvidia | 0x8086 = Intel | 0x1002 = AMD
  ; Integer value - Default (auto) is 0x10de 
 diff --git a/OptiScaler/Config.cpp b/OptiScaler/Config.cpp
-index 224f3573..931ccbe2 100644
+index c8ecf66c..6bcdf5cd 100644
 --- a/OptiScaler/Config.cpp
 +++ b/OptiScaler/Config.cpp
-@@ -694,6 +694,7 @@ bool Config::Reload(std::filesystem::path iniPath)
+@@ -774,6 +774,7 @@ bool Config::Reload(std::filesystem::path iniPath)
          // Spoofing
          {
              DxgiSpoofing.set_from_config(readBool("Spoofing", "Dxgi"));
 +            ForceNvidia.set_from_config(readBool("Spoofing", "ForceNvidia"));
              DxgiFactoryWrapping.set_from_config(readBool("Spoofing", "DxgiFactoryWrapping"));
-             DxgiBlacklist.set_from_config(readString("Spoofing", "DxgiBlacklist"));
              DxgiVRAM.set_from_config(readInt("Spoofing", "DxgiVRAM"));
-@@ -1514,6 +1515,7 @@ bool Config::SaveIni()
+             VulkanSpoofing.set_from_config(readBool("Spoofing", "Vulkan"));
+@@ -2076,6 +2077,7 @@ bool Config::SaveIni()
      // Spoofing
      {
          ini.SetValue("Spoofing", "Dxgi", GetBoolValue(Instance()->DxgiSpoofing.value_for_config()).c_str());
 +        ini.SetValue("Spoofing", "ForceNvidia", GetBoolValue(Instance()->ForceNvidia.value_for_config()).c_str());
          ini.SetValue("Spoofing", "DxgiFactoryWrapping",
                       GetBoolValue(Instance()->DxgiFactoryWrapping.value_for_config()).c_str());
-         ini.SetValue("Spoofing", "DxgiBlacklist", Instance()->DxgiBlacklist.value_for_config_or("auto").c_str());
+         ini.SetValue("Spoofing", "Vulkan", GetBoolValue(Instance()->VulkanSpoofing.value_for_config()).c_str());
 diff --git a/OptiScaler/Config.h b/OptiScaler/Config.h
-index 87072dbf..872da43e 100644
+index 806087f5..ccd8173a 100644
 --- a/OptiScaler/Config.h
 +++ b/OptiScaler/Config.h
-@@ -520,6 +520,7 @@ class Config
+@@ -715,6 +715,7 @@ class Config
  
      // Spoofing
      CustomOptional<bool, SoftDefault> DxgiSpoofing { true };
 +    CustomOptional<bool> ForceNvidia { false }; // treat the GPU as DLSS capable (DLSS through a replacement nvngx)
      CustomOptional<bool> DxgiFactoryWrapping { false };
      CustomOptional<bool, SoftDefault> StreamlineSpoofing { true };
-     CustomOptional<std::string, NoDefault> DxgiBlacklist; // disabled by default
+     CustomOptional<int, NoDefault> DxgiVRAM; // disabled by default
 diff --git a/OptiScaler/dllmain.cpp b/OptiScaler/dllmain.cpp
-index c738e4e6..dc8817e3 100644
+index e92814ec..9919c339 100644
 --- a/OptiScaler/dllmain.cpp
 +++ b/OptiScaler/dllmain.cpp
-@@ -1756,7 +1756,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
-             State::Instance().NVNGX_DLSSG_Path = Util::FindFilePath(exePath, "nvngx_dlssg.dll");
+@@ -2092,7 +2092,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
+         State::Instance().NVNGX_DLSSG_Path = findDll(L"nvngx_dlssg.dll");
  
          // Not 100% accurate for Nvidia cards without DLSS
 -        if (Config::Instance()->DLSSEnabled.value_or_default() && possibleNvidia)
@@ -84,11 +85,11 @@ index c738e4e6..dc8817e3 100644
              if (State::Instance().NVNGX_DLSS_Path.has_value())
              {
 diff --git a/OptiScaler/misc/IdentifyGpu.cpp b/OptiScaler/misc/IdentifyGpu.cpp
-index 25d2d19e..927e604d 100644
+index c10bac21..e4a5d29b 100644
 --- a/OptiScaler/misc/IdentifyGpu.cpp
 +++ b/OptiScaler/misc/IdentifyGpu.cpp
-@@ -185,6 +185,9 @@ std::vector<GpuInformation> IdentifyGpu::checkGpuInfo()
-                     State::Instance().activeFgNvngx = FGNvngxReplacement::None;
+@@ -203,6 +203,9 @@ std::vector<GpuInformation> IdentifyGpu::checkGpuInfo()
+                 gpuInfo.fsr4ForcedSupport = true;
              }
          }
 +
@@ -97,3 +98,15 @@ index 25d2d19e..927e604d 100644
      }
  
      return localCachedInfo;
+@@ -381,6 +384,11 @@ GpuInformation IdentifyGpu::getPrimaryGpu()
+             gpu.vendorId = VendorId::Nvidia;
+             gpu.dlssCapable = Config::Instance()->DLSSEnabled.value_or_default();
+         }
++        else if (Config::Instance()->ForceNvidia.value_or_default())
++        {
++            // The same answer as after detection, the vendor stays unknown until then
++            gpu.dlssCapable = Config::Instance()->DLSSEnabled.value_or_default();
++        }
+ 
+         return gpu;
+     }

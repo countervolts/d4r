@@ -5,9 +5,12 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -17,6 +20,13 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('model_tools', ROOT / 'packaging/model_tools.py')
 model_tools = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(model_tools)
+
+
+def windows_builder():
+    spec = importlib.util.spec_from_file_location('build_engine_models', ROOT / 'packaging/build_engine_models.py')
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    return builder
 
 
 class ModelBuildTests(unittest.TestCase):
@@ -129,19 +139,174 @@ class ModelBuildTests(unittest.TestCase):
                 self.assertIn(['gfx12', source.stem], flags)
 
     def test_windows_builder_ignores_inherited_rr_options(self):
-        spec = importlib.util.spec_from_file_location('build_engine_models', ROOT / 'packaging/build_engine_models.py')
-        builder = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(builder)
+        builder = windows_builder()
         with tempfile.TemporaryDirectory() as t:
             b = builder.Builder(Path(t), Path(t), Path(t), 60)
             b.arch, b.place, seen = '', mock.Mock(), []
-            b.python = lambda *a: seen.append({k: v for k, v in os.environ.items() if k.startswith(('D4R_RR', 'D4R_PTX2RR_'))})
+            b.python = lambda *a, env=None: seen.append(
+                {k: v for k, v in (os.environ if env is None else env).items() if k.startswith(('D4R_RR', 'D4R_PTX2RR_'))})
             inherited = {'D4R_RR_RELAXED': '2', 'D4R_RR2_POOLED': 'rgba32f', 'D4R_PTX2RR_NO_PAIR': '1', 'D4R_RR_GFX11': '1'}
             with mock.patch.dict(os.environ, inherited):
-                b.rr('rr-f')
+                b.rr('rr-f', ('rr-f',))
                 self.assertEqual({k: os.environ.get(k) for k in inherited}, inherited)
                 self.assertNotIn('D4R_RR_ULTRA', os.environ)
-        self.assertEqual(seen[1], {'D4R_RR_GFX11': '0', 'D4R_RR_ULTRA': '0'})
+        self.assertEqual(seen, [{'D4R_RR_GFX11': '0', 'D4R_RR_ULTRA': '0'}, {}])   # the model, its D3D12 shaders
+
+    def test_windows_builder_picks_what_the_gpu_loads(self):
+        b = windows_builder()
+        sr = ('k', 'k-ldr', 'm', 'm-ldr', 'l', 'l-ldr')
+        gfx11 = ('rr-d-gfx11', 'rr-e-gfx11', 'rr-f-gfx11', 'rr-f-gfx11-fast')
+        for arch in ('gfx1100', 'gfx1101', 'gfx1150', 'gfx1151'):   # RDNA3 and 3.5
+            self.assertEqual(b.gpu_models(arch), gfx11 + sr)
+        self.assertEqual(b.gpu_models('gfx1201'), ('rr-d', 'rr-e', 'rr-f') + sr)
+        self.assertEqual(b.gpu_models('gfx1031'), ())
+        self.assertEqual(b.gpu_models(''), ('rr-d', 'rr-e', 'rr-f') + gfx11 + sr)
+        # install.ps1 falls back to the same list when it cannot ask the builder
+        listed = re.search(r'\$models = @\((.*?)\)', (ROOT / 'install.ps1').read_text(encoding='utf-8'))[1]
+        self.assertEqual(tuple(re.findall(r"'([^']+)'", listed)), b.gpu_models(''))
+        for asked, arch, built in ((['rr-f', 'k'], 'gfx1101', ['rr-f-gfx11', 'rr-f-gfx11-fast', 'k']),
+                                   (['rr-d'], 'gfx1151', ['rr-d-gfx11']), (['rr-d'], 'gfx1201', ['rr-d']),
+                                   (['rr-d', 'rr-d-gfx11'], 'gfx1101', ['rr-d', 'rr-d-gfx11'])):
+            self.assertEqual(b.own_rr_models(asked, arch), built)
+
+    def test_windows_builder_fits_the_memory(self):
+        b = windows_builder()
+        with mock.patch.dict(os.environ):
+            os.environ.pop('D4R_MODEL_JOBS', None)
+            for free, total, cpus in ((0, 0, 8), (1500, 8000, 8), (3500, 8000, 8), (9000, 16000, 12), (18900, 32700, 32), (50000, 65000, 16)):
+                steps, compilers = b.room(6, free, total, cpus)
+                self.assertGreaterEqual(min(steps, compilers), 1)
+                self.assertLessEqual(compilers, cpus)
+                if steps > 1:   # more than one at a time: only in what is free beyond the reserve
+                    self.assertLessEqual(steps * b.STEP_MB, free - max(2000, total // 8))
+                    self.assertLessEqual(steps * (b.SCRIPT_MB + compilers * b.COMPILER_MB), free - max(2000, total // 8))
+            self.assertEqual(b.room(6, 3500, 8000, 8)[0], 1)
+            self.assertEqual(b.room(6, 0, 0, 8)[0], 1)       # unknown
+            self.assertEqual(b.room(2, 50000, 65000, 16)[0], 2)
+            os.environ['D4R_MODEL_JOBS'] = '3'
+            self.assertEqual(b.room(6, 3500, 8000, 8)[0], 3)
+
+    def lanes_builder(self, folder):
+        shutil.copy2(ROOT / 'packaging/model_tools.py', folder / 'model_tools.py')
+        return windows_builder().Builder(folder, folder, folder, 60)
+
+    def test_windows_builder_runs_models_side_by_side(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'D4R_MODEL_JOBS': '2'}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            folder = Path(t)
+            b = self.lanes_builder(folder)
+            # each step waits for the other one's file: they only end when both run at once
+            meet = ('import pathlib, sys, time; me, other = map(pathlib.Path, sys.argv[1:]); me.touch(); end = time.time() + 30\n'
+                    'while not other.exists():\n assert time.time() < end; time.sleep(.02)')
+            b.together([lambda: b.python('a.log', '-c', meet, folder / 'a', folder / 'b'),
+                        lambda: b.python('b.log', '-c', meet, folder / 'b', folder / 'a')])
+            self.assertEqual({log for _, _, log in b.timings}, {'a.log', 'b.log'})
+            # one at a time; after() waits for built() without taking the only place
+            os.environ['D4R_MODEL_JOBS'] = '1'
+            ran = []
+            b.python = lambda log: b.run(log, sys.executable, '-c', '') and ran.append(log)
+            b.together([lambda: (b.python('1.log'), b.after('x'), b.python('1b.log')), lambda: b.python('2.log'),
+                        lambda: (b.python('3.log'), b.built('x'))])
+            self.assertEqual(sorted(ran), ['1.log', '1b.log', '2.log', '3.log'])
+            self.assertLess(ran.index('3.log'), ran.index('1b.log'))
+
+    def test_windows_builder_stops_the_others_when_a_model_fails(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'D4R_MODEL_JOBS': '2'}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+            folder = Path(t)
+            b = self.lanes_builder(folder)
+            started = time.monotonic()
+            later = []
+            with self.assertRaises(SystemExit) as failed:
+                b.together([lambda: (b.python('slow.log', '-c', 'import time; time.sleep(50)'), later.append(1)),
+                            lambda: b.python('bad.log', '-c', 'import time; time.sleep(1); raise SystemExit("broken shader")'),
+                            lambda: (b.python('next.log', '-c', ''), later.append(2))])
+            self.assertEqual(failed.exception.code, 1)
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertEqual(later, [])
+            self.assertIn('broken shader', errors.getvalue())
+            self.assertIn('failed: bad.log', errors.getvalue())
+            self.assertNotIn('failed: slow.log', errors.getvalue())
+
+    def windows_main(self, folder, *args, bad=(), frames_fail=()):
+        """main() with stand-ins for the steps; what is left of its work folder"""
+        module = windows_builder()
+        runtime = folder / 'd4r'
+        for name in ('nvngx.dll', 'nvngx_dlss.dll', 'nvngx_dlssd.dll', 'ngx/_nvngx.dll', 'nvcuda.dll', 'zluda/nvcuda.dll', 'nvapi/nvapi64.dll',
+                     'tools/models/engine/compile_k.py', *(f'tools/models/bin/{tool}' for tool in (
+                         'glslangValidator.exe', 'dxc.exe', 'dxcompiler.dll', 'dxil.dll', 'spirv-opt.exe', 'vulkan_dlss_harness.exe'))):
+            (runtime / name).parent.mkdir(parents=True, exist_ok=True)
+            (runtime / name).write_bytes(b'fixture')
+        ran = []
+
+        def step(b, log, *command, **options):
+            ran.append(log)
+            (b.work / log).parent.mkdir(parents=True, exist_ok=True)
+            (b.work / log).write_text('log')
+            (b.work / 'big' / 'native-work').mkdir(parents=True, exist_ok=True)
+            (b.work / 'big' / 'native-work' / 'x.log').write_text('left over')
+            if log in bad:
+                b.fail(f'failed: {log}')
+            return True
+
+        def frame(b, name):
+            ran.append(f'frame {name}')
+            if name in frames_fail:
+                b.fail(f'model {name}: incomplete or invalid test frame')
+        sums = {'nvngx_dlss.dll': module.DLSS_SHA256, 'nvngx_dlssd.dll': module.DLSSD_SHA256}
+        code = 0
+        with mock.patch.object(module.Builder, 'run', step), mock.patch.object(module.Builder, 'frame', frame), \
+                mock.patch.object(module.Builder, 'place', lambda b, name, *a, **k: ran.append(f'place {name}')), \
+                mock.patch.object(module, 'sha256', lambda path: sums.get(Path(path).name, '')), \
+                mock.patch.object(module, 'hip_device_only', lambda quiet=False: 'gfx1101'), \
+                mock.patch.object(module, '__file__', str(runtime / 'tools/build-engine-models.py')), \
+                mock.patch.dict(os.environ, {'D4R_MODEL_LOG_DIR': str(folder / 'logs'), 'D4R_MODEL_JOBS': '1'}), \
+                mock.patch.object(sys, 'argv', ['build-engine-models.py', *args, str(runtime)]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                module.main()
+            except SystemExit as end:
+                code = end.code or 0
+        work = next((folder / 'logs').iterdir())
+        return code, ran, work
+
+    @unittest.skipUnless(os.name == 'nt', 'the Windows builder')
+    def test_windows_builder_cleans_up_after_success(self):
+        with tempfile.TemporaryDirectory() as t:
+            code, ran, work = self.windows_main(Path(t), '--models', 'k,k-ldr,m')
+            self.assertEqual(code, 0)
+            self.assertEqual(ran[:2], ['frame k', 'frame m'])          # the GPU's part first
+            self.assertEqual(sorted(r for r in ran if r.startswith('place')), ['place k', 'place k-ldr', 'place m'])
+            self.assertEqual([p for p in work.iterdir() if p.is_dir()], [])
+            self.assertTrue(any(work.glob('*.log')))
+        with tempfile.TemporaryDirectory() as t:                       # --keep, and a build that failed
+            self.assertTrue((self.windows_main(Path(t), '--keep', '--models', 'm')[2] / 'big/native-work/x.log').is_file())
+        with tempfile.TemporaryDirectory() as t:
+            code, ran, work = self.windows_main(Path(t), '--models', 'm', bad=('m.log',))
+            self.assertEqual(code, 1)
+            self.assertTrue((work / 'big/native-work/x.log').is_file())
+
+    @unittest.skipUnless(os.name == 'nt', 'the Windows builder')
+    def test_windows_builder_builds_the_models_of_good_frames(self):
+        with tempfile.TemporaryDirectory() as t:
+            code, ran, work = self.windows_main(Path(t), '--models', 'k,m,l', frames_fail=('m',))
+            self.assertEqual(code, 1)
+            self.assertEqual([r for r in ran if r.startswith('place')], ['place k'])
+
+    def test_shader_pool_runs_all_and_reports_the_first_failure(self):
+        spec = importlib.util.spec_from_file_location('shader_pool', ROOT / 'engine/shader_pool.py')
+        pool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pool)
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'D4R_DXC_JOBS': '3'}):
+            self.assertEqual(pool.workers(), 3)
+            for i in range(8):
+                pool.run([sys.executable, '-c', 'import sys; open(sys.argv[1], "w").close()', str(Path(t) / str(i))])
+            pool.wait()
+            self.assertEqual(len(list(Path(t).iterdir())), 8)
+            pool.run([sys.executable, '-c', 'raise SystemExit(3)'])
+            with self.assertRaises(subprocess.CalledProcessError):
+                pool.wait()
+            pool.wait()   # nothing is left of the failed batch
 
     def test_child_exit_status_and_timeout_are_preserved(self):
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

@@ -1,0 +1,22 @@
+# OptiScaler.ini keys for d4r as a plugin (d4r.asi) of a stock OptiScaler v10 nightly with Plugin API v3. The one table
+# for both installers: packaging/windows/optiscaler_plugin.ps1 (Windows) and packaging/d4r_asi_install.py (Linux).
+#   WHEN Section.Key=Value
+# WHEN  need     written over any other value: the plugin cannot load without it
+#       default  only when the key is missing or auto, so a value the user chose stays
+#       fg       Windows only, after DLSS Frame Generation was set up, like default. All but FGNvngxReplacement only
+#                while no frame generation is picked (FGInput and FGOutput missing, auto or nofg)
+# LoadAsiPlugins: nightlies before 2026-12-20 take auto as false.
+# HookOriginalNvngxOnly: OptiScaler otherwise answers d4r's own load of NVIDIA's _nvngx.dll (the CUDA route) itself.
+# Left out on purpose: Plugins.Path (Windows installs into the folder it names), Spoofing.Dxgi, UseFakenvapi and
+# StreamlineSpoofing (auto is right for a registered provider), Dx11Upscaler and VulkanUpscaler.
+need    Plugins.LoadAsiPlugins=true
+default Upscalers.Dx12Upscaler=d4r
+default Upscalers.RRUpscaler=d4r
+default Hooks.HookOriginalNvngxOnly=true
+fg      FrameGen.FGNvngxReplacement=d4r
+fg      FrameGen.FGInput=Upscaler
+fg      FrameGen.FGOutput=DLSSG
+fg      FrameGen.Enabled=true
+fg      Spoofing.SpoofHAGS=true
+fg      fakenvapi.ForceReflex=2
+fg      fakenvapi.LowLatencyOutput=4

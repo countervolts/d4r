@@ -2440,7 +2440,8 @@ def handle_meta(glsl):
     """meta lines for the layer's handle rewriting (NVXRT_SHADOW b/c): per 8-byte parameter slot the kernel reads, how the
     value is used - 'huse OFF tex' (only as the image of texture reads), 'huse OFF surf' (surface loads/stores, maybe
     also texture reads), 'huse OFF other' (anything else, or partial loads); slots never loaded get no line.
-    'huse_dynamic 1' when a parameter is read at a run-time offset (then every slot counts as other)."""
+    'huse_dynamic 1' when a parameter is read at a run-time offset (then every slot counts as other).
+    'surf_static 1' when the handle of every surface access is one of the 'surf' slots."""
     rt = _rt_text()
     i = glsl.find(rt)
     body = glsl[i + len(rt):] if i >= 0 else glsl[max(0, glsl.find('void main()')):]
@@ -2495,12 +2496,16 @@ def handle_meta(glsl):
     for o in sorted(set(kinds) | set(o for offs in var_offs.values() for o in offs)):
         k = kinds.get(o, set())
         out.append('huse %d %s' % (o, 'other' if ('other' in k or not k) else ('surf' if 'surf' in k else 'tex')))
+    surf = [v for fn, v in _HU_CALL.findall(body) if 'sust' in fn or 'suld' in fn]
+    if surf and len(surf) == len(re.findall(r'\bnvx_(?:sust|suld)\w*\(', body)) and \
+            all(var_offs.get(v) and not any('other' in kinds.get(o, ()) for o in var_offs[v]) for v in surf):
+        out.append('surf_static 1')
     return out
 
 
 def with_handle_meta(meta_text, glsl):
     """meta text with its huse lines replaced by the ones for glsl"""
-    lines = [l for l in meta_text.splitlines() if l and not l.startswith('huse') and not l.startswith('shadow8')]
+    lines = [l for l in meta_text.splitlines() if l and not l.startswith(('huse', 'shadow8', 'surf_static'))]
     extra = ['shadow8 1'] if '\n#define NVX_SHADOW8\n' in glsl else []
     return '\n'.join(lines + handle_meta(glsl) + extra) + '\n'
 

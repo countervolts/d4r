@@ -301,10 +301,12 @@ struct KernelMeta {
     // "huse OFF tex|surf|other" (from the translated source): how the kernel uses the 8-byte parameter at OFF
     std::unordered_map<uint32_t, uint8_t> huse;
     bool huse_info = false, huse_dynamic = false;
+    bool surf_static = false;  // "surf_static 1": the handle of every surface access is a "huse OFF surf" parameter
     bool shadow8 = false;   // "shadow8 1": built with the class-3 read fix-up and checked stores (UI-copy shadows)
     bool big_params = false; // "big_params 1": parameter block > 248 bytes, read through the address in pc words 60..61
     bool lane_free = false;  // no subgroup operation, cooperative matrix or subgroup built-in: wave size does not matter
     bool wave64 = false;     // "wave 64" (t1/wave64-*.txt): measured faster as wave64 on this GPU generation
+    bool t1_wave64 = false;  // "t1_wave 64": a T1 kernel written for 64 lanes, whatever subgroup operations it uses
 };
 enum { kUseTex = 1, kUseSurf = 2, kUseOther = 4 };
 
@@ -319,9 +321,10 @@ struct CuModule {
 
 struct PipeKey {
     uint32_t bx, by, bz, smem;
+    uint32_t surf_float = 0;   // every surface the launch names has a float or normalized format (rt.glsl NVX_SURF_FLOAT)
     bool operator<(const PipeKey &o) const
     {
-        return std::tie(bx, by, bz, smem) < std::tie(o.bx, o.by, o.bz, o.smem);
+        return std::tie(bx, by, bz, smem, surf_float) < std::tie(o.bx, o.by, o.bz, o.smem, o.surf_float);
     }
 };
 
@@ -621,6 +624,8 @@ struct Device {
     std::unordered_map<VkCommandBuffer, CmdSlots> cmd_slots;
     std::atomic<uint32_t> n_cmd_slots{0};   // cmd_slots.size(), read without the mutex by the command buffer hooks
     std::unordered_map<VkCommandBuffer, VkCommandPool> cmd_pool;
+    // the command buffer whose last recorded work is a cubin launch: the next launch there only waits for compute
+    std::atomic<VkCommandBuffer> after_launch{VK_NULL_HANDLE};
     bool grp_full_logged = false, bp_full_logged = false;
 };
 
@@ -953,10 +958,39 @@ static void cmd_release(Device &dev, VkCommandBuffer cmd)
         pending_changed(dev);
 }
 
+static bool light_wait()
+{
+    static const bool on = !(getenv("NVXRT_LIGHT_WAIT") && atoi(getenv("NVXRT_LIGHT_WAIT")) == 0);
+    return on;
+}
+
+static void launch_break(Device &dev, VkCommandBuffer cmd)
+{
+    if (dev.after_launch.load(std::memory_order_relaxed) == cmd)
+        dev.after_launch.store(VK_NULL_HANDLE, std::memory_order_relaxed);
+}
+
+// stream order: everything earlier in this command buffer is visible to the launch recorded next. Straight after
+// another launch only its shader writes are left to wait for, which spares the driver the L2 flush that transfer and
+// attachment writes need. caller holds dev.mutex
+static void launch_barrier(Device &dev, VkCommandBuffer cmd)
+{
+    bool light = light_wait() && dev.after_launch.load(std::memory_order_relaxed) == cmd;
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    if (!light)
+        mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    dev.d.CmdPipelineBarrier(cmd, light ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    dev.after_launch.store(cmd, std::memory_order_relaxed);
+}
+
 // work other than a cubin launch recorded into cmd: an open launch group there must end, since its remaining members
 // would otherwise run (inside the fused dispatch) before this work instead of after it
 static void group_break(Device &dev, VkCommandBuffer cmd, const char *what)
 {
+    launch_break(dev, cmd);
     if (!dev.n_pending.load(std::memory_order_relaxed))
         return;
     std::lock_guard<std::mutex> lk(dev.mutex);
@@ -1814,7 +1848,10 @@ static bool load_kernel(Device &dev, CuFunction &fn)
     } else if (!read_file(base + ".spv", spv) || spv.size() < 20) {
         spv.clear();
     }
-    if (spv.size() < 20 || !read_file(base + ".meta", meta)) {
+    // a fast accumulation kernel of another shape than the plain one has its own dispatch
+    if (!(fn.fast_acc && read_file(base + ".fa.meta", meta)))
+        read_file(base + ".meta", meta);
+    if (spv.size() < 20 || meta.empty()) {
         logf("kernel %s (%s): no translation in cache (%s.spv) - run dlssg-setup", fn.name.c_str(),
              m.hash.substr(0, 16).c_str(), base.c_str());
         return false;
@@ -1856,6 +1893,10 @@ static bool load_kernel(Device &dev, CuFunction &fn)
             m.big_params = true;
         } else if (!strcmp(key, "wave") && sscanf(rest, "%u", &a) == 1) {
             m.wave64 = a == 64;
+        } else if (!strcmp(key, "t1_wave") && sscanf(rest, "%u", &a) == 1) {
+            m.t1_wave64 = a == 64;
+        } else if (!strcmp(key, "surf_static")) {
+            m.surf_static = true;
         } else if (!strcmp(key, "huse_dynamic")) {
             m.huse_dynamic = m.huse_info = true;
         } else if (!strcmp(key, "t1_fixed") && sscanf(rest, "%u %u %u", &a, &b, &c) == 3) {
@@ -1891,12 +1932,12 @@ static VkPipeline get_pipeline(Device &dev, CuFunction &fn, const PipeKey &k)
         return it->second;
     VkPipeline p = VK_NULL_HANDLE;
     if (fn.meta.ok) {
-        uint32_t spec[5] = {k.bx, k.by, k.bz, k.smem, (k.bx * k.by * k.bz + 31) / 32};
-        VkSpecializationMapEntry me[5] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}};
-        VkSpecializationInfo si{5, me, sizeof(spec), spec};
+        uint32_t spec[6] = {k.bx, k.by, k.bz, k.smem, (k.bx * k.by * k.bz + 31) / 32, k.surf_float};
+        VkSpecializationMapEntry me[6] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}, {5, 20, 4}};
+        VkSpecializationInfo si{6, me, sizeof(spec), spec};
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        const bool w64 = fn.meta.lane_free && (g_wave64 == 1 || (g_wave64 == 2 && fn.meta.wave64));
+        const bool w64 = fn.meta.t1_wave64 || (fn.meta.lane_free && (g_wave64 == 1 || (g_wave64 == 2 && fn.meta.wave64)));
         rss.requiredSubgroupSize = w64 ? 64 : 32;
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2269,13 +2310,8 @@ static bool launch_group(Device &dev, VkCommandBuffer cmd, CuFunction &fn, const
     memset(reg, 0, 256);                                          // count, grid-barrier counter
     write_member(reg, 0, pbuf, psize, li, (uint32_t)std::max(0, member_alt(g->members[0], fn.gkey)));
     *(volatile uint32_t *)reg = 1;
-    if (g_serialize) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        dev.d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
-                                 0, nullptr, 0, nullptr);
-    }
+    if (g_serialize)
+        launch_barrier(dev, cmd);
     uint32_t q0 = 0;
     bool timed = false;
     record_timed_dispatch_begin(dev, cmd, q0, timed);
@@ -2415,6 +2451,30 @@ static bool guard_image_params(Device &dev, CuFunction &fn, const uint8_t *pbuf,
     return changed;
 }
 
+// true when every surface parameter of the launch is a view with a float or normalized format
+static bool surfaces_float(Device &dev, const CuFunction &fn, const uint8_t *pbuf, uint32_t psize)
+{
+    if (!pbuf || g_shadow || !fn.meta.surf_static)
+        return false;
+    for (auto &h : fn.meta.huse) {
+        if (!(h.second & kUseSurf))
+            continue;
+        uint64_t v;
+        VkImage img;
+        const ViewInfo *vi;
+        if (h.first + 8 > psize)
+            return false;
+        memcpy(&v, pbuf + h.first, 8);
+        if (!param_image(dev, v, h.second, img, vi)) {
+            if (v != dev.dummy_slot)
+                return false;
+        } else if (format_class(vi->format)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static VKAPI_ATTR void VKAPI_CALL CmdCuLaunchKernelNVX(VkCommandBuffer cmd, const VkCuLaunchInfoNVX *li)
 {
     auto dev = device_of(cmd);
@@ -2488,6 +2548,7 @@ static VKAPI_ATTR void VKAPI_CALL CmdCuLaunchKernelNVX(VkCommandBuffer cmd, cons
         if (m.t1_fixed[0] && m.t1_fixed[1] && m.t1_fixed[2])
             gx = m.t1_fixed[0], gy = m.t1_fixed[1], gz = m.t1_fixed[2];
     }
+    k.surf_float = surfaces_float(*dev, fn, pbuf, psize);
     VkPipeline pipe = get_pipeline(*dev, fn, k);
     if (!pipe) {
         if (!fn.warned_skip) {
@@ -2497,14 +2558,8 @@ static VKAPI_ATTR void VKAPI_CALL CmdCuLaunchKernelNVX(VkCommandBuffer cmd, cons
         }
         return;
     }
-    if (g_serialize) {
-        // stream order: everything earlier in this command buffer (any stage) is visible to this kernel
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        dev->d.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
-                                  0, nullptr, 0, nullptr);
-    }
+    if (g_serialize)
+        launch_barrier(*dev, cmd);
     uint8_t pc[kPushBytes] = {};
     if (pbuf && fn.meta.big_params) {
         // the whole block into a ring slot; the kernel reads it through the address in pc words 60..61
@@ -3969,6 +4024,7 @@ static VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice device, VkCommandP
 
 static void cmd_reset(Device &dev, VkCommandBuffer cmd)
 {
+    launch_break(dev, cmd);
     if (!dev.n_cmd_slots.load(std::memory_order_relaxed) && !dev.n_pending.load(std::memory_order_relaxed))
         return;
     std::lock_guard<std::mutex> lk(dev.mutex);
@@ -4121,7 +4177,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice devic
         F(AllocateCommandBuffers) F(FreeCommandBuffers) F(ResetCommandPool) F(DestroyCommandPool)
         F(BeginCommandBuffer) F(EndCommandBuffer) F(ResetCommandBuffer)
 #undef F
-        if (!dev->groups.empty())
+        // launch groups and the light wait between launches both rely on seeing the work recorded in between
+        if (!dev->groups.empty() || light_wait())
             if (auto f = brk_func(*dev, name))
                 return f;
     }

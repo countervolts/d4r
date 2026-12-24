@@ -1,10 +1,10 @@
 diff --git a/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp b/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp
-index 6d06a81..70fb4ee 100644
+index 0eb848b..15c9efd 100644
 --- a/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp
 +++ b/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp
-@@ -1068,7 +1068,7 @@ void FSRFG_Dx12::DestroyFGContext()
- {
+@@ -1030,7 +1030,7 @@ void FSRFG_Dx12::DestroyFGContext()
      _frameCount = 1;
+     UpdateTarget();
      // _lastDispatchedFrame = 0;
 -    _version = {};
 +    _version = feature_version {};
@@ -12,7 +12,7 @@ index 6d06a81..70fb4ee 100644
      LOG_DEBUG("");
  
 diff --git a/OptiScaler/hooks/Hook_Utils.h b/OptiScaler/hooks/Hook_Utils.h
-index e9e14d3..1b5afd1 100644
+index 7eb34e2..1158afe 100644
 --- a/OptiScaler/hooks/Hook_Utils.h
 +++ b/OptiScaler/hooks/Hook_Utils.h
 @@ -18,6 +18,15 @@ template <typename Ret, typename Class, typename... Args> struct rewrite_signatu
@@ -29,11 +29,8 @@ index e9e14d3..1b5afd1 100644
 +#else
  #define VALIDATE_HOOK(HookName, PfnType)                                                                               \
      extern std::remove_pointer_t<PfnType> HookName;                                                                    \
--    VALIDATE_MEMBER_HOOK(HookName, PfnType)
-\ No newline at end of file
-+    VALIDATE_MEMBER_HOOK(HookName, PfnType)
+     VALIDATE_MEMBER_HOOK(HookName, PfnType)
 +#endif
-\ No newline at end of file
 diff --git a/OptiScaler/hooks/Kernel_Hooks.h b/OptiScaler/hooks/Kernel_Hooks.h
 index 40154c5..c05b3c6 100644
 --- a/OptiScaler/hooks/Kernel_Hooks.h
@@ -48,7 +45,7 @@ index 40154c5..c05b3c6 100644
      static void Hook()
      {
 diff --git a/OptiScaler/inputs/FG/XeFG_Inputs_Dx12.h b/OptiScaler/inputs/FG/XeFG_Inputs_Dx12.h
-index f618db8..fe1cf4b 100644
+index 92ccbfb..e40ead0 100644
 --- a/OptiScaler/inputs/FG/XeFG_Inputs_Dx12.h
 +++ b/OptiScaler/inputs/FG/XeFG_Inputs_Dx12.h
 @@ -14,7 +14,7 @@ class XeFGInputs
@@ -60,21 +57,24 @@ index f618db8..fe1cf4b 100644
      };
  
      // XeFG output: the game's own XeFG and XeLL run on OptiScaler's libraries, as they would without OptiScaler.
-diff --git a/OptiScaler/inputs/FfxApiExe_Dx12.cpp b/OptiScaler/inputs/FfxApiExe_Dx12.cpp
-index 0bf795a..0824260 100644
---- a/OptiScaler/inputs/FfxApiExe_Dx12.cpp
-+++ b/OptiScaler/inputs/FfxApiExe_Dx12.cpp
-@@ -15,6 +15,13 @@
- #include "dx12/ffx_api_dx12.h"
- #include "FfxApiExe_Dx12.h"
+diff --git a/OptiScaler/misc/CrashDumps.h b/OptiScaler/misc/CrashDumps.h
+index e3b2c84..a46569b 100644
+--- a/OptiScaler/misc/CrashDumps.h
++++ b/OptiScaler/misc/CrashDumps.h
+@@ -20,11 +20,11 @@ class CrashDumps
+     // Static, the dumper can outlive the wait of the thread that asked for it
+     struct DumpRequest
+     {
+-        const wchar_t* kind = nullptr;
+-        DWORD code = 0;
+-        DWORD threadId = 0;
+-        EXCEPTION_POINTERS* exception = nullptr;
+-        BOOL written = FALSE;
++        const wchar_t* kind; // zero in _request {} below (clang: no default member initializers here)
++        DWORD code;
++        DWORD threadId;
++        EXCEPTION_POINTERS* exception;
++        BOOL written;
+     };
  
-+// FfxApi_Dx12.h declares these names with external linkage; the static hooks below are distinct functions
-+#define ffxCreateContext_Dx12 ffxCreateContext_Dx12Exe
-+#define ffxDestroyContext_Dx12 ffxDestroyContext_Dx12Exe
-+#define ffxConfigure_Dx12 ffxConfigure_Dx12Exe
-+#define ffxQuery_Dx12 ffxQuery_Dx12Exe
-+#define ffxDispatch_Dx12 ffxDispatch_Dx12Exe
-+
- inline static PfnFfxCreateContext _D3D12_CreateContext = nullptr;
- inline static PfnFfxDestroyContext _D3D12_DestroyContext = nullptr;
- inline static PfnFfxConfigure _D3D12_Configure = nullptr;
+     // First chance exceptions can be handled by the game, a few dumps are enough
