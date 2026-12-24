@@ -31,6 +31,9 @@ Built from source by d4r (GPL-3.0-only, d4r/licenses/d4r-LICENSE.txt), d4r commi
   d4r/python/numpy-@NUMPY_VERSION@-*.whl
                          NumPy @NUMPY_VERSION@ (unmodified wheel from PyPI), unpacked beside that Python.
                          License, with those of the libraries in it: d4r/licenses/numpy-LICENSE.txt
+  d4r/ags/amd_ags_x64.dll
+                         AMD GPU Services 6.3.1 (AMD's own signed build, unmodified),
+                         https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK. License: d4r/licenses/AGS-LICENSE.txt
   d4r/fg/dlssg/bin/spirv-val.exe
                          Khronos SPIRV-Tools (unmodified release build, from the Vulkan SDK),
                          https://github.com/KhronosGroup/SPIRV-Tools. License: d4r/licenses/SPIRV-Tools-LICENSE.txt

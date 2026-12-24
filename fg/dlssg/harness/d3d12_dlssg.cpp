@@ -543,7 +543,7 @@ int main(int argc, char** argv)
     freopen((out + "\\harness.log").c_str(), "w", stderr);
     setvbuf(stderr, nullptr, _IONBF, 0);
     uint32_t W = 2560, H = 1440, RW = 1280, RH = 720, frames = 8, mfc = 1;
-    bool bench = false, compute = false, pipe = false, copyout = false, lite = false, outreal = false;
+    bool bench = false, compute = false, pipe = false, copyout = false, lite = false, outreal = false, flagbuf = false;
     std::string replay_dir;
     unsigned replay_repeat = 1;
     for (int i = 3; i < argc; i++) {
@@ -559,6 +559,7 @@ int main(int argc, char** argv)
         else if (a == "--pipe") pipe = true;   // bench: two frames in flight (the GPU never idles between frames)
         else if (a == "--copyout") copyout = true; // after each evaluate copy the output into a back-buffer-like texture
         else if (a == "--outreal") outreal = true; // OutputReal at index 1, as Streamline sets it (DLSS-G copies the real frame)
+        else if (a == "--flagbuf") flagbuf = true; // OutputDisableInterpolation: a 16-byte buffer of the caller's, as Streamline's
         else if (a == "--replay") replay_dir = nxt();
         else if (a == "--replay-repeat") replay_repeat = std::stoul(nxt());
         else if (a == "--replay-ui") g_replay_ui = std::stoul(nxt());
@@ -664,6 +665,28 @@ int main(int argc, char** argv)
     ID3D12Resource* up = make_buffer(dev, upsize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     UINT64 rbsize = outs[0].total * (mfc + 1) + 4096;   // + OutputReal (--outreal)
     ID3D12Resource* rb = make_buffer(dev, rbsize, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    // --flagbuf: starts as four marker words, so that the kernel's store shows
+    ID3D12Resource *flagRes = nullptr, *flagUp = nullptr, *flagRb = nullptr;
+    const uint32_t kFlagMarker = 0xD4D4D4D4u;
+    if (flagbuf) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = 16; d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+        d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        CHK(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_ID3D12Resource, (void**)&flagRes));
+        flagUp = make_buffer(dev, 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        flagRb = make_buffer(dev, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        uint32_t* fm = nullptr;
+        CHK(flagUp->Map(0, nullptr, (void**)&fm));
+        for (int i = 0; i < 4; i++) fm[i] = kFlagMarker;
+        flagUp->Unmap(0, nullptr);
+    }
+    auto flagState = [&](ID3D12GraphicsCommandList* l, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        D3D12_RESOURCE_BARRIER rbz{};
+        rbz.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        rbz.Transition = {flagRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
+        l->ResourceBarrier(1, &rbz);
+    };
     // --pipe: a second upload / timestamp readback set for the frame in flight
     ID3D12Resource* ups[2] = {up, pipe ? make_buffer(dev, upsize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ) : up};
     ID3D12Resource* rbs[2] = {rb, pipe ? make_buffer(dev, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST) : rb};
@@ -761,6 +784,7 @@ int main(int argc, char** argv)
             ms::setPtr(p, "DLSSG.MVecs", mvec.res);
             ms::setPtr(p, "DLSSG.OutputInterpolated", outs[k - 1].res);
             if (outreal) ms::setPtr(p, "DLSSG.OutputReal", k == 1 ? realOut.res : nullptr);
+            if (flagbuf) ms::setPtr(p, "DLSSG.OutputDisableInterpolation", flagRes);
             ms::setU(p, "DLSSG.MultiFrameCount", mfc);
             ms::setU(p, "DLSSG.MultiFrameIndex", k);
             ms::setU(p, "DLSSG.Reset", f == 0 ? 1u : 0u);
@@ -841,6 +865,11 @@ int main(int argc, char** argv)
             cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
             transition(cl, t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
+        if (flagbuf) {
+            flagState(cl, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            cl->CopyBufferRegion(flagRes, 0, flagUp, 0, 16);
+            flagState(cl, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
         cl->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
         for (uint32_t k = 1; k <= mfc; k++) {
             ms::setPtr(p, "DLSSG.Backbuffer", back.res);
@@ -849,6 +878,7 @@ int main(int argc, char** argv)
             ms::setPtr(p, "DLSSG.MVecs", mvec.res);
             ms::setPtr(p, "DLSSG.OutputInterpolated", outs[k - 1].res);
             if (outreal) ms::setPtr(p, "DLSSG.OutputReal", k == 1 ? realOut.res : nullptr);
+            if (flagbuf) ms::setPtr(p, "DLSSG.OutputDisableInterpolation", flagRes);
             ms::setU(p, "DLSSG.MultiFrameCount", mfc);
             ms::setU(p, "DLSSG.MultiFrameIndex", k);
             ms::setU(p, "DLSSG.Reset", f == 0 ? 1u : 0u);
@@ -886,6 +916,11 @@ int main(int argc, char** argv)
             if (failed(r)) fprintf(stderr, "Evaluate(frame %u, %u/%u) -> 0x%x\n", f, k, mfc, r);
             cl->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, k);
         }
+        if (flagbuf) {
+            flagState(cl, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cl->CopyBufferRegion(flagRb, 0, flagRes, 0, 16);
+            flagState(cl, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
         bool dump = !bench && f + 1 == frames;
         if (dump)
             for (uint32_t k = 0; k < mfc; k++) {
@@ -910,6 +945,12 @@ int main(int argc, char** argv)
         DWORD t0 = GetTickCount();
         submit_wait();
         DWORD cpu = GetTickCount() - t0;
+        if (flagbuf) {
+            uint32_t* fm = nullptr;
+            CHK(flagRb->Map(0, nullptr, (void**)&fm));
+            fprintf(stderr, "frame %u: OutputDisableInterpolation %08x %08x %08x %08x\n", f, fm[0], fm[1], fm[2], fm[3]);
+            flagRb->Unmap(0, nullptr);
+        }
         uint8_t* rm = nullptr;
         D3D12_RANGE all{0, (SIZE_T)rbsize};
         CHK(rb->Map(0, &all, (void**)&rm));
