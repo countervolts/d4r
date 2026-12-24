@@ -159,7 +159,7 @@ cp "$ROOT"/fg/dlssg/translator/*.hlsl "$ROOT"/fg/dlssg/translator/*.hlsli "$ROOT
 # rdna4_opt.py's hand-written kernel replacements (NVX_HLSL_FAST=1 on RDNA 4, #88)
 mkdir -p "$FG/translator/overrides"
 cp "$ROOT"/fg/dlssg/translator/overrides/*.hlsl "$FG/translator/overrides/"
-cp "$ROOT"/fg/dlssg/t1/*.py "$FG/t1/"
+cp "$ROOT"/fg/dlssg/t1/*.py "$ROOT"/fg/dlssg/t1/wave64-*.txt "$FG/t1/"
 cp "$ROOT/fg/dlssg/LICENSE" "$STAGE/d4r/licenses/dlssg-LICENSE.txt"
 cp "$D4R_SPIRV_TOOLS_LICENSE" "$STAGE/d4r/licenses/SPIRV-Tools-LICENSE.txt"
 cp "$ROOT/packaging/windows/fg_install.py" "$STAGE/d4r/tools/fg_install.py"
