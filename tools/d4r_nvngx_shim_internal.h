@@ -1767,6 +1767,7 @@ struct Feature
     unsigned int cudaWidth = 0, cudaHeight = 0; // render size the NGX feature was created with (worker only)
     unsigned int refusedWidth = 0, refusedHeight = 0; // render size NGX would not create a feature for (worker only)
     int quality = 0, flags = 0, subrects = 0;
+    std::string loggedGuides; // log_guides: the last set of guides written to the log
     int cudaFlags = 0; // flags the NGX CUDA feature currently exists with (worker only; live native MV clears MVLowRes)
     std::array<unsigned int, 6> creationPresets{};
     bool cudaCreationDeferred = false;

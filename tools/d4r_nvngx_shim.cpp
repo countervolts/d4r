@@ -2092,6 +2092,51 @@ static void read_rr_params(const Feature& feature, void* parameters, FrameParams
     }
 }
 
+// Names what a game binds beside colour, depth, motion and output, and which of it the native engine reads: a hint
+// d4r drops looks like a worse picture, not like an error. Once per feature, and again when the set changes.
+static void log_guides(Feature& feature, void* parameters, uint32_t frame)
+{
+    if (frame != 1 && frame != 2 && frame % 600 != 0)
+        return;
+    static const char* const more[] = {"DLSS.Input.Bias.Current.Color.Mask", "DLSS.TransparencyLayer",
+        "DLSS.TransparencyLayerOpacity", "DLSS.TransparencyLayerMvecs", "DLSSD.OutputAlpha", "ExposureTexture",
+        "MotionVectors3D", "IsParticleMask", "AnimatedTextureMask", "Position.ViewSpace", "DLSSD.Diffuse", "DLSSD.Specular"};
+    static const char* const read[] = {"GBuffer.Normals", "GBuffer.Roughness", "DLSS.Input.DiffuseAlbedo",
+        "GBuffer.DiffuseAlbedo", "DLSS.Input.SpecularAlbedo", "GBuffer.SpecularAlbedo", "DLSSD.SpecularHitDistance",
+        "DLSS.DisocclusionMask", "DLSSD.ScreenSpaceSubsurfaceScatteringGuide", "DLSSD.ColorBeforeParticles"};
+    std::string used, unused;
+    auto add = [&](const char* name) {
+        ID3D12Resource* const resource = get_resource(parameters, name);
+        if (resource == nullptr)
+            return;
+        D3D12_RESOURCE_DESC desc;
+        resource->GetDesc(&desc);
+        char text[160];
+        std::snprintf(text, sizeof text, " %s(%llux%u fmt=%d)", name, desc.Width, desc.Height, desc.Format);
+        bool known = std::strcmp(name, "ExposureTexture") == 0 && !feature.rayReconstruction;
+        for (const char* const n : read)
+            known = known || (feature.rayReconstruction && std::strcmp(n, name) == 0);
+        (known ? used : unused) += text;
+    };
+    for (const AuxInput& input : kAuxInputs)
+        add(input.source);
+    for (const char* const name : more)
+        add(name);
+    std::string scalars;
+    for (const AuxScalar& scalar : kAuxScalars)
+    {
+        const int value = get_int_or(parameters, scalar.name, INT_MIN);
+        if (value != INT_MIN)
+            scalars += std::string(" ") + scalar.name + "=" + std::to_string(value);
+    }
+    const std::string text = "read:" + (used.empty() ? " none" : used) + "; not read:" + (unused.empty() ? " none" : unused) +
+                             "; settings:" + scalars;
+    if (text == feature.loggedGuides)
+        return;
+    feature.loggedGuides = text;
+    logf("feature %u frame %u guides from the game, %s", feature.handle.Id, frame, text.c_str());
+}
+
 // The API lock is held. The FSR Ray Regeneration backend evaluates its internal Super Sampling feature
 // through here, in the same command list, without taking the lock again.
 
@@ -2140,6 +2185,7 @@ NgxResult evaluate_unlocked(ID3D12GraphicsCommandList* list, const NgxHandle* ha
              motionDesc.Width, motionDesc.Height, motionDesc.Format, outputDesc.Width, outputDesc.Height,
              outputDesc.Format, exposure, exposureDesc.Width, exposureDesc.Height, exposureDesc.Format);
     }
+    log_guides(*feature, parameters, frame);
     if (env_uint("D4R_SHIM_TRACE_MOTION", 0) != 0)
     {
         static const GUID tag = {0xbaecd840,0x42b4,0x4b60,{0x8b,0x44,0x81,0x9a,0x7f,0xa1,0x51,0xa4}};
