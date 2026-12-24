@@ -398,12 +398,10 @@ struct R2Model
         exposure[1].create(device, directory + "/exposure_f1.dxil", exp1B);
         if (std::filesystem::exists(directory + "/exposure_f2.dxil"))
             exposureOne.create(device, directory + "/exposure_f2.dxil", exp2B);
-        if (std::filesystem::exists(directory + "/post_1x.dxil") &&
-            std::filesystem::exists(directory + "/down_1x.dxil"))
-        {
+        if (std::filesystem::exists(directory + "/post_1x.dxil"))
             post1x.create(device, directory + "/post_1x.dxil", stages[R2Post].layout);
+        if (std::filesystem::exists(directory + "/down_1x.dxil"))
             down1x.create(device, directory + "/down_1x.dxil", stages[R2Down].layout);
-        }
     }
 };
 
@@ -421,6 +419,9 @@ struct R2Engine
     ID3D12Device *device;
     uint32_t rw, rh, ow, oh, w0, h0, iw, ih, cw, ch, qw, qh;
     bool postScale1x = false;
+    // NGX runs rr2_post_kernel_3_2 below 4/3 scaling (DLAA and near-native): rr2_post_kernel with a 15x27 cache of render
+    // pixels instead of 12x21, which holds a group's reach up to render/internal 0.75. post_1x.dxil's is 16x28.
+    bool postWide = false;
     uint32_t nx, ny, maxW, maxH;
     uint64_t unit, tileB, tileBytes = 0;
     std::vector<uint64_t> slotAt;
@@ -839,6 +840,7 @@ struct R2Engine
                 }
             }
         }
+        postWide = postScale1x || (model.post1x && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh));
         cw = iw / 2;
         ch = ih / 2;
         qw = (cw + 1) / 2;
@@ -1514,7 +1516,7 @@ struct R2Engine
                              particles ? b.downP[i][cur] : b.down[i], (dst[i].x1 - dst[i].x0 + 15) / 16,
                              (dst[i].y1 - dst[i].y0 + 15) / 16, false);
             for (size_t i = g * tileGroup; i < std::min(tiles, (g + 1) * tileGroup); ++i)
-                dispatch(list, postScale1x ? model.post1x : model.stages[R2Post].pipeline, b.post[i][cur],
+                dispatch(list, postWide ? model.post1x : model.stages[R2Post].pipeline, b.post[i][cur],
                          (maxW + 15) / 16, (maxH + 31) / 32, false);
             if (g < groups)
                 uav(arena.Get());

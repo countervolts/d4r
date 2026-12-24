@@ -1352,10 +1352,11 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         return refuse("a matching native D/E/F model is missing");
     if ((feature.flags & 3) != 3 || (feature.flags & 4))
         return refuse("requires HDR and unjittered render-resolution motion");
-    // The native D3D12 RR runtime has no rr2_post_kernel_3_2: below 4/3 scaling (DLAA and near-native) the ordinary
-    // post kernel's 12x21 cache does not cover the output tile, so refuse the feature instead of recording garbage.
-    if (model->preset() == 6 && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight))
-        return refuse("preset F below 4/3 scaling needs rr2_post_kernel_3_2, which native D3D12 RR does not implement");
+    // Below 4/3 scaling (DLAA and near-native) the ordinary post kernel's 12x21 cache does not cover the output tile: a
+    // model without the wider one (post_1x.dxil, for NGX's rr2_post_kernel_3_2) refuses instead of recording garbage.
+    if (model->preset() == 6 && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight) &&
+        !model->hasPost32())
+        return refuse("preset F below 4/3 scaling needs rr2_post_kernel_3_2, which the model lacks (rebuild it with compile_rr_dxil.py)");
     if (get_resource(parameters, "DLSSD.OutputAlpha"))
         return refuse("RR output alpha is unsupported");
     if (!p.auxMatrixSet[0] || !p.auxMatrixSet[1])
