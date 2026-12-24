@@ -34,13 +34,13 @@ struct MEnc0Params {
 struct MDec0Params { int32_t size[2], tokW; uint32_t reset; float rndOffs[2], rnd2hi[2], hiSize[2], histOffs[2], sigma, rho, renderInv[2]; };
 struct MPostParams {
     int32_t colOrigin[2], hiSize[2], rndSize[2]; float hi2rnd[2], rndOffs[2], invRnd[2], gain; uint32_t reset; float expo, expoPrev;
-    int32_t mvSize[2]; float mvScale[2], mvOffs[2];
+    int32_t mvSize[2]; float mvScale[2], mvOffs[2]; float sigma;
 };
 struct MDownParams { int32_t srcSize[2], outOrigin[2], colOrigin[2], colSize[2]; float out2rnd[2], rndOffs[2], expo; };
 struct MLayerParams { int32_t w, h, sx, sy; uint32_t o[72]; };
 struct MExposureParams { int32_t origin[2], size[2]; float invCount, scale, key; uint32_t flags, blocks, blocksX; int32_t sampleSize[2];
                          float gameScale = 1, invPre = 1; };
-static_assert(sizeof(MEnc0Params) == 144 && sizeof(MDec0Params) == 64 && sizeof(MPostParams) == 88 && sizeof(MDownParams) == 52 &&
+static_assert(sizeof(MEnc0Params) == 144 && sizeof(MDec0Params) == 64 && sizeof(MPostParams) == 92 && sizeof(MDownParams) == 52 &&
               sizeof(MLayerParams) == 304 && sizeof(MExposureParams) == 56, "the stages' parameter blocks");
 uint32_t exposureGrid(uint32_t render, uint32_t output) { return output / 2 <= render ? output / 2 : std::max(render / 2, 256u); }
 
@@ -57,6 +57,10 @@ const std::vector<Binding> Exp0B{US(sizeof(MExposureParams)), T, US(4)};
 const std::vector<Binding> Exp1B{US(sizeof(MExposureParams)), US(4), US(8), US(4), US(4), US(4)};
 const std::vector<Binding> Exp2B{R, T, UR, US(8), US(4), US(4), US(4)};
 const std::vector<Binding> DownB{R, T, UT, T};
+// the fast set's (post_m64.hlsl, down_m64.hlsl): the packed picture in a buffer
+const std::vector<Binding> Post64B{R, T, T, T, T, TL, T, T, TL, UT, UT, UR, T};
+const std::vector<Binding> Down64B{R, T, UT, R};
+bool set(const char* name) { const char* v = std::getenv(name); return v && *v && std::strcmp(v, "0"); }
 
 } // namespace
 
@@ -71,6 +75,10 @@ struct MModel::Impl {
     std::array<Pipeline, MLayers> network;
     std::array<Pipeline, MLayers> chain;    // the same layers without barriers between them, or empty
     bool chained = false;
+    // RDNA4's stages for a 64-lane wave in f32, without NVIDIA's binary16 roundings between the products (layer_m64.hlsl,
+    // front_m64.hlsl, post_m64.hlsl, down_m64.hlsl; *_w64.dxil): on request, [DLSS] Speed = fast (D4R_ENGINE_M_FAST=1),
+    // where the package has them and [Kernels] PreferAccuracy is off (../runtime_m.inc). Preset M, internal network only: the HIP layers stay out of it.
+    bool fast = false;
     Pipeline tubeW2;
     uint32_t tubeW2Groups = MTubeW2Groups;
     Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, downE5, exp0, exp1, exp2;
@@ -135,6 +143,10 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
                                  std::string("exposure_m0"), std::string("exposure_m1"), std::string(m.presetL ? "enc0_l" : in)})
         if (!std::filesystem::exists(directory + "/" + f + ".dxil"))
             throw std::runtime_error(directory + " has no " + f + ".dxil: build the model with compile_m.py --dxil yes on Windows");
+    m.fast = !m.presetL && set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY");
+    for (const char* f : {"m_enc1", "m_enc2", "m_tube", "m_dec2", "m_dec1", "enc0_m", "dec0_m", "post_m", "post_m_q", "post_m_c", "down_m",
+                          "down_m_rgb10", "down_m_e5"})
+        m.fast = m.fast && std::filesystem::exists(directory + "/" + f + "_w64.dxil");
     // display-resolution motion: M from D4RM0005; L when compile_m.py built its reconstruction with DISPLAY_MV
     // (l_display_mv.bin; its input stage always reads it, enc0_features.glsl), render-resolution only before that
     m.displayMotion = m.presetL ? std::filesystem::exists(directory + "/l_display_mv.bin") : head[7] >= '5';
@@ -162,38 +174,52 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     m.enc0W = (m.b8.size() + 255) / 256 * 256; m.dec0W = m.enc0W + 128 * 64;
     auto& b8 = m.b8;
     if (!m.presetL) b8.resize(m.dec0W + 64 * 80);
-    if (!m.presetL) for (uint32_t k = 0; k < 128; ++k)
+    if (m.fast) {
+        // front_m64.hlsl: 256-byte tiles [n16][k16], tile (k, n) at k NT + n; the embedding's without the rows of the slots
+        // that are always zero (../runtime_m.inc tileFront)
+        static const uint8_t slots[20] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29};
+        const auto tile = [&](size_t to, size_t from, size_t kept, size_t N, const auto& row) {
+            for (size_t k = 0; k < kept; ++k)
+                for (size_t n = 0; n < N; ++n)
+                    b8[to + (k / 16 * (N / 16) + n / 16) * 256 + n % 16 * 16 + k % 16] = b8[from + row(k) * N + n];
+        };
+        tile(m.enc0W, m.enc0Off[0], 80, 64, [](size_t k) { return k / 20 * 32 + slots[k % 20]; });
+        tile(m.dec0W, m.dec0Off[0], 64, 80, [](size_t k) { return k; });
+    }
+    else if (!m.presetL) for (uint32_t k = 0; k < 128; ++k)
         for (uint32_t c = 0; c < 64; ++c)
             b8[m.enc0W + c * 128 + 64 * (k >> 3 & 1) + 16 * (k >> 5) + 8 * (k >> 4 & 1) + (k & 7)] = b8[m.enc0Off[0] + k * 64 + c];
-    if (!m.presetL) for (uint32_t k = 0; k < 64; ++k)
+    if (!m.presetL && !m.fast) for (uint32_t k = 0; k < 64; ++k)
         for (uint32_t c = 0; c < 80; ++c)
             b8[m.dec0W + c * 64 + 32 * (k >> 3 & 1) + 8 * (k >> 4) + (k & 7)] = b8[m.dec0Off[0] + k * 80 + c];
     m.ldr = std::filesystem::exists(directory + "/ldr");
     m.w8 = buffer(device, b8.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     m.w16 = buffer(device, m.b16.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     auto path = [&](const std::string& name) { return directory + "/" + name + ".dxil"; };
-    for (unsigned l = 0; l < MLayers; ++l) m.network[l].create(device, path(MShader[l]), LayerB);
+    const std::string w = m.fast ? "_w64" : "";      // the stage set
+    for (unsigned l = 0; l < MLayers; ++l) m.network[l].create(device, path(MShader[l] + w), LayerB);
     // no barrier between the layers (flow.hlsli), RDNA 4's schedule: D4R_ENGINE_M_CHAIN=0 brings them back
     const char* chainEnv = std::getenv("D4R_ENGINE_M_CHAIN");
     m.chained = !(chainEnv && !std::strcmp(chainEnv, "0"));
-    for (unsigned l = 0; l < MLayers; ++l) m.chained = m.chained && std::filesystem::exists(path(MShader[l] + std::string("_chain")));
-    if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + std::string("_chain")), ChainB);
-    if (std::filesystem::exists(path("m_tube_w2"))) m.tubeW2.create(device, path("m_tube_w2"), LayerB);
+    for (unsigned l = 0; l < MLayers; ++l) m.chained = m.chained && std::filesystem::exists(path(MShader[l] + w + "_chain"));
+    if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + w + "_chain"), ChainB);
+    if (!m.fast && std::filesystem::exists(path("m_tube_w2"))) m.tubeW2.create(device, path("m_tube_w2"), LayerB);
     if (const char* g = std::getenv("D4R_ENGINE_M_TUBE_W2_GROUPS")) m.tubeW2Groups = uint32_t(std::strtoul(g, nullptr, 10));
-    m.enc0.create(device, path(in), Enc0B); m.dec0.create(device, path(ex), m.presetL ? Dec0LB : Dec0B);
+    m.enc0.create(device, path(in + w), Enc0B); m.dec0.create(device, path(ex + w), m.presetL ? Dec0LB : Dec0B);
     // the same stages for an external network (the native HIP layers): tokens/head in NGX's plane layout
     const std::string inPlanes = m.presetL ? "enc0_l_planes" : "enc0_m_planes", exPlanes = m.presetL ? "dec0_l_planes" : "dec0_m_planes";
-    if (std::filesystem::exists(path(inPlanes)) && std::filesystem::exists(path(exPlanes))) {
+    if (!m.fast && std::filesystem::exists(path(inPlanes)) && std::filesystem::exists(path(exPlanes))) {
         m.enc0Planes.create(device, path(inPlanes), m.presetL ? LayerB : Enc0B);
         m.dec0Planes.create(device, path(exPlanes), m.presetL ? Dec0LB : Dec0B);
     }
     if (m.presetL) m.enc0L.create(device, path("enc0_l"), LayerB);
     if (m.presetL && std::filesystem::exists(path("enc0_lx"))) m.enc0LX.create(device, path("enc0_lx"), Enc0LXB);
-    m.post.create(device, path(po), PostB); m.postQ.create(device, path(po + "_q"), PostB);
-    m.postC.create(device, path(po + "_c"), PostB);
-    m.down.create(device, path("down_m"), DownB);
-    if (std::filesystem::exists(path("down_m_rgb10"))) m.downRgb10.create(device, path("down_m_rgb10"), DownB);
-    if (std::filesystem::exists(path("down_m_e5"))) m.downE5.create(device, path("down_m_e5"), DownB);
+    const auto& postB = m.fast ? Post64B : PostB; const auto& downB = m.fast ? Down64B : DownB;
+    m.post.create(device, path(po + w), postB); m.postQ.create(device, path(po + "_q" + w), postB);
+    m.postC.create(device, path(po + "_c" + w), postB);
+    m.down.create(device, path("down_m" + w), downB);
+    if (std::filesystem::exists(path("down_m_rgb10" + w))) m.downRgb10.create(device, path("down_m_rgb10" + w), downB);
+    if (std::filesystem::exists(path("down_m_e5" + w))) m.downE5.create(device, path("down_m_e5" + w), downB);
     m.exp0.create(device, path("exposure_m0"), Exp0B); m.exp1.create(device, path("exposure_m1"), Exp1B);
     const char* exp2Env = std::getenv("D4R_EXPOSURE_M2");
     if ((!exp2Env || std::strcmp(exp2Env, "0") != 0) && std::filesystem::exists(path("exposure_m2")))
@@ -202,6 +228,7 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
 MModel::~MModel() = default;
 bool MModel::isLdr() const { return impl->ldr; }
 bool MModel::isPresetL() const { return impl->presetL; }
+bool MModel::isFast() const { return impl->fast; }
 bool MModel::hasDisplayMotion() const { return impl->displayMotion; }
 bool MModel::hasRgb10Output() const { return bool(impl->downRgb10); }
 void MModel::upload() {
@@ -415,7 +442,8 @@ struct MEngine::Impl {
     // the final stage; an R9G9B9E5 output (in UNORDERED_ACCESS, left so) gets the encoded image's bits by a raw copy
     void storeDown(ID3D12GraphicsCommandList* list, UINT base, ID3D12Resource* output) {
         auto& m = model;
-        dispatch(list, e5 ? m.downE5 : rgb10 ? m.downRgb10 : m.down, base + DownSlot, (ow + 7) / 8, (oh + 63) / 64);
+        dispatch(list, e5 ? m.downE5 : rgb10 ? m.downRgb10 : m.down, base + DownSlot, m.fast ? (ow + 63) / 64 : (ow + 7) / 8,
+                 m.fast ? (oh + 7) / 8 : (oh + 63) / 64);
         if (!e5) return;
         use(e5Out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
         barriers.push_back(transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST));
@@ -457,13 +485,13 @@ void MEngine::Impl::writeBindings(Bindings& b) {
                                                      s(mvA[i]), s(mvB), s(mvC), s(m.w8), s(m.w16), s(m.w16, m.dither16), s(featsL),
                                                      s(layerP, 512 * MLayers), s(m.w8, m.lEnc0[0]), s(m.w16, m.lEnc0[1]), s(featsL),
                                                      s(dummyIn), s(skipL), tokenSlot()});
-        put(base + PostSlot + 13 * i, PostB, {s(postP), color, s(mix), s(gates), s(cov), s(hist[prev]), s(mvA[i]), s(mvB), s(mvC),
+        put(base + PostSlot + 13 * i, m.fast ? Post64B : PostB, {s(postP), color, s(mix), s(gates), s(cov), s(hist[prev]), s(mvA[i]), s(mvB), s(mvC),
                                              s(hist[i]), s(half[i]), s(packed), motion});
     }
     put(base + Exp0Slot, Exp0B, {s(expP), color, s(expSums)});
     if (m.exp2)
         put(base + Exp2Slot, Exp2B, {s(expP), color, s(expSums), s(expState), s(enc0P), s(postP), s(downP)});
-    put(base + DownSlot, DownB, {s(downP), color, out, s(packed)});
+    put(base + DownSlot, m.fast ? Down64B : DownB, {s(downP), color, out, s(packed)});
 }
 
 uint64_t MEngine::networkBufferBytes(uint32_t renderWidth, uint32_t renderHeight) {
@@ -494,7 +522,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.downP = e.buf(sizeof(MDownParams)); e.expP = e.buf(sizeof(MExposureParams)); e.layerP = e.buf(512 * (MLayers + 2));
     e.expSums = e.buf(UINT64((std::max(outputWidth / 2, 256u) + 31) / 32) * ((std::max(outputHeight / 2, 256u) + 31) / 32) * 4 + 4);
     e.expState = e.buf(8); e.dummyIn = e.buf(256); e.dummyOut = e.buf(256); e.ags = e.buf(256);
-    e.packed = e.tex(e.hw, e.hh, DXGI_FORMAT_R32_UINT);
+    e.packed = m.fast ? e.buf(UINT64(e.hw) * e.hh * 4) : e.tex(e.hw, e.hh, DXGI_FORMAT_R32_UINT);
     auto tok = [&](unsigned scale, unsigned channels) { return e.buf(UINT64(tw / scale) * (th / scale) * channels + 64); };
     if (!e.external) {
         e.tokens = tok(1, 64); e.skip1 = tok(1, 64); e.merged1 = tok(2, 96); e.skip2 = tok(2, 96); e.merged2 = tok(4, 128);
@@ -516,11 +544,13 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         e.mvA[i] = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16_FLOAT);
         e.feat[i] = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R8G8B8A8_SNORM);
         e.hist[i] = e.tex(e.hw, e.hh, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        e.half[i] = e.tex(e.hw / 2, e.hh / 2, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        // (the fast input stage samples it four times a pixel: at full rate from RGB10A2, NVIDIA's own format for it)
+        e.half[i] = e.tex(e.hw / 2, e.hh / 2, m.fast ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R32G32B32A32_FLOAT);
     }
     e.mvB = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16_FLOAT); e.mvC = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16_FLOAT);
     e.gates = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM); e.mix = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM);
-    e.cov = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    // (the fast set keeps the covariance in the mix image, head_m64.hlsli)
+    e.cov = e.tex(m.fast ? 8 : renderWidth, m.fast ? 8 : renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
     e.rest[m.w8.Get()] = e.rest[m.w16.Get()] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Impl::ChainBase + UINT(ChainB.size()) * MLayers,
@@ -617,7 +647,7 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
     e.post = {{0, 0}, {int32_t(e.hw), int32_t(e.hh)}, {int32_t(rw), int32_t(rh)}, {1.f / fx, 1.f / fy}, {s.jitter[0], s.jitter[1]},
               {1.f / float(e.maxRw), 1.f / float(e.maxRh)}, m.consts[4], reset ? 1u : 0u, 1.f, 0.f,
               {s.displayMotion ? int32_t(e.ow) : 0, s.displayMotion ? int32_t(e.oh) : 0}, {e.enc0.mvScale[0], e.enc0.mvScale[1]},
-              {s.motionOffset[0], s.motionOffset[1]}};
+              {s.motionOffset[0], s.motionOffset[1]}, m.consts[2]};
     e.down = {{int32_t(e.hw), int32_t(e.hh)}, {0, 0}, {0, 0}, {int32_t(rw), int32_t(rh)}, {float(rw) / float(e.ow), float(rh) / float(e.oh)},
               {s.jitter[0], s.jitter[1]}, 1.f};
     const uint32_t sw = exposureGrid(rw, e.ow), sh = exposureGrid(rh, e.oh), bx = (sw + 31) / 32, by = (sh + 31) / 32;
@@ -724,6 +754,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     }
     mark(2);
     if (m.enc0LX) e.dispatch(list, m.enc0LX, base + Impl::Enc0LXSlot + 21 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
+    else if (m.fast) e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
     else {
         e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i,
                    m.presetL ? ((e.gw + 2 + 7) / 8) : (((e.gw + 2 + 7) / 8 + 1) / 2),
@@ -741,6 +772,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     mark(4);
     // L: the blocks with a pixel of the render size, one more in x on frames whose expansion shift is 2
     if (m.presetL) e.dispatch(list, m.dec0, Impl::Dec0Base + Impl::Dec0Slots * i, (e.rw + (e.frame & 1u) * 2u + 7) / 8, (e.rh + 7) / 8);
+    else if (m.fast) e.dispatch(list, m.dec0, Impl::Dec0Base + Impl::Dec0Slots * i, (e.rw + 7) / 8, (e.rh + 7) / 8);
     else e.dispatch(list, m.dec0, Impl::Dec0Base + Impl::Dec0Slots * i, e.gw / 8, e.gh / 8);
     mark(5);
     const bool compact = e.compact && e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f && e.post.rndOffs[1] >= -0.5f && e.post.rndOffs[1] <= 0.5f;

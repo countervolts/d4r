@@ -62,7 +62,7 @@ _F_O3_STAGES = frozenset((
 # compile_rr2.py leaves in native-work/<stage>/w64, and the output passes. D4R_RR2_D3D12_WAVE64=0: all stages translated
 WAVE64_STAGES = {**{s: 'rr2_x.hlsl' for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1')},
                  **{s: 'rr2_w.hlsl' for s in ('enc0', 'dec0_0', 'dec0_1')}}
-WAVE64_HEADERS = ('rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli')
+WAVE64_HEADERS = ('w64.hlsli', 'rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli')
 
 
 def compile_wave64(source, output, compiler, name, defs=(), include=None):

@@ -80,7 +80,7 @@ int main() {
         self.run_host(r'''
 #include <cassert>
 #include <string>
-namespace d4r::dx { struct MModel { bool isPresetL() const { return false; } }; }
+namespace d4r::dx { struct MModel { bool fast; bool isPresetL() const { return false; } bool isFast() const { return fast; } }; }
 int GetFileAttributesA(const char*) { return 0; }
 constexpr int INVALID_FILE_ATTRIBUTES = -1;
 bool accuracy;
@@ -90,6 +90,7 @@ std::string env_string(std::string name) { assert(name == "D4R_DX_NET"); return 
 ''' + policy + package + r'''
 int main() {
     assert(engine_m_d3dhip_package(".", {}));
+    assert(!engine_m_d3dhip_package(".", {true}));     // [DLSS] Speed = fast: the 64-lane set instead
     accuracy = true;
     assert(!engine_m_d3dhip_package(".", {}));
     accuracy = false;
