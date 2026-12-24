@@ -58,6 +58,30 @@ _F_O3_STAGES = frozenset((
 ))
 
 
+# The D3D12 shaders written for a 64-lane wave (AMD's Windows driver): the network's stages from the folded weights that
+# compile_rr2.py leaves in native-work/<stage>/w64, and the output passes. D4R_RR2_D3D12_WAVE64=0: all stages translated
+WAVE64_STAGES = {**{s: 'rr2_x.hlsl' for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1')},
+                 **{s: 'rr2_w.hlsl' for s in ('enc0', 'dec0_0', 'dec0_1')}}
+WAVE64_HEADERS = ('rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli')
+
+
+def compile_wave64(source, output, compiler, name, defs=(), include=None):
+    """Queue one of them, skipping an unchanged result."""
+    _JOBS.append(_POOL.submit(_compile_wave64, HERE/'d3d12'/source, output, compiler, name, tuple(defs), include))
+
+
+def _compile_wave64(source, output, compiler, name, defs, include):
+    inputs = [source, *(HERE/'d3d12'/h for h in WAVE64_HEADERS)] + ([include/'rr2_stage.h'] if include else [])
+    digest = hashlib.sha256(f'cs_6_6|d4r_entry|2021|16bit|O2|wave64|{" ".join(defs)}|'.encode() + b''.join(p.read_bytes() for p in inputs)).hexdigest()
+    stamp = output/(name+'.dxil.sha256')
+    if stamp.exists() and stamp.read_text()==digest and (output/(name+'.dxil')).exists():
+        return
+    subprocess.run([compiler,'-nologo','-T','cs_6_6','-E','d4r_entry','-HV','2021','-enable-16bit-types','-O2',
+                    *(['-I',str(include)] if include else []),'-I',str(HERE/'d3d12'),*defs,str(source),
+                    '-Fo',str(output/(name+'.dxil'))],check=True)
+    stamp.write_text(digest)
+
+
 def compile_dxil(hlsl, output, compiler, wave, name=None, extra_defs=(), opt=None):
     """Queue one HLSL file's compile, skipping an unchanged result (content stamp)."""
     _JOBS.append(_POOL.submit(_compile_dxil, hlsl, output, compiler, wave, name, tuple(extra_defs), opt))
@@ -380,10 +404,18 @@ def build_f(model, output, lines, compiler):
         return bool(blob) and len(blob)%256==0 and bool(re.search(
             r'coopMatLoad\s*\([^;]*\bw8\.w\b[^;]*gl_CooperativeMatrixLayoutRowMajor',source))
     scratch=[];written=0;exposure=[];chain=[]
+    wave64=is_win and not f_exact and os.environ.get('D4R_RR2_D3D12_WAVE64','1')!='0'
+    folded={s for s in WAVE64_STAGES if wave64 and s in stages and (model/'native-work'/s/'w64'/'rr2_stage.h').is_file()
+            and (model/'native-work'/s/'w64'/'weights.bin').is_file()}
+    if 'enc0' in stages and 'enc0g' not in stages and 'enc0' not in folded:
+        raise ValueError('encoder 0 has no gather pass (enc0g): rebuild the F model with compile_rr2.py')
+    # the bindings that rr2_post64.hlsl and rr2_down64.hlsl are written for
+    native_output={s for s,b in (('post',['24,32,40,48,56,64,72','96:rgba16f,120:rgb10_a2','16,256,264']),
+                                 ('down',['-','40:rgba16f,56:r16f','72,168,176'])) if wave64 and s in stages and stages[s][6:9]==b}
     enc0_embed_offsets = None
     enc0_embed_active = False
     enc0_h = model/'native-work'/'enc0'/'rr2_stage.h'
-    if (is_win and not f_exact and 'enc0' in stages and 'enc0g' in stages and
+    if (is_win and not f_exact and 'enc0' in stages and 'enc0g' in stages and 'enc0' not in folded and
             enc0_h.is_file() and 'r1216' in stages['enc0g'] and
             os.environ.get('D4R_NO_ENC0G_EMBED') != '1'):
         h_txt = enc0_h.read_text()
@@ -396,6 +428,31 @@ def build_f(model, output, lines, compiler):
     for name,f in stages.items():
         shader=f[2];wave=int(f[3]);weight=f[4];argfile=f[5]
         args=(model/argfile).stat().st_size
+        if name=='enc0g' and 'enc0' in folded:continue    # its gather is in encoder 0's own shader
+        if name in folded:
+            work=model/'native-work'/name/'w64';stem=Path(shader).stem;weight_file=Path(weight).stem+'-dx.bin'
+            shutil.copyfile(work/'weights.bin',output/weight_file)
+            scratch.append(f'weights {name} {weight_file}')
+            compile_wave64(WAVE64_STAGES[name],output,compiler,stem,include=work)
+            if name in CHAIN_STAGES and os.environ.get('D4R_RR2_CHAIN','1')!='0':
+                at=(max(args+8,112)+15)//16*16
+                compile_wave64(WAVE64_STAGES[name],output,compiler,stem+'_chain',[f'-DRR2_FLOW={at}u'],work)
+                chain.append(f'{name} {stem}_chain.dxil {at}')
+            written+=1
+            print(f'RR F {name}: {WAVE64_STAGES[name]}, a 64-lane wave',flush=True)
+            continue
+        if name in native_output:
+            compile_wave64(f'rr2_{name}64.hlsl',output,compiler,Path(shader).stem)
+            if name=='post':   # below 4/3 scaling (DLAA and near-native), and for D4R_RR2_POST_SCALE with down_1x
+                compile_wave64('rr2_post64.hlsl',output,compiler,'post_1x',['-DPOST_WIDE=1'])
+            else:compile_dxil(HERE/'d3d12'/'down_1x.hlsl',output,compiler,wave,name='down_1x')
+            if weight!='-':
+                weight_file=Path(weight).stem+'-dx.bin'
+                shutil.copyfile(model/weight,output/weight_file)
+                scratch.append(f'weights {name} {weight_file}')
+            written+=1
+            print(f'RR F {name}: rr2_{name}64.hlsl, a 64-lane wave',flush=True)
+            continue
         phased=bool(phases.get(name))
         # The phased stages' Vulkan ABI writes the phase records' arena address
         # at byte offset args (word 26); the rolled-loop guard must read a zero
@@ -510,6 +567,9 @@ def build_f(model, output, lines, compiler):
                 compile_dxil(down1x_src, output, compiler, wave, name='down_1x', opt=stage_opt)
         written+=1
         print(f'RR F {name}: HLSL' + (', four phases' if name in phases and phases[name] else ''),flush=True)
+    if 'enc0' in folded:
+        rr_txt_out = output/'rr.txt'
+        rr_txt_out.write_text(''.join(l for l in rr_txt_out.read_text().splitlines(True) if not l.startswith('stage enc0g ')), newline='\n')
     if enc0_embed_active:
         rr_txt_out = output/'rr.txt'
         rr_txt_out.write_text(re.sub(r'\br1216\b', 'r608', rr_txt_out.read_text()), newline='\n')
@@ -536,7 +596,7 @@ def build_f(model, output, lines, compiler):
              'gfx12 safe_quant_none' if safe_quant_none else
              'gfx12 relaxed')
     (output/'rr-d3d12.json').write_text(json.dumps({'preset':6,'format':'D4RR0002','arithmetic':arith,
-        'builder':'compile_rr_dxil.py','shader_model':'6.6','stages':list(stages),
+        'builder':'compile_rr_dxil.py','shader_model':'6.6','stages':list(stages),'wave64':sorted(folded|native_output),
         'phases':{k:{'shaders':v[2:6],'heads':int(v[6]),'branches':int(v[7]),'words':int(v[8])} for k,v in phases.items()},'exposure':exposure},indent=2)+'\n')
     print(f'RR F: {written} stages, {len(phases)} four-phase stages',flush=True)
 
