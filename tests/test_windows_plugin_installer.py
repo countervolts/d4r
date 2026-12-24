@@ -68,7 +68,8 @@ HookOriginalNvngxOnly=auto
 ShowFps=true
 """
 BASE_KEYS = {'LoadAsiPlugins=auto': 'LoadAsiPlugins=true', 'Dx12Upscaler=auto': 'Dx12Upscaler=d4r',
-             'RRUpscaler=auto': 'RRUpscaler=d4r', 'HookOriginalNvngxOnly=auto': 'HookOriginalNvngxOnly=true'}
+             'RRUpscaler=auto': 'RRUpscaler=d4r'}
+LINUX_KEYS = {**BASE_KEYS, 'HookOriginalNvngxOnly=auto': 'HookOriginalNvngxOnly=true'}
 FG_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r', 'FGInput=auto': 'FGInput=Upscaler',
            'FGOutput=auto': 'FGOutput=DLSSG', '\nEnabled=auto': '\nEnabled=true', 'SpoofHAGS=auto': 'SpoofHAGS=true',
            'ForceReflex=auto': 'ForceReflex=2', 'LowLatencyOutput=auto': 'LowLatencyOutput=4'}
@@ -380,6 +381,19 @@ $games | ForEach-Object {{ "GAME $_" }}
         self.run_script(game / 'OptiScaler/plugins/d4r/uninstall.ps1', '-Yes')
         self.assertEqual(self.ini(game).decode(), replaced(INI, {'Dx12Upscaler=auto': 'Dx12Upscaler=xess', 'ShowFps=true': 'ShowFps=false'}))
         self.assertEqual((game / 'OptiScaler.ini.d4r-uninstall-backup').read_bytes().decode(), later)
+
+    def test_update_sets_the_linux_key_back(self):
+        old = (ROOT / 'packaging/plugin.settings').read_text(encoding='utf-8').replace('linux   Hooks.', 'default Hooks.')
+        for chosen, after in (('true', 'auto'), ('false', 'false')):   # as the old version left it; changed by the user
+            with self.subTest(chosen):
+                game = self.game(name='game ' + chosen)
+                self.install(self.package(self.tmp / ('v1' + chosen), {'d4r/plugin.settings': old.encode()}), '-Game', game)
+                before = self.ini(game).decode()
+                self.assertIn('HookOriginalNvngxOnly=true', before)
+                write(game / 'OptiScaler.ini', before.replace('NvngxOnly=true', 'NvngxOnly=' + chosen))
+                self.install(self.package(self.tmp / ('v2' + chosen)), '-Game', game)
+                self.assertEqual(self.ini(game).decode(), replaced(replaced(INI, BASE_KEYS), {'NvngxOnly=auto': 'NvngxOnly=' + after}))
+                self.assertNotIn('HookOriginal', (game / 'OptiScaler/plugins/d4r/plugin-install.txt').read_text())
 
     def test_uninstall_without_optiscaler(self):
         game = self.game()
@@ -727,7 +741,7 @@ class LinuxConnectorTests(unittest.TestCase):
                 self.setUp()
                 newline = '\r\n' if '\r' in ini else '\n'
                 after = self.connect(ini)
-                self.assertEqual(after, replaced(INI, BASE_KEYS).replace('\n', newline))   # Path: already the default folder
+                self.assertEqual(after, replaced(INI, LINUX_KEYS).replace('\n', newline))   # Path: already the default folder
                 self.assertEqual(self.connect(after), after)
                 self.assertIn('[Upscalers] Dx12Upscaler: d4r -> auto', self.uninstall('--dry-run'))
                 self.assertEqual((self.game / 'OptiScaler.ini').read_bytes().decode(), after)
@@ -746,7 +760,7 @@ class LinuxConnectorTests(unittest.TestCase):
             'Dx12Upscaler=auto': 'Dx12Upscaler=xess', 'LoadAsiPlugins=auto': 'LoadAsiPlugins=false', 'RRUpscaler=auto': 'RRUpscaler=dlssd'}))
         self.setUp()
         after = self.connect(replaced(INI, {'Dx12Upscaler=auto': 'Dx12Upscaler=dlss', 'NvngxPath=auto': r'NvngxPath=Z:\g\plugins\d4r.asi'}))
-        self.assertEqual(after, replaced(INI, BASE_KEYS))
+        self.assertEqual(after, replaced(INI, LINUX_KEYS))
 
     def test_legacy_optiscaler_keeps_its_route(self):
         after = self.connect('[Upscalers]\nDx12Upscaler=auto\n[Libraries]\nNvngxPath=auto\n[Plugins]\nPath=auto\nLoadAsiPlugins=auto\n')

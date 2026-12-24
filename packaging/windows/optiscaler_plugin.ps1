@@ -297,10 +297,10 @@ function Set-RecordedKey($Lines, $Rows, [string]$Ini, [string]$Name, [string]$Va
 }
 
 # --- install ----------------------------------------------------------------------------------------------------------
-# d4r\plugin.settings, the one table of d4r's keys: When (need, default, fg), Name (Section.Key), Value
+# d4r\plugin.settings, the one table of d4r's keys: When (need, default, fg, linux), Name (Section.Key), Value
 function Read-PluginTable([string]$Runtime) {
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $Runtime 'plugin.settings'))) {
-        if ($line -match '^\s*(need|default|fg)\s+([^=\s]+)\s*=\s*(.*?)\s*$') { [pscustomobject]@{ When = $Matches[1]; Name = $Matches[2]; Value = $Matches[3] } }
+        if ($line -match '^\s*(need|default|fg|linux)\s+([^=\s]+)\s*=\s*(.*?)\s*$') { [pscustomobject]@{ When = $Matches[1]; Name = $Matches[2]; Value = $Matches[3] } }
     }
 }
 function Stop-NoOptiScaler([string]$Why) {
@@ -412,7 +412,7 @@ function Copy-Plugin([string]$Package, [string]$Plugins, $List) {
 # d4r's keys in OptiScaler.ini (GROUP: base, or fg after frame generation was set up), with one backup and the record
 function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
     $lines = Read-Ini $Ini; $rows = Read-Record $Runtime
-    $before = $lines -join "`n"; $set = @()
+    $before = $lines -join "`n"; $set = @(); $recorded = $rows.Count
     $table = @(Read-PluginTable $Runtime)
     if ($Group -eq 'base') {
         # From a d4r proxy install, or an ASI install from before the Plugin API: NvngxPath's route to d4r goes, "dlss",
@@ -426,6 +426,17 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
             foreach ($key in 'Enabled', 'FGInput', 'FGOutput', 'FGNvngxReplacement') {
                 $value = Get-Key $lines "FrameGen.$key"
                 if ($null -ne $value -and ($host_ -or $value -in 'false', 'nofg')) { Set-Key $lines "FrameGen.$key" 'auto' }
+            }
+        }
+        # keys earlier versions set here that only Linux needs: back to the value from before, unless changed since
+        foreach ($old in @($table | Where-Object { $_.When -eq 'linux' })) {
+            foreach ($row in @($rows | Where-Object { $_[0] -eq 'ini' -and $_.Count -eq 5 -and $_[1] -eq $Ini -and $_[2] -eq $old.Name })) {
+                if ((Get-Key $lines $old.Name) -eq $row[3]) {
+                    $section, $key = $old.Name -split '\.', 2
+                    Set-Key $lines $old.Name $row[4]
+                    $set += "[$section] $key=$($row[4]) (an earlier version set $($row[3]), which hid DLSS in some games)"
+                }
+                [void]$rows.Remove($row)
             }
         }
         $wanted = @($table | Where-Object { $_.When -in 'need', 'default' })
@@ -450,6 +461,7 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
         Set-RecordedKey $lines $rows $Ini $want.Name $want.Value $value
         $set += "[$section] $key=$($want.Value)"
     }
+    if ($rows.Count -lt $recorded) { Write-Record $Runtime $rows }
     if (($lines -join "`n") -ceq $before) { Write-Host "OptiScaler.ini: nothing to change$(if ($Group -eq 'fg') { ' for frame generation' })."; return }
     $backup = "$Ini.d4r-backup.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     for ($i = 1; Is-File $backup; $i++) { $backup = "$($backup -replace '-\d$', '')-$i" }

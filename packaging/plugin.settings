@@ -3,16 +3,19 @@
 #   WHEN Section.Key=Value
 # WHEN  need     written over any other value: the plugin cannot load without it
 #       default  only when the key is missing or auto, so a value the user chose stays
+#       linux    like default, Linux only. Where an earlier Windows install set it, the next one sets it back
 #       fg       Windows only, after DLSS Frame Generation was set up, like default. All but FGNvngxReplacement only
 #                while no frame generation is picked (FGInput and FGOutput missing, auto or nofg)
 # LoadAsiPlugins: nightlies before 2026-12-20 take auto as false.
 # HookOriginalNvngxOnly: OptiScaler otherwise answers d4r's own load of NVIDIA's _nvngx.dll (the CUDA route) itself.
+# Not on Windows: with it OptiScaler ignores the game's load of nvngx from the game folder, the game asks the registry
+# for NVIDIA's driver, an AMD PC has none, and the game hides DLSS (Subliminal, UE 5.8, 2026-12-24).
 # Left out on purpose: Plugins.Path (Windows installs into the folder it names), Spoofing.Dxgi, UseFakenvapi and
 # StreamlineSpoofing (auto is right for a registered provider), Dx11Upscaler and VulkanUpscaler.
 need    Plugins.LoadAsiPlugins=true
 default Upscalers.Dx12Upscaler=d4r
 default Upscalers.RRUpscaler=d4r
-default Hooks.HookOriginalNvngxOnly=true
+linux   Hooks.HookOriginalNvngxOnly=true
 fg      FrameGen.FGNvngxReplacement=d4r
 fg      FrameGen.FGInput=Upscaler
 fg      FrameGen.FGOutput=DLSSG

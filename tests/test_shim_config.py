@@ -194,6 +194,15 @@ int main() {
                 self.assertEqual(result.returncode, 2)
 
 
+class HipNetworkPathTests(unittest.TestCase):
+    def test_found_from_the_plugin_folder(self):
+        """d4r.asi is in plugins/, d4r_hip_net.dll in plugins/d4r/: the d4r folder decides, not the DLL's own"""
+        source = (ROOT / 'tools/d4r_nvngx_shim_native_d3d12.cpp').read_text(encoding='utf-8')
+        load = source[source.index('static bool load_hip_net()'):]
+        load = load[:load.index('\n}\n')]
+        self.assertLess(load.index('path = g_portable.dir'), load.index('LoadLibraryW(path.c_str())'))
+
+
 class RRPost32PolicyTests(unittest.TestCase):
     def test_missing_post_3_2_refuses_without_cuda_fallback(self):
         source = shim_source(ROOT)
