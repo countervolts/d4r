@@ -43,7 +43,6 @@ What install.cmd does:
     [Plugins]   LoadAsiPlugins=true          (OptiScaler loads no plugins without it)
     [Upscalers] Dx12Upscaler=d4r             (only if it was auto)
     [Upscalers] RRUpscaler=d4r               (only if it was auto)
-    [Hooks]     HookOriginalNvngxOnly=true   (only if it was auto)
 - on RDNA3 and RDNA4, offers DLSS Frame Generation. If you say yes and have not picked another
   frame generation, it also sets [FrameGen] FGNvngxReplacement=d4r, FGInput=Upscaler,
   FGOutput=DLSSG and Enabled=true, [Spoofing] SpoofHAGS=true, and [fakenvapi] ForceReflex=2 and

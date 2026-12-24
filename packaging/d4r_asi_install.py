@@ -40,7 +40,7 @@ MISSING = '<missing>'
 def plugin_table():
     """OptiScaler v10 with OptiPluginApi v3 RegisterProvider: d4r.asi registers itself as the "d4r" DLSS SR and DLSS RR
     provider, so it needs no NvngxPath. The keys are in plugin.settings beside this file, which the Windows installer
-    reads too; its "fg" lines are for Windows only."""
+    reads too; its "fg" lines are for Windows only, its "linux" lines for this one."""
     rows = []
     for line in Path(__file__).resolve().with_name('plugin.settings').read_text(encoding='utf-8').splitlines():
         line = line.strip()
@@ -49,7 +49,7 @@ def plugin_table():
         when, setting = line.split(None, 1)
         name, value = setting.split('=', 1)
         section, key = name.split('.', 1)
-        if when in ('need', 'default'):
+        if when in ('need', 'default', 'linux'):
             rows.append((section, key, value, when == 'need'))
     return rows + [('Plugins', 'Path', None, True)]
 

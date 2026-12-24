@@ -15,7 +15,7 @@ static bool load_hip_net()
     if (g_hipLoaded)
         return g_hipApi.create != nullptr;
     g_hipLoaded = true;
-    // d4r_hip_net.dll sits beside this DLL (the game's d4r folder)
+    // d4r_hip_net.dll sits in the d4r folder: beside nvngx.dll, but one level below d4r.asi (OptiScaler's plugins folder)
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&load_hip_net), &self);
@@ -32,6 +32,8 @@ static bool load_hip_net()
             path += L"d4r_hip_net.dll";
         }
     }
+    if (!g_portable.dir.empty() && file_exists(g_portable.dir + L"\\d4r_hip_net.dll"))
+        path = g_portable.dir + L"\\d4r_hip_net.dll";
     HMODULE module = path.empty() ? nullptr : LoadLibraryW(path.c_str());
     const DWORD pathError = GetLastError();
     if (module == nullptr)
