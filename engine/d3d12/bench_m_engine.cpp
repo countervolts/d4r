@@ -1,0 +1,93 @@
+// d4r-m-engine MODEL RW RH OW OH OUTPUT_PREFIX|- REPEATS -- COLOR MOTION DEPTH JX JY ...
+// Preset M through the engine the shim uses (runtime_m_d3d12.cpp), on replay_m_d3d12.cpp's raw frames: the frames once as a
+// sequence (each output written unless the prefix is -), then REPEATS times more for the stages' median GPU times.
+#include "runtime_m_d3d12.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <dxgi1_6.h>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+using Microsoft::WRL::ComPtr;
+#define CK(x) do { const HRESULT hr_ = (x); if (FAILED(hr_)) throw std::runtime_error(#x + std::string(": ") + std::to_string(hr_)); } while (0)
+namespace {
+#include "replay_resources.h"
+void copy(Device& d, ID3D12Resource* image, D3D12_RESOURCE_STATES state, std::vector<char>& data, bool up, UINT texel) {
+    const auto desc = image->GetDesc();
+    UINT64 size; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    d.dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &size);
+    const size_t row = size_t(desc.Width) * texel;
+    if (up && data.size() != row * desc.Height) throw std::runtime_error("wrong input size");
+    data.resize(row * desc.Height);
+    auto staging = d.buffer(size, up ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_READBACK);
+    char* at;
+    auto walk = [&] { CK(staging.r->Map(0, nullptr, reinterpret_cast<void**>(&at)));
+        for (UINT y = 0; y < desc.Height; ++y) { char *t = at + size_t(fp.Footprint.RowPitch) * y, *o = data.data() + row * y; std::memcpy(up ? t : o, up ? o : t, row); }
+        staging.r->Unmap(0, nullptr); };
+    if (up) walk();
+    D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, up ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE};
+    d.list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION t{image, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, s{staging.get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    s.PlacedFootprint = fp;
+    d.list->CopyTextureRegion(up ? &t : &s, 0, 0, 0, up ? &s : &t, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    d.list->ResourceBarrier(1, &b);
+    d.submit();
+    if (!up) walk();
+}
+}
+int main(int argc, char** argv) try {
+    int sep = 0;
+    for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--")) sep = i;
+    if (sep != 8 || (argc - sep - 1) % 5 || argc == sep + 1) { std::fprintf(stderr, "usage: see bench_m_engine.cpp\n"); return 2; }
+    const UINT rw = std::atoi(argv[2]), rh = std::atoi(argv[3]), ow = std::atoi(argv[4]), oh = std::atoi(argv[5]);
+    const std::string prefix = argv[6]; const int repeats = std::atoi(argv[7]), frames = (argc - sep - 1) / 5;
+    Device d; ComPtr<IDXGIFactory6> factory; ComPtr<IDXGIAdapter1> adapter; ComPtr<ID3D12Debug> debug;
+    if (std::getenv("D4R_D3D12_DEBUG")) { CK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))); debug->EnableDebugLayer(); }
+    CK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
+    CK(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
+    CK(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d.dev)));
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    CK(d.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&d.queue)));
+    CK(d.dev->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&d.alloc)));
+    CK(d.dev->CreateCommandList(0, qd.Type, d.alloc.Get(), nullptr, IID_PPV_ARGS(&d.list)));
+    CK(d.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d.fence)));
+    d4r::dx::MModel model(d.dev.Get(), argv[1]);
+    d4r::dx::MEngine engine(model, rw, rh, ow, oh);
+    struct Input { Res color, motion, depth; float jitter[2]; };
+    std::vector<Input> in(frames);
+    for (int f = 0; f < frames; ++f) {
+        char** a = argv + sep + 1 + 5 * f; auto& i = in[f];
+        i.color = d.texture(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT); i.motion = d.texture(rw, rh, DXGI_FORMAT_R16G16_FLOAT); i.depth = d.texture(rw, rh, DXGI_FORMAT_R32_FLOAT);
+        i.jitter[0] = float(std::atof(a[3])); i.jitter[1] = float(std::atof(a[4]));
+        Res* r[] = {&i.color, &i.motion, &i.depth}; const UINT texel[] = {8, 4, 4};
+        for (int k = 0; k < 3; ++k) { d.use(*r[k], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); d.flushBarriers(); auto data = slurp(a[k]); copy(d, r[k]->get(), r[k]->state, data, true, texel[k]); }
+    }
+    auto output = d.texture(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    d.use(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); d.submit();
+    ComPtr<ID3D12QueryHeap> queries; D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 8, 0};
+    CK(d.dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&queries)));
+    auto stamps = d.buffer(64, D3D12_HEAP_TYPE_READBACK); UINT64 hz; CK(d.queue->GetTimestampFrequency(&hz));
+    d4r::dx::FrameProfiler profiler{[](ID3D12GraphicsCommandList* l, uint32_t i, void* u) { l->EndQuery(static_cast<ID3D12QueryHeap*>(u), D3D12_QUERY_TYPE_TIMESTAMP, i); }, queries.Get()};
+    std::vector<double> times[8];
+    for (int run = 0; run <= repeats; ++run) for (int f = 0; f < frames; ++f) {
+        d4r::dx::MFrameSettings s; s.jitter[0] = in[f].jitter[0]; s.jitter[1] = in[f].jitter[1]; s.reset = f == 0;
+        d4r::dx::FrameTextures t{}; t.color = {in[f].color.get(), DXGI_FORMAT_R16G16B16A16_FLOAT}; t.motion = {in[f].motion.get(), DXGI_FORMAT_R16G16_FLOAT}; t.depth = {in[f].depth.get(), DXGI_FORMAT_R32_FLOAT};
+        engine.setFrame(t, s, {output.get(), DXGI_FORMAT_R16G16B16A16_FLOAT});
+        engine.recordFrame(d.list.Get(), profiler);
+        d.list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 8, stamps.get(), 0);
+        engine.submitted(d.fence.Get(), d.fenceValue + 1);
+        d.submit();
+        UINT64* v; CK(stamps.r->Map(0, nullptr, reinterpret_cast<void**>(&v)));
+        if (run) { for (int k = 1; k < 8; ++k) times[k].push_back(double(v[k] - v[k - 1]) * 1e6 / hz); times[0].push_back(double(v[7] - v[0]) * 1e6 / hz); }
+        stamps.r->Unmap(0, nullptr);
+        if (!run && prefix != "-") { std::vector<char> data; copy(d, output.get(), output.state, data, false, 8); std::ofstream(prefix + "-" + std::to_string(f) + ".rgba16f", std::ios::binary).write(data.data(), std::streamsize(data.size())); }
+    }
+    const char* names[] = {"total", "parameters", "exposure", "input", "network", "expansion", "reconstruction", "downsample"};
+    if (repeats) for (int k = 0; k < 8; ++k) { auto& t = times[k]; std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end()); std::printf("%s %.0f  ", names[k], t[t.size() / 2]); }
+    std::printf("\n");
+    return 0;
+} catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 1; }

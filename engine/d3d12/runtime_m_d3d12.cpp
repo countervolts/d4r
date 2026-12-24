@@ -45,6 +45,8 @@ static_assert(sizeof(MEnc0Params) == 144 && sizeof(MDec0Params) == 64 && sizeof(
 uint32_t exposureGrid(uint32_t render, uint32_t output) { return output / 2 <= render ? output / 2 : std::max(render / 2, 256u); }
 
 const std::vector<Binding> LayerB{R, R, R, R, R, UR, UR};
+// the layers that wait for one another themselves (layer_m.hlsl M_CHAIN): tokens as coherent UAVs, and the flags
+const std::vector<Binding> ChainB{R, R, R, UR, UR, UR, UR, UR};
 const std::vector<Binding> Enc0B{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR};
 const std::vector<Binding> Dec0B{R, T, TL, UT, UT, UT, UT, R, R, R};
 const std::vector<Binding> Dec0LB{R, R, R, R, R, UR, UR, R, UT, UT, UT, UT};
@@ -67,6 +69,8 @@ struct MModel::Impl {
     UINT64 enc0W = 0, dec0W = 0;        // the rearranged matrices in w8
     std::array<std::array<uint32_t, 74>, MLayers> layers{};
     std::array<Pipeline, MLayers> network;
+    std::array<Pipeline, MLayers> chain;    // the same layers without barriers between them, or empty
+    bool chained = false;
     Pipeline tubeW2;
     uint32_t tubeW2Groups = MTubeW2Groups;
     Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, downE5, exp0, exp1, exp2;
@@ -169,6 +173,11 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     m.w16 = buffer(device, m.b16.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     auto path = [&](const std::string& name) { return directory + "/" + name + ".dxil"; };
     for (unsigned l = 0; l < MLayers; ++l) m.network[l].create(device, path(MShader[l]), LayerB);
+    // no barrier between the layers (flow.hlsli), RDNA 4's schedule: D4R_ENGINE_M_CHAIN=0 brings them back
+    const char* chainEnv = std::getenv("D4R_ENGINE_M_CHAIN");
+    m.chained = !(chainEnv && !std::strcmp(chainEnv, "0"));
+    for (unsigned l = 0; l < MLayers; ++l) m.chained = m.chained && std::filesystem::exists(path(MShader[l] + std::string("_chain")));
+    if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + std::string("_chain")), ChainB);
     if (std::filesystem::exists(path("m_tube_w2"))) m.tubeW2.create(device, path("m_tube_w2"), LayerB);
     if (const char* g = std::getenv("D4R_ENGINE_M_TUBE_W2_GROUPS")) m.tubeW2Groups = uint32_t(std::strtoul(g, nullptr, 10));
     m.enc0.create(device, path(in), Enc0B); m.dec0.create(device, path(ex), m.presetL ? Dec0LB : Dec0B);
@@ -232,6 +241,10 @@ struct MEngine::Impl {
     uint32_t maxRw, maxRh, ow, oh, hw, hh, rw = 0, rh = 0, gw = 0, gh = 0;
     ComPtr<ID3D12Resource> enc0P, dec0P, postP, downP, expP, layerP, expSums, expState, dummyIn, dummyOut, ags, packed;
     ComPtr<ID3D12Resource> tokens, skip1, merged1, skip2, merged2, tubeA, tubeB, dec2Out, dec1Out;
+    std::array<ComPtr<ID3D12Resource>, 4> tubeMore;    // chained: a buffer for every tube block, as nothing says when one is read
+    ComPtr<ID3D12Resource> flags;
+    std::array<uint32_t, MLayers> flagsAt{};
+    uint32_t epoch = 0;
     ComPtr<ID3D12Resource> skipL, featsL, dummyOut2;   // preset L: the input stage's pixel output and feature slots
     std::array<ComPtr<ID3D12Resource>, 2> mvA, feat, hist, half;
     ComPtr<ID3D12Resource> mvB, mvC, gates, mix, cov;
@@ -249,6 +262,7 @@ struct MEngine::Impl {
     static constexpr UINT LayerBase = 0, Enc0LBase = LayerBase + MLayers * 7, Dec0Base = Enc0LBase + 7, Dec0Slots = 12;
     static constexpr UINT Exp1Base = Dec0Base + 2 * Dec0Slots, BlockBase = Exp1Base + 6;
     static constexpr UINT Enc0Slot = 0, PostSlot = 28, Exp0Slot = 54, DownSlot = 57, Enc0LXSlot = 64, Exp2Slot = 106, BlockSlots = 113, Blocks = 16;
+    static constexpr UINT ChainBase = BlockBase + Blocks * BlockSlots;     // the chained layers' tables
     struct Bindings {
         FrameTextures textures{};
         FrameOutput output{};
@@ -366,6 +380,28 @@ struct MEngine::Impl {
             }
         }
     }
+    // the network without barriers between its layers: all of its buffers in one state, one barrier before and one after
+    void dispatchChain(ID3D12GraphicsCommandList* list, unsigned l, UINT x, UINT y) {
+        const UINT first = ChainBase + UINT(ChainB.size()) * l;
+        if (l == 0) {
+            for (unsigned k = 0; k < MLayers; ++k) {
+                const auto& slots = tables[tableAt.at(ChainBase + UINT(ChainB.size()) * k)];
+                for (UINT i = 0; i < slots.size(); ++i)
+                    use(slots[i].resource, ChainB[i].kind == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            flush(list);
+        }
+        const Pipeline& p = model.chain[l];
+        list->SetComputeRootSignature(p.root.Get());
+        list->SetPipelineState(p.state.Get());
+        list->SetComputeRootDescriptorTable(0, gpu(first));
+        list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
+        list->Dispatch(x, y, 1);
+        if (l + 1 == MLayers) {
+            D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barriers.push_back(uav);
+        }
+    }
     void retire() {
         for (auto& b : bindings)
             if (b.inFlight && (b.fence ? b.fence->GetCompletedValue() >= b.value : uses >= b.value + UnfencedFrames)) {
@@ -464,6 +500,13 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         e.tokens = tok(1, 64); e.skip1 = tok(1, 64); e.merged1 = tok(2, 96); e.skip2 = tok(2, 96); e.merged2 = tok(4, 128);
         e.tubeA = tok(4, 128); e.tubeB = tok(4, 128); e.dec2Out = tok(2, 96); e.dec1Out = tok(1, 64);
     }
+    const bool chained = m.chained && !e.external;
+    if (chained) {
+        for (auto& b : e.tubeMore) b = tok(4, 128);
+        uint32_t words = 1;     // (0: no flag)
+        for (unsigned l = 0; l < MLayers; ++l) { e.flagsAt[l] = words; words += (tw / MScale[l] + 9) / 8 * ((th / MScale[l] + 9) / 8); }
+        e.flags = e.buf(UINT64(words) * 4);     // (D3D12 clears it)
+    }
     // L: the pixel-resolution block output [gh][gw][32] and the feature slots of every 8x8 block of the input stage's
     // grid ((gw + 9) / 8 x (gh + 9) / 8 blocks: shifts of up to two pixels), 32 bytes a pixel
     e.skipL = e.buf(m.presetL ? UINT64(gw) * gh * 32 + 64 : 256);
@@ -480,7 +523,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.cov = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT);
     e.rest[m.w8.Get()] = e.rest[m.w16.Get()] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Impl::BlockBase + Impl::Blocks * Impl::BlockSlots,
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Impl::ChainBase + UINT(ChainB.size()) * MLayers,
                                   D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     DXCHECK(e.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&e.heap)));
     e.increment = e.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -499,6 +542,13 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         for (unsigned l = 0; l < MLayers; ++l)
             e.table(Impl::LayerBase + 7 * l, LayerB, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.layers[l][1]), Slot{in[l]},
                                                       Slot{skip[l]}, Slot{out[l]}, Slot{merged[l]}});
+        if (chained) {
+            ID3D12Resource* tube[6] = {e.tubeA.Get(), e.tubeB.Get(), e.tubeMore[0].Get(), e.tubeMore[1].Get(), e.tubeMore[2].Get(), e.tubeMore[3].Get()};
+            for (unsigned t = 0; t < 6; ++t) { out[2 + t] = tube[t]; in[3 + t] = tube[t]; }
+            for (unsigned l = 0; l < MLayers; ++l)
+                e.table(Impl::ChainBase + UINT(ChainB.size()) * l, ChainB, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.layers[l][1]),
+                        Slot{in[l]}, Slot{skip[l] == e.dummyIn.Get() ? e.dummyOut.Get() : skip[l]}, Slot{out[l]}, Slot{merged[l]}, s(e.flags)});
+        }
     }
     // (with an external network, the tokens and the head are its buffers: L's plane-layout block and expansion take these)
     if (m.presetL)
@@ -638,6 +688,19 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     for (unsigned l = 0; l < MLayers; ++l) {
         const int32_t grid[4] = {int32_t(e.gw / 2 / MScale[l]), int32_t(e.gh / 2 / MScale[l]), MShift[l] ^ int32_t((e.frame & 1u) * 2u), MShift[l]};
         put(e.layerP.Get(), 512 * l, grid, sizeof(grid));
+        if (e.flags) {      // flow.hlsli's words, past the tensor offsets
+            if (l == 0 && ++e.epoch == 0) e.epoch = 1;
+            uint32_t flow[8] = {0, l + 1 < MLayers ? e.flagsAt[l] : 0u, 0, 0, 0, 0, uint32_t(grid[0] + grid[2] + 7) / 8, e.epoch};
+            if (l > 0) {
+                const unsigned from = l - 1;
+                const uint32_t sx = uint32_t(MShift[from]) ^ ((e.frame & 1u) * 2u), sy = uint32_t(MShift[from]);
+                flow[0] = e.flagsAt[from];
+                flow[2] = (e.gw / 2 / MScale[from] + sx + 7) / 8; flow[3] = (e.gh / 2 / MScale[from] + sy + 7) / 8;
+                flow[4] = sx | sy << 16;
+                flow[5] = MScale[from] < MScale[l] ? 1u : MScale[from] > MScale[l] ? 2u : 0u;
+            }
+            put(e.layerP.Get(), 512 * l + sizeof(MLayerParams), flow, sizeof(flow));
+        }
     }
     if (m.presetL) {
         // L: the input stage (2, 2) / (0, 2), the expansion (0, 0) / (2, 0), on the 32-aligned pixel grid
@@ -671,6 +734,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     for (unsigned l = 0; l < MLayers; ++l) {
         const uint32_t w = e.gw / 2 / MScale[l], h = e.gh / 2 / MScale[l];
         const uint32_t gx = (w + (MShift[l] ^ ((e.frame & 1u) * 2u)) + 7) / 8, gy = (h + MShift[l] + 7) / 8;
+        if (e.flags) { e.dispatchChain(list, l, gx, gy); continue; }
         const bool w2 = m.tubeW2.state && MScale[l] == 4 && gx * gy >= m.tubeW2Groups;
         e.dispatch(list, w2 ? m.tubeW2 : m.network[l], Impl::LayerBase + 7 * l, gx, gy);
     }
