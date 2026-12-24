@@ -87,9 +87,12 @@ static const uint3 NVX_BLOCK = uint3(NVX_BX, NVX_BY, NVX_BZ);
 #define gl_WorkGroupSize NVX_BLOCK
 #define gl_NumWorkGroups nvx_ngroups
 #define gl_SubgroupInvocationID WaveGetLaneIndex()
-#define gl_SubgroupSize 32u
+#ifndef NVX_WAVE
+#define NVX_WAVE 32
+#endif
+#define gl_SubgroupSize uint(NVX_WAVE)
 #define gl_LocalInvocationIndex (nvx_lid.x + NVX_BX * (nvx_lid.y + NVX_BY * nvx_lid.z))
-#define gl_SubgroupID (gl_LocalInvocationIndex / 32u)   // waves are consecutive in the flat group (glsl2hlsl.py)
+#define gl_SubgroupID (gl_LocalInvocationIndex / uint(NVX_WAVE))   // waves are consecutive in the flat group (glsl2hlsl.py)
 #define gl_NumSubgroups NVX_NSUB
 #define NVX_MAXC(a, b) ((a) > (b) ? (a) : (b))   // a constant expression (array sizes); max() is not
 
@@ -106,7 +109,7 @@ uint nvx_offw(uint64_t a) { return uint(min(a - packUint2x32(uint2(nvx_ext.memLo
 // loads: the heap is below 4 GB (memLast is 32 bits), so an offset is the difference of the low halves, and the compiler drops
 // the high halves of the address arithmetic. It stays inside the heap too, but a pointer from outside (null) reads some word
 // of it instead of the last one. Stores and atomics keep nvx_offw, so that such a pointer never writes over live data.
-// (build_hlsl.py, gfx11)
+// (build_hlsl.py, gfx11 and gfx12)
 uint nvx_off(uint64_t a) { return min(uint(a) - nvx_ext.memLo, nvx_ext.memLast); }
 #else
 #define nvx_off nvx_offw
@@ -260,27 +263,34 @@ int nvx_f2i(float x) { if (isnan(x)) return 0; if (x >= 2147483648.0) return 214
 uint nvx_f2u(float x) { if (isnan(x) || x <= 0.0) return 0u; if (x >= 4294967296.0) return 0xffffffffu; return uint(x); }
 
 // ---------------------------------------------------------------- f16
-// f32 -> f16 round to nearest even from the bits (AMD's D3D12 compiler converts toward zero; PTX cvt.rn wants RNE).
-// Subnormal results are rounded on the f16 subnormal grid; overflow goes to infinity; NaN stays NaN (quiet).
+// f32 -> f16 round to nearest even (AMD's D3D12 compiler converts toward zero; PTX cvt.rn wants RNE). Adding and taking
+// away 1.5 * 2^(e + 13) rounds x = m * 2^e to 11 bits in f32, ties to even; below 2^-14 the constant of 2^-14 rounds to the
+// f16 subnormal grid. The conversion of the result is exact, so its own rounding does not matter. From 65520 up the result
+// is infinity (inf * x, NaN stays NaN). Equal to the conversion from the bits for all 2^32 inputs (tests/test_dlssg_rt_f16.py).
 #ifdef NVX_RDNA4_FAST
 uint16_t nvx_f32_to_f16_rne(float f) { return uint16_t(f32tof16(f)); }
+#elif defined(NVX_AGS_F16)
+// AGS's scalar conversion (opcode 0x1c, 1: to f16, nearest even; as in engine/d3d12/rne16_ags_scalar.hlsli): one instruction,
+// and equal to the form below for all 2^32 inputs too (RX 9070 XT; build_hlsl.py, gfx12)
+#ifndef D4R_AMD_INTRINSIC_UAV   // shared with ags_wmma.hlsli
+#define D4R_AMD_INTRINSIC_UAV
+RWByteAddressBuffer d4rAmdIntrinsic : register(u0, space2147420894);
+#endif
+uint16_t nvx_f32_to_f16_rne(float f)
+{
+    uint h;
+    d4rAmdIntrinsic.InterlockedCompareExchange(0x5000011cu, asuint(f), 0u, h);
+    return uint16_t(h);
+}
 #else
 uint16_t nvx_f32_to_f16_rne(float f)
 {
-    uint x = asuint(f), s = (x >> 16) & 0x8000u, e = (x >> 23) & 0xffu, m = x & 0x7fffffu;
-    if (e == 0xffu) return uint16_t(s | 0x7c00u | (m != 0u ? (0x200u | (m >> 13)) : 0u));
-    int ue = int(e) - 127 + 15;
-    if (ue >= 31) return uint16_t(s | 0x7c00u);
-    if (ue <= 0) {
-        if (ue < -10) return uint16_t(s);
-        uint mm = m | 0x800000u, sh = uint(14 - ue);
-        uint r = mm >> sh, rem = mm & ((1u << sh) - 1u), half = 1u << (sh - 1u);
-        if (rem > half || (rem == half && (r & 1u) != 0u)) r += 1u;
-        return uint16_t(s | r);
-    }
-    uint r = (uint(ue) << 10) | (m >> 13), rem = m & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u) != 0u)) r += 1u;   // a carry into the exponent is correct rounding
-    return uint16_t(s | r);
+    uint x = asuint(f), ax = x & 0x7fffffffu;
+    float m = asfloat(max(x & 0x7f800000u, 0x38800000u) + 0x06c00000u);
+    precise float t = f + m;
+    precise float r = t - m;
+    precise float big = f * asfloat(0x7f800000u);
+    return uint16_t(f32tof16(ax >= 0x477ff000u ? big : asfloat((asuint(r) & 0x7fffffffu) | (x & 0x80000000u))));
 }
 #endif
 float16_t nvx_cvt_f16(float f) { return asfloat16(nvx_f32_to_f16_rne(f)); }
@@ -560,8 +570,7 @@ void nvx_sust_p(uint64_t h, int x, int y, uint4 d)
 {
     uint s = uint(h) & 0xfffffu;
     uint cls = nvx_sclass(h);
-    int2 sz = nvx_isize(s);
-    if (x < 0 || y < 0 || x >= sz.x || y >= sz.y) return;
+    // no bounds test: D3D12 drops a typed UAV store outside the image, a negative coordinate included
     if (cls == 1u) nvx_uimg(s)[int2(x, y)] = d;
     else if (cls == 2u) nvx_iimg(s)[int2(x, y)] = int4(d);
     else nvx_img(s)[int2(x, y)] = asfloat(d);
@@ -693,5 +702,22 @@ uint nvx_shfl_idx(uint a, uint b, uint c, out bool p)
     return WaveReadLaneAt(a, j);
 }
 #define nvx_shfl_down_k nvx_shfl_down
+// subgroupClusteredAdd / Or(x, 8 or 16): pairs, then fours, then eights, the order AMD's Vulkan driver adds a cluster in
+#define NVX_CLUSTERED(OP, SYM, T) T nvx_clustered_##OP##8(T x) \
+{ \
+    uint l = WaveGetLaneIndex(); \
+    x = x SYM WaveReadLaneAt(x, l ^ 1u); \
+    x = x SYM WaveReadLaneAt(x, l ^ 2u); \
+    x = x SYM WaveReadLaneAt(x, l ^ 4u); \
+    return x; \
+} \
+T nvx_clustered_##OP##16(T x) \
+{ \
+    x = nvx_clustered_##OP##8(x); \
+    return x SYM WaveReadLaneAt(x, WaveGetLaneIndex() ^ 8u); \
+}
+NVX_CLUSTERED(add, +, float)
+NVX_CLUSTERED(add, +, float4)
+NVX_CLUSTERED(or, |, uint)
 #define nvx_shfl_bfly_k nvx_shfl_bfly
 #define nvx_shfl_up_k nvx_shfl_up
