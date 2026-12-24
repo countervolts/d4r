@@ -20,6 +20,8 @@
 #   D4R_GLSLANG_LICENSE  its LICENSE.txt                                             (scripts/stage_engine_kit.sh)
 #   D4R_DXC          DirectX Shader Compiler release archive or folder              (scripts/stage_engine_kit.sh)
 #   D4R_VCRUNTIME_DIR  Visual C++ runtime for glslangValidator.exe                  (scripts/stage_engine_kit.sh)
+#   D4R_AGS          AMD's AGS SDK 6.3.1: a folder with amd_ags_x64.dll and LICENSE.txt (MIT), from
+#                    https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK                          (required)
 # DLSS Frame Generation (d4r\fg\dlssg; install.ps1 downloads NVIDIA's DLLs and translates their kernels):
 #   D4R_SPIRV_VAL    SPIRV-Tools' spirv-val.exe for the kernel translator     default: $VULKAN_SDK/Bin/spirv-val.exe
 #   D4R_SPIRV_OPT    SPIRV-Tools' spirv-opt.exe for the engine model builder     default: spirv-val.exe's folder
@@ -51,6 +53,10 @@ VERSION="${D4R_VERSION:-$(cat "$ROOT/packaging/VERSION")}"
 NAME="d4r-$VERSION-windows"
 STAGE="$OUT/$NAME"
 : "${D4R_ZLUDA_DIR:?set D4R_ZLUDA_DIR to the Windows ZLUDA build (target/release with nvcuda.dll)}"
+: "${D4R_AGS:?set D4R_AGS to the folder with AGS 6.3.1\'s amd_ags_x64.dll and LICENSE.txt}"
+AGS_SHA256=482b241ea855fdd59aaa7687c385ce4165b5340857e6a0e6d15ba27ecb65ee70
+[[ -f "$D4R_AGS/LICENSE.txt" && "$(sha256sum < "$D4R_AGS/amd_ags_x64.dll" | cut -d' ' -f1)" == "$AGS_SHA256" ]] ||
+  { echo "D4R_AGS must hold AGS 6.3.1's amd_ags_x64.dll and its LICENSE.txt" >&2; exit 2; }
 : "${D4R_OPTISCALER_LICENSE:?set D4R_OPTISCALER_LICENSE to OptiScaler\'s GPL-3.0 license text}"
 ZLUDA_SRC="${D4R_ZLUDA_SRC:-$D4R_ZLUDA_DIR/../..}"
 PYTHON="$(command -v python3 || command -v python)"
@@ -129,6 +135,10 @@ cp "$D4R_ZLUDA_DIR/nvcuda.dll" "$STAGE/d4r/zluda/nvcuda.dll"
 for runtime in libc++.dll libunwind.dll; do
   [[ -f "$D4R_ZLUDA_DIR/$runtime" ]] && cp "$D4R_ZLUDA_DIR/$runtime" "$STAGE/d4r/zluda/$runtime"
 done
+# AMD's AGS, for the driver's game profiles (tools/windows/driver_profile.h, d4r.ini [Driver])
+mkdir -p "$STAGE/d4r/ags"
+cp "$D4R_AGS/amd_ags_x64.dll" "$STAGE/d4r/ags/amd_ags_x64.dll"
+cp "$D4R_AGS/LICENSE.txt" "$STAGE/d4r/licenses/AGS-LICENSE.txt"
 cp "$ROOT/packaging/d4r.ini" "$STAGE/d4r/d4r.ini"
 cp "$ROOT/packaging/d4r-check.ps1" "$ROOT/packaging/d4r-check.cmd" "$STAGE/d4r/"
 printf 'install.cmd puts NVIDIA'"'"'s NGX runtime, _nvngx.dll, in this folder.\r\n' > "$STAGE/d4r/ngx/README.txt"

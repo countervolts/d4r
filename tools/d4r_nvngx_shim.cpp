@@ -70,6 +70,7 @@
 
 #include "d4r_nvngx_shim_internal.h"
 #include "optiscaler_plugin.h"
+#include "windows/driver_profile.h"
 
 bool d4r_plugin_rr_fallback();
 
@@ -1011,6 +1012,7 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_Init(unsigned long long applicationId, cons
                                           unsigned int sdkVersion)
 {
     logf("NVSDK_NGX_D3D12_Init(app=%llu, device=%p, sdk=0x%x)", applicationId, device, sdkVersion);
+    d4r_driver_profile::device_ready(device, logf);
     return initialize(applicationId, dataPath, device, featureInfo, sdkVersion);
 }
 
@@ -1019,6 +1021,7 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_Init_Ext(unsigned long long applicationId, 
                                               const NgxFeatureCommonInfo* featureInfo)
 {
     logf("NVSDK_NGX_D3D12_Init_Ext(app=%llu, device=%p, sdk=0x%x)", applicationId, device, sdkVersion);
+    d4r_driver_profile::device_ready(device, logf);
     return initialize(applicationId, dataPath, device, featureInfo, sdkVersion);
 }
 
@@ -1029,6 +1032,8 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_Init_ProjectID(const char* projectId, int e
     logf("NVSDK_NGX_D3D12_Init_ProjectID(project=%s, engine=%d %s, device=%p, sdk=0x%x)",
          projectId != nullptr ? projectId : "", engineType, engineVersion != nullptr ? engineVersion : "", device,
          sdkVersion);
+    d4r_driver_profile::device_ready(device, logf);
+    d4r_driver_profile::learn(engineType, engineVersion);
     ProjectIdentity project;
     project.id = projectId != nullptr ? projectId : "";
     project.engineType = engineType;
@@ -3599,6 +3604,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
     {
         g_selfModule = instance;
         DisableThreadLibraryCalls(instance);
+        // the AMD driver's engine profile, before the game creates its device (windows/driver_profile.h)
+        d4r_driver_profile::start(instance);
     }
     else if (reason == DLL_PROCESS_DETACH)
         native_vk_process_exit();
