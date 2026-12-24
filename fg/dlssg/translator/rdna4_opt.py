@@ -1,4 +1,5 @@
-"""RDNA 4 source transforms for the DXIL route's DLSS-G Lite kernels (issue #88, RX 9070 XT, Lite 310.9.16).
+"""RDNA 4 source transforms for the DXIL route's DLSS-G kernels: Lite (issue #88, RX 9070 XT, Lite 310.9.16) and Full
+310.7.0 (the end of this text).
 
 build_hlsl.py applies these to the generated CACHE/hlsl sources of a gfx12 cache (CACHE/arch). Each transform
 matches the exact text the translator writes and raises Miss when it is not there (another DLSS-G version or a
@@ -19,6 +20,16 @@ Measured with [Host] AccFast=1 TexHw=1 (the defaults), so they apply to the .fa 
 - 7185c71d Prev2CurrUnpackPull: direct UAV writes
 - k_conv_fp16_nhwc.fa: 128-bit weight loads (wv4), 128-bit output stores (stvec4), 32-bit bias loads (fcda7303)
 - 2b9970f9 EstimateIntermMvecsScatter: replaced by overrides/2b9970f9_fast2_unroll.hlsl (0.134 -> 0.101 ms)
+
+Full 310.7.0 (its kernels are all called main_kernel; 1440p 2x, ms per generated frame, all exact: byte-identical frames).
+With the f16 rounding in one instruction (-DNVX_AGS_F16), 32-bit heap offsets (-DNVX_OFF32; both build_hlsl.py) and the
+stores without a bounds test (rt.hlsl) its kernels take 2.18 ms instead of 2.74; the Vulkan route takes 2.43. 310.9.16's
+Full went from 2.68 to 2.20 and Lite from 1.48 to 1.21 before the one-instruction rounding:
+- WAVE64: kernels that nothing ties to a wave size, as wave64 (0.52 -> 0.42 ms for the thirteen). The Vulkan route has
+  its own list (t1/wave64-gfx12.txt), and other kernels gain there.
+- 90fdbb7d (the output's pull step): its byte array in shared memory as one word per byte, no atomics; and its
+  shuffles by 1, 2, 4, 8, 16 as xor exchanges like 99eae6a2's (0.220 -> 0.186 ms)
+- 99eae6a2 (BlendCandidatesFused): the xor exchanges of t1/pipe_bcf_3107.py (0.211 -> 0.200 ms)
 """
 import os
 import re
@@ -48,7 +59,7 @@ def to_2d(s, label):
 
 
 def wave64(s, label):
-    return rep1(s, '[WaveSize(32)]', '[WaveSize(64)]', label + ' wave64')
+    return rep1(s, '[WaveSize(NVX_WAVE)]', '[WaveSize(64)]', label + ' wave64')
 
 
 def sub_sust_img(s, expect, label):
@@ -76,7 +87,16 @@ uint nvx_shfl_down_w64(uint a, uint b, uint c, out bool p)
 '''
 
 
-def patch_conv_wv4(s, nthr, nt, C, smem_base, label):
+WV_STORE = re.compile(
+    r"""        \[unroll\] for \(uint it = 0u; it < 9u; it\+\+\) \{
+            uint e = lid \+ it \* (?P<nthr>\d+)u;
+            uint kp = e & 7u, n = \(e >> 3\) & 15u, q = e >> 7, t = q % (?P<nt>\d+)u, tap = q / (?P=nt)u;
+            if \(e < 9u \* (?P=nt)u \* 128u\)
+                smem\[\(\((?P<at>[^\n]+)\) >> 1\) \+ kp\] = wv\[it\];
+        \}""")
+
+
+def patch_conv_wv4(s, nthr, nt, C, label):
     n_wv4 = 9 * nt * 32
     it_cnt = (n_wv4 + nthr - 1) // nthr
     s = rep1(s, 'uint wv[9];', 'uvec4 wv4[%d];' % it_cnt, label + ' wv decl')
@@ -98,17 +118,16 @@ def patch_conv_wv4(s, nthr, nt, C, smem_base, label):
             uint pos = 16u * (n & 7u) + hn * 8u;
             wv4[it] = nvx_ld_NvxU32x4a4(wp + uint64_t((blk * 128u + pos) * 2u));
         }}"""
-    old_st = f"""        [unroll] for (uint it = 0u; it < 9u; it++) {{
-            uint e = lid + it * {nthr}u;
-            uint kp = e & 7u, n = (e >> 3) & 15u, q = e >> 7, t = q % {nt}u, tap = q / {nt}u;
-            if (e < 9u * {nt}u * 128u)
-                smem[(({smem_base}u + (tap * {nt}u + t) * 256u + n * 16u) >> 1) + kp] = wv[it];
-        }}"""
+    # the column's place in shared memory: dense (256 values a tile), or T1_LDS=32768's packed rows (t1/_conv.py)
+    m = WV_STORE.search(s)
+    if not m or (int(m['nthr']), int(m['nt'])) != (nthr, nt):
+        raise Miss(label + ' wv store: %s' % (m['at'] if m else 'not found'))
+    old_st = m[0]
     new_st = f"""        [unroll] for (uint it = 0u; it < {it_cnt}u; it++) {{
             uint e2 = lid + it * {nthr}u;
             if (e2 < {n_wv4}u) {{
                 uint hn = e2 & 1u, n = (e2 >> 1) & 15u, q = e2 >> 5, t = {t_expr}, tap = {tap_expr};
-                uint sb = (({smem_base}u + (tap * {nt}u + t) * 256u + n * 16u) >> 1) + hn * 2u;
+                uint sb = (({m['at']}) >> 1) + hn * 2u;
                 smem[sb + 0u] = wv4[it].x;
                 smem[sb + 1u] = wv4[it].z;
                 smem[sb + 4u] = wv4[it].y;
@@ -168,15 +187,21 @@ def patch_conv_stvec4(s, label):
     return s[:m.start()] + new + s[m.end():]
 
 
+BIAS = re.compile(r"""    for \(uint e = lid; e < 512u; e \+= nthr\) \{
+        uint col = e & 15u, t = e >> 8, gg = \(zt \+ t\) \* 2u \+ \(col >> 3\);
+        nvx_smh_st\((\d+)u \+ e, uint16BitsToFloat16\(nvx_ld_NvxU16\(wp \+ uint64_t\(\(27648u \+ 128u \* gg \+ \(col & 7u\)\) \* 2u\)\)\)\);
+    \}""")
+
+
 def fcda_bias32(s, label):
-    return rep1(s, """    for (uint e = lid; e < 512u; e += nthr) {
-        uint col = e & 15u, t = e >> 8, gg = (zt + t) * 2u + (col >> 3);
-        nvx_smh_st(12384u + e, uint16BitsToFloat16(nvx_ld_NvxU16(wp + uint64_t((27648u + 128u * gg + (col & 7u)) * 2u))));
-    }""", """    {
+    s, n = BIAS.subn(r"""    {
         uint e2 = lid;
         uint col2 = e2 & 7u, t = e2 >> 7, gg = (zt + t) * 2u + (col2 >> 2);
-        smem[(12384u >> 1) + e2] = nvx_ld_NvxU32(wp + uint64_t((27648u + 128u * gg + (col2 & 3u) * 2u) * 2u));
-    }""", label + ' bias32')
+        smem[(\1u >> 1) + e2] = nvx_ld_NvxU32(wp + uint64_t((27648u + 128u * gg + (col2 & 3u) * 2u) * 2u));
+    }""", s)
+    if n != 1:
+        raise Miss('%s bias32: expected 1 match, found %d' % (label, n))
+    return s
 
 
 def conv_8e06_ckxky(s, label):
@@ -221,14 +246,14 @@ def _7185(s, fast):
     return sub_sust_img(s, 2, '7185c71d')
 
 
-def _conv(nthr, nt, C, smem_base, bias=False, ckxky=False):
+def _conv(nthr, nt, C, bias=False, ckxky=False):
     def f(s, fast):
         label = 'k_conv %d/%d/%d' % (nthr, nt, C)
         if bias:
             s = fcda_bias32(s, label)
         if ckxky and fast:
             s = conv_8e06_ckxky(s, label)
-        s = patch_conv_wv4(s, nthr, nt, C, smem_base, label)
+        s = patch_conv_wv4(s, nthr, nt, C, label)
         return patch_conv_stvec4(s, label)
     return f
 
@@ -252,16 +277,91 @@ def _override(file):
     return f
 
 
+# what ties a kernel to its wave size: warp operations, the subgroup's ids and count, cooperative matrices
+WAVE_BOUND = re.compile(r'nvx_shfl|nvx_sdx|nvx_clustered|gl_Subgroup|gl_NumSubgroups|NVX_NSUB|Wave[A-Z]\w*\(|[mM]atrix|Quad[A-Z]')
+
+
+def _wave64(s, fast):
+    """the kernel as wave64 (glsl2hlsl.py's NVX_WAVE): the group's invocations do not change, only how many share a wave"""
+    body = re.sub(r'//[^\n]*', '', s[s.index('#include "rt.hlsl"'):s.index('[RootSignature(')])
+    m = WAVE_BOUND.search(body)
+    if m:
+        raise Miss('wave64: the kernel uses %s' % m[0])
+    dxc, rest = s.split('\n', 1)
+    return dxc + '\n#undef NVX_WAVE\n#define NVX_WAVE 64\n' + rest
+
+
+SHFL_XOR = '''
+// shfl.sync.down by a power of two as an exchange with lane ^ b (t1/_shfl.py): the same value on the lanes a tree
+// reduction reads in the end, and a lane swap for the GPU instead of an indexed read
+uint nvx_sdx(uint a, uint b, uint c, out bool p)
+{
+    uint lane = WaveGetLaneIndex(), segmask = (c >> 8) & 31u, cval = c & 31u;
+    p = lane + b <= ((lane & segmask) | (cval & ~segmask));
+    return WaveReadLaneAt(a, lane ^ b);
+}
+'''
+SHFL_DOWN = re.compile(r'nvx_shfl_down\(([^,()]+), (1|2|4|8|16)u, ([0-9]+)u, ([^()]+)\)')
+
+
+def shfl_xor(s, expect, label):
+    s, n = SHFL_DOWN.subn(r'nvx_sdx(\1, \2u, \3u, \4)', s)
+    if n != expect:
+        raise Miss('%s: expected %d shuffles, found %d' % (label, expect, n))
+    return rep1(s, '#include "rt.hlsl"\n', '#include "rt.hlsl"\n' + SHFL_XOR, label + ' include')
+
+
+BYTE_STORE = re.compile(r'\{ uint sh_ = \((_t\d+) & 3u\) \* 8u; InterlockedAnd\(smem\[\1 >> 2\], ~\(0xffu << sh_\)\); '
+                        r'InterlockedOr\(smem\[\1 >> 2\], (\(uint\(\w+\) & 0xffu\)) << sh_\); \}')
+BYTE_LOAD = re.compile(r'\(\(smem\[(\(\w+ \+ \d+u\)|\w+) >> 2\] >> \(\(\1 & 3u\) \* 8u\)\) & 0xffu\)')
+
+
+def _90fd(s, fast):
+    label = 'output pull'
+    # the first phase keeps a 20x20 mask of bytes in shared memory, the later ones words: a byte load only ever reads
+    # what a byte store wrote, so the mask can live in an array of its own, one word a byte
+    s, stores = BYTE_STORE.subn(r'smem8[\1] = \2;', s)
+    s, loads = BYTE_LOAD.subn(r'smem8[\1]', s)
+    if (stores, loads) != (2, 25) or 'Interlocked' in s:
+        raise Miss('%s: %d byte stores, %d byte loads' % (label, stores, loads))
+    s = rep1(s, 'groupshared uint smem[196];\n', 'groupshared uint smem[196];\ngroupshared uint smem8[784];\n', label + ' smem')
+    return shfl_xor(s, 32, label)
+
+
+def _99ea(s, fast):
+    return shfl_xor(s, 180, '99eae6a2')
+
+
+# Full 310.7.0's kernels that ran faster as wave64 on this route (RX 9070 XT); the others gained nothing or lost
+# (k_element_wise 1d6dd912 and 34c059d1, k_central_block 08ccdfa2)
+WAVE64 = ('d5bd8c06_main_kernel', 'ca6fa2e7_main_kernel', '920229a6_main_kernel', 'bb4e0d78_main_kernel',
+          '18eeda2b_main_kernel', 'f6e77607_main_kernel', '71d62bb4_main_kernel', '6f583385_main_kernel',
+          'a1000fe8_k_pooling', '4d5821c9_k_upscale', '7f2b2e87_k_upscale', '79161b8d_k_upscale',
+          '6b71a77f_custom_upsample_hf_kernel', '6b71a77f_custom_upsample_hf_kernel.fa',
+          # 310.9.16
+          'c7af1550_Kernel_DL1Net_Input', 'c7af1550_Kernel_DL1Net_Input.hw', '62f162bb_Kernel_DL1Net_Output',
+          '25b494d3_Kernel_InputMvecProcessing', 'c5e79e25_Kernel_EstimatePrev2CurrScatter', '6a891670_Kernel_Scatter3d',
+          '4a622621_Kernel_Prev2CurrPushFine', '059a2302_Kernel_WarpBlendingWeights',
+          '059a2302_Kernel_WarpBlendingWeights.hw', '9b79bd4e_k_initial_merge', '0d287dd0_Kernel_InitMvecQualityMask')
+
+def _2b99(s, fast):
+    return _override('2b9970f9_fast2_unroll.hlsl')(s, fast) if fast else _wave64(s, fast)
+
+
 # generated source name (CACHE/hlsl/<module8>_<entry><variant>.hlsl) -> transform
 TRANSFORMS = {
     'aff0f846_Kernel_BlendCandidatesFGLite.hw': _aff0,
     '7947c805_Kernel_DownsampleRGBAndEstimateUIFused': _fast_only(_7947),
     '7185c71d_Kernel_Prev2CurrUnpackPull': _fast_only(_7185),
-    '2b9970f9_Kernel_EstimateIntermMvecsScatter': _fast_only(_override('2b9970f9_fast2_unroll.hlsl')),
-    'fcda7303_k_conv_fp16_nhwc.fa': _conv(256, 2, 3, 7776, bias=True),
-    '6f0f48f8_k_conv_fp16_nhwc.fa': _conv(256, 2, 4, 7776),
-    '43c9ce68_k_conv_fp16_nhwc.fa': _conv(128, 1, 8, 2592),
-    '8e067766_k_conv_fp16_nhwc.fa': _conv(128, 1, 8, 2592, ckxky=True),
+    '2b9970f9_Kernel_EstimateIntermMvecsScatter': _2b99,
+    'fcda7303_k_conv_fp16_nhwc.fa': _conv(256, 2, 3, bias=True),
+    '6f0f48f8_k_conv_fp16_nhwc.fa': _conv(256, 2, 4),
+    '43c9ce68_k_conv_fp16_nhwc.fa': _conv(128, 1, 8),
+    '8e067766_k_conv_fp16_nhwc.fa': _conv(128, 1, 8, ckxky=True),
+    '90fdbb7d_main_kernel': _90fd,
+    '6d656fea_Kernel_OutputPull': _90fd,
+    '99eae6a2_main_kernel': _99ea,
+    **{name: _wave64 for name in WAVE64},
 }
 # the other k_conv_fp16_nhwc.fa kernels: the 128-bit output store only (when they have its pattern)
 STVEC4_SUFFIX = '_k_conv_fp16_nhwc.fa'

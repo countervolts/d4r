@@ -11,7 +11,8 @@ helpers on D3D12) and rewrites the few GLSL-only forms:
   float16_t(x) / f16vecN(...)   -> exact round-to-nearest-even conversions (AMD's D3D12 compiler truncates)
   shared / barrier / [[...]]    -> groupshared / GroupMemoryBarrierWithGroupSync / [attributes]
   void main()                   -> nvx_main(), called by an entry point with the root signature, [numthreads] from
-                                   NVX_BX/BY/BZ and [WaveSize(32)]
+                                   NVX_BX/BY/BZ and [WaveSize(NVX_WAVE)]
+  T a[N] = T[N](...)            -> T a[N] = { ... }   and file-scope variables become static
 Linux and the Vulkan route do not use this file. Usage: glsl2hlsl.py KERNEL.comp OUT.hlsl  (prints the dxc flags the
 kernel's float modes need)
 """
@@ -53,21 +54,21 @@ def convert_prefix(prefix):
             continue
         m = re.match(r'layout\(constant_id\s*=\s*4\)\s*const uint NVX_NSUB\s*=\s*\d+u;', t)
         if m:   # subgroups per workgroup (the executor's specialization constant 4)
-            keep.append('#define NVX_NSUB ((NVX_BX * NVX_BY * NVX_BZ + 31u) / 32u)')
+            keep.append('#define NVX_NSUB ((NVX_BX * NVX_BY * NVX_BZ + NVX_WAVE - 1u) / NVX_WAVE)')
             continue
         if t.startswith('layout('):
             raise Err('unhandled layout line: ' + t)
         # shared memory blocks (GL_EXT_shared_memory_block) alias one another: one uint array, the other views are
-        # functions over it (rt.hlsl: nvx_smv_*, nvx_smh_*, nvx_smf_*)
-        m = re.match(r'shared\s+NvxSM([UVHF])\s*\{\s*(\w+)\s+(\w+)\[(.*)\];\s*\};$', t)
+        # functions over it (rt_smem.hlsli: nvx_smv_*, nvx_smv2_*, nvx_smh_*, nvx_smf_*)
+        m = re.match(r'shared\s+NvxSM(V2|[UVHF])\s*\{\s*(\w+)\s+(\w+)\[(.*)\];\s*\};$', t)
         if m:
             kind, size = m.group(1), m.group(4)
-            words = {'U': '(%s)', 'V': '(%s) * 4u', 'H': '((%s) + 1u) / 2u', 'F': '(%s)'}[kind] % size
+            words = {'U': '(%s)', 'V': '(%s) * 4u', 'V2': '(%s) * 2u', 'H': '((%s) + 1u) / 2u', 'F': '(%s)'}[kind] % size
             keep.append('#define NVX_SMEM_WORDS_%s (%s)' % (kind, words))
             continue
         keep.append(line)
     text = '\n'.join(keep)
-    blocks = re.findall(r'#define NVX_SMEM_WORDS_([UVHF])', text)
+    blocks = re.findall(r'#define NVX_SMEM_WORDS_(V2|[UVHF])', text)
     words = None
     if blocks:
         words = 'NVX_SMEM_WORDS_%s' % blocks[-1]
@@ -191,7 +192,8 @@ def find_close(s, i, open_ch, close_ch):
 
 
 def rewrite_view(s, name, kind):
-    """name[i] = x;  ->  nvx_<kind>_st(i, x);   name[i]  ->  nvx_<kind>_ld(i)   (an aliased shared-memory view)"""
+    """name[i] = x;  ->  nvx_<kind>_st(i, x);   name[i]  ->  nvx_<kind>_ld(i)   (an aliased shared-memory view);
+    indices and stored values are rewritten recursively"""
     out, i = [], 0
     pat = re.compile(r'\b%s\[' % name)
     while True:
@@ -206,12 +208,13 @@ def rewrite_view(s, name, kind):
         a = re.match(r'\s*=(?!=)\s*', rest)
         if a:
             semi = rest.index(';', a.end())
-            out.append('nvx_%s_st(%s, %s);' % (kind, idx, rest[a.end():semi]))
+            out.append('nvx_%s_st(%s, %s);' % (kind, rewrite_view(idx, name, kind),
+                                               rewrite_view(rest[a.end():semi], name, kind)))
             i = close + 1 + semi + 1
         elif re.match(r'\s*\.[xyzw]+\s*=(?!=)', rest):
             raise Err('swizzled store into ' + name)
         else:
-            out.append('nvx_%s_ld(%s)' % (kind, idx))
+            out.append('nvx_%s_ld(%s)' % (kind, rewrite_view(idx, name, kind)))
             i = close + 1
 
 
@@ -264,12 +267,83 @@ def rewrite_ptr(s):
             i = close + 1 + 2
 
 
+# a buffer reference type a T1 kernel declares itself: the accessors rt.hlsl has for rt.glsl's types
+BUFREF = re.compile(r'^layout\(buffer_reference[^)]*\)\s*(?:(?:readonly|writeonly|coherent|restrict)\s+)*'
+                    r'buffer\s+(\w+)\s*\{\s*(\w+)\s+v;\s*\};[^\n]*$', re.M)
+BUFREF_IO = {'uint': ('Load', 'Store'), 'uvec2': ('Load2', 'Store2'), 'uvec3': ('Load3', 'Store3'), 'uvec4': ('Load4', 'Store4')}
+HLSL_VEC = {'uvec2': 'uint2', 'uvec3': 'uint3', 'uvec4': 'uint4'}
+
+
+def bufref(m):
+    name, t = m.group(1), m.group(2)
+    if t not in BUFREF_IO:
+        raise Err('buffer reference %s of type %s' % (name, t))
+    ht = HLSL_VEC.get(t, t)
+    return ('%s nvx_ld_%s(uint64_t a) { return nvx_mem.%s(nvx_off(a)); }\n'
+            'void nvx_st_%s(uint64_t a, %s v) { nvx_mem.%s(nvx_offw(a), v); }'
+            % (ht, name, BUFREF_IO[t][0], name, ht, BUFREF_IO[t][1]))
+
+
+def array_ctors(s):
+    """T a[N] = T[N](x, ...);  ->  T a[N] = { x, ... };   (initializers only: HLSL has no array constructor)"""
+    pat = re.compile(r'(\w+(?:\s*\[[^\]]*\])\s*=\s*)\w+\s*\[[^\]]*\]\s*\(')
+    out, i = [], 0
+    while True:
+        m = pat.search(s, i)
+        if not m:
+            out.append(s[i:])
+            return ''.join(out)
+        close = find_close(s, m.end() - 1, '(', ')')
+        if not s[close + 1:].lstrip().startswith(';'):
+            raise Err('array constructor outside an initializer: ' + s[m.start():close + 1])
+        out.append(s[i:m.start()] + m.group(1) + '{ ' + s[m.end():close] + ' }')
+        i = close + 1
+
+
+def clustered_ops(s):
+    """subgroupClusteredAdd / Or(x, N)  ->  nvx_clustered_addN / orN(x)   for the cluster sizes rt.hlsl has"""
+    out, i = [], 0
+    pat = re.compile(r'\bsubgroupClustered(Add|Or)\s*\(')
+    while True:
+        m = pat.search(s, i)
+        if not m:
+            out.append(s[i:])
+            return ''.join(out)
+        args, end = call_args(s, m.end() - 1)
+        n = args[1].rstrip('u') if len(args) == 2 else ''
+        if n not in ('8', '16'):
+            raise Err('clustered operation form: ' + s[m.start():end])
+        out.append(s[i:m.start()] + 'nvx_clustered_%s%s(%s)' % (m.group(1).lower(), n, clustered_ops(args[0])))
+        i = end
+
+
+def static_globals(s):
+    """file-scope variables and constants: in HLSL they are uniform inputs (and read-only) unless static"""
+    out, depth = [], 0
+    decl = re.compile(r'(const\s+)?(?!return\b|struct\b|groupshared\b|static\b|precise\s+\w+\s+\w+\s*\()\w+(\s*\[[^\]]*\])?\s+'
+                      r'\w+(\s*\[[^\]]*\])?\s*([=,;])')
+    for line in s.split('\n'):
+        code = line.split('//')[0]
+        if depth == 0 and not code.lstrip().startswith('#') and decl.match(code):
+            line = 'static ' + line
+        depth += code.count('{') - code.count('}')
+        out.append(line)
+    return '\n'.join(out)
+
+
+# GLSL left over after the conversion (a T1 kernel written for the Vulkan layer): report it here, so build_hlsl.py can
+# take the plain translation, instead of a dxc error on the first launch in a game
+LEFTOVER = re.compile(r'\b(subgroup(?!s\b)\w+|nonuniformEXT|bitfieldExtract|bitfieldInsert|coopmat\w*|'
+                      r'smv2?|smh|smf)\s*[(<\[]|^\s*(?:shared|layout\s*\()|\bscalar\)', re.M)
+
+
 def convert_body(body):
-    s = body
+    s = BUFREF.sub(bufref, body)
+    s = static_globals(array_ctors(s))
     # memory through pointers: NvxT(a).v as a store, an atomic's operand or a load (balanced, nested in any order)
     s = rewrite_ptr(s)
     # aliased shared-memory views
-    for name, kind in (('smv', 'smv'), ('smh', 'smh'), ('smf', 'smf')):
+    for name, kind in (('smv', 'smv'), ('smv2', 'smv2'), ('smh', 'smh'), ('smf', 'smf')):
         s = rewrite_view(s, name, kind)
 
     # shared-memory atomics: GLSL returns the old value, HLSL writes it to an out argument
@@ -284,6 +358,7 @@ def convert_body(body):
         raise Err('unconverted atomic: ' + re.search(r'.*\batomic[A-Z].*', s).group(0).strip())
 
     # f32 -> f16 conversions (PTX cvt.rn): exact RNE
+    s = re.sub(r'\bfloat16_t\s*\(\s*(-?\d+\.\d*(?:e-?\d+)?)\s*\)', r'nvx_cvt_f16(\1f)', s)   # a bare literal fits every overload
     s = re.sub(r'\bfloat16_t\s*\(', 'nvx_cvt_f16(', s)
     s = re.sub(r'\bf16vec([234])\s*\(', r'nvx_mk_f16v\1(', s)
     # 64-bit literals: GLSL's int64 suffixes are ul / l, HLSL's ull / ll. dxc reads a bare "l" as a 32-bit long:
@@ -299,6 +374,7 @@ def convert_body(body):
     s = re.sub(r'\bmemoryBarrierShared\(\)', 'GroupMemoryBarrier()', s)
     s = re.sub(r'\bmemoryBarrier(?:Buffer|Image)?\(\)', 'DeviceMemoryBarrier()', s)
     s = re.sub(r'\bgroupMemoryBarrier\(\)', 'GroupMemoryBarrier()', s)
+    s = clustered_ops(s)
     # a wave runs in lockstep: subgroup execution barriers need nothing, subgroup shared-memory ordering a group fence
     s = re.sub(r'\bsubgroupBarrier\(\);', ';', s)
     s = re.sub(r'\bsubgroupMemoryBarrier(?:Shared)?\(\)', 'GroupMemoryBarrier()', s)
@@ -308,6 +384,9 @@ def convert_body(body):
     s = re.sub(r'^void main\(\)', 'void nvx_main()', s, flags=re.M)
     if 'nvx_main' not in s:
         raise Err('no main()')
+    m = LEFTOVER.search(re.sub(r'//[^\n]*', '', s))
+    if m:
+        raise Err('unconverted GLSL: ' + m.group(0).strip())
     return s
 
 
@@ -317,7 +396,7 @@ ENTRY = '''
 // A 1D group's waves are consecutive (measured), so the local id is rebuilt from the flat index.
 [RootSignature(NVX_RS)]
 [numthreads(NVX_BX * NVX_BY * NVX_BZ, 1, 1)]
-[WaveSize(32)]
+[WaveSize(NVX_WAVE)]
 void main(uint3 nvx_g : SV_GroupID, uint nvx_i : SV_GroupIndex)
 {
     nvx_gid = nvx_g;
@@ -338,7 +417,8 @@ def convert(src):
             raise Err('cooperative matrices without shared memory blocks')
         body = convert_coopmat(body)
     out = ['// generated by glsl2hlsl.py from a ptxc.py kernel; do not edit',
-           '#ifndef NVX_SMEM_DYN', '#define NVX_SMEM_DYN 0u', '#endif']
+           '#ifndef NVX_SMEM_DYN', '#define NVX_SMEM_DYN 0u', '#endif',
+           '#ifndef NVX_WAVE', '#define NVX_WAVE 32', '#endif']   # the host sets 64 for a kernel of 64 lanes (t1_wave)
     defines = [l for l in pre.splitlines() if l.strip().startswith('#')]
     rest = [l for l in pre.splitlines() if not l.strip().startswith('#')]
     out += defines
@@ -350,7 +430,7 @@ def convert(src):
     elif words:
         out.append('groupshared uint smem[%s];' % words)
     out += rest
-    if re.search(r'\bsm[vhf]\[', body):
+    if re.search(r'\bsm(?:v2?|h|f)\[', body):
         out.append('#include "rt_smem.hlsli"')
     out.append(convert_body(body))
     out.append(ENTRY)
