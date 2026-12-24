@@ -15,14 +15,15 @@ d4r's preset F models for RDNA3, and for RDNA2 on the Vulkan engine route; the o
   D4RDenoiser=dlss-ultra reads as dlss with Speed fast.
 - With a DLSSD feature active and d4r's shim loaded (it exports d4r_WindowsBackendVersion), the Upscalers
   section shows a Denoiser combo (DLSS RR / FSR RR) and, for DLSS RR, a Speed combo (Exact / Fast) with Apply,
-  which sets D4R_RR_BACKEND and D4R_RR_SPEED and recreates the feature like an upscaler change. Any loaded
+  which sets D4R_RR_BACKEND and D4R_RR_SPEED and recreates the Ray Reconstruction features (OptiScaler's rrHandles; its
+  newBackend is only for the ordinary upscalers). Not shown while a custom DLSSD (custom\NAME\dlssd) runs. Any loaded
   module with that export counts: OptiScaler's NvngxPath can name a host (d4r's DLSS-G host) that loads the
   shim itself. When FSR RR is unavailable d4r falls back to DLSS RR.
 - AMD's FSR Ray Regeneration denoiser checks FP8 WMMA through IAmdExtD3DDevice8. OptiScaler's own (for FSR 4)
   reports FP8 only to FSR 4 and frame generation, so the denoiser found no provider in games; it gets the real
   interface (Proton's amdxc64: vkd3d-proton's emulated FP8) instead.
-- If FSR RR fails to initialise, OptiScaler goes back to DLSS RR with a toast instead of retrying the same
-  backend every frame.
+- If FSR RR fails to initialise (D3D12 or Vulkan), Nvngx_RR::InitFailed goes back to DLSS RR with a toast. OptiScaler
+  alone would go straight to its FSR 2 upscaler, which can't denoise.
 
 - OptiScaler kept a released feature's entry in its pending backend-change map; an in-game quality change (old
   feature released, new one created) could leave it true for good, so the Denoiser Apply button stayed disabled and
@@ -30,10 +31,10 @@ d4r's preset F models for RDNA3, and for RDNA2 on the Vulkan engine route; the o
 
 ---
 diff --git a/OptiScaler.ini b/OptiScaler.ini
-index 934e2a5357b15dd1db39bcdc1c905bb684928786..b99f676b4951f701942d1ba3b6cf27bf1408b007 100644
+index cd174e40..3d0ad481 100644
 --- a/OptiScaler.ini
 +++ b/OptiScaler.ini
-@@ -743,6 +743,18 @@ UseGenericAppIdWithDlss=auto
+@@ -791,6 +791,18 @@ UseGenericAppIdWithDlss=auto
  ; -------------------------------------------------------
  [DLSSD]
  ; -------------------------------------------------------
@@ -53,10 +54,10 @@ index 934e2a5357b15dd1db39bcdc1c905bb684928786..b99f676b4951f701942d1ba3b6cf27bf
  ; true or false - Default (auto) is false
  RenderPresetOverride=auto
 diff --git a/OptiScaler/Config.cpp b/OptiScaler/Config.cpp
-index f7c9ffe12613b94287913e3d9e94b627f4ce358b..a21a7998b65de1349b316d7361687f1bc644afb4 100644
+index 6bcdf5cd..f7acc46c 100644
 --- a/OptiScaler/Config.cpp
 +++ b/OptiScaler/Config.cpp
-@@ -377,6 +377,8 @@ bool Config::Reload(std::filesystem::path iniPath)
+@@ -410,6 +410,8 @@ bool Config::Reload(std::filesystem::path iniPath)
          {
              // Don't enable again if set false because of no nvngx found
              DLSSDRenderPresetOverride.set_from_config(readBool("DLSSD", "RenderPresetOverride"));
@@ -65,7 +66,7 @@ index f7c9ffe12613b94287913e3d9e94b627f4ce358b..a21a7998b65de1349b316d7361687f1b
  
              constexpr size_t presetCount = 7;
  
-@@ -1629,6 +1631,8 @@ bool Config::SaveIni()
+@@ -1772,6 +1774,8 @@ bool Config::SaveIni()
  
      // DLSSD
      {
@@ -75,10 +76,10 @@ index f7c9ffe12613b94287913e3d9e94b627f4ce358b..a21a7998b65de1349b316d7361687f1b
                       GetBoolValue(Instance()->DLSSDRenderPresetOverride.value_for_config()).c_str());
          ini.SetValue("DLSSD", "RenderPresetForAll",
 diff --git a/OptiScaler/Config.h b/OptiScaler/Config.h
-index 4f7345ee06f24d7cbe98b1af4d110da4ba426188..3b031b87e4f04c59e9b8291fc8be927d3343b68a 100644
+index ccd8173a..3f309814 100644
 --- a/OptiScaler/Config.h
 +++ b/OptiScaler/Config.h
-@@ -312,6 +312,35 @@ class Config
+@@ -421,6 +421,35 @@ class Config
      CustomOptional<uint32_t> RenderPresetUltraPerformance { 0 };
  
      // DLSSD
@@ -115,10 +116,10 @@ index 4f7345ee06f24d7cbe98b1af4d110da4ba426188..3b031b87e4f04c59e9b8291fc8be927d
      CustomOptional<uint32_t> DLSSDRenderPresetForAll { 0 };
      CustomOptional<uint32_t> DLSSDRenderPresetDLAA { 0 };
 diff --git a/OptiScaler/dllmain.cpp b/OptiScaler/dllmain.cpp
-index 8bdc265a0e2185739af3e657cb50900164587c62..75f90cfa279bb606a6947386d037cbbcd7ae905d 100644
+index 9919c339..d63add3c 100644
 --- a/OptiScaler/dllmain.cpp
 +++ b/OptiScaler/dllmain.cpp
-@@ -1643,6 +1643,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
+@@ -1859,6 +1859,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          Config::Instance()->CheckForUpdate.set_volatile_value(false);
  #endif
  
@@ -142,10 +143,10 @@ index 8bdc265a0e2185739af3e657cb50900164587c62..75f90cfa279bb606a6947386d037cbbc
          State::Instance().activeFgInput = Config::Instance()->FGInput.value_or_default();
          State::Instance().activeFgOutput = Config::Instance()->FGOutput.value_or_default();
 diff --git a/OptiScaler/hooks/Amdxc64_Hooks.cpp b/OptiScaler/hooks/Amdxc64_Hooks.cpp
-index 47eed94bcc3a5715015a8bc27b6880800635d661..aa81124f6a97bdc26aba39af9fd619155c4ecfaf 100644
+index dcccc82b..e8afd471 100644
 --- a/OptiScaler/hooks/Amdxc64_Hooks.cpp
 +++ b/OptiScaler/hooks/Amdxc64_Hooks.cpp
-@@ -36,6 +36,15 @@ struct AmdExtD3DFactory : public IAmdExtD3DFactory
+@@ -100,6 +100,15 @@ struct AmdExtD3DFactory : public IAmdExtD3DFactory
  
              return S_OK;
          }
@@ -162,10 +163,10 @@ index 47eed94bcc3a5715015a8bc27b6880800635d661..aa81124f6a97bdc26aba39af9fd61915
          else if (riid == __uuidof(IAmdExtD3DDevice8) && (linux || fsr4ForcedSupport))
          {
 diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
-index 682ac48c6a258b5b900bcb2f1c161a2e74a41436..0ea93aa345f1aff52b2fa49f188f4fec81239737 100644
+index c46cba8c..6943dd82 100644
 --- a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
 +++ b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
-@@ -865,6 +865,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle*
+@@ -864,6 +864,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle*
          return Nvngx_FG::D3D12_ReleaseFeature(InHandle);
      }
  
@@ -178,7 +179,7 @@ index 682ac48c6a258b5b900bcb2f1c161a2e74a41436..0ea93aa345f1aff52b2fa49f188f4fec
      if (auto it = Dx12Contexts.find(handleId); it != Dx12Contexts.end())
      {
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
-index cb2dc6187cc4b2118a70e8716b01e6c6d9f3cc4a..ed6e493718184785f2cdc27923710dc3bdd36cfd 100644
+index ef63b4b8..76c44f9f 100644
 --- a/OptiScaler/menu/menu_common.cpp
 +++ b/OptiScaler/menu/menu_common.cpp
 @@ -1,5 +1,6 @@
@@ -188,15 +189,15 @@ index cb2dc6187cc4b2118a70e8716b01e6c6d9f3cc4a..ed6e493718184785f2cdc27923710dc3
  #include "PresentRateMeter.h"
  #include <inputs/FG/XeFG_Inputs_Dx12.h>
  
-@@ -15,6 +16,7 @@
+@@ -17,6 +18,7 @@
  #include <fsr4/FSR4Presets.h>
  #include <fsr4/FSR4DriverProviderVk.h>
  #include <proxies/Streamline_Proxy.h>
-+#include <proxies/NVNGX_Proxy.h>
++#include <proxies/Nvngx_Proxy.h>
  
  #include <framegen/nvngx/Nvngx_FG.h>
- #include <framegen/reprojection/Reprojection_Dx12.h>
-@@ -3602,6 +3604,60 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
+ #include <framegen/nvngx/NvngxReprojection_Dx12.h>
+@@ -3999,6 +4001,60 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
  
  static const char* ApiName(API api);
  
@@ -257,13 +258,14 @@ index cb2dc6187cc4b2118a70e8716b01e6c6d9f3cc4a..ed6e493718184785f2cdc27923710dc3
  void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
  {
      auto& state = ctx.state;
-@@ -3655,6 +3711,69 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
+@@ -4075,6 +4131,81 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
          ImGui::TextDisabled("(DRS)");
      }
  
 +    // d4r: which denoiser answers Ray Reconstruction. d4r reads D4R_RR_BACKEND at every feature creation (both backends
-+    // are prepared at NGX init, D4R_RR_SWITCHABLE); Apply recreates the feature like an upscaler change.
-+    if (usesDlssd && D4RLoaded())
++    // are prepared at NGX init, D4R_RR_SWITCHABLE); Apply recreates the feature like an upscaler change. Not for a custom
++    // DLSSD, d4r serves only the NGX module's.
++    if (usesDlssd && currentFeature->CustomName().empty() && D4RLoaded())
 +    {
 +        static const char* rrNames[] = { "DLSS RR", "FSR RR" };
 +        static const char* rrCodes[] = { "dlss", "fsr" };
@@ -315,8 +317,19 @@ index cb2dc6187cc4b2118a70e8716b01e6c6d9f3cc4a..ed6e493718184785f2cdc27923710dc3
 +            SetEnvironmentVariableA("D4R_RR_SPEED", speedCodes[speedPick]);
 +            config->DLSSDD4RDenoiser = std::string(rrCodes[rrPick]);
 +            config->DLSSDD4RSpeed = std::string(speedCodes[speedPick]);
-+            state.newBackend = Upscaler::DLSSD;
-+            MARK_ALL_BACKENDS_CHANGED();
++
++            if (rayReconstruction)
++            {
++                // Its handles pick their DLSSD again (Nvngx_RR), newBackend is only for the ordinary upscalers
++                for (auto handle : state.rrHandles)
++                    state.changeBackend[handle] = true;
++            }
++            else
++            {
++                // DX11
++                state.newBackend = Upscaler::DLSSD;
++                MARK_ALL_BACKENDS_CHANGED();
++            }
 +        }
 +        ImGui::EndDisabled();
 +
@@ -324,30 +337,31 @@ index cb2dc6187cc4b2118a70e8716b01e6c6d9f3cc4a..ed6e493718184785f2cdc27923710dc3
 +            rrPick = speedPick = -1; // follow the backend again (also after a fallback)
 +    }
 +
-     if (!usesDlssd)
+     if (!usesDlssd && !rayReconstruction)
      {
          if (state.newBackend != Upscaler::Reset && state.newBackend != currentBackend)
-diff --git a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
-index 5cdb73772c9dd3d5d14ad28da156df865907698c..acc295c4122235ad1a77948e46d8740fc7aa4c35 100644
---- a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
-+++ b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
-@@ -220,6 +220,19 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
-             }
-             else
-             {
-+                // d4r: FSR RR picked in the menu (or [DLSSD] D4RDenoiser) did not start: back to
-+                // DLSS RR instead of retrying the same backend every frame
-+                char backend[16] = {};
-+                const DWORD length = GetEnvironmentVariableA("D4R_RR_BACKEND", backend, sizeof(backend));
-+                if (length > 0 && length < sizeof(backend) && _stricmp(backend, "fsr") == 0)
-+                {
-+                    LOG_WARN("d4r Ray Reconstruction denoiser fsr failed to start, back to dlss");
-+                    SetEnvironmentVariableA("D4R_RR_BACKEND", "dlss");
-+                    cfg.DLSSDD4RDenoiser = std::string("dlss");
-+                    ImGui::InsertNotification(
-+                        { ImGuiToastType::Warning, 10000, "FSR RR did not start, back to DLSS RR" });
-+                }
+diff --git a/OptiScaler/upscalers/nvngx/Nvngx_RR.cpp b/OptiScaler/upscalers/nvngx/Nvngx_RR.cpp
+index 5f9b2260..5475a5f3 100644
+--- a/OptiScaler/upscalers/nvngx/Nvngx_RR.cpp
++++ b/OptiScaler/upscalers/nvngx/Nvngx_RR.cpp
+@@ -136,6 +136,20 @@ bool Nvngx_RR::InitFailed(IFeature* feature)
+         return true;
+     }
+ 
++    // d4r: FSR RR picked in the menu (or [DLSSD] D4RDenoiser) did not start: DLSS RR next, before the FSR upscaler that
++    // can't denoise
++    char backend[16] = {};
++    const DWORD length = GetEnvironmentVariableA("D4R_RR_BACKEND", backend, sizeof(backend));
 +
-                 // Retry DLSSD
-                 state.newBackend = Upscaler::DLSSD;
-             }
++    if (length > 0 && length < sizeof(backend) && _stricmp(backend, "fsr") == 0)
++    {
++        LOG_WARN("d4r Ray Reconstruction denoiser fsr failed to start, back to dlss");
++        SetEnvironmentVariableA("D4R_RR_BACKEND", "dlss");
++        Config::Instance()->DLSSDD4RDenoiser = std::string("dlss");
++        ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "FSR RR did not start, back to DLSS RR" });
++        return true;
++    }
++
+     LOG_WARN("DLSSD failed, ray reconstruction falls back to FSR");
+     ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "DLSSD failed, falling back to FSR" });
+     _fallback = true;

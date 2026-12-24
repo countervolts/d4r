@@ -251,6 +251,7 @@ struct KernelMeta {
     uint32_t t1_block[3] = {0, 0, 0};
     uint32_t t1_num[3] = {1, 1, 1}, t1_den[3] = {1, 1, 1};
     uint32_t t1_fixed[3] = {0, 0, 0};
+    bool t1_wave64 = false;   // "t1_wave 64": a T1 kernel written for 64 lanes, whatever subgroup operations it uses
     bool big_params = false;
 };
 
@@ -545,7 +546,8 @@ bool loadKernel(CuFunction& fn)
     else if (g_cfg.accFast && readFile(base + ".fa.spv", spv) && spv.size() >= 20) fa = true;
     else if (g_cfg.texHw && readFile(base + ".hw.spv", spv) && spv.size() >= 20) hw = true;
     else if (!readFile(base + ".spv", spv) || spv.size() < 20) spv.clear();
-    if (spv.size() < 20 || !readFile(base + ".meta", meta)) {
+    // a fast accumulation kernel of another shape than the plain one has its own dispatch (as nvxrt)
+    if (spv.size() < 20 || (!(fa && readFile(base + ".fa.meta", meta)) && !readFile(base + ".meta", meta))) {
         logf("kernel %s (%.16s): no translation in the cache (%s.spv)", fn.name.c_str(), fn.module->hash.c_str(),
              base.c_str());
         return false;
@@ -565,6 +567,7 @@ bool loadKernel(CuFunction& fn)
             m.t1_block[0] = a, m.t1_block[1] = b, m.t1_block[2] = c;
             m.t1_dispatch = a && b && c;
         } else if (!strcmp(key, "big_params")) m.big_params = true;
+        else if (!strcmp(key, "t1_wave") && sscanf(rest, "%u", &a) == 1) m.t1_wave64 = a == 64;
         else if (!strcmp(key, "t1_fixed") && sscanf(rest, "%u %u %u", &a, &b, &c) == 3)
             m.t1_fixed[0] = a, m.t1_fixed[1] = b, m.t1_fixed[2] = c;
         else if (!strcmp(key, "t1_grid") && sscanf(rest, "%u %u %u %u %u %u", &a, &b, &c, &d, &e, &f) == 6) {
@@ -597,7 +600,7 @@ VkPipeline getPipeline(CuFunction& fn, const PipeKey& k)
         VkSpecializationInfo si{5, me, sizeof spec, spec};
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        rss.requiredSubgroupSize = 32;
+        rss.requiredSubgroupSize = fn.meta.t1_wave64 ? 64 : 32;
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;

@@ -159,7 +159,9 @@ def stub_ptx(dll, out):
     print(f'{stubs} network modules stubbed in {out}')
 
 
-def run(log, timeout, command, status=None):
+def run(log, timeout, command, background=False):
+    """COMMAND with its output in LOG, ended with everything it started after TIMEOUT seconds; its exit status. BACKGROUND
+    (Windows): below normal priority, which its children inherit"""
     if command and command[0] == '--':
         command = command[1:]
     if not command or not 0 < timeout <= 86400:
@@ -167,23 +169,12 @@ def run(log, timeout, command, status=None):
     log = Path(log)
     log.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    # STATUS on a console: one line redrawn with the elapsed time instead of the start/heartbeat/exit lines
-    live = status is not None and sys.stdout.isatty()
-    shown = 0
-    def draw(text):
-        nonlocal shown
-        sys.stdout.write('\r' + text.ljust(shown) + '\r' * (not text))
-        sys.stdout.flush()
-        shown = len(text)
-    if live:
-        draw(f'{status} 0s')
-    else:
-        print(f'  starting {log.stem} (deadline {timeout:g}s; log {log})', flush=True)
+    print(f'  starting {log.stem} (deadline {timeout:g}s; log {log})', flush=True)
     with log.open('wb') as output:
         if os.name == 'nt':
             # a process group of its own; taskkill /T ends the whole tree (Windows has no killpg)
-            child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
-                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP | (subprocess.BELOW_NORMAL_PRIORITY_CLASS if background else 0)
+            child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, creationflags=flags)
         else:
             child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         def stop():
@@ -223,15 +214,10 @@ def run(log, timeout, command, status=None):
                 elapsed = time.monotonic() - started
                 if elapsed >= timeout:
                     stop()
-                    if live:
-                        draw('')
                     print(f'  {log.stem}: timed out after {elapsed:.0f}s', file=sys.stderr)
                     result = 124
                     break
-                if live and elapsed >= heartbeat + 1:
-                    draw(f'{status} {elapsed:.0f}s')
-                    heartbeat = elapsed
-                elif not live and elapsed >= heartbeat + 15:
+                if elapsed >= heartbeat + 15:
                     print(f'  {log.stem}: still running ({elapsed:.0f}s, pid {child.pid}); log {log}', flush=True)
                     heartbeat = elapsed
                 time.sleep(min(.25, max(.01, timeout - elapsed)))
@@ -243,12 +229,9 @@ def run(log, timeout, command, status=None):
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
-    if live:
-        draw('')
     if result:
         print('\n'.join(log.read_text(errors='replace').splitlines()[-30:]), file=sys.stderr)
-    if result or not live:
-        print(f'  {log.stem}: exit={result}, elapsed={time.monotonic() - started:.1f}s; log {log}', flush=True)
+    print(f'  {log.stem}: exit={result}, elapsed={time.monotonic() - started:.1f}s; log {log}', flush=True)
     return result if result >= 0 else 128 - result
 
 
@@ -272,12 +255,12 @@ def main():
     p = sub.add_parser('run')
     p.add_argument('--log', required=True)
     p.add_argument('--timeout', type=float, default=900)
-    p.add_argument('--status', help='on a console, a progress line shown (with the elapsed time) while it runs')
+    p.add_argument('--background', action='store_true', help='below normal priority (Windows)')
     p.add_argument('command', nargs=argparse.REMAINDER)
     a = parser.parse_args()
     try:
         if a.action == 'run':
-            return run(a.log, a.timeout, a.command, a.status)
+            return run(a.log, a.timeout, a.command, a.background)
         if a.action == 'capture':
             capture(a.directory, a.name, a.stubbed)
         elif a.action == 'rr-hip-signature':

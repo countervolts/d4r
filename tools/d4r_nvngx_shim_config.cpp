@@ -270,6 +270,8 @@ void load_portable_config()
     const std::string log = ini_value(ini, "debug", "Log");
     g_logFresh = log.empty();
     portable_set(L"D4R_SHIM_LOG", log.empty() ? dir + L"\\d4r_nvngx.log" : portable_path(log));
+    if (ini_flag(ini, "debug", "Logging", 1) == 0)
+        portable_set("D4R_LOG", "0");
     portable_set("D4R_CUDA_CAPTURE", "0"); // the bridge would otherwise save every DLSS module it loads
 
     const std::string zluda = ini_value(ini, "paths", "ZludaDir");

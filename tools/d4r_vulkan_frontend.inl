@@ -767,14 +767,31 @@ D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_Init_with_ProjectID(const char* id, int en
     return native_vk_init(0, path, instance, physical, device, ip, dp, info, version, &project);
 }
 // The NGX core/OptiScaler project-ID exports put SDKVersion before FeatureInfo.
-D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_Init_ProjectID(const char* id, int engine, const char* engineVersion,
-    const wchar_t* path, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
-    PFN_vkGetInstanceProcAddr ip, PFN_vkGetDeviceProcAddr dp, unsigned int version, const NgxFeatureCommonInfo* info)
-{ return NVSDK_NGX_VULKAN_Init_with_ProjectID(id, engine, engineVersion, path, instance, physical, device, ip, dp, info, version); }
 D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_Init_ProjectID_Ext(const char* id, int engine, const char* engineVersion,
     const wchar_t* path, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
     PFN_vkGetInstanceProcAddr ip, PFN_vkGetDeviceProcAddr dp, unsigned int version, const NgxFeatureCommonInfo* info)
-{ return NVSDK_NGX_VULKAN_Init_ProjectID(id, engine, engineVersion, path, instance, physical, device, ip, dp, version, info); }
+{ return NVSDK_NGX_VULKAN_Init_with_ProjectID(id, engine, engineVersion, path, instance, physical, device, ip, dp, info, version); }
+// An argument that holds an SDK version (0x15; the slot's upper half is undefined for a 32-bit argument), not a
+// function's address: no code lies in the first page of a module, which is where so small a lower half would put it
+static bool ngx_version_argument(const void* argument)
+{
+    const uint32_t low = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(argument));
+    return low != 0 && low < 0x1000;
+}
+// Two forms are in use. NVIDIA's core and newer OptiScaler (nightly-20261224) take the version and the info after the
+// device; OptiScaler up to nightly-20261029 passes the two loader functions before them, as to the _Ext export. The
+// eighth argument tells which: `ninth` is the info in the first form, `tenth` and `eleventh` exist in the second only.
+D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_Init_ProjectID(const char* id, int engine, const char* engineVersion,
+    const wchar_t* path, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
+    const void* eighth, const void* ninth, unsigned int tenth, const NgxFeatureCommonInfo* eleventh)
+{
+    if (ngx_version_argument(eighth))
+        return NVSDK_NGX_VULKAN_Init_ProjectID_Ext(id, engine, engineVersion, path, instance, physical, device, nullptr, nullptr,
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(eighth)), static_cast<const NgxFeatureCommonInfo*>(ninth));
+    return NVSDK_NGX_VULKAN_Init_ProjectID_Ext(id, engine, engineVersion, path, instance, physical, device,
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(const_cast<void*>(eighth)),
+        reinterpret_cast<PFN_vkGetDeviceProcAddr>(const_cast<void*>(ninth)), tenth, eleventh);
+}
 D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_GetParameters(void** p)
 { return p ? NVSDK_NGX_D3D12_GetParameters(p) : NGX_FAIL_INVALID_PARAMETER; }
 D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_AllocateParameters(void** p)
@@ -932,8 +949,12 @@ static void native_vk_engine_init()
     g_vk.pipelineBinary = binaries && maintenance5 && env_uint("D4R_ENGINE_VKHIP", 1) != 0 &&
         g_vk.deviceProc(g_nativeVk.device, "vkCreatePipelineBinariesKHR") != nullptr;
     // VkPhysicalDeviceVulkan12Properties: OptiScaler's Vulkan spoofing reports NVIDIA's driver in the driver struct
-    if (auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-            g_nativeVk.instanceProc(g_nativeVk.instance, "vkGetPhysicalDeviceProperties2")))
+    auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        g_nativeVk.instanceProc(g_nativeVk.instance, "vkGetPhysicalDeviceProperties2"));
+    if (!properties)   // an instance older than Vulkan 1.1
+        properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            g_nativeVk.instanceProc(g_nativeVk.instance, "vkGetPhysicalDeviceProperties2KHR"));
+    if (properties)
     {
         VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         properties(g_nativeVk.physical, &props);
@@ -1000,6 +1021,22 @@ static void native_vk_engine_reap()
     for (auto it = g_nativeVkEngineRetired.begin(); it != g_nativeVkEngineRetired.end();)
         if (native_vk_engine_idle(**it)) { native_vk_engine_destroy(**it); it = g_nativeVkEngineRetired.erase(it); }
         else ++it;
+}
+
+// Neither route reads the optional bias colour and transparency masks, so a frame that has one is rejected. Games that
+// always pass one (Red Dead Redemption 2) need D4R_VULKAN_IGNORE_MASKS=1, which drops them as the D3D12 routes do.
+static bool native_vk_rejects_masks(void* p)
+{
+    void* mask = nullptr;
+    d4r_ngx_get_void(p, "DLSS.Input.Bias.Current.Color.Mask", &mask);
+    void* transparency = nullptr;
+    d4r_ngx_get_void(p, "TransparencyMask", &transparency);
+    if (!mask && !transparency) return false;
+    static const bool ignore = env_uint("D4R_VULKAN_IGNORE_MASKS", 0) != 0;
+    if (!ignore) return true;
+    static std::once_flag once;
+    std::call_once(once, [] { logf("native Vulkan: ignoring the game's bias colour / transparency masks"); });
+    return false;
 }
 
 // A sampled view of `resource` the engine can read: the game's own, or a depth-only one for depth/stencil views.
@@ -1364,9 +1401,7 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
     }
     FrameParams params;
     native_vk_read_params(&feature, p, params);
-    void* mask = nullptr; d4r_ngx_get_void(p, "DLSS.Input.Bias.Current.Color.Mask", &mask);
-    void* transparency = nullptr; d4r_ngx_get_void(p, "TransparencyMask", &transparency);
-    if (mask || transparency) return refuse("bias colour and transparency masks are not implemented");
+    if (native_vk_rejects_masks(p)) return refuse("bias colour and transparency masks are not implemented");
 
     // On AMD's driver a new render size cannot go to the Vulkan network: retire this engine (it is destroyed once its
     // recordings have run) and build vkhip for the new size, starting without history
@@ -1687,10 +1722,7 @@ D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmd, const
     native_vk_read_params(feature, p, params);
     params.hasExposure = frame->planes[3].buffer != VK_NULL_HANDLE;
     // Output subrect conversion and auxiliary masks are not implemented yet.
-    void* mask = nullptr;
-    d4r_ngx_get_void(p, "DLSS.Input.Bias.Current.Color.Mask", &mask);
-    void* transparency = nullptr; d4r_ngx_get_void(p, "TransparencyMask", &transparency);
-    if (params.outputBaseX || params.outputBaseY || mask || transparency ||
+    if (params.outputBaseX || params.outputBaseY || native_vk_rejects_masks(p) ||
         params.colorBaseX > frame->planes[0].image.width || params.colorBaseY > frame->planes[0].image.height ||
         params.renderWidth > frame->planes[0].image.width - params.colorBaseX ||
         params.renderHeight > frame->planes[0].image.height - params.colorBaseY)

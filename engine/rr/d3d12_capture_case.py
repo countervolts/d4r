@@ -35,11 +35,36 @@ def convert(name, fmt, raw, w, h):
         return np.frombuffer(raw, np.float32).astype(np.float16).tobytes()
     if want == 54 and fmt in RGBA16:  # first channel
         return np.frombuffer(raw, np.uint16).reshape(-1, 4)[:, 0].tobytes()
+    if want == 10 and fmt == 41:  # R32F roughness -> RGBA16F, as the engine samples it
+        out = np.zeros((w * h, 4), np.float16)
+        out[:, 0] = np.frombuffer(raw, np.float32)
+        out[:, 3] = 1
+        return out.tobytes()
+    if fmt == 26:  # R11G11B10F -> RGBA16F (color, and albedos: the replays tell them by their size)
+        return r11g11b10(raw).tobytes()
     if want == 41 and fmt == 54:
         return np.frombuffer(raw, np.float16).astype(np.float32).tobytes()
     if want == 10 and fmt == 2:  # RGBA32F -> RGBA16F
         return np.frombuffer(raw, np.float32).astype(np.float16).tobytes()
     raise ValueError(f'{name}: no lossless conversion from DXGI format {fmt}')
+
+
+def r11g11b10(raw):
+    """Both small formats have binary16's exponent, so the values are kept bit for bit."""
+    u = np.frombuffer(raw, np.uint32)
+    out = np.full((u.size, 4), 0x3C00, np.uint16)
+    out[:, 0] = (u & 0x7FF) << 4
+    out[:, 1] = ((u >> 11) & 0x7FF) << 4
+    out[:, 2] = (u >> 22) << 5
+    return out
+
+
+def crop(raw, w, h, rw, rh):
+    """The render size from the origin: Unreal Engine pads its targets (1708x961 in 1708x964)."""
+    if (w, h) == (rw, rh):
+        return raw
+    a = np.frombuffer(raw, np.uint8).reshape(h, -1)
+    return a[:rh, :a.shape[1] // w * rw].tobytes()
 
 
 def place(src, data, dst, same):
@@ -71,7 +96,7 @@ def main():
         view = next(r for r in rows if r[0] == 'worldToView')[1:]
         clip = next(r for r in rows if r[0] == 'viewToClip')[1:]
         rw, rh = int(st[1]), int(st[2])
-        jx, jy, mx, my, pre, _, reset, inverted, hw, packed = st[3:13]
+        jx, jy, mx, my, pre, ms, reset, inverted, hw, packed = st[3:13]
         planes = {r[1]: (int(r[2]), int(r[3]), int(r[4]), int(r[5])) for r in rows if r[0] == 'plane'}
         ow, oh = planes['output'][1:3]
         if size and size != (rw, rh, ow, oh):
@@ -85,14 +110,15 @@ def main():
                     raise SystemExit(f'output format {fmt}')
                 place(src, raw, a.case / f'{n}-game.bin', True)
                 continue
-            if (w, h) != (rw, rh):
-                raise SystemExit(f'{name}: {w}x{h} is not the render size')
-            data = convert(name, fmt, raw, w, h)
-            if len(data) != rw * rh * CASE[name][1]:
+            if w < rw or h < rh:
+                raise SystemExit(f'{name}: {w}x{h} is smaller than the render size')
+            raw = crop(raw, w, h, rw, rh)
+            data = convert(name, fmt, raw, rw, rh)
+            if len(data) not in (rw * rh * CASE[name][1], rw * rh * 8 if name in ('diffuse', 'specular') else 0):
                 raise SystemExit(f'{name}: {len(data)} bytes after conversion')
-            place(src, data, a.case / f'{n}-{name}.bin', data is raw)
+            place(src, data, a.case / f'{n}-{name}.bin', data is raw and (w, h) == (rw, rh))
         flag = (1 if int(inverted) else 0) | (2 if int(hw) else 0) | (4 if int(packed) else 0)
-        lines.append(' '.join(['frame', str(n), jx, jy, mx, my, pre, reset, str(flag), *view, *clip]))
+        lines.append(' '.join(['frame', str(n), jx, jy, mx, my, pre, reset, str(flag), *view, *clip, ms]))
         print(f'frame {n}: ' + ', '.join(f'{k}={v[0]}' for k, v in planes.items()))
     (a.case / 'frames.txt').write_text(f'size {size[0]} {size[1]} {size[2]} {size[3]}\n' + '\n'.join(lines) + '\n')
 

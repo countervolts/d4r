@@ -8,10 +8,10 @@ import os
 from pathlib import Path
 import re
 import struct
-import subprocess
 import tempfile
 import hlsl_build
 import m_hlsl_build
+import shader_pool
 from test_m import dot2_defines, dot2_merge_defines
 
 HERE = Path(__file__).resolve().parent
@@ -94,14 +94,15 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
     # d3dhip: the stages beside the HIP network with its plane layout as their own tokens, without the two copies of
     # m_planes.hlsl; preset L's in one dispatch each (d3d12/endpoint_l.hlsl). The other route keeps the stages below.
     planes = exact and math == 'fast' and mode == 'ags' and (not preset_l or float_biases(directory))
-    with tempfile.TemporaryDirectory(prefix='.d3d12-ml-', dir=directory) as tmp:
+    with tempfile.TemporaryDirectory(prefix='.d3d12-ml-', dir=directory) as tmp, \
+            tempfile.TemporaryDirectory(prefix='d4r-ml-include.') as include:   # (generated headers, read until the wait() below)
         out = Path(tmp)
         def matrix(source, output, defines):
             # binary16 conversions to nearest even, as NVIDIA's (dialect_hlsl.h; the driver's native one rounds toward
             # zero): every RDNA 3 shader of the package (D4R_M_NATIVE_HALF=1 restores the native conversion)
             command = [compiler, '-T', 'cs_6_6', '-E', 'main', '-HV', '2021', '-enable-16bit-types', '-O3',
                        *matrix_rounding, '-DD4R_M_PAIR_GEMM=1', '-DD4R_M_DIRECT_V=1', f'-DD4R_M_LAYER_CBV={int(cbv)}', *defines, str(HERE / 'd3d12' / source), '-Fo', str(out / (output + '.dxil'))]
-            subprocess.run(command, check=True)
+            shader_pool.run(command)
         flags = ['-DD4R_M_NO_Q8=1', '-DD4R_M_ACC_ROUND_K32=0', '-DD4R_M_DIRECT_MLP=1'] if math == 'fast' else []
         for name, output in NAMES.items():
             definitions = dot2_defines(name)
@@ -112,8 +113,8 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
         for i, name in enumerate(('enc1', 'enc2')):
             matrix('merge_m_wmma.hlsl', 'm_merge' + str(i + 1), dot2_merge_defines(name))
         def stage(source, output, defines=(), wave=32):
-            m_hlsl_build.build(HERE / (source + '.comp'), out / (output + '.dxil'), list(defines), wave=wave, dxc=dxc, glslang=glslang,
-                               rounding=native_half)
+            shader_pool.submit(m_hlsl_build.build, HERE / (source + '.comp'), out / (output + '.dxil'), list(defines), wave=wave, dxc=dxc,
+                               glslang=glslang, rounding=native_half)
         light = ['-DLDR=1'] if ldr else []
         if preset_l:
             stage('enc0_l_features', 'enc0_l', light)
@@ -126,21 +127,19 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
             if planes:
                 features = HERE / 'enc0_features.glsl'   # as compile_m.py's enc0_lx
                 lines, _ = hlsl_build.translate(features.read_text(), False, HERE, features.as_posix())
-                with tempfile.TemporaryDirectory(prefix='d4r-enc0l.') as include:
-                    (Path(include) / 'enc0_features_hlsl.hlsli').write_text('\n'.join(lines) + '\n')
-                    paths = ['-I', str(HERE), '-I', str(HERE / 'd3d12'), '-I', include]
-                    matrix('endpoint_l.hlsl', 'enc0_l_planes', ['-DFRONT=1', *paths, *light])
-                    matrix('endpoint_l.hlsl', 'dec0_l_planes', ['-DFRONT=0', *paths])
+                (Path(include) / 'enc0_features_hlsl.hlsli').write_text('\n'.join(lines) + '\n')
+                paths = ['-I', str(HERE), '-I', str(HERE / 'd3d12'), '-I', include]
+                matrix('endpoint_l.hlsl', 'enc0_l_planes', ['-DFRONT=1', *paths, *light])
+                matrix('endpoint_l.hlsl', 'dec0_l_planes', ['-DFRONT=0', *paths])
         else:
             tiles = ['-DD4R_M_INPUT_TILES=1'] if exact else []
             stage('enc0_m', 'enc0_m', ['-DDOT2=1', f'-DD4R_M_INPUT_WMMA={int(input_wmma)}', *tiles, *light])
             if planes: stage('enc0_m', 'enc0_m_planes', ['-DDOT2=1', '-DD4R_M_INPUT_WMMA=1', '-DD4R_M_PLANES=1', *tiles, *light])
             if f16_expand:   # dec0_m.comp's own D3D12 declarations (D4R_HLSL), as compile_m.py builds RDNA 4's
-                hlsl_build.build(HERE / 'dec0_m.comp', out / 'dec0_m.dxil', ['-DD4R_M_EXPAND_F16=1', *native_half], wave=32, dxc=dxc)
+                shader_pool.submit(hlsl_build.build, HERE / 'dec0_m.comp', out / 'dec0_m.dxil', ['-DD4R_M_EXPAND_F16=1', *native_half], wave=32, dxc=dxc)
                 if planes:
-                    with tempfile.TemporaryDirectory(prefix='d4r-dec0m.') as include:
-                        (Path(include) / 'activation_m_tables.hlsli').write_text(activation_tables())
-                        matrix('expand_m_planes.hlsl', 'dec0_m_planes', ['-I', str(HERE), '-I', str(HERE / 'd3d12'), '-I', include])
+                    (Path(include) / 'activation_m_tables.hlsli').write_text(activation_tables())
+                    matrix('expand_m_planes.hlsl', 'dec0_m_planes', ['-I', str(HERE), '-I', str(HERE / 'd3d12'), '-I', include])
             else:
                 stage('dec0_m', 'dec0_m', ['-DDOT2=1', '-DINT8=1'])
         suffix = '_l' if preset_l else '_m'
@@ -162,10 +161,11 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
         stage('down_m', 'down_m_e5', ['-DSEG=2', '-DOUTPUT_E5B9G9R9=1', *wide, *light], wave=64)
         if exact: stage('down_m', 'down_m_rgba8', ['-DSEG=2', '-DOUTPUT_RGBA8=1', *wide, *light], wave=64)
         for i in range(2):
-            hlsl_build.build(HERE / 'exposure_k.comp', out / f'exposure_m{i}.dxil', ['-DMODE=1', f'-DPASS={i}'] + native_half, wave=64, dxc=dxc)
+            shader_pool.submit(hlsl_build.build, HERE / 'exposure_k.comp', out / f'exposure_m{i}.dxil', ['-DMODE=1', f'-DPASS={i}'] + native_half, wave=64, dxc=dxc)
         # d3dhip on RDNA 3: the token-major tokens / dec1 to and from the HIP network's plane layout (d3d12/m_planes.hlsl)
-        subprocess.run([compiler, '-nologo', '-T', 'cs_6_0', '-E', 'main', '-O3', str(HERE / 'd3d12' / 'm_planes.hlsl'),
-                        '-Fo', str(out / 'm_planes.dxil')], check=True)
+        shader_pool.run([compiler, '-nologo', '-T', 'cs_6_0', '-E', 'main', '-O3', str(HERE / 'd3d12' / 'm_planes.hlsl'),
+                         '-Fo', str(out / 'm_planes.dxil')])
+        shader_pool.wait()
         (out / 'd3d12_ml.json').write_text(json.dumps(dict(format=marker.decode(), layer_parameters=layer_params, expansion=expand_mode, attention='direct', reconstruction_tiles='packed half bit patterns', input_matrix='wmma' if input_wmma else 'scalar' if not preset_l else 'wmma pixel block', preset='L' if preset_l else 'M', math=math,
                                                         c32_buffer_loops='unrolled' if preset_l else 'unused', network_buffer_io='uint4' if vector_io else 'uint', network_mlp='one hidden tile in registers' if stream_mlp else 'LDS hidden tiles', network='FP16 WMMA with FP32 accumulation', stages='WMMA pixel blocks with shared feature/head shaders' if preset_l else 'software FP8, f16 WMMA expansion, conversions to nearest even' if f16_expand else 'software FP8/int8'), indent=2))
         (out / 'd3d12_ml.bin').write_bytes(marker)

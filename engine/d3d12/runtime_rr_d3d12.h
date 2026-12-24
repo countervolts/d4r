@@ -70,6 +70,7 @@ class RModel
     RModel &operator=(const RModel &) = delete;
     uint32_t preset() const;
     bool gfx11() const;   // an RDNA 3 model ("arithmetic gfx11": f16 WMMA, no FP8 instruction)
+    bool hasPost32() const;   // preset F: the output filter for output/render < 4/3 (NGX's rr2_post_kernel_3_2)
     void upload();
 
   private:

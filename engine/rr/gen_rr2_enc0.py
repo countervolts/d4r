@@ -320,7 +320,7 @@ def main():
                 (here / 'rr2_w.comp').read_text().split('\n', 1)[1] + '\n' +
                 (here / ('rr2_tail64.glsl' if dec else 'rr2_gather64.glsl')).read_text() + '\nvoid main()\n{\n' +
                 ('    rr2_block();\n    rr2_tail();\n}\n' if dec else
-                 '    rr2_gather(gl_WorkGroupID.xy);\n    barrier();\n    rr2_block();\n    barrier();\n    rr2_guide();\n}\n'))
+                 '    rr2_gather(gl_WorkGroupID.xy);\n    barrier();\n    rr2_block();\n    barrier();\n    rr2_guide();\n#ifdef RR2_FLOW\n    flowSignal();\n#endif\n}\n'))
         text = text.replace('layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;',
                             'layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;')
         Path(out).write_text(text.replace('#define RR2_EMBED 1\n', '#define RR2_EMBED 1\n#define RR2_WAVE64 1\n#define RR2_TILE 1\n', 1))

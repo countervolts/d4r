@@ -415,6 +415,18 @@ static bool native_engine_rr_fast_package(const std::string& directory)
            metadata.find("\narithmetic gfx11") != std::string::npos;
 }
 
+// Whether Speed = fast changes anything here, for OptiScaler's menu
+bool native_engine_rr_fast_offered()
+{
+    if (!g.nativeD3d12Only)
+        return GetFileAttributesA((rr_model_directory(6) + "\\rr.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (rdna4_installed() || env_string("D4R_ENGINE_M_BACKEND") == "fp8" ||
+        amd_render_generation(g.device) != AmdGeneration::Rdna3 || env_uint("D4R_D3D12_RR_GFX11", 1) == 0)
+        return false;
+    static const bool haveFast = native_engine_rr_fast_package(native_engine_rr_fast_directory());
+    return haveFast;
+}
+
 static bool native_engine_rr_fast_selected()
 {
     const std::string speed = env_string("D4R_RR_SPEED");
@@ -1352,10 +1364,11 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         return refuse("a matching native D/E/F model is missing");
     if ((feature.flags & 3) != 3 || (feature.flags & 4))
         return refuse("requires HDR and unjittered render-resolution motion");
-    // The native D3D12 RR runtime has no rr2_post_kernel_3_2: below 4/3 scaling (DLAA and near-native) the ordinary
-    // post kernel's 12x21 cache does not cover the output tile, so refuse the feature instead of recording garbage.
-    if (model->preset() == 6 && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight))
-        return refuse("preset F below 4/3 scaling needs rr2_post_kernel_3_2, which native D3D12 RR does not implement");
+    // Below 4/3 scaling (DLAA and near-native) the ordinary post kernel's 12x21 cache does not cover the output tile: a
+    // model without the wider one (post_1x.dxil, for NGX's rr2_post_kernel_3_2) refuses instead of recording garbage.
+    if (model->preset() == 6 && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight) &&
+        !model->hasPost32())
+        return refuse("preset F below 4/3 scaling needs rr2_post_kernel_3_2, which the model lacks (rebuild it with compile_rr_dxil.py)");
     if (get_resource(parameters, "DLSSD.OutputAlpha"))
         return refuse("RR output alpha is unsupported");
     if (!p.auxMatrixSet[0] || !p.auxMatrixSet[1])

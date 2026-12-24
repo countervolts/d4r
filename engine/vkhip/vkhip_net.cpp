@@ -270,7 +270,9 @@ struct Net {
         ok &= load(proc, createBuffer, "vkCreateBuffer") && load(proc, destroyBuffer, "vkDestroyBuffer") &&
               load(proc, requirements, "vkGetBufferMemoryRequirements") && load(proc, allocate, "vkAllocateMemory") &&
               load(proc, freeMemory, "vkFreeMemory") && load(proc, bind, "vkBindBufferMemory") &&
-              load(proc, address, "vkGetBufferDeviceAddress") && load(proc, createLayout, "vkCreatePipelineLayout") &&
+              (load(proc, address, "vkGetBufferDeviceAddress") ||
+               load(proc, address, "vkGetBufferDeviceAddressKHR")) && // a pre-1.2 device has the KHR name only
+              load(proc, createLayout, "vkCreatePipelineLayout") &&
               load(proc, destroyLayout, "vkDestroyPipelineLayout") && load(proc, cmdBind, "vkCmdBindPipeline") &&
               load(proc, cmdPush, "vkCmdPushConstants") && load(proc, cmdDispatch, "vkCmdDispatch") &&
               load(proc, cmdBarrier, "vkCmdPipelineBarrier") && load(proc, cmdUpdate, "vkCmdUpdateBuffer") &&
@@ -1300,6 +1302,8 @@ bool RRStages::create(VkPhysicalDevice physical, PFN_vkGetInstanceProcAddr insta
     auto createSampler = reinterpret_cast<PFN_vkCreateSampler>(proc(device, "vkCreateSampler"));
     destroySampler = reinterpret_cast<PFN_vkDestroySampler>(proc(device, "vkDestroySampler"));
     auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(instanceProc(instance, "vkGetPhysicalDeviceProperties2"));
+    if (!properties2)   // an instance older than Vulkan 1.1
+        properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(instanceProc(instance, "vkGetPhysicalDeviceProperties2KHR"));
     if (!getDescriptor) { error = "VK_EXT_descriptor_buffer is not enabled (vkGetDescriptorEXT)"; return false; }
     if (!createSampler || !destroySampler || !properties2) { error = "missing Vulkan entry points"; return false; }
     VkPhysicalDeviceDescriptorBufferPropertiesEXT db{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};

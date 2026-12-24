@@ -31,10 +31,13 @@ def strip_bindings(s):
                 line.startswith('layout(constant_id = 0) const bool RR_ROBUST_IMAGES'):
             i += 1
             continue
-        if line.startswith('vec4 fetch0(sampler2D'):
-            while lines[i].strip() != '}':
+        if line.startswith('vec4 fetch0(sampler2D'):   # to its closing brace, on this line or a later one
+            depth = 0
+            while True:
+                depth += lines[i].count('{') - lines[i].count('}')
                 i += 1
-            i += 1
+                if depth == 0 and '}' in lines[i - 1]:
+                    break
             continue
         out.append(line)
         i += 1

@@ -8,6 +8,8 @@
 # What is d4r's: d4r\ as a whole; beside it, the files listed with their SHA-256 in d4r\package-files.sha256 (the
 # release zip) and d4r\installed-files.sha256 (what install.cmd added), each removed only while it still has that
 # content. OptiScaler.ini, which OptiScaler and install.cmd rewrite, goes with the OptiScaler that came with d4r.
+# The plugin package (d4r.asi in the plugin folder of an OptiScaler the user already had): d4r.asi and d4r\ there, and
+# d4r's keys in OptiScaler.ini go back to what they were (d4r\plugin-install.txt). OptiScaler and other plugins stay.
 # Run uninstall.cmd (double-click), or: powershell -ExecutionPolicy Bypass -File uninstall.ps1 [options] [folder]
 [CmdletBinding()]
 param(
@@ -15,7 +17,8 @@ param(
     [switch]$Full,      # also delete the shared cache (%LOCALAPPDATA%\d4r, or D4R_CACHE_DIR)
     [switch]$Yes,       # do not ask (also the behaviour without a console)
     [switch]$DryRun,    # only list what would be removed
-    [string]$Folder = $PSScriptRoot
+    [string]$Folder = $PSScriptRoot,
+    [Alias('Game')][string]$GamePath   # plugin package: the game's folder, when it is not above this script's
 )
 if (-not $Folder) { $Folder = Split-Path -Parent $MyInvocation.MyCommand.Path }
 $ErrorActionPreference = 'Stop'
@@ -46,10 +49,41 @@ if ($Partial -and $Full) { Fail 'choose -Partial or -Full, not both' }
 $Root = (Resolve-Path -LiteralPath $Folder).Path
 $Runtime = Join-Path $Root 'd4r'
 if (Test-Path -LiteralPath (Join-Path $Root 'd4r.ini')) { $Runtime = $Root }
-if (-not (Test-Path (Join-Path $Runtime 'nvngx.dll')) -or -not (Test-Path (Join-Path $Runtime 'd4r.ini'))) {
+$PluginHelper = Join-Path $Runtime 'optiscaler_plugin.ps1'
+$Plugin = Test-Path -LiteralPath $PluginHelper
+if (-not $Plugin -and (-not (Test-Path -LiteralPath (Join-Path $Runtime 'nvngx.dll')) -or -not (Test-Path -LiteralPath (Join-Path $Runtime 'd4r.ini')))) {
     Fail "no d4r runtime found in $Root"
 }
 $Base = Split-Path -Parent $Runtime   # the release folder, the one holding d4r\
+$Packages = @()   # plugin: extracted packages inside the game folder, removed too
+if ($Plugin) {
+    . $PluginHelper
+    # run from the installed plugin (d4r\uninstall.cmd), or from an extracted package, which may be anywhere
+    $PluginGame = $(if ($GamePath) { Find-GameIn $GamePath } else { Find-GameAbove $Base })
+    $installed = $Root -eq $Runtime -or (Test-Path -LiteralPath (Join-Path $Runtime $RecordName))
+    if (-not $PluginGame -and $installed) {
+        # a plugin folder outside the game: the INI the installer changed names it
+        $PluginGame = Read-Record $Runtime | ForEach-Object { $_ } | Where-Object { $_[0] -eq 'ini' -and (Is-File $_[1]) } |
+            ForEach-Object { Split-Path -Parent $_[1] } | Select-Object -First 1
+    }
+    if (-not $installed) {
+        if (-not $PluginGame -and -not $GamePath) { $PluginGame = Ask-Game }
+        if (-not $PluginGame) { Fail 'which game? Run uninstall.cmd in the game''s OptiScaler\plugins\d4r folder, or: uninstall.cmd -Game "C:\path\to\the game"' }
+        $target = Plugin-Folder $PluginGame (Read-Ini (Join-Path $PluginGame 'OptiScaler.ini'))
+        if ((Is-File (Join-Path $target 'd4r.asi')) -or (Is-Dir (Join-Path $target 'd4r'))) {
+            if (-not (Is-Same $target $Base) -and (Is-Inside $Base $PluginGame)) { $Packages += $Base }
+            $Base = $target
+            $Runtime = Join-Path $Base 'd4r'
+        } elseif (-not (Is-Inside $Base $PluginGame)) { Fail "d4r is not installed in $PluginGame (no d4r.asi in $target)" }
+    }
+    $Packages += @(Read-Record $Runtime | ForEach-Object { $_ } | Where-Object { $_[0] -eq 'package' -and (Is-File (Join-Path $_[1] 'd4r\optiscaler_plugin.ps1')) } | ForEach-Object { $_[1] })
+    foreach ($f in @(Join-Path $Base 'd4r.asi') + @(Get-Dlls $Runtime)) {
+        if (-not $DryRun -and (In-Use $f)) { Fail "$f is in use. Close the game, then run this again. Nothing was changed." }
+    }
+    # this may run in the folder it removes
+    [Environment]::CurrentDirectory = $Base
+    Set-Location -LiteralPath $Base
+} elseif ($GamePath) { Fail '-Game is for the plugin package (d4r.asi)' }
 $Cache = if ($env:D4R_CACHE_DIR) { $env:D4R_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'd4r' }
 
 # The plan: paths to remove, files to restore (backup -> destination), INIs whose d4r route is reset, and notes.
@@ -66,7 +100,8 @@ function Planned-Dir([string]$Path) {   # PATH or a folder above it is already b
     return $false
 }
 
-$Asi = Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Runtime) 'd4r.asi')
+$Asi = $Plugin -or (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Runtime) 'd4r.asi'))
+$Undo = @()   # plugin: d4r's keys in OptiScaler.ini
 if ($Asi) {
     # --- ASI: d4r.asi + d4r\ in OptiScaler's plugin folder; the installer may have put a D3D12 pair beside the game -
     $PluginDir = Split-Path -Parent $Runtime
@@ -75,6 +110,7 @@ if ($Asi) {
     for ($d = $PluginDir; $d; $d = Split-Path -Parent $d) {
         if (Test-Path -LiteralPath (Join-Path $d 'OptiScaler.ini')) { $Game = $d; break }
     }
+    if ($Plugin -and $PluginGame) { $Game = $PluginGame }
     if ($Game) {
         foreach ($name in 'd3d12.dll', 'd4r12core.dll') {
             $dst = Join-Path $Game $name
@@ -89,16 +125,20 @@ if ($Asi) {
         }
         # OptiScaler.ini routes NvngxPath to d4r.asi, or with Frame Generation to d4r's DLSS-G host: back to auto
         $ini = Join-Path $Game 'OptiScaler.ini'
+        if ($Plugin) { $Undo = @(Plan-IniUndo $Runtime $Game) }
+        else {
         $route = (Select-String -LiteralPath $ini -Pattern '^\s*NvngxPath\s*=\s*(.*)$' | Select-Object -Last 1)
         if ($route) {
             $value = $route.Matches[0].Groups[1].Value.Trim().Replace('/', '\').ToLowerInvariant()
             if ($value.EndsWith('d4r.asi') -or $value.Contains('\d4r\fg\dlssg\')) { $Inis.Add($ini) }
+        }
         }
     } else {
         $Notes.Add("no OptiScaler.ini found above $PluginDir; only the plugin folder's d4r files are removed")
         $Game = $PluginDir
     }
     Plan $Runtime
+    foreach ($package in $Packages) { Plan (Join-Path $package 'd4r.asi'); Plan (Join-Path $package 'd4r') }
 } else {
     # --- the release: OptiScaler as dxgi.dll and d4r\ in the game folder --------------------------------------------
     $Game = Split-Path -Parent $Runtime
@@ -110,12 +150,15 @@ if ($Asi) {
 # once (installs of different versions) is d4r's if it matches any of its hashes.
 $Sums = @{}
 $Listed = New-Object 'Collections.Generic.List[string]'
-foreach ($list in (Join-Path $Runtime 'package-files.sha256'), (Join-Path $Runtime 'installed-files.sha256')) {
+$Lists = @(@((Join-Path $Runtime 'package-files.sha256'), $Base), @((Join-Path $Runtime 'installed-files.sha256'), $Base))
+foreach ($package in $Packages) { $Lists += , @((Join-Path $package 'd4r\package-files.sha256'), $package) }
+foreach ($entry in $Lists) {
+    $list, $from = $entry
     if (-not (Test-Path -LiteralPath $list)) { continue }
     foreach ($line in [IO.File]::ReadAllLines($list)) {
         if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { continue }
         $sum = $Matches[1]; $path = $Matches[2].Replace('/', '\')
-        if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $Base $path }
+        if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $from $path }
         if ((Inside $path $Runtime) -or ((Split-Path -Leaf $path) -like '*.d4r-backup*')) { continue }
         $key = $path.ToLowerInvariant()
         if (-not $Sums.ContainsKey($key)) { $Sums[$key] = @(); $Listed.Add($path) }
@@ -136,7 +179,7 @@ if (-not $Asi -and (Test-Path -LiteralPath $dxgi)) {
         $Notes.Add("kept $dxgi, OptiScaler.ini and OptiScaler\: that dxgi.dll is not the OptiScaler d4r shipped (it changed since)")
     }
 }
-if (-not $HaveLists) {   # a release without the lists: its files beside d4r\ by name
+if (-not $HaveLists -and -not $Plugin) {   # a release without the lists: its files beside d4r\ by name
     foreach ($name in 'D4R_README.txt', 'install.cmd', 'install.ps1') { Plan (Join-Path $Base $name) }
 }
 $Changed = New-Object 'Collections.Generic.List[string]'
@@ -148,17 +191,18 @@ if ($Changed.Count) {
     $Notes.Add("kept, changed since d4r installed them (delete them yourself if they are not yours):`n    " + ($Changed -join "`n    "))
 }
 # this script and its launcher (Windows PowerShell has read the whole script; uninstall.cmd runs it on one line)
-foreach ($name in 'uninstall.ps1', 'uninstall.cmd') { Plan (Join-Path $Base $name) }
+if (-not $Plugin) { foreach ($name in 'uninstall.ps1', 'uninstall.cmd') { Plan (Join-Path $Base $name) } }
 # the folders those files leave empty (OptiScaler\plugins, OptiScaler\streamline), never the game's own
 $Dirs = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($path in $Listed) {
-    for ($d = Split-Path -Parent $path; $d -and (Inside $d $Base) -and $d -ne $Base -and $d -ne $Game; $d = Split-Path -Parent $d) { [void]$Dirs.Add($d) }
+    for ($d = Split-Path -Parent $path; $d -and ((Inside $d $Base) -or ($Plugin -and (Inside $d $Game))) -and $d -ne $Base -and $d -ne $Game; $d = Split-Path -Parent $d) { [void]$Dirs.Add($d) }
 }
 
 # --- the shared cache (full uninstall) ------------------------------------------------------------------------------
 $Caches = New-Object 'Collections.Generic.List[string]'
 if (Test-Path -LiteralPath $Cache) { $Caches.Add($Cache) }
-$kc = Select-String -LiteralPath (Join-Path $Runtime 'd4r.ini') -Pattern '^\s*KernelCache\s*=\s*(.+)$' | Select-Object -Last 1
+$kc = $(if (Test-Path -LiteralPath (Join-Path $Runtime 'd4r.ini')) { Join-Path $Runtime 'd4r.ini' } else { @() }) |
+    ForEach-Object { Select-String -LiteralPath $_ -Pattern '^\s*KernelCache\s*=\s*(.+)$' } | Select-Object -Last 1
 if ($kc) {
     $dir = $kc.Matches[0].Groups[1].Value.Trim()
     if ([IO.Path]::IsPathRooted($dir) -and (Test-Path -LiteralPath $dir) -and -not (Inside $dir $Cache)) { $Caches.Add($dir) }
@@ -188,6 +232,15 @@ Write-Host ''
 if ($Remove.Count) { Write-Host 'Remove:'; foreach ($p in $Remove) { Write-Host "  $p" } }
 foreach ($r in $Restore) { Write-Host "Restore the game's own $($r[1])"; Write-Host "  from $($r[0])" }
 if ($Inis.Count) { Write-Host 'Set [Libraries] NvngxPath=auto (a backup is kept beside it) in:'; foreach ($f in $Inis) { Write-Host "  $f" } }
+if ($Undo.Count) {
+    Write-Host 'Set back in OptiScaler.ini (a backup is kept beside it):'
+    foreach ($u in $Undo) { Write-Host "  [$($u.Name.Replace('.', '] ')): $($u.Ours) -> $($u.Before)  ($($u.File))" }
+    # false from before the install: OptiScaler loads no plugins then, as it was
+    $others = @(Get-ChildItem -LiteralPath $Base -Filter '*.asi' -File -ErrorAction SilentlyContinue | Where-Object { -not $Planned.Contains($_.FullName) } | ForEach-Object { $_.Name })
+    if ($others -and ($Undo | Where-Object { $_.Name -eq 'Plugins.LoadAsiPlugins' -and $_.Before -eq 'false' })) {
+        $Notes.Add("[Plugins] LoadAsiPlugins goes back to false, as it was before d4r. Set it to true if you use $($others -join ', ')")
+    }
+}
 if ($Caches.Count) { Write-Host 'Remove the shared cache:'; foreach ($c in $Caches) { Write-Host "  $c" } }
 foreach ($n in $Notes) { Write-Host "Note: $n" }
 if ($DryRun) { Write-Host 'Dry run: nothing changed.'; exit 0 }
@@ -214,13 +267,16 @@ foreach ($f in $Inis) {
     if ($dlssg) { foreach ($k in 'Enabled', 'FGInput', 'FGOutput') { Ini-Reset $f 'FrameGen' $k } }
     Write-Host "Reset d4r's route: $f"
 }
+if ($Undo.Count) { Undo-Ini $Undo }
 foreach ($r in $Restore) { Move-Item -LiteralPath $r[0] -Destination $r[1] -Force; Write-Host "Restored: $($r[1])" }
 foreach ($p in $Remove) {
     try { Remove-Item -LiteralPath $p -Recurse -Force }
     catch { $failed++; Write-Host "Could not remove $p ($($_.Exception.Message))" -ForegroundColor Yellow }
 }
 foreach ($d in @($Dirs | Sort-Object Length -Descending)) {
-    if ((Test-Path -LiteralPath $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d -Force }
+    if ((Test-Path -LiteralPath $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) {
+        try { Remove-Item -LiteralPath $d -Force } catch { if (-not $Plugin) { throw } }   # plugin: a window may be open in it
+    }
 }
 foreach ($c in $Caches) {
     try { Remove-Item -LiteralPath $c -Recurse -Force; Write-Host "Removed the shared cache: $c" }
@@ -232,5 +288,6 @@ if ($failed) {
     exit 1
 }
 Write-Host "Removed $($Remove.Count) d4r item(s). d4r is uninstalled."
+if ($Plugin) { Write-Host 'OptiScaler and its other plugins and settings are still there.'; exit 0 }
 Write-Host "If the game shipped its own dxgi.dll, verify the game's files in its launcher (Steam: Properties > Installed Files)."
 exit 0

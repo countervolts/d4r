@@ -105,6 +105,8 @@ Requirements and limitations:
   Unsupported storage formats are rejected.
 - Output must match the feature's full output dimensions. Output subrect offsets,
   transparency masks and bias color masks are rejected rather than ignored.
+  `D4R_VULKAN_IGNORE_MASKS=1` (`[Env]` in `d4r.ini`) drops the two masks
+  instead, as the D3D12 routes do, for games that always pass one.
 - Each recorded evaluation is for one submission. Reset/discard command buffers
   before re-recording; never resubmit an evaluation or submit it after releasing
   its feature. The frontend reclaims its staging objects after completed batches.

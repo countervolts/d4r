@@ -34,7 +34,7 @@ class RecipeTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == 'win32', 'the Windows builds have none')
     def test_default_build_has_them(self):
         r = recipe(D4R_RR_RELAXED='3')
-        self.assertEqual(r['stages'], sorted('enc0 enc1 enc2 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'.split()))
+        self.assertEqual(r['stages'], sorted('enc0 enc1 enc2 enc3 dec3_0 dec3_1 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'.split()))
         self.assertEqual((r['bands'], r['down'], r['xf12']), (4, True, '1'))
         self.assertEqual((r['fold'], r['post']), (True, True))
         lean = recipe(D4R_RR_RELAXED='3', D4R_RR2_LEAN='0')

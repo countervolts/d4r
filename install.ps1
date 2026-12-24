@@ -2,6 +2,8 @@
 # Installs NVIDIA's DLLs and then builds the native engine's models from them on this machine. Both are kept in
 # %LOCALAPPDATA%\d4r, so the next game's install copies them instead of downloading or building again.
 # Run install.cmd (double-click), or: powershell -ExecutionPolicy Bypass -File install.ps1 [options] [folder]
+# In the plugin package (d4r.asi, for an OptiScaler the user already has) it first puts the plugin into OptiScaler's
+# plugin folder and, once NVIDIA's DLLs are there, sets d4r's keys in OptiScaler.ini (d4r\optiscaler_plugin.ps1).
 [CmdletBinding()]
 param(
     [switch]$Yes,            # accept every default (also the behaviour without a console)
@@ -11,7 +13,8 @@ param(
     [switch]$NoFrameGeneration,  # leave DLSS Frame Generation (RDNA3 / RDNA4) as it is
     [switch]$NoFsrRr,        # do not download AMD's FSR Ray Regeneration denoiser (Ray Reconstruction's FSR RR choice)
     [switch]$NoOptiPatcher,  # do not add OptiPatcher (OptiScaler's ASI plugin for DLSS inputs in supported games)
-    [string]$Folder = $PSScriptRoot
+    [string]$Folder = $PSScriptRoot,
+    [Alias('Game')][string]$GamePath   # plugin package: the game's folder, when it is not above this installer's
 )
 # Windows PowerShell 5.1 (what install.cmd runs) leaves $PSScriptRoot empty in parameter defaults
 if (-not $Folder) { $Folder = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -26,7 +29,8 @@ $DlssdSha256 = '4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80
 $DriverUrl = 'https://us.download.nvidia.com/Windows/596.36/596.36-desktop-win10-win11-64bit-international-dch-whql.exe'
 $DriverSha256 = '4a1793d2bc7792f43270fe8286ec381ae24409fe29049dbe1eb8530ed89e19cf'
 $NgxSha256 = '0e3423b3b7afa1019c7ecac053a8408df8e5d9d9d904434705c6aaeacec02fef'
-# The model builder's Python: python.org's embeddable build and numpy's wheel from PyPI (both pinned)
+# The installer's own Python: python.org's embeddable build and numpy's wheel from PyPI, unmodified. The release has both
+# in d4r\python (scripts/package_release_windows.sh reads these pins)
 $PythonVersion = '3.14.8'
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $PythonSha256 = 'a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310'
@@ -58,7 +62,20 @@ $OptiPatcherVersion = '0.42'
 $OptiPatcherUrl = "https://github.com/optiscaler/OptiPatcher/releases/download/v$OptiPatcherVersion/OptiPatcher_v$OptiPatcherVersion.asi"
 $OptiPatcherSha256 = '2a6e033aeda72d63281889480b2380da830530cf6e1e448e2056d451ade75f1b'
 
-function Fail([string]$Message) { Write-Host "install.ps1: $Message" -ForegroundColor Red; exit 1 }
+# Stops with MESSAGE and what a bug report needs
+function Fail([string]$Message) {
+    Write-Host "install.ps1: $Message" -ForegroundColor Red
+    Write-Host 'If you ask for help, send all of this window, with these details:'
+    Write-Host "  installer: $Folder"
+    if ($Runtime) { Write-Host "  d4r folder: $Runtime" }
+    if ($Game) { Write-Host "  game: $Game" }
+    $list = $(if ($Runtime) { Join-Path $Runtime 'package-files.sha256' })
+    if ($list -and (Test-Path -LiteralPath $list -PathType Leaf)) { Write-Host "  package: $((Sha256 $list).Substring(0, 12))" }
+    $gpus = try { @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 5 -ErrorAction Stop | ForEach-Object { "$($_.Name) (driver $($_.DriverVersion))" }) -join ', ' } catch { 'unknown' }
+    Write-Host "  GPU: $gpus"
+    Write-Host "  Windows $([Environment]::OSVersion.Version), PowerShell $($PSVersionTable.PSVersion)"
+    exit 1
+}
 function Sha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Valid([string]$Path, [string]$Hash) { (Test-Path -LiteralPath $Path -PathType Leaf) -and (Sha256 $Path) -eq $Hash }
 function Interactive { -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected }
@@ -88,9 +105,24 @@ function Native([scriptblock]$Block) {
 $Root = (Resolve-Path -LiteralPath $Folder).Path
 $Runtime = Join-Path $Root 'd4r'
 if (Test-Path -LiteralPath (Join-Path $Root 'd4r.ini')) { $Runtime = $Root }
-if (-not (Test-Path (Join-Path $Runtime 'nvngx.dll')) -or -not (Test-Path (Join-Path $Runtime 'd4r.ini'))) {
-    Fail "Extract the release ZIP first; no d4r runtime found in $Root"
+$absent = @('nvngx.dll', 'd4r.ini' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Runtime $_) -PathType Leaf) })
+if ($absent.Count) {
+    if (-not (Test-Path -LiteralPath $Runtime -PathType Container)) {
+        Fail "there is no d4r folder beside this installer (looked for $Runtime). Extract the whole zip, not only the installer, and run install.cmd from the extracted folder."
+    }
+    Fail ("missing from ${Runtime}: $($absent -join ', ').`n" +
+        "If the files are still being extracted or copied, wait until that is done and run install.cmd again.`n" +
+        "Otherwise extract the whole zip again. If a file disappears again, look in your virus scanner's quarantine and restore it.")
 }
+# The plugin package: from here on $Root and $Runtime are the installed plugin's
+$PluginHelper = Join-Path $Runtime 'optiscaler_plugin.ps1'
+$Plugin = $null
+if (Test-Path -LiteralPath $PluginHelper) {
+    . $PluginHelper
+    $Plugin = Install-PluginFiles (Split-Path -Parent $Runtime) $Root $GamePath
+    $Root = $Plugin.Plugins
+    $Runtime = Join-Path $Root 'd4r'
+} elseif ($GamePath) { Fail '-Game is for the plugin package (d4r.asi). Extract this release into the game folder and run install.cmd there.' }
 # What games need here to offer DLSS, which an OptiScaler.ini from an earlier Windows release may lack: without an
 # NVAPI (AMD's driver has no nvapi64.dll) games such as Cyberpunk 2077 offer FSR, and OptiScaler's fakenvapi answers
 # them; OptiScaler treats non-NVIDIA GPUs as not DLSS capable unless told otherwise (ForceNvidia, d4r's patch).
@@ -101,6 +133,7 @@ if (Test-Path -LiteralPath (Join-Path $Root 'd4r.asi')) {
         if (Test-Path -LiteralPath (Join-Path $dir 'OptiScaler.ini')) { $Game = $dir; break }
     }
 }
+if ($Plugin) { $Game = $Plugin.Game }
 $optiIni = Join-Path $Game 'OptiScaler.ini'
 # OptiScaler.ini KEY in [SECTION]: its value ($null when unset), or with VALUE, set it (only when unset, or also over
 # another value with -Overwrite). Returns whether it changed the file. Keeps the file's line endings.
@@ -138,7 +171,7 @@ if ((Test-Path -LiteralPath $optiIni) -and (Test-Path -LiteralPath $optiSettings
     }
     if ($set) { Write-Host "OptiScaler.ini: set d4r's values: $($set -join ', ')" }
 }
-if ((Test-Path -LiteralPath $optiIni) -and -not (Test-Path -LiteralPath "$env:SystemRoot\System32\nvapi64.dll")) {
+if (-not $Plugin -and (Test-Path -LiteralPath $optiIni) -and -not (Test-Path -LiteralPath "$env:SystemRoot\System32\nvapi64.dll")) {
     $changed = @()
     foreach ($want in @(@('fakenvapi', 'UseFakenvapi'), @('Spoofing', 'ForceNvidia'))) {
         $old = Opti-Key $want[0] $want[1]
@@ -162,17 +195,29 @@ function List-GameFiles {
     $inside = $Runtime.TrimEnd('\') + '\'
     @(Get-ChildItem -LiteralPath $Game -Recurse -File -Force -ErrorAction SilentlyContinue |
         Where-Object { -not $_.FullName.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase) } |
-        ForEach-Object { $_.FullName })
+        ForEach-Object { $_.FullName }
+      # a plugin folder outside the game ([Plugins] Path)
+      if ($Plugin -and -not (Is-Inside $Root $Game)) { Get-ChildItem -LiteralPath $Root -File -Force | ForEach-Object { $_.FullName } })
 }
 $FilesBefore = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($f in (List-GameFiles)) { [void]$FilesBefore.Add($f) }
+# The plugin's update replaces files an earlier run logged (Streamline): those are logged again with their new content
+$LoggedLines = @()
+if ($Plugin -and (Test-Path -LiteralPath $InstalledLog)) {
+    $LoggedLines = [IO.File]::ReadAllLines($InstalledLog)
+    foreach ($line in $LoggedLines) {
+        if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { continue }
+        $sum = $Matches[1]; $f = Full-Path $Root $Matches[2]
+        if ((Valid $f $sum)) { [void]$FilesBefore.Remove($f) }
+    }
+}
 function Record-NewFiles {
     $inside = (Split-Path -Parent $Runtime).TrimEnd('\') + '\'   # the release folder, the one holding d4r\
-    $lines = @(foreach ($f in (List-GameFiles)) {
+    $lines = @(@(foreach ($f in (List-GameFiles)) {
         if ($FilesBefore.Contains($f)) { continue }
         $path = $(if ($f.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase)) { $f.Substring($inside.Length) } else { $f })
         "$(Sha256 $f)  $($path.Replace('\', '/'))"
-    })
+    }) | Where-Object { $LoggedLines -notcontains $_ })
     if ($lines.Count) { [IO.File]::AppendAllLines($InstalledLog, [string[]]$lines, (New-Object Text.UTF8Encoding $false)) }
 }
 $EngineFailed = $null
@@ -243,7 +288,7 @@ function Install-Dlls {
         New-Item -ItemType Directory -Force -Path $out | Out-Null
         Native { & "$env:SystemRoot\System32\tar.exe" -x -f $driver -C $out 'Display.Driver/_nvngx.dll' 2>$null }
         $ngxSource = Join-Path $out 'Display.Driver\_nvngx.dll'
-        if (-not (Test-Path $ngxSource)) {
+        if (-not (Test-Path -LiteralPath $ngxSource)) {
             $sevenZip = @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($sevenZip) { Native { & $sevenZip e -y -bso0 -bsp0 "-o$out" $driver 'Display.Driver/_nvngx.dll' | Out-Null }; $ngxSource = Join-Path $out '_nvngx.dll' }
         }
@@ -259,51 +304,52 @@ function Install-Dlls {
     Write-Host 'NVIDIA DLLs installed and verified.'
 }
 
-# A Python with numpy and a zstd decoder (3.14's own, or the zstandard module: NVIDIA's DLLs hold their kernels
-# zstd-compressed) for the model builder: the system's if it has both, else a private one in the cache
+# The installer's own Python with numpy, for the model builder, the DLSS-G translator and the ASI setup: d4r\python's two
+# archives, unpacked once into the cache. The PC's own Python is never used, whatever it has installed. The same files are
+# downloaded if the archives are gone.
 function Get-Python {
-    foreach ($candidate in @(@('py', '-3'), @('python'))) {
-        $exe = $candidate[0]
-        $arguments = @($candidate | Select-Object -Skip 1)
-        if (Get-Command $exe -ErrorAction SilentlyContinue) {
-            # A python.exe that Windows cannot start (wrong architecture, empty or damaged file, often a stray copy
-            # in C:\Windows) throws instead of failing: skip it and fall back to the private Python below
-            try {
-                $found = Native { & $exe @arguments -c 'import sys, numpy, importlib.util as u; assert sys.version_info >= (3, 11); assert u.find_spec(''compression'') or u.find_spec(''zstandard''); print(sys.executable)' 2>$null } |
-                    Select-Object -Last 1
-            } catch {
-                Write-Host "Skipping $exe ($((Get-Command $exe).Source)): it does not start on this PC."
-                continue
-            }
-            if ($LASTEXITCODE -eq 0 -and $found -and (Test-Path $found)) { return $found }
-        }
-    }
+    if ($script:PythonExe) { return $script:PythonExe }
+    # the user's settings for their own Python would lead this one to other modules
+    foreach ($name in 'PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP') { [Environment]::SetEnvironmentVariable($name, $null) }
+    $env:PYTHONNOUSERSITE = '1'
     $dir = Join-Path $Cache "python-$PythonVersion"
-    $python = Join-Path $dir 'python.exe'
-    if (Test-Path $python) {
-        Native { & $python -c 'import numpy; from compression import zstd' 2>$null }
-        if ($LASTEXITCODE -eq 0) { return $python }
+    if (-not (Test-Python $dir)) {
+        Write-Host "Unpacking the installer's Python $PythonVersion (once: $dir)..."
+        $zip = Get-PythonArchive $PythonUrl $PythonSha256
+        $wheel = Get-PythonArchive $NumpyUrl $NumpySha256
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        foreach ($old in $dir, "$dir.tmp") { if (Test-Path -LiteralPath $old) { Remove-Item -Recurse -Force -LiteralPath $old } }
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$dir.tmp")
+        [IO.Compression.ZipFile]::ExtractToDirectory($wheel, "$dir.tmp\Lib\site-packages")
+        # without its ._pth file the embeddable build is a normal Python: the builder's scripts import the modules
+        # beside them, which the ._pth's isolated mode leaves off sys.path; site adds Lib\site-packages
+        Get-ChildItem -LiteralPath "$dir.tmp" -Filter 'python*._pth' | Remove-Item -Force
+        Move-Item -LiteralPath "$dir.tmp" -Destination $dir
+        if (-not (Test-Python $dir)) { Fail "the installer's Python in $dir does not start, or cannot import numpy and zstd" }
     }
-    Write-Host "Setting up Python $PythonVersion with numpy for the model builder (~25 MiB, once: $dir)..."
-    $zip = Join-Path $Tmp 'python.zip'
-    $wheel = Join-Path $Tmp 'numpy.zip'
-    Download $PythonUrl $zip; Verify $zip $PythonSha256
-    Download $NumpyUrl $wheel; Verify $wheel $NumpySha256
-    Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
-    Expand-Archive -LiteralPath $zip -DestinationPath $dir
-    $site = Join-Path $dir 'Lib\site-packages'
-    Expand-Archive -LiteralPath $wheel -DestinationPath $site
-    # without its ._pth file the embeddable build is a normal Python: the builder's scripts import the modules
-    # beside them, which the ._pth's isolated mode leaves off sys.path; site adds Lib\site-packages
-    Get-ChildItem -LiteralPath $dir -Filter 'python*._pth' | Remove-Item -Force
-    Native { & $python -c 'import numpy; from compression import zstd' 2>$null }
-    if ($LASTEXITCODE -ne 0) { Fail "the private Python in $dir cannot import numpy and zstd" }
-    return $python
+    $script:PythonExe = Join-Path $dir 'python.exe'
+    return $script:PythonExe
+}
+function Test-Python([string]$Dir) {
+    $python = Join-Path $Dir 'python.exe'
+    if (-not (Test-Path -LiteralPath $python)) { return $false }
+    # a damaged python.exe throws instead of failing
+    try { Native { & $python -c 'import numpy; from compression import zstd' 2>$null | Out-Null } } catch { return $false }
+    return $LASTEXITCODE -eq 0
+}
+function Get-PythonArchive([string]$Url, [string]$Hash) {   # the release's copy, else a download; verified
+    $name = $Url.Split('/')[-1]
+    $file = Join-Path $Runtime "python\$name"
+    if (Valid $file $Hash) { return $file }
+    Write-Host "  d4r\python\$name is missing or damaged: downloading it..."
+    $file = Join-Path $Tmp $name
+    Download $Url $file; Verify $file $Hash
+    return $file
 }
 
 function Install-Engine {
     $builder = Join-Path $Runtime 'tools\build-engine-models.py'
-    if (-not (Test-Path $builder)) {
+    if (-not (Test-Path -LiteralPath $builder)) {
         if ($EngineOnly) { Fail "missing $builder (this release has no engine-model builder)" }
         return
     }
@@ -313,7 +359,7 @@ function Install-Engine {
     # what the native D3D12 engine runs on this GPU, as the builder decides it: Ray Reconstruction D/E/F and Super
     # Resolution K, M and L; nothing on RDNA2 (its shaders need WMMA: the shim takes the ZLUDA route there). Every
     # model when the GPU cannot be read.
-    $models = @('rr-d', 'rr-e', 'rr-f', 'k', 'k-ldr', 'm', 'm-ldr', 'l', 'l-ldr')
+    $models = @('rr-d', 'rr-e', 'rr-f', 'rr-d-gfx11', 'rr-e-gfx11', 'rr-f-gfx11', 'rr-f-gfx11-fast', 'k', 'k-ldr', 'm', 'm-ldr', 'l', 'l-ldr')
     $listed = Native { & $python $builder --list-models $Runtime 2>$null }
     if ($LASTEXITCODE -eq 0 -and "$listed".Trim() -eq 'none') {
         Write-Host 'No engine models for this GPU: the native engine needs RDNA 3 or later, so d4r runs DLSS through ZLUDA here.'
@@ -334,11 +380,11 @@ function Install-Engine {
     $stamp = Join-Path $engine '.d4r-models'
     $modelTools = Join-Path $tools 'models\model_tools.py'
     $have = { param($dir) Native { & $python $modelTools validate $dir @models 2>$null }; $LASTEXITCODE -eq 0 }
-    if (-not $RebuildEngine -and (Test-Path $stamp) -and (Get-Content $stamp) -eq $key -and (& $have $engine)) {
+    if (-not $RebuildEngine -and (Test-Path -LiteralPath $stamp) -and (Get-Content -LiteralPath $stamp) -eq $key -and (& $have $engine)) {
         Write-Host 'The engine models in this folder are up to date.'; return
     }
     $shared = Join-Path $Cache "engine-models\$key"
-    if (-not $RebuildEngine -and (Test-Path $shared) -and (& $have $shared)) {
+    if (-not $RebuildEngine -and (Test-Path -LiteralPath $shared) -and (& $have $shared)) {
         Write-Host "Using the engine models built earlier ($shared)."
         foreach ($m in $models) {
             Remove-Item -Recurse -Force -LiteralPath (Join-Path $engine $m) -ErrorAction SilentlyContinue
@@ -346,7 +392,8 @@ function Install-Engine {
             Copy-Item -Recurse -LiteralPath (Join-Path $shared $m) -Destination (Join-Path $engine $m)
         }
     } else {
-        Write-Host "Building the engine's models from NVIDIA's DLLs on this machine ($($models -join ', ')): a few minutes."
+        Write-Host "Building the engine's models from NVIDIA's DLLs on this machine ($($models -join ', '))."
+        Write-Host 'This takes a few minutes, once for all games. It uses the whole processor at low priority; more free memory makes it faster.'
         # separately, as install.sh does: one set failing still builds the other
         $failed = @()
         if ($rrModels) {
@@ -378,8 +425,8 @@ function Install-Engine {
 # A failure here leaves the upscaling set up; it is reported, not fatal.
 function Install-FrameGeneration {
     $setup = Join-Path $Runtime 'tools\fg_install.py'
-    if ($NoFrameGeneration -or -not (Test-Path $setup) -or -not (Test-Path (Join-Path $Runtime 'fg\dlssg\nvngx.dll_dlssg_host.dll'))) { return }
-    if (-not (Test-Path (Join-Path $Game 'OptiScaler.ini'))) { return }
+    if ($NoFrameGeneration -or -not (Test-Path -LiteralPath $setup) -or -not (Test-Path -LiteralPath (Join-Path $Runtime 'fg\dlssg\nvngx.dll_dlssg_host.dll'))) { return }
+    if (-not (Test-Path -LiteralPath (Join-Path $Game 'OptiScaler.ini'))) { return }
     $python = Get-Python
     Native { & $python $setup $Runtime --check }
     if ($LASTEXITCODE -ne 0) { return }
@@ -423,8 +470,10 @@ function Install-FrameGeneration {
             Move-Item -LiteralPath (Join-Path $dir "$name.tmp") -Destination (Join-Path $dir $name) -Force
         }
     }
-    Native { & $python $setup $Runtime --full $full --lite (Join-Path $dir 'nvngx_dlssg.dll') --streamline $dir }
+    $route = $(if ($Plugin) { @('--plugin', '--opti-dir', $Plugin.Opti) } else { @() })
+    Native { & $python $setup $Runtime --full $full --lite (Join-Path $dir 'nvngx_dlssg.dll') --streamline $dir @route }
     if ($LASTEXITCODE -ne 0) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
+    elseif ($Plugin) { Set-PluginKeys $optiIni $Runtime 'fg' }
 }
 
 # AMD's FSR Ray Regeneration denoiser in d4r\ (cached in %LOCALAPPDATA%\d4r\amd), on RDNA3 and RDNA4: FSR RR is then one
@@ -435,7 +484,7 @@ function Install-FsrRr {
     if (Valid $dst $FsrRrSha256) { return }
     # RDNA2 (the model builder builds nothing there): FSR RR needs RDNA3's or RDNA4's matrix instructions
     $builder = Join-Path $Runtime 'tools\build-engine-models.py'
-    if (-not $NoEngine -and (Test-Path $builder)) {
+    if (-not $NoEngine -and (Test-Path -LiteralPath $builder)) {
         $listed = Native { & (Get-Python) $builder --list-models $Runtime 2>$null }
         if ($LASTEXITCODE -eq 0 -and "$listed".Trim() -eq 'none') { return }
     }
@@ -466,8 +515,10 @@ function Install-FsrRr {
 # reported, not fatal.
 function Install-OptiPatcher {
     if ($NoOptiPatcher -or -not (Test-Path -LiteralPath $optiIni)) { return }
+    # the plugin package knows OptiScaler's plugin folder, has set LoadAsiPlugins, and leaves an OptiPatcher that is there
+    if ($Plugin -and (Get-ChildItem -LiteralPath $Root -Filter 'OptiPatcher*.asi' -File)) { Write-Host 'OptiPatcher is already installed.'; return }
     $path = Opti-Key 'Plugins' 'Path'
-    $plugins = $(if (-not $path -or $path -eq 'auto') { Join-Path $Game 'OptiScaler\plugins' }
+    $plugins = $(if ($Plugin) { $Root } elseif (-not $path -or $path -eq 'auto') { Join-Path $Game 'OptiScaler\plugins' }
                  elseif ([IO.Path]::IsPathRooted($path)) { $path } else { Join-Path $Game $path })
     $target = Join-Path $plugins 'OptiPatcher.asi'
     if ((Valid $target $OptiPatcherSha256) -and (Opti-True (Opti-Key 'Plugins' 'LoadAsiPlugins'))) {
@@ -491,12 +542,15 @@ function Install-OptiPatcher {
     }
     New-Item -ItemType Directory -Force -Path $plugins | Out-Null
     Copy-Item -LiteralPath $cached -Destination $target -Force
+    if ($Plugin) { Write-Host "Installed: $target"; return }
     [void](Opti-Key 'Plugins' 'LoadAsiPlugins' 'true' -Overwrite)
     Write-Host "Installed: $target (OptiScaler.ini [Plugins] LoadAsiPlugins=true)"
 }
 
-# d4r.asi beside this installer: connect it to OptiScaler (D3D12 pair, OptiScaler.ini)
+# d4r.asi beside this installer: connect it to OptiScaler (the plugin package: d4r's keys in OptiScaler.ini; the Linux
+# add-on's files: D3D12 pair, OptiScaler.ini)
 function Install-Asi {
+    if ($Plugin) { Set-PluginKeys $optiIni $Runtime 'base'; return }
     if (-not (Test-Path -LiteralPath (Join-Path $Root 'd4r.asi'))) { return }
     $python = Get-Python
     Native { & $python (Join-Path $Runtime 'd4r_asi_install.py') $Root }
@@ -511,11 +565,22 @@ try {
     Install-OptiPatcher
     Install-FrameGeneration
     Write-Host 'Done.'
+    if ($Plugin) {
+        # OptiScaler makes games offer DLSS on AMD only while it finds an nvngx_dlss.dll below its folder
+        if (-not (Test-Path -LiteralPath (Join-Path $Runtime 'nvngx_dlss.dll'))) {
+            Write-Host "Warning: $Runtime\nvngx_dlss.dll is missing. Without it games do not offer DLSS. Run install.cmd again without -EngineOnly." -ForegroundColor Yellow
+        }
+        Write-Host "Start the game and choose DLSS in its settings. OptiScaler's menu (Insert) shows d4r as the upscaler."
+        Write-Host "d4r's settings: $Runtime\d4r.ini. To remove d4r: $Runtime\uninstall.cmd"
+    }
     if ($EngineFailed) {
         Write-Host "Note: the engine models for $EngineFailed were not built (reason above). d4r runs those on its normal path." -ForegroundColor Yellow
         Write-Host 'Fix the cause and run: install.cmd -EngineOnly' -ForegroundColor Yellow
     }
+    $finished = $true
 } finally {
     try { Record-NewFiles } catch { Write-Host "Could not update $InstalledLog ($($_.Exception.Message)); uninstall.cmd still finds d4r's files by name." }
     Remove-Item -Recurse -Force -LiteralPath $Tmp -ErrorAction SilentlyContinue
 }
+# install.cmd's window would close before this can be read
+if ($finished -and $env:D4R_INSTALL_CMD -and (Interactive)) { [void](Read-Host 'Finished. Press Enter to close') }

@@ -464,9 +464,12 @@ def build_f(model, output, lines, compiler):
             stage_extra.append('-DD4R_RNE16_AGS_SCALAR=1')
         stage_opt = '-O3' if (is_win and not (f_exact and f_exact_unopt) and name in _F_O3_STAGES) else None
         compile_dxil(hlsl, output, compiler, wave, extra_defs=stage_extra, opt=stage_opt)
-        # Optional 1.0x output-scale shaders for runtime opt-in D4R_RR2_POST_SCALE=1 (no impact on default 1.5x).
-        if is_win and not f_exact and name == 'post':
+        # The output filter with a 16x28 cache: NGX's rr2_post_kernel_3_2, which runs below 4/3 scaling (DLAA and near-native),
+        # is rr2_post_kernel with a larger cache (15x27) and otherwise the same. Also for D4R_RR2_POST_SCALE=1, with down_1x.
+        if is_win and name == 'post':
             post1x_src, ok_p1x = rr2_pixel_opt.post_1x_cache(translated)
+            if not ok_p1x:
+                print('RR F post: no larger cache (post_1x.dxil), so no DLAA with this model',flush=True)
             if ok_p1x:
                 p1x_hlsl = output / 'post_1x.hlsl'
                 p1x_hlsl.write_text(post1x_src)

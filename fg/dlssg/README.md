@@ -28,6 +28,9 @@ nvngx_dlssg.dll - vkd3d-proton (cubin launches, d4r patch 0006) - nvxrt layer - 
   RDNA4 and RDNA3 (`_chain.py`'s streamed B operands in gfx11's layout; a shorter prefetch keeps the chained conv2
   groups co-resident on RDNA3). Persistent grids were sized for 56 CUs; `NVXRT_CUS` (read from KFD) rescales them.
   `pipe_bcf_3107.py` gives 310.7's BlendCandidatesFused the xor shuffles of `pipe_bcf.py`.
+  On RDNA4 with 310.9.16 also the image kernels Prev2CurrUnpackPull, OutputPull, OutputPushFine and
+  DownsampleRGBAndEstimateUIFused. `wave64-gfx12.txt`: kernels that run as wave64. A kernel with a `.fa.meta` has another
+  dispatch shape with fast accumulation: this cache needs the layer of the same version.
 - The vkd3d-proton fix (cubin launches end the render pass and re-emit state) is d4r's
   `patches/vkd3d-proton/0006-cubin-launch-state.patch`, so d4r's one `d3d12.dll` serves both.
 

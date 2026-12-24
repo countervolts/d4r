@@ -44,3 +44,32 @@ int main() {
                             '-I', str(ROOT), '-x', 'c++', '-', '-o', str(runner)],
                            input=source, text=True, check=True, capture_output=True)
             subprocess.run([str(runner)], check=True, timeout=10)
+
+    def test_preset_f_reprojects_with_the_previous_camera(self):
+        parameters = (ROOT / 'engine/rr_frame_parameters.h').read_text()
+        helpers = parameters[parameters.index('using Mat4 ='):parameters.index('void putMat(')]
+        source = '#include <array>\n#include <cmath>\n#include <cassert>\n#include <utility>\n' + helpers + r'''
+int main() {
+    // The camera at 8000 5 0 looking along z, before that 1 to the left and turned by a quarter.
+    const Mat4 now{1,0,0,0, 0,1,0,0, 0,0,1,0, -8000,-5,0,1};
+    const Mat4 before{0,0,-1,0, 0,1,0,0, 1,0,0,0, 0,-5,7999,1};
+    const Mat4 still = viewFromCamera(now, now), moved = viewFromCamera(before, now);
+    for (int i = 12; i < 15; ++i) assert(std::fabs(still[i]) < 1e-9);
+    // 3 to the right of the camera and 2 ahead of it is 4 and 2 from the earlier one, which sees z as x and -x as z.
+    const double point[4] = {3, 0, 2, 1}, seen[4] = {2, 0, -4, 1};
+    for (int c = 0; c < 4; ++c) {
+        double v = 0;
+        for (int r = 0; r < 4; ++r) v += point[r] * moved[4 * r + c];
+        assert(std::fabs(v - seen[c]) < 1e-9);
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            runner = Path(temporary) / 'camera'
+            subprocess.run(['c++', '-O2', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', str(runner)],
+                           input=source, text=True, check=True, capture_output=True)
+            subprocess.run([str(runner)], check=True, timeout=10)
+        for engine in ('engine/runtime_rr2.inc', 'engine/d3d12/runtime_rr2_d3d12.inc'):
+            code = (ROOT / engine).read_text()
+            self.assertIn('putMat(p, 644, last);', code)
+            self.assertIn('putMat(p, 964, mul(last, toPixels));', code)

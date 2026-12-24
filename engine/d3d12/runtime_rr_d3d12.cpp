@@ -292,6 +292,10 @@ bool RModel::gfx11() const
 {
     return impl->gfx11 || (impl->f && impl->f->gfx11);
 }
+bool RModel::hasPost32() const
+{
+    return impl->f && impl->f->post1x;
+}
 uint32_t RModel::preset() const
 {
     return impl->preset;

@@ -117,7 +117,7 @@ fi
 OPTI_BUILD="${D4R_OPTISCALER_BUILD:-$("$ROOT/scripts/build_optiscaler_linux.sh")}"
 python3 "$ROOT/scripts/stage_optiscaler.py" --patched "$OPTI_BUILD" --boot "$ROOT/build/d4r_boot.dll" "$OPTI" "$STAGE"
 else
-  cp "$ROOT/packaging/d4r_asi_install.py" "$STAGE/d4r/d4r_asi_install.py"
+  cp "$ROOT/packaging/d4r_asi_install.py" "$ROOT/packaging/plugin.settings" "$STAGE/d4r/"
   # Same NGX exports and implementation, delivered through the ASI loader.
   # A custom plugin path requires placing this file in that existing folder.
   cp "$ROOT/build/d4r_nvngx.dll" "$STAGE/d4r.asi"

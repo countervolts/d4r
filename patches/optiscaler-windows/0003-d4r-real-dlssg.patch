@@ -14,10 +14,10 @@ d4r runs NVIDIA's own DLSS Frame Generation (nvngx_dlssg.dll) on AMD GPUs throug
 With ForceNvidia the menu offers real DLSSG and the restore keeps the architecture the NVAPI in use reported.
 ---
 diff --git a/OptiScaler/hooks/Streamline_Hooks.cpp b/OptiScaler/hooks/Streamline_Hooks.cpp
-index a4304ae8..fa6c32e6 100644
+index a7a26cfb..2bf7e303 100644
 --- a/OptiScaler/hooks/Streamline_Hooks.cpp
 +++ b/OptiScaler/hooks/Streamline_Hooks.cpp
-@@ -822,7 +822,10 @@ uint32_t StreamlineHooks::getSystemCapsArch(SystemCaps* altSystemCaps)
+@@ -992,7 +992,10 @@ uint32_t StreamlineHooks::getSystemCapsArch(SystemCaps* altSystemCaps)
      uint32_t highestArch = 0;
  
      auto primaryGpu = IdentifyGpu::getPrimaryGpu();
@@ -30,10 +30,10 @@ index a4304ae8..fa6c32e6 100644
          if (State::Instance().streamlineVersion.major > 1)
          {
 diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
-index 06f49c18..4f8a71de 100644
+index 24d34362..ef63b4b8 100644
 --- a/OptiScaler/menu/menu_common.cpp
 +++ b/OptiScaler/menu/menu_common.cpp
-@@ -3694,7 +3694,9 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
+@@ -4998,7 +4998,9 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
  
      // DLSSG output requirements
      auto constexpr dlssgOutputIndex = (uint32_t) FGOutput::DLSSG;
@@ -41,6 +41,6 @@ index 06f49c18..4f8a71de 100644
 +    // ForceNvidia: a replacement nvngx (d4r) runs NVIDIA's own DLSSG on this GPU
 +    const bool maySupportDlssg =
 +        primaryGpu.vendorId == VendorId::Nvidia || Config::Instance()->ForceNvidia.value_or_default();
-     const bool hasDlssgReplacement =
-         state.nukemsFgFileAvailable || state.artursFgFileAvailable || FfxApiProxy::IsFGReady(false);
- 
+     const bool hasDlssgReplacement = state.nukemsFgFileAvailable || state.artursFgFileAvailable ||
+                                      FfxApiProxy::IsFGReady(false) ||
+                                      !CustomProviders::List(CustomProviders::Kind::Dlssg).empty();

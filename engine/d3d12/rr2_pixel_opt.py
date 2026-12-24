@@ -4,7 +4,6 @@ The split gather, hybrid enc0/dec0_1, and reconstruction passes share generated
 bitcast, binary16-packing and FP8-encoding idioms. Proof-gated rewrites remove
 round trips, redundant masks and duplicate shared reads, and combine adjacent
 halfword buffer accesses at their original two-byte alignment.
-Texture.Load supplies the zero border natively, avoiding redundant bounds tests.
 
 Native float tanh replaces the FP64 OCML emulation. This is deliberately
 approximate: F prioritizes throughput rather than bit-identical arithmetic.
@@ -1131,22 +1130,6 @@ def _shift_guards(source):
     return source
 
 
-def _native_texture_loads(source):
-    """D3D Texture.Load returns zero in every component outside the texture."""
-    m = re.search(r'\bvec4\s+fetch0\(sampler2D t,\s*ivec2 c\)\s*\{', source)
-    if not m:
-        return source
-    start = m.end() - 1
-    end = _match(source, start)
-    expected = ('constboolout_=any(greaterThanEqual(uvec2(c),uvec2(textureSize(t,0))));'
-                'if(RR_ROBUST_IMAGES){constvec4v=texelFetch(t,c,0);'
-                'returnvec4(v.xyz,out_?0.0:v.w);}'
-                'returnout_?vec4(0.0):texelFetch(t,c,0);')
-    if ''.join(source[start + 1:end].split()) != expected:
-        return source
-    return source[:start] + '{ return texelFetch(t, c, 0); }' + source[end + 1:]
-
-
 def _native_tanh(source):
     """Avoid the FP64 polynomial in the hybrid decoder's per-pixel correction."""
     m = re.search(r'\bfloat\s+tanh_ocml\(float x\)\s*\{', source)
@@ -1853,7 +1836,6 @@ def optimize(source, stage, exact_only=False, fast_approx=False):
     """
     if not source or 'rr_wmma.hlsli' not in source:
         return source
-    source = _native_texture_loads(source)
     if not exact_only:
         source = _native_tanh(source)
     source = _dec01_qunorm8_exact(source, stage)

@@ -268,7 +268,10 @@ void GameDenoiser::record(ID3D12GraphicsCommandList *list, const GameFrameR &fra
         settings.reset = true;
     g.captureStart = false;
     g.engine.setFrame(images, settings, {frame.output.resource, frame.output.format});
-    g.flush(false);
+    // written once the last frame is recorded: writing in between would stall the game and stretch the motion between
+    // the recorded frames
+    if (g.captureLeft == 0 || g.pending.size() >= 64)
+        g.flush(false);
     CaptureFrame *capture = nullptr;
     if (capturing)
     {

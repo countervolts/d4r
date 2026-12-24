@@ -13,10 +13,10 @@ Build the limit of the perspective matrix for far -> infinity (regular and rever
 of near / far / vFov / aspect was unusable, and the first frame logs the camera values and depth flags.
 ---
 diff --git a/OptiScaler/framegen/dlssg/DLSSG_Common.cpp b/OptiScaler/framegen/dlssg/DLSSG_Common.cpp
-index 95ca8fc9..498f2650 100644
+index 576d0b9c..75600d34 100644
 --- a/OptiScaler/framegen/dlssg/DLSSG_Common.cpp
 +++ b/OptiScaler/framegen/dlssg/DLSSG_Common.cpp
-@@ -175,10 +175,18 @@ bool DLSSG_Common::SetConstants(int fIndex, uint32_t frameId, uint32_t mvWidth,
+@@ -247,10 +247,18 @@ bool DLSSG_Common::SetConstants(int fIndex, uint32_t frameId, uint32_t mvWidth,
          XMMATRIX clipToCameraView {};
  
          float vFov = _cameraVFov[fIndex];
@@ -38,7 +38,7 @@ index 95ca8fc9..498f2650 100644
          {
              if (XMScalarNearEqual(cameraNear, cameraFar, 0.00001f))
                  cameraFar++;
-@@ -189,14 +197,46 @@ bool DLSSG_Common::SetConstants(int fIndex, uint32_t frameId, uint32_t mvWidth,
+@@ -261,14 +269,46 @@ bool DLSSG_Common::SetConstants(int fIndex, uint32_t frameId, uint32_t mvWidth,
              auto projectionFar = IsInvertedDepth() ? cameraNear : cameraFar;
  
              cameraViewToClip =

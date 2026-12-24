@@ -64,6 +64,8 @@ void detect_engine_matrices(PFN_vkGetInstanceProcAddr instanceProc, VkInstance i
                 g_vk.float8 |= std::strcmp(extensions[index].extensionName, "VK_EXT_shader_float8") == 0;
     }
     auto features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(instanceProc(instance, "vkGetPhysicalDeviceFeatures2"));
+    if (!features2)
+        features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(instanceProc(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     auto matrices = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
         instanceProc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
     bool fp8 = false;
@@ -1784,6 +1786,9 @@ static bool vkhip_adapter(bool rdna4, bool amd, uint32_t& mach, bool& binaries, 
     mach = 0; binaries = false;
     auto properties = g_vk.instanceProc ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
         g_vk.instanceProc(g_vk.instance, "vkGetPhysicalDeviceProperties2")) : nullptr;
+    if (!properties && g_vk.instanceProc)   // an instance older than Vulkan 1.1
+        properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            g_vk.instanceProc(g_vk.instance, "vkGetPhysicalDeviceProperties2KHR"));
     if (!properties || !g_vk.deviceProc) return unavailable("Vulkan device properties unavailable");
     // The driver from VkPhysicalDeviceVulkan12Properties on a 1.2 device: OptiScaler's Vulkan spoofing rewrites
     // VkPhysicalDeviceDriverProperties (and the device name) to NVIDIA's for every caller in the game's process.

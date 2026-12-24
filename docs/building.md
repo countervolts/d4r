@@ -151,9 +151,17 @@ game-local OptiScaler installation. Its top-level entries are `d4r.asi`, `d4r/`,
 configured plugin folder. It omits OptiScaler's DLL/INI and does not require
 `D4R_OPTISCALER`. Running the installer once downloads NVIDIA's DLLs, builds the models,
 and calls `d4r/d4r_asi_install.py` (`packaging/d4r_asi_install.py`), which copies the
-D3D12 pair beside the game EXE and merges the NGX route into OptiScaler.ini with
-backups. `InitializeASI` only logs; nothing is set up at game launch. There is no
-Windows-side ASI package builder yet (`package_release_windows.sh` builds the proxy package).
+D3D12 pair beside the game EXE and connects OptiScaler.ini with backups: the keys in
+`packaging/plugin.settings` for an OptiScaler with Plugin API v3, the NGX route for 0.9.4.
+`InitializeASI` only logs; nothing is set up at game launch.
+
+On Windows, `D4R_INSTALL_MODE=asi scripts/package_release_windows.sh` builds
+`d4r-<version>-windows-asi.zip`: d4r as a plugin for a stock OptiScaler nightly
+(nightly-20261224 or newer) that the user already has. It holds nothing of OptiScaler and needs
+none of the `D4R_OPTISCALER*` inputs. `install.cmd` finds the game's OptiScaler, copies `d4r.asi`
+and `d4r/` into its plugin folder and sets the keys in `packaging/plugin.settings`
+(`packaging/windows/optiscaler_plugin.ps1`). `tests/test_windows_plugin_installer.py` covers the
+installer, and `tests/windows/test_asi_plugin.py` covers what `d4r.asi` registers.
 
 The build writes `build/d4r.asi`.
 See [ASI_README.txt](../packaging/ASI_README.txt).
@@ -172,7 +180,9 @@ The NVIDIA files are not covered by d4r's license; redistributing them is up to 
 
 ### The native Windows release
 
-`scripts/package_release_windows.sh` (Git Bash on Windows, with the tools of [windows-tools.md](windows-tools.md)) builds `d4r-<version>-windows.zip`, the counterpart of the installer variant for games on native Windows: the shim with its D3D12 engine, the CUDA bridge, NVAPI, ZLUDA, OptiScaler, the native kernels for the ZLUDA path (both packagers build them with `scripts/stage_native_kernels.sh`), `install.cmd`/`install.ps1`, `uninstall.cmd`/`uninstall.ps1` and the engine-model builder (`d4r/tools`, with glslang, dxc and the Visual C++ runtime glslang needs). Nothing of NVIDIA's except the texture kernels, as in the Linux release. `install.cmd` downloads the pinned DLLs and builds the engine's models on the user's machine (`packaging/build_engine_models.py`), with the user's Python or a private, pinned Python 3.14 with numpy.
+`scripts/package_release_windows.sh` (Git Bash on Windows, with the tools of [windows-tools.md](windows-tools.md)) builds `d4r-<version>-windows.zip`, the counterpart of the installer variant for games on native Windows: the shim with its D3D12 engine, the CUDA bridge, NVAPI, ZLUDA, OptiScaler, the native kernels for the ZLUDA path (both packagers build them with `scripts/stage_native_kernels.sh`), `install.cmd`/`install.ps1`, `uninstall.cmd`/`uninstall.ps1` and the engine-model builder (`d4r/tools`, with glslang, dxc and the Visual C++ runtime glslang needs). Nothing of NVIDIA's except the texture kernels, as in the Linux release. `install.cmd` downloads the pinned DLLs and builds the engine's models on the user's machine (`packaging/build_engine_models.py`), with the release's own Python 3.14 and numpy (`d4r/python`: python.org's embeddable zip and numpy's wheel, unmodified, at `install.ps1`'s pins; `D4R_PYTHON_DIR` names a folder that has them, otherwise the packager downloads them). A Python on the user's PC is never used.
+
+The builder runs the models side by side, as many as the free memory allows (`room()`: about 2 GB each, after leaving 2 GB or an eighth of the memory free), at below-normal priority; the test frames, the GPU's part, run first and one at a time. `D4R_MODEL_JOBS=N` sets the number of models at once, `D4R_DXC_JOBS=N` the shader compilers at once for each (`engine/shader_pool.py`). On success it leaves only the steps' logs and `timings.txt` in `%LOCALAPPDATA%\d4r\model-builds`; `--keep` keeps the captures and work folders too. It builds what the GPU loads: on RDNA 3 and 3.5 the `gfx11` Ray Reconstruction packages without the FP8 ones.
 
 ```sh
 D4R_ZLUDA_DIR=C:/path/to/zluda/target/release \
