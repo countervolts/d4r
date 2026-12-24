@@ -845,8 +845,12 @@ struct R2Engine
         qh = (ch + 1) / 2;
         const char *twEnv = std::getenv("D4R_RR2_TILE_W");
         const char *thEnv = std::getenv("D4R_RR2_TILE_H");
-        const uint32_t tileMaxW = (twEnv && *twEnv) ? std::max(64u, uint32_t(std::strtoul(twEnv, nullptr, 10))) : 3840u;
-        const uint32_t tileMaxH = (thEnv && *thEnv) ? std::max(64u, uint32_t(std::strtoul(thEnv, nullptr, 10))) : 2160u;
+        // RDNA4, output above 1440p: strips of the whole width and up to 1080 rows, one after the other, so that the
+        // downsampler finds a strip in the cache (RX 9070 XT, 4K output: 1041 -> 915 us against four 3840x2160 tiles).
+        // Up to 1440p one tile is as fast.
+        const bool strips = !model.gfx11 && ih > 2160 && iw <= 7680;
+        const uint32_t tileMaxW = (twEnv && *twEnv) ? std::max(64u, uint32_t(std::strtoul(twEnv, nullptr, 10))) : strips ? 7680u : 3840u;
+        const uint32_t tileMaxH = (thEnv && *thEnv) ? std::max(64u, uint32_t(std::strtoul(thEnv, nullptr, 10))) : strips ? 1080u : 2160u;
         nx = (iw + tileMaxW - 1u) / tileMaxW;
         ny = (ih + tileMaxH - 1u) / tileMaxH;
         for (uint32_t ty = 0; ty < ny; ++ty)
@@ -871,7 +875,7 @@ struct R2Engine
         if (tgEnv && *tgEnv)
             tileGroup = std::clamp(uint32_t(std::strtoul(tgEnv, nullptr, 10)), 1u, std::max(1u, tileCount));
         else
-            tileGroup = tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
+            tileGroup = strips ? 1 : tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
         const uint32_t slots = std::min(tileCount, 2u * tileGroup);
         const uint64_t arenaBytes = unit * R2ArenaUnits;
         // arena regions: the tile slots fit in dead space before the network's output, the gather records in the gaps
