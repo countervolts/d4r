@@ -284,6 +284,30 @@ def exposure_one_pass(source):
     return source.replace('void main()',_EXPOSURE_ATOMICS+'void main()',1)
 
 
+# The network stages that need no barrier before them (enc1 to dec1_1, as runtime_rr2.inc's R2ChainMask) and encoder 0, which
+# they start on: each also as <shader>_chain.dxil, whose windows wait for the previous stage's (d3d12/flow.hlsli).
+# rr-d3d12-chain.txt: "STAGE FILE BYTE", the flow words' place in the parameter block. D4R_RR2_CHAIN=0: none
+CHAIN_STAGES=('enc0','enc1','enc2','enc3','enc4','enc5','dec4_0','dec4_1','dec3_0','dec3_1','dec2_0','dec2_1','dec1_0','dec1_1')
+
+
+def chain_source(source, at):
+    arena='RWByteAddressBuffer rrB2 : register(u2);\n'
+    origin=re.compile(r'( *const int x0 = 8 \* int\(.*\) - int\(shift & 0xffffu\), y0 = 8 \* int\(.*\) - int\(shift >> 16u\);\n)')
+    tail='\n#define D4R_HLSL_INIT_CALL'
+    end=source.rfind('}',0,source.find(tail))
+    if source.count(arena)!=1 or len(origin.findall(source))!=1 or source.count('\nvoid main()')!=1 or source.count(tail)!=1:
+        raise ValueError('unexpected RR F stage source')
+    source=source[:end]+'    flowSignal(gl_LocalInvocationIndex, flowWindow);\n'+source[end:]
+    source=origin.sub(lambda m:m[1]+'    flowWindow = uint2(int2(x0, y0) + int2(shift & 0xffffu, shift >> 16u)) / 8u;   // (not always the group)\n    flowWait(gl_LocalInvocationIndex, x0, y0);\n',source)
+    return source.replace(arena,'globallycoherent '+arena+f"""#define FLOW_FLAGS rrB2
+#define FLOW_WORD(i) rrB0.Load({at}u + 4u * (i))
+#define FLOW_W int(rrB0.Load(0u))
+#define FLOW_H int(rrB0.Load(4u))
+#include "flow.hlsli"
+static uint2 flowWindow;
+""")
+
+
 def build_f(model, output, lines, compiler):
     import numpy as np
     from d3d12 import rr2_native_opt, rr2_pixel_opt
@@ -355,7 +379,7 @@ def build_f(model, output, lines, compiler):
         # 16x16 tiles the translator appends (D/E's builder does the same).
         return bool(blob) and len(blob)%256==0 and bool(re.search(
             r'coopMatLoad\s*\([^;]*\bw8\.w\b[^;]*gl_CooperativeMatrixLayoutRowMajor',source))
-    scratch=[];written=0;exposure=[]
+    scratch=[];written=0;exposure=[];chain=[]
     enc0_embed_offsets = None
     enc0_embed_active = False
     enc0_h = model/'native-work'/'enc0'/'rr2_stage.h'
@@ -464,6 +488,12 @@ def build_f(model, output, lines, compiler):
             stage_extra.append('-DD4R_RNE16_AGS_SCALAR=1')
         stage_opt = '-O3' if (is_win and not (f_exact and f_exact_unopt) and name in _F_O3_STAGES) else None
         compile_dxil(hlsl, output, compiler, wave, extra_defs=stage_extra, opt=stage_opt)
+        if is_win and name in CHAIN_STAGES and os.environ.get('D4R_RR2_CHAIN','1')!='0':
+            at=(max(args+8,112)+15)//16*16
+            chain_hlsl=output/(Path(shader).stem+'_chain.hlsl')
+            chain_hlsl.write_text(chain_source(translated,at))
+            compile_dxil(chain_hlsl, output, compiler, wave, extra_defs=stage_extra, opt=stage_opt)
+            chain.append(f'{name} {chain_hlsl.stem}.dxil {at}')
         # The output filter with a 16x28 cache: NGX's rr2_post_kernel_3_2, which runs below 4/3 scaling (DLAA and near-native),
         # is rr2_post_kernel with a larger cache (15x27) and otherwise the same. Also for D4R_RR2_POST_SCALE=1, with down_1x.
         if is_win and name == 'post':
@@ -498,6 +528,8 @@ def build_f(model, output, lines, compiler):
     compile_dxil(hlsl,output,compiler,64 if '-DD4R_VKD3D=1' in _TARGET_DEFINES else 32)
     exposure.append('exposure_f2.dxil')
     (output/'rr-d3d12.txt').write_text('D4RRDX01\n'+'\n'.join(scratch)+'\n',newline='\n')
+    (output/'rr-d3d12-chain.txt').unlink(missing_ok=True)
+    if chain:(output/'rr-d3d12-chain.txt').write_text('\n'.join(chain)+'\n',newline='\n')
     arith = ('gfx12 exact' if f_exact else
              'gfx12 fast_approx' if fast_approx else
              'gfx12 safe_quant_none vo_sec1' if (safe_quant_none and os.environ.get('D4R_F_NO_VO') != '1') else

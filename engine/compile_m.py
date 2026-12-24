@@ -281,6 +281,10 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
                 '-I', str(HERE / 'd3d12'), f'-DC={C}', f'-DNH={heads}', f'-DKIND={kind}', f'-DXC={NPM or CIN or 16}',
                 *exact, *ags, *schedule, *os.environ.get('M_D3D12_DEFS', '').split(), str(HERE / 'd3d12' / 'layer_m.hlsl')]
         shader_pool.run(args + ['-Fo', str(output / (out + '.dxil'))])
+        # the same layer without barriers to its neighbours (d3d12/flow.hlsli; preset M on AMD's driver); M_CHAIN=0: none
+        (output / (out + '_chain.dxil')).unlink(missing_ok=True)
+        if target == 'windows' and not preset_l and os.environ.get('M_CHAIN', '1') != '0':
+            shader_pool.run(args + ['-DM_CHAIN=1', '-Fo', str(output / (out + '_chain.dxil'))])
         # L's input and expansion stages again with the token buffers in NGX's plane layout, for the native HIP network
         # (layer_m.hlsl PLANES; the same flags as the stage above, as the SPIR-V plane builds are layer_m.comp's)
         if preset_l and name in ('enc0l', 'dec0l'):

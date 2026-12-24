@@ -22,7 +22,15 @@
 #define PREFETCH_N (C / 16)
 #endif
 
+// K_CHAIN: no barrier before or after this layer where the runtime says so; its windows wait for the previous layer's
+// (flow.hlsli). The eight words follow the tensor offsets.
+#if K_CHAIN
+#define K_COHERENT globallycoherent
+struct LayerConstants { int4 shape; uint4 offsets[27]; uint4 flow[2]; };
+#else
+#define K_COHERENT
 struct LayerConstants { int4 shape; uint4 offsets[27]; };
+#endif
 ConstantBuffer<LayerConstants> layerConstants : register(b0);
 #define pW layerConstants.shape.x
 #define pH layerConstants.shape.y
@@ -31,13 +39,21 @@ ConstantBuffer<LayerConstants> layerConstants : register(b0);
 #define WEIGHT_OFFSET(i) layerConstants.offsets[(i) / 4u][(i) % 4u]
 
 ByteAddressBuffer wb_w : register(t1);
-RWByteAddressBuffer inb_b : register(u2);
-RWByteAddressBuffer skb_b : register(u3);
-RWByteAddressBuffer out0_b : register(u4);
+K_COHERENT RWByteAddressBuffer inb_b : register(u2);
+K_COHERENT RWByteAddressBuffer skb_b : register(u3);
+K_COHERENT RWByteAddressBuffer out0_b : register(u4);
 #if HEAD && D4R_DEC0_TOKOUT
 RWTexture2D<float4> tokOut : register(u5);
 #else
-RWByteAddressBuffer out1_b : register(u5);
+K_COHERENT RWByteAddressBuffer out1_b : register(u5);
+#endif
+#if K_CHAIN
+globallycoherent RWByteAddressBuffer flowFlags : register(u6);
+#define FLOW_FLAGS flowFlags
+#define FLOW_WORD(i) layerConstants.flow[(i) / 4u][(i) % 4u]
+#define FLOW_W pW
+#define FLOW_H pH
+#include "flow.hlsli"
 #endif
 
 #define SQ (32 + PADT)
@@ -196,6 +212,9 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     const uint row = lane & 15u, hf = lane >> 4;
     const uint ch0 = hf * 8u;
     const int X0 = 8 * int(wgid.x) - pSx, Y0 = 8 * int(wgid.y) - pSy;
+#if K_CHAIN
+    flowWait(lid.x, X0, Y0);
+#endif
 
 #define FORW [unroll] for (uint w = 0u; w < uint(TPW); ++w)
 #define WINV const uint mt = mt0 + w, tok = 16u * mt + row; const int ty = Y0 + int(tok >> 3), tx = X0 + int(tok & 7u);
@@ -742,5 +761,8 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
             }
         }
     }
+#endif
+#if K_CHAIN
+    flowSignal(lid.x, wgid.xy);
 #endif
 }
