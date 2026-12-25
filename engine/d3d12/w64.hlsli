@@ -12,11 +12,13 @@
 #define FOR(i, n) [unroll] for (uint i = 0u; i < uint(n); ++i)
 
 static uint lane, col, cb;
+static uint opaqueWord;      // 0, of which the driver knows no bit: a constant added to a sum with it stays the instruction's offset, not an OR
 static uint opaqueZero;      // 0 (the driver does not know): keeps it from unrolling the loops over heads and branches
 void lanes(uint2 group)
 {
-    lane = WaveGetLaneIndex(); col = lane & 15u; cb = ((lane & 16u) >> 1) | ((lane & 32u) >> 3);
     opaqueZero = group.x >> 31;
+    opaqueWord = group.x >> 16;
+    lane = WaveGetLaneIndex(); col = lane & 15u; cb = (((lane & 16u) >> 1) | ((lane & 32u) >> 3)) + opaqueWord;
 }
 #define ROLLED(i, n) [loop] for (uint i = 0u; i < uint(n) + opaqueZero; ++i)
 // Two waves a SIMD do not hide a load that each of them waits for, so the weights of a step are asked for while the step

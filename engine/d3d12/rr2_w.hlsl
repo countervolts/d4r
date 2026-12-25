@@ -1,22 +1,16 @@
-// ../rr/rr2_w.comp with RR2_LEAN, RR2_WAVE64, RR2_TILE, RR2_QK16 and RR2_VO for AMD's D3D12 driver: preset F's 32-channel stages
+// ../rr/rr2_w.comp with RR2_LEAN, RR2_WAVE64 and RR2_TILE for AMD's D3D12 driver: preset F's 32-channel stages
 // with one 64-lane wave per 8x8-token window, a token a pixel. KIND 4 is encoder 0 with NVIDIA's feature gather and guide
 // around its block (rr2_gather64.hlsli), KIND 2 decoder 0's first kernel, KIND 5 its second with the tail behind it
-// (rr2_tail64.hlsli). See rr2_x.hlsl for what differs from the GLSL. The weights are the folded ones of compile_rr2.py's
-// Linux build (D4R_RR2_FOLD): 16 of a head's 32 query and key directions, and the value and output projections in one.
+// (rr2_tail64.hlsli). See rr2_x.hlsl for what differs from the GLSL. The attention is the whole one, not the Linux build's
+// folded one (compile_rr2.py D4R_RR2_FOLD: 16 of a head's 32 query and key directions, the value and output projections in
+// one): folded, these stages' outputs have other means, which tints a still picture by up to 0.4 / 255 a channel.
 #include "rr2_stage.h"
+groupshared uint SM[1280];    // KIND 2: the expansion, 4: the features; then the scores; then the output's twelve pairs of channels per pixel
 #include "rr64.hlsli"
 #if !(KIND == 2 || KIND == 4 || KIND == 5) || C != 32
 #error rr2_w.hlsl: a 32-channel stage
 #endif
-#ifndef RR2_QK16        // 1: the first 16 of a head's 32 query and key directions (the weights must be rotated for it)
-#define RR2_QK16 1
-#endif
-static const uint MT = 2u, QKC = RR2_QK16 ? 1u : 2u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
-#if KIND == 2
-groupshared uint SM[640];     // the expansion; then the scores
-#else
-groupshared uint SM[768];     // the features; then the scores; then the output's twelve pairs of channels per pixel
-#endif
+static const uint MT = 2u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
 #if KIND == 4
 groupshared float4 HD[64];    // the guide head per pixel
 #include "rr2_gather64.hlsli"
@@ -104,12 +98,12 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 #endif
     ROLLED(hd, NH) {
         const uint hw = RW + HEAD * hd, hv = RW + HEADX * hd, hf = 4u * cb + 64u * col + HEAD * hd;
-        uint key[4][QKC], val[2][4], wk[QKC][MT], wv_[2][MT];
-        FOR(kt, MT) { FOR(d, QKC) wk[d][kt] = TA(hw, W_WQK0, C, d, kt); FOR(c, 2) wv_[c][kt] = TV(hv, kt, c); }
+        uint key[4][2], val[2][4], wk[2][MT], wv_[2][MT], o[4][2];
+        FOR(kt, MT) { FOR(d, 2) wk[d][kt] = TA(hw, W_WQK0, C, d, kt); FOR(c, 2) wv_[c][kt] = TV(hv, kt, c); }
         float4 pos[5];
         FOR(kt, 5) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + (kt == 4u ? 9u : kt * 4u) * 1024u)));
         FOR(n, 4) {
-            FOR(d, QKC) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[d][0], x[n][0], wk[d][1], x[n][1]));
+            FOR(d, 2) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[d][0], x[n][0], wk[d][1], x[n][1]));
             FOR(c, 2) val[c][n] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), x[n][0], wv_[c][0], x[n][1], wv_[c][1]));
         }
         FOR(wv, 4) {
@@ -120,7 +114,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                     e[kt] = scoreGet(wv, kt);
                 } else {
                     float4 s = pos[kt == 2u && wv == 1u ? 4u : kt - wv];
-                    FOR(d, QKC) s = mma(key[kt][d], key[wv][d], s);
+                    FOR(d, 2) s = mma(key[kt][d], key[wv][d], s);
                     e[kt] = softmaxE(s);
                     if (kt > wv) scorePut(kt, wv, e[kt]);
                 }
@@ -128,9 +122,12 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             const float r = 1.0 / columnSum((e[0] + e[1]) + (e[2] + e[3]));
             uint p[4];
             FOR(kt, 4) p[kt] = q8(e[kt] * r);
-            FOR(c, 2) AT[wv][c] = k32(k32(AT[wv][c], val[c][0], p[0], val[c][1], p[1]), val[c][2], p[2], val[c][3], p[3]);
+            FOR(c, 2) o[wv][c] = q8(k32(k32(float4(0.0, 0.0, 0.0, 0.0), val[c][0], p[0], val[c][1], p[1]), val[c][2], p[2], val[c][3], p[3]));
         }
         WAVE_SYNC
+        uint wo[MT][2];
+        FOR(m, MT) FOR(c, 2) wo[m][c] = TA(hw, W_WO0, 32, m, c);
+        FOR(m, MT) FOR(wv, 4) AT[wv][m] = k32(AT[wv][m], wo[m][0], o[wv][0], wo[m][1], o[wv][1]);
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2

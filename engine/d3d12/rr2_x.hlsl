@@ -5,12 +5,12 @@
 //   - the guide is f32 up to its one rounding at the end
 // compile_rr_dxil.py builds it with the stage's rr2_stage.h.
 #include "rr2_stage.h"
+groupshared uint SM[C > 80 ? 16 * C : 1280];        // KIND 2: the expansion; then the scores; then the merge's rows
 #include "rr64.hlsli"
 #if KIND > 3 || (C != 32 && C != 64 && C != 96 && C != 128)
 #error rr2_x.hlsl: a 64-, 96- or 128-channel stage
 #endif
 static const uint MT = uint(C) / 16u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
-groupshared uint SM[16 * C];        // KIND 2: the expansion; then the scores; then the merge's rows
 #if KIND != 2
 groupshared float4 HV[64];          // the guide head per token, then the guide output
 #endif
