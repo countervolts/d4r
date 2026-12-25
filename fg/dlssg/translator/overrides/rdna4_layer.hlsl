@@ -112,13 +112,15 @@ void nvx_main()
     uint4 B[S];
     [unroll] for (s = 0u; s < WIN; ++s) B[s] = weight(wbase, s);
     const float bias = f16tof32(uint(nvx_mem.Load<uint16_t>(bat)));
-    // a lane's outputs: channels 2 n, 2 n + 1 (n = col / 2) of pixels i0 .. i0 + 3
-    const uint odd = lane & 1u, i0 = hf * 8u + odd * 4u, oat = ((uint(y0) * rowo + uint(x0) + i0) * cpo + T * 8u + (col >> 1)) * 4u;
+    // a lane's outputs: channels 2 n, 2 n + 1 (n = col / 2) of pixels i0 .. i0 + 3, transposed to 4 channel pairs (uint4) of pixel i0 + k4
+    const uint odd = lane & 1u, i0 = hf * 8u + odd * 4u, k4 = (col >> 1) & 3u, hc = col >> 3;
+    const uint oat4 = ((uint(y0) * rowo + uint(x0) + i0 + k4) * cpo + T * 8u + hc * 4u) * 4u;
 #if RESIDUAL
-    const uint rbase = nvx_off(nvx_p64(P_RES)) + oat;
+    const uint rbase = nvx_off(nvx_p64(P_RES)) + oat4;
     const bool residual = nvx_p32(P_RESON) == 1u;
     uint4 Q[R];
-    [unroll] for (r = 0u; r < R; ++r) [unroll] for (j = 0u; j < 4u; ++j) Q[r][j] = residual ? nvx_mem.Load(rbase + (r * rowo + j) * cpo * 4u) : 0u;
+    [unroll] for (r = 0u; r < R; ++r)
+        Q[r] = (residual && x0 + int(i0 + k4) < Wo && y0 + int(r) < Ho) ? nvx_mem.Load4(rbase + r * rowo * cpo * 4u) : uint4(0u, 0u, 0u, 0u);
 #endif
 #if KS == 1
     [unroll] for (r = 0u; r < R; ++r) [unroll] for (s = 0u; s < S; ++s)
@@ -164,7 +166,8 @@ void nvx_main()
             if (CLAMP) m[r][j] = packFloat2x16(min(max(unpackFloat2x16(m[r][j]), -k6), k6));
         }
     }
-    // the stores: a lane trades half of its pixels for the same pixels of the pair's other channel (lane ^ 1)
+    // the stores: a lane trades half of its pixels for the same pixels of the pair's other channel (lane ^ 1),
+    // then 4 lanes transpose 4 pixels x 4 channel pairs via ^2 / ^4 shuffles into one 128-bit Store4 per lane
     const uint out_ = nvx_offw(nvx_p64(P_OUT));
 #if POOL
     const float16_t k025 = uint16BitsToFloat16(nvx_f2h(0.25f));
@@ -176,24 +179,28 @@ void nvx_main()
             q[j] = packFloat2x16(f16vec2((((a.x + a.y) + b.x) + b.y) * k025, 0.0));
         }
         const uint x = (q[0] & 0xffffu) | (q[1] << 16), y = (q[2] & 0xffffu) | (q[3] << 16);
-        const uint other = WaveReadLaneAt(odd != 0u ? x : y, WaveGetLaneIndex() ^ 1u);
+        const uint other = WaveReadLaneAt(odd != 0u ? x : y, lane ^ 1u);
         const uint2 o = odd != 0u ? pairs(other, y) : pairs(x, other);
-        const uint Y = (uint(y0) + r) / 2u, at = out_ + ((Y * rowo + X) * cpo + T * 8u + (col >> 1)) * 4u;
-        if (int(Y) < Ho && int(X) < Wo) nvx_mem.Store(at, o.x);
-        if (int(Y) < Ho && int(X) + 1 < Wo) nvx_mem.Store(at + cpo * 4u, o.y);
+        const uint r1 = WaveReadLaneAt((k4 & 1u) != 0u ? o.x : o.y, lane ^ 2u);
+        const uint2 a2 = (k4 & 1u) != 0u ? uint2(r1, o.y) : uint2(o.x, r1);
+        const uint2 r2 = WaveReadLaneAt(a2, lane ^ 4u);
+        const uint Y = (uint(y0) + r) / 2u, Xp = X + (k4 & 1u);
+        const uint at = out_ + ((Y * rowo + Xp) * cpo + T * 8u + hc * 4u) * 4u;
+        if ((k4 & 2u) == 0u && int(Y) < Ho && int(Xp) < Wo) nvx_mem.Store4(at, uint4(a2.x, a2.y, r2.x, r2.y));
     }
 #else
     [unroll] for (r = 0u; r < R; ++r) {
         const uint2 x = uint2(m[r][0], m[r][1]), y = uint2(m[r][2], m[r][3]);
-        const uint2 other = WaveReadLaneAt(odd != 0u ? x : y, WaveGetLaneIndex() ^ 1u);
+        const uint2 other = WaveReadLaneAt(odd != 0u ? x : y, lane ^ 1u);
         const uint4 o = odd != 0u ? uint4(pairs(other.x, y.x), pairs(other.y, y.y)) : uint4(pairs(x.x, other.x), pairs(x.y, other.y));
-        [unroll] for (j = 0u; j < 4u; ++j) {
-            uint v = o[j];
+        const uint2 r1 = WaveReadLaneAt((k4 & 1u) != 0u ? uint2(o.x, o.z) : uint2(o.y, o.w), lane ^ 2u);
+        const uint4 a4 = (k4 & 1u) != 0u ? uint4(r1.x, o.y, r1.y, o.w) : uint4(o.x, r1.x, o.z, r1.y);
+        const uint2 r2 = WaveReadLaneAt((k4 & 2u) != 0u ? a4.xy : a4.zw, lane ^ 4u);
+        uint4 st = (k4 & 2u) != 0u ? uint4(r2.x, r2.y, a4.z, a4.w) : uint4(a4.x, a4.y, r2.x, r2.y);
 #if RESIDUAL
-            v = packFloat2x16(unpackFloat2x16(v) + unpackFloat2x16(Q[r][j]));
+        [unroll] for (j = 0u; j < 4u; ++j) st[j] = packFloat2x16(unpackFloat2x16(st[j]) + unpackFloat2x16(Q[r][j]));
 #endif
-            if (x0 + int(i0 + j) < Wo && y0 + int(r) < Ho) nvx_mem.Store(out_ + oat + (r * rowo + j) * cpo * 4u, v);
-        }
+        if (x0 + int(i0 + k4) < Wo && y0 + int(r) < Ho) nvx_mem.Store4(out_ + oat4 + r * rowo * cpo * 4u, st);
     }
 #endif
 }

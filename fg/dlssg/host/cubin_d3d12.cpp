@@ -1796,9 +1796,10 @@ struct Chain {
     bool dxBound = false;
     uint32_t dxCbChunk = 0, dxCbUsed = 0;   // the segment's parameters: the chunk and the bytes taken of it
     bool dxNeedsBarrier = false;
-    uint64_t dxSpan = 0;
+    uint64_t dxSpan = 0, dxSpanSize = 0;
     ID3D12Resource* dxSpanRes = nullptr;
     ID3D12PipelineState* dxPso = nullptr;
+    std::vector<ID3D12Resource*> dxCleared;   // resources cleared back-to-back without intervening launches
     D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     BoundState state;
     std::vector<Batch*> batches;   // batches[k] runs after part k-1 (part -1 = the list itself)
@@ -2049,8 +2050,10 @@ void leaveDx(Chain* c, List* t)
     c->dxBound = false;
     c->dxNeedsBarrier = false;
     c->dxSpan = 0;
+    c->dxSpanSize = 0;
     c->dxSpanRes = nullptr;
     c->dxPso = nullptr;
+    c->dxCleared.clear();
     if (t) {
         if (needBar) dxUavBarrier(t, heap);
         replay(c, t);
@@ -2341,7 +2344,9 @@ Chain* chainFor(List* list, bool create)
         c.dxBound = false;
         c.dxNeedsBarrier = false;
         c.dxSpan = 0;
+        c.dxSpanSize = 0;
         c.dxPso = nullptr;
+        c.dxCleared.clear();
         c.type = list->GetType();
         c.state = BoundState{};
         c.batches.clear();
@@ -2361,7 +2366,9 @@ void finishChain(Chain* c)
     c->dxBound = false;
     c->dxNeedsBarrier = false;
     c->dxSpan = 0;
+    c->dxSpanSize = 0;
     c->dxPso = nullptr;
+    c->dxCleared.clear();
     c->list.store(nullptr, std::memory_order_release);
     c->target.store(nullptr);
     c->batches.clear();
@@ -3387,12 +3394,14 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
         orig<SetView>(t, 41)(t, 3, span);   // AMD's intrinsic slot (WMMA); the driver reads the operations, not the buffer
         c->dxBound = true;
         c->dxSpan = span;
+        c->dxSpanSize = spanSize;
         c->dxSpanRes = spanRes;
         c->dxPso = nullptr;
     } else if (span != c->dxSpan) {
         orig<SetView>(t, 41)(t, 1, span);
         orig<SetView>(t, 41)(t, 3, span);
         c->dxSpan = span;
+        c->dxSpanSize = spanSize;
     }
     if (pso != c->dxPso) {
         orig<SetPso>(t, 25)(t, pso);
@@ -3402,6 +3411,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     orig<Disp>(t, 14)(t, grid[0], grid[1], grid[2]);
     if (g_cfg.kernelTiming) dxStamp(t, &fn);
     c->dxNeedsBarrier = true;
+    c->dxCleared.clear();
     if (g_splitLog) c->trace += " D:" + fn.name.substr(0, 40);
     if (g_cfg.trace || g.dxLaunches < 4)   // [Host] Trace: every launch, not only the first four
         logf("DXIL route: %s grid %ux%ux%u block %ux%ux%u", fn.name.c_str(), grid[0], grid[1], grid[2], block[0], block[1], block[2]);
@@ -4035,6 +4045,213 @@ bool recordClear(Chain* c, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource* res,
     return true;
 }
 
+// DXIL in-segment UAV clear: avoids leaveDx() + SetDescriptorHeaps switch + D3D12 ClearUnorderedAccessView stall
+static const char kDxClearHlsl[] = R"NVX(#define NVX_RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), CBV(b0), UAV(u0), SRV(t0), UAV(u0, space = 2147420894)"
+cbuffer C : register(b0) { uint p0; uint p1; uint p2; uint mode; uint v0; uint v1; uint v2; uint v3; };
+RWByteAddressBuffer mem : register(u0);
+[RootSignature(NVX_RS)]
+[WaveSize(64)] [numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (mode == 3u) {
+        uint idx = (id.y * 65535u + id.x) * 4u;
+        uint4 val = uint4(v0, v1, v2, v3);
+        if (idx + 4u <= p1) {
+            mem.Store4(p0 + idx * 4u, val);
+        } else {
+            for (uint k = 0u; k < 4u && idx + k < p1; ++k)
+                mem.Store(p0 + (idx + k) * 4u, val[k]);
+        }
+        return;
+    }
+    uint x = (id.x >> 6) * 8u + (id.x & 7u);
+    uint y = id.y * 8u + ((id.x >> 3) & 7u);
+    if (x >= p1 || y >= p2) return;
+    if (mode == 0u) { RWTexture2D<float4> img = ResourceDescriptorHeap[p0]; img[uint2(x, y)] = asfloat(uint4(v0, v1, v2, v3)); }
+    else if (mode == 1u) { RWTexture2D<uint4> img = ResourceDescriptorHeap[p0]; img[uint2(x, y)] = uint4(v0, v1, v2, v3); }
+    else { RWTexture2D<int4> img = ResourceDescriptorHeap[p0]; img[uint2(x, y)] = asint(uint4(v0, v1, v2, v3)); }
+}
+)NVX";
+
+ID3D12PipelineState* dxClearPipeline()
+{
+    static bool tried = false;
+    static ID3D12PipelineState* pso = nullptr;
+    if (tried) return pso;
+    tried = true;
+    if (!g.dxOk || !g.dxRs) return nullptr;
+    std::string out = g_dxDirS + "/dx_clear_v1.dxil";
+    std::vector<uint8_t> blob;
+    if (!readFile(out, blob)) {
+        if (g_dxc.empty()) return nullptr;
+        std::string src = g_dxDirS + "/dx_clear_v1.hlsl";
+        HANDLE f = CreateFileW(wide(src).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return nullptr;
+        DWORD w = 0;
+        WriteFile(f, kDxClearHlsl, (DWORD)strlen(kDxClearHlsl), &w, nullptr);
+        CloseHandle(f);
+        if (!runDxc("-T cs_6_6 -E main -HV 2021 -Fo \"" + out + "\" \"" + src + "\"") || !readFile(out, blob)) {
+            logf("DXIL clear: compiling %s failed", src.c_str());
+            return nullptr;
+        }
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g.dxRs;
+    pd.CS = {blob.data(), blob.size()};
+    HRESULT hr = g.d3d->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+    if (FAILED(hr)) {
+        logf("DXIL clear: PSO failed (0x%08lx)", (unsigned long)hr);
+        pso = nullptr;
+    } else {
+        logf("DXIL clear: PSO ready");
+    }
+    return pso;
+}
+
+bool dxRecordClear(Chain* c, List* t, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource* res, const void* values, bool isFloat)
+{
+    if (c->closed || !c->dxBound || !res || !t) return false;
+    ViewRec v;
+    if (!lookupView(cpu.ptr, v) || !v.uav || v.res != res) return false;
+    D3D12_RESOURCE_DESC rd = res->GetDesc();
+    uint32_t vals[4];
+    memcpy(vals, values, sizeof vals);
+
+    uint32_t cbData[8] = {};
+    uint32_t gx = 0, gy = 0;
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (!v.hasDesc || v.uavDesc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER || v.uavDesc.Buffer.StructureByteStride)
+            return false;
+        DXGI_FORMAT f = v.uavDesc.Format;
+        bool raw = (v.uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        uint32_t comps = 0;
+        bool fmtFloat = false;
+        if (raw) {
+            if (f != DXGI_FORMAT_R32_TYPELESS) return false;
+            comps = 1;
+        } else if (f == DXGI_FORMAT_R32_UINT || f == DXGI_FORMAT_R32_SINT || f == DXGI_FORMAT_R32_FLOAT) {
+            comps = 1; fmtFloat = (f == DXGI_FORMAT_R32_FLOAT);
+        } else if (f == DXGI_FORMAT_R32G32_UINT || f == DXGI_FORMAT_R32G32_SINT || f == DXGI_FORMAT_R32G32_FLOAT) {
+            comps = 2; fmtFloat = (f == DXGI_FORMAT_R32G32_FLOAT);
+        } else if (f == DXGI_FORMAT_R32G32B32A32_UINT || f == DXGI_FORMAT_R32G32B32A32_SINT || f == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+            comps = 4; fmtFloat = (f == DXGI_FORMAT_R32G32B32A32_FLOAT);
+        } else {
+            return false;
+        }
+        if (isFloat ? !fmtFloat : (fmtFloat && (vals[0] | (comps > 1 ? vals[1] : 0u) | (comps > 2 ? (vals[2] | vals[3]) : 0u)) != 0))
+            return false;
+        uint64_t first = v.uavDesc.Buffer.FirstElement, n = v.uavDesc.Buffer.NumElements;
+        uint64_t bytes = n * comps * 4ull;
+        if (!n || (first + n) * comps * 4ull > rd.Width) return false;
+        uint64_t addr = res->GetGPUVirtualAddress() + first * comps * 4ull;
+        if (addr < c->dxSpan || addr + bytes > c->dxSpan + c->dxSpanSize) return false;
+        uint64_t words = n * comps;
+        if (words > 0xffffffffull) return false;
+        uint32_t v0 = vals[0], v1 = comps >= 2 ? vals[1] : vals[0];
+        uint32_t v2 = comps == 4 ? vals[2] : v0, v3 = comps == 4 ? vals[3] : v1;
+        cbData[0] = (uint32_t)(addr - c->dxSpan);
+        cbData[1] = (uint32_t)words;
+        cbData[2] = 0;
+        cbData[3] = 3u;
+        cbData[4] = v0; cbData[5] = v1; cbData[6] = v2; cbData[7] = v3;
+        uint64_t quads = (words + 3ull) / 4ull;
+        uint64_t groups = (quads + 63ull) / 64ull;
+        gx = (uint32_t)std::min<uint64_t>(groups, 65535ull);
+        gy = (uint32_t)((groups + gx - 1ull) / gx);
+    } else if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.SampleDesc.Count == 1) {
+        if (v.hasDesc && (v.uavDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || v.uavDesc.Texture2D.PlaneSlice != 0))
+            return false;
+        if (!v.hasDesc && rd.DepthOrArraySize != 1) return false;
+        DXGI_FORMAT fmt = v.hasDesc && v.uavDesc.Format != DXGI_FORMAT_UNKNOWN ? v.uavDesc.Format : rd.Format;
+        int kind = clearKind(fmt);
+        if (kind < 0) return false;
+        uint32_t mode;
+        if (isFloat) {
+            if (kind != 0) return false;
+            mode = 0;
+        } else if (kind == 0) {
+            if (vals[0] | vals[1] | vals[2] | vals[3]) return false;
+            mode = 0;
+        } else {
+            mode = (uint32_t)kind;
+        }
+        static std::map<DXGI_FORMAT, bool> storable;
+        auto st = storable.find(fmt);
+        if (st == storable.end()) {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{fmt};
+            bool ok = SUCCEEDED(g.d3d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) &&
+                      (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+            st = storable.emplace(fmt, ok).first;
+        }
+        if (!st->second) return false;
+        uint32_t slot = viewSlot(cpu, true);
+        if (!slot) return false;
+        uint32_t mip = v.hasDesc ? v.uavDesc.Texture2D.MipSlice : 0;
+        uint32_t w = std::max<uint32_t>(1, (uint32_t)(rd.Width >> mip)), h = std::max<uint32_t>(1, rd.Height >> mip);
+        cbData[0] = 65536u + slot;
+        cbData[1] = w;
+        cbData[2] = h;
+        cbData[3] = mode;
+        cbData[4] = vals[0]; cbData[5] = vals[1]; cbData[6] = vals[2]; cbData[7] = vals[3];
+        gx = (w + 7u) / 8u;
+        gy = (h + 7u) / 8u;
+    } else {
+        return false;
+    }
+
+    ID3D12PipelineState* pso = dxClearPipeline();
+    if (!pso) return false;
+
+    using Copy = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
+    using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
+    using SetPso = void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
+    using SetView = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+    using Disp = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
+
+    const uint32_t cbBytes = 256u;
+    ID3D12Resource* cbNew = nullptr;
+    if (c->dxCbUsed + cbBytes > kCbChunk) {
+        c->dxCbChunk = (uint32_t)(g.dxCbNext++ % kCbChunks);
+        c->dxCbUsed = 0;
+        if (!g.dxCbGpu.empty()) {
+            cbNew = g.dxCbGpu[c->dxCbChunk];
+            orig<Copy>(t, 15)(t, cbNew, 0, g.dxCb, (uint64_t)c->dxCbChunk * kCbChunk, kCbChunk);
+        }
+    }
+    const uint64_t chunkAt = (uint64_t)c->dxCbChunk * kCbChunk;
+    uint8_t* cb = g.dxCbMap + chunkAt + c->dxCbUsed;
+    const D3D12_GPU_VIRTUAL_ADDRESS cbAddress =
+        (g.dxCbGpu.empty() ? g.dxCb->GetGPUVirtualAddress() + chunkAt : g.dxCbGpu[c->dxCbChunk]->GetGPUVirtualAddress()) + c->dxCbUsed;
+    c->dxCbUsed += cbBytes;
+    memcpy(cb, cbData, sizeof cbData);
+
+    // Consecutive clears of distinct resources can run in parallel without an intervening UAV barrier
+    const bool consecutiveDistinct = !c->dxCleared.empty() &&
+                                     std::find(c->dxCleared.begin(), c->dxCleared.end(), res) == c->dxCleared.end();
+    D3D12_RESOURCE_BARRIER before[2] = {};
+    UINT barriers = 0;
+    if (c->dxNeedsBarrier && !consecutiveDistinct) before[barriers++].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    if (cbNew) {
+        before[barriers].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        before[barriers++].Transition = {cbNew, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+    }
+    if (barriers) orig<Barrier>(t, 26)(t, barriers, before);
+    if (pso != c->dxPso) {
+        orig<SetPso>(t, 25)(t, pso);
+        c->dxPso = pso;
+    }
+    orig<SetView>(t, 37)(t, 0, cbAddress);
+    orig<Disp>(t, 14)(t, gx, gy, 1);
+    c->dxNeedsBarrier = true;
+    c->dxCleared.push_back(res);
+    static uint64_t dxClears = 0;
+    if (dxClears++ < 8)
+        logf("DXIL clear (%s) of %s %p (%ux%u, mode %u)%s", isFloat ? "float" : "uint",
+             rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? "buffer" : "tex2d", (void*)res, gx, gy, cbData[3],
+             consecutiveDistinct ? " [parallel]" : "");
+    return true;
+}
+
 template <bool Float>
 void STDMETHODCALLTYPE sClearUav(List* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
                                  ID3D12Resource* res, const void* values, UINT nrects, const D3D12_RECT* rects)
@@ -4045,7 +4262,7 @@ void STDMETHODCALLTYPE sClearUav(List* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3
         c->slotCalls[kSlot]++;
         if (g_cfg.vkClears && nrects == 0 && values) {
             std::lock_guard<std::recursive_mutex> l(g_lock);
-            if (recordClear(c, cpu, res, values, Float)) {
+            if (dxRecordClear(c, t, cpu, res, values, Float) || recordClear(c, cpu, res, values, Float)) {
                 if (g_splitLog) c->trace += Float ? " C50" : " C49";
                 return;
             }

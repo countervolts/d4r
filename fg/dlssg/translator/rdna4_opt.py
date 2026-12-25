@@ -183,8 +183,103 @@ def _7947(s, fast):
     return wave64(s, '7947c805')
 
 
+SUST_IMG_U_HELPER = '\nRWTexture2D<float4> nvx_img_u(uint s) { return ResourceDescriptorHeap[NVX_UAV_BASE + WaveReadLaneFirst(s)]; }\n'
+
+
+def sub_sust_img_u(s, expect, label):
+    # a surface store whose handle comes from nvx_p64 (wave-uniform CBV) and targets an internal float/unorm UAV
+    pat = re.compile(r'nvx_sust_p\(([^,]+), ([^,]+), ([^,]+), ([^;]+)\);')
+    s2, n = pat.subn(r'nvx_img_u(uint(\1) & 0xfffffu)[int2(\2, \3)] = asfloat(\4);', s)
+    if n != expect:
+        raise Miss('%s: expected %d surface stores, found %d' % (label, expect, n))
+    return rep1(s2, '#include "rt.hlsl"\n', '#include "rt.hlsl"\n' + SUST_IMG_U_HELPER, label + ' img_u')
+
+
+def vec_store2(s, expect, label):
+    # merge adjacent 32-bit global stores at ptr and ptr + 4 into one 64-bit nvx_st_NvxU32x2
+    lines = s.splitlines()
+    out, i, count = [], 0, 0
+    while i < len(lines):
+        m1 = re.match(r'^(\s*)nvx_st_NvxU32\((r_rd\d+),\s*(r_r\d+)\);$', lines[i])
+        if m1:
+            indent, ptr, v0 = m1.groups()
+            found, v1 = -1, None
+            for j in range(i + 1, min(i + 7, len(lines))):
+                m2 = re.match(r'^\s*nvx_st_NvxU32\(\(%s \+ 4ull\),\s*(r_r\d+)\);$' % ptr, lines[j])
+                if m2:
+                    found, v1 = j, m2.group(1)
+                    break
+                if re.search(r'\b%s\s*=|if\s*\(|goto|nvx_st_|nvx_ld_|nvx_sust|nvx_atom|barrier' % ptr, lines[j]):
+                    break
+            if found > 0:
+                out.extend(lines[i + 1:found])
+                out.append('%snvx_st_NvxU32x2(%s, uvec2(%s, %s));' % (indent, ptr, v0, v1))
+                count += 1
+                i = found + 1
+                continue
+        out.append(lines[i])
+        i += 1
+    if count != expect:
+        raise Miss('%s: expected %d Store2 pairs, found %d' % (label, expect, count))
+    return '\n'.join(out) + '\n'
+
+
+def vec_load2(s, expect, label):
+    # merge adjacent 32-bit global loads at ptr and ptr + 4 into one 64-bit nvx_ld_NvxU32x2
+    lines = s.splitlines()
+    out, i, count = [], 0, 0
+    while i < len(lines):
+        m1 = re.match(r'^(\s*)(r_r\d+) = nvx_ld_NvxU32\((r_rd\d+)\);$', lines[i])
+        if m1:
+            indent, r0, ptr = m1.groups()
+            found, r1 = -1, None
+            for j in range(i + 1, min(i + 10, len(lines))):
+                m2 = re.match(r'^\s*(r_r\d+) = nvx_ld_NvxU32\(\(%s \+ 4ull\)\);$' % ptr, lines[j])
+                if m2:
+                    found, r1 = j, m2.group(1)
+                    break
+                if re.search(r'\b%s\s*=|if\s*\(|goto|nvx_st_|nvx_ld_|nvx_sust|nvx_atom|barrier' % ptr, lines[j]):
+                    break
+            if found > 0:
+                out.append('%s{ uvec2 _v2 = nvx_ld_NvxU32x2(%s); %s = _v2.x; %s = _v2.y; }' % (indent, ptr, r0, r1))
+                out.extend(lines[i + 1:found])
+                count += 1
+                i = found + 1
+                continue
+        out.append(lines[i])
+        i += 1
+    if count != expect:
+        raise Miss('%s: expected %d Load2 pairs, found %d' % (label, expect, count))
+    return '\n'.join(out) + '\n'
+
+
+LOAD4_SEQ = re.compile(
+    r'(r_r\d+) = nvx_ld_NvxU32\((r_rd\d+)\);\n'
+    r'\s*(r_r\d+) = nvx_ld_NvxU32\(\(\2 \+ 4ull\)\);\n'
+    r'\s*(r_r\d+) = nvx_ld_NvxU32\(\(\2 \+ 8ull\)\);\n'
+    r'\s*(r_r\d+) = nvx_ld_NvxU32\(\(\2 \+ 12ull\)\);'
+)
+
+
+def _7e65(s, fast):
+    s2, n = LOAD4_SEQ.subn(r'{ uvec4 _v4 = nvx_ld_NvxU32x4(\2); \1 = _v4.x; \3 = _v4.y; \4 = _v4.z; \5 = _v4.w; }', s)
+    if n == 0:
+        raise Miss('7e656600: no contiguous Load4 sequences')
+    return s2
+
+
 def _7185(s, fast):
-    return sub_sust_img(s, 2, '7185c71d')
+    if fast:
+        return sub_sust_img(s, 2, '7185c71d')
+    return sub_sust_img_u(shfl_xor(_warps64(s, fast), 24, '7185c71d'), 2, '7185c71d')
+
+
+def _6323(s, fast):
+    return sub_sust_img_u(shfl_xor(_warps64(s, fast), 24, '6323b61a'), 2, '6323b61a')
+
+
+def _ca6f(s, fast):
+    return vec_load2(_wave64(s, fast), 4, 'ca6fa2e7')
 
 
 def _bias32_stvec4(s, fast):
@@ -263,16 +358,21 @@ def _90fd(s, fast):
     if (stores, loads) != (2, 25) or 'Interlocked' in s:
         raise Miss('%s: %d byte stores, %d byte loads' % (label, stores, loads))
     s = rep1(s, 'groupshared uint smem[196];\n', 'groupshared uint smem[196];\ngroupshared uint smem8[784];\n', label + ' smem')
-    return _warps64(shfl_xor(s, 32, label), fast)
+    s = _warps64(shfl_xor(s, 32, label), fast)
+    try:
+        s = vec_store2(s, 4, label)
+    except Miss:
+        pass
+    return s
 
 
 def _99ea(s, fast):
-    return _warps64(shfl_xor(s, 180, '99eae6a2'), fast)
+    return vec_store2(_warps64(shfl_xor(s, 180, '99eae6a2'), fast), 10, '99eae6a2')
 
 
 # Full 310.7.0's kernels that ran faster as wave64 on this route (RX 9070 XT); the others gained nothing or lost
 # (k_element_wise 1d6dd912 and 34c059d1, k_central_block 08ccdfa2)
-WAVE64 = ('d5bd8c06_main_kernel', 'ca6fa2e7_main_kernel', '920229a6_main_kernel', 'bb4e0d78_main_kernel',
+WAVE64 = ('920229a6_main_kernel', 'bb4e0d78_main_kernel',
           '18eeda2b_main_kernel', 'f6e77607_main_kernel', '71d62bb4_main_kernel', '6f583385_main_kernel',
           'a1000fe8_k_pooling', '4d5821c9_k_upscale', '7f2b2e87_k_upscale', '79161b8d_k_upscale',
           '6b71a77f_custom_upsample_hf_kernel', '6b71a77f_custom_upsample_hf_kernel.fa',
@@ -308,20 +408,23 @@ def _layer(layer):
 
 
 def _2b99(s, fast):
-    return _override('2b9970f9_fast2_unroll.hlsl')(s, fast) if fast else _wave64(s, fast)
+    return _override('2b9970f9_fast2_unroll.hlsl')(s, fast)
 
 
 # generated source name (CACHE/hlsl/<module8>_<entry><variant>.hlsl) -> transform
 TRANSFORMS = {
     'aff0f846_Kernel_BlendCandidatesFGLite.hw': _aff0,
     '7947c805_Kernel_DownsampleRGBAndEstimateUIFused': _fast_only(_7947),
-    '7185c71d_Kernel_Prev2CurrUnpackPull': _fast_only(_7185),
+    '7185c71d_Kernel_Prev2CurrUnpackPull': _7185,
     '2b9970f9_Kernel_EstimateIntermMvecsScatter': _2b99,
+    'd5bd8c06_main_kernel': _2b99,
     '90fdbb7d_main_kernel': _90fd,
     '6d656fea_Kernel_OutputPull': _90fd,
     '99eae6a2_main_kernel': _99ea,
     '39e86087_main_kernel': _warps64,
-    '6323b61a_main_kernel': _warps64,
+    '6323b61a_main_kernel': _6323,
+    'ca6fa2e7_main_kernel': _ca6f,
+    '7e656600_k_element_wise': _7e65,
     **{name: _wave64 for name in WAVE64},
     **{name: _groups(n) for name, n in GROUPS.items()},
     **{name: _layer(layer) for name, layer in rdna4_layers.LAYERS.items()},

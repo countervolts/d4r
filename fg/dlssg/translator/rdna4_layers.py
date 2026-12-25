@@ -35,10 +35,10 @@ def _conv2(c, grid, rows, tiles):
 
 
 LAYERS = {
-    'fcda7303_k_conv_fp16_nhwc.fa': _dl1(3, 48, 32, 27648, (12, 2), 4, 2, 27),
-    '6f0f48f8_k_conv_fp16_nhwc.fa': _dl1(3, 64, 128, 147456, (1, 8), 4, 4, 36),
+    'fcda7303_k_conv_fp16_nhwc.fa': _dl1(3, 48, 32, 27648, (12, 2), 4, 2, 8),
+    '6f0f48f8_k_conv_fp16_nhwc.fa': _dl1(3, 64, 128, 147456, (1, 8), 4, 4, 8),
     '43c9ce68_k_conv_fp16_nhwc.fa': _dl1(3, 128, 128, 294912, (2, 8), 4, 4, 36),
-    '8e067766_k_conv_fp16_nhwc.fa': _dl1(3, 128, 256, 589824, (1, 8), 2, 4, 36, order='xcy'),
+    '8e067766_k_conv_fp16_nhwc.fa': _dl1(3, 128, 256, 589824, (1, 8), 2, 4, 8, order='xcy'),
     '97d6598f_k_conv_fp16_nhwc.fa': _dl1(1, 32, 32, 2048, (4, 2), 4, 2, 2),
     '07993acc_k_conv_fp16_nhwc.fa': _dl1(1, 32, 16, 1024, (4, 1), 2, 1, 2, act='none'),
     '03cff5c4_k_conv_fp16_nhwc.fa': _dl1(1, 64, 32, 4096, (4, 2), 2, 2, 4),

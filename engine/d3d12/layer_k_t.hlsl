@@ -215,7 +215,7 @@ f16vec4 gelu4(f16vec4 x) {
 // twice the GELU (compile_k.py halves the matrix that takes it): x + |x| m (2 a - 2 b m), m = min(|x|, 2)
 MatH gelu2(MatH x) {
     [unroll] for (uint i = 0; i < 4; ++i) {
-        const float16_t2 v = halves(x.reg[i]), a = halves(x.reg[i] & 0x7fff7fffu), m = min(a, float16_t(2.0));
+        const float16_t2 v = halves(x.reg[i]), a = abs(v), m = min(a, float16_t(2.0));
         const float16_t2 u = mad(m, float16_t(-0.16216266), float16_t(0.82433962));
         x.reg[i] = bits(mad(a, m * u, v));
     }

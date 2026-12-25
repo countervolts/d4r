@@ -7,6 +7,36 @@
 #define NVX_BZ 1
 #include "rt.hlsl"
 
+#ifndef NVX_RDNA4_FAST
+struct NvxTexInfo { uint ti; bool border; int2 maxc; };
+NvxTexInfo nvx_tex_prep(uint64_t h)
+{
+    NvxTexInfo r;
+    r.ti = nvx_ti(h);
+    r.border = nvx_border(nvx_si(h));
+    r.maxc = r.border ? int2(0, 0) : (nvx_tsize(r.ti) - 1);
+    return r;
+}
+NvxTexInfo nvx_utex_prep(uint64_t h)
+{
+    NvxTexInfo r;
+    r.ti = nvx_ti(h);
+    r.border = nvx_border(nvx_si(h));
+    r.maxc = r.border ? int2(0, 0) : (nvx_utsize(r.ti) - 1);
+    return r;
+}
+float4 nvx_tex_fetch_c(NvxTexInfo t, int x, int y)
+{
+    int2 p = t.border ? int2(x, y) : clamp(int2(x, y), int2(0, 0), t.maxc);
+    return nvx_tex(t.ti).Load(int3(p, 0));
+}
+uint4 nvx_utex_fetch_c(NvxTexInfo t, int x, int y)
+{
+    int2 p = t.border ? int2(x, y) : clamp(int2(x, y), int2(0, 0), t.maxc);
+    return nvx_utex(t.ti).Load(int3(p, 0));
+}
+#endif
+
 groupshared float sm_mx[324];
 groupshared float sm_my[324];
 groupshared float sm_d[324];
