@@ -11,7 +11,6 @@ not tested here.
 import mmap
 import os
 from pathlib import Path
-import pty
 import re
 import select
 import shutil
@@ -25,6 +24,8 @@ from platform_support import WINDOWS
 
 if WINDOWS:
     raise unittest.SkipTest('the Linux plugin package')
+
+import pty   # not on Windows
 
 from test_windows_plugin_installer import FG_KEYS, INI, LINUX_KEYS, OLD, STOCK, replaced, sha, tree, write
 
