@@ -153,6 +153,10 @@ def write_ini(ini, source, settings):
         return None
     stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
     backup = ini.with_name(ini.name + '.d4r-features-backup-' + stamp)
+    number = 1
+    while backup.exists():   # Windows' clock can return the same time for two changes in a row
+        number += 1
+        backup = ini.with_name('%s.d4r-features-backup-%s-%d' % (ini.name, stamp, number))
     with backup.open('xb') as handle:
         handle.write(original)
     # Validate everything before backup/write, then replace atomically on the same filesystem.
