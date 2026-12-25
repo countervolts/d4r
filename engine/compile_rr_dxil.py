@@ -58,9 +58,10 @@ _F_O3_STAGES = frozenset((
 ))
 
 
-# The D3D12 shaders written for a 64-lane wave (AMD's Windows driver): the network's stages from the folded weights that
+# The D3D12 shaders written for a 64-lane wave (AMD's Windows driver): the network's stages from the weights that
 # compile_rr2.py leaves in native-work/<stage>/w64, and the output passes. D4R_RR2_D3D12_WAVE64=0: all stages translated
 WAVE64_STAGES = {**{s: 'rr2_x.hlsl' for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1')},
+                 **{s: 'rr2_d.hlsl' for s in ('enc3', 'enc4', 'enc5', 'dec4_0', 'dec4_1', 'dec3_0', 'dec3_1')},
                  **{s: 'rr2_w.hlsl' for s in ('enc0', 'dec0_0', 'dec0_1')}}
 WAVE64_HEADERS = ('w64.hlsli', 'rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli', 'rows64.hlsli')
 
@@ -569,9 +570,12 @@ def build_f(model, output, lines, compiler):
                 compile_dxil(down1x_src, output, compiler, wave, name='down_1x', opt=stage_opt)
         written+=1
         print(f'RR F {name}: HLSL' + (', four phases' if name in phases and phases[name] else ''),flush=True)
-    if 'enc0' in folded:
+    if folded:    # encoder 0's gather is in its own shader, and the other stages' phases are written for other weights
+        drop={('stage','enc0g')} if 'enc0' in folded else set()
+        drop|={(kind,name) for kind in ('phases','phasesx') for name in folded}
         rr_txt_out = output/'rr.txt'
-        rr_txt_out.write_text(''.join(l for l in rr_txt_out.read_text().splitlines(True) if not l.startswith('stage enc0g ')), newline='\n')
+        rr_txt_out.write_text(''.join(l for l in rr_txt_out.read_text().splitlines(True) if tuple(l.split()[:2]) not in drop), newline='\n')
+        phases={k:v for k,v in phases.items() if k not in folded}
     if enc0_embed_active:
         rr_txt_out = output/'rr.txt'
         rr_txt_out.write_text(re.sub(r'\br1216\b', 'r608', rr_txt_out.read_text()), newline='\n')
