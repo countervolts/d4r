@@ -289,6 +289,11 @@ struct Shader {
 static const uint32_t kMaxImages = 1u << 16, kMaxSamplers = 4096, kSlotBase = 32768;
 static const uint32_t kPushBytes = 256;
 static const uint32_t kTsQueries = 16384;   // [Host] KernelTiming
+// The launches' parameters. A kernel's waves start with reading them, and from an upload buffer, over PCIe, that takes some
+// microseconds in every launch of a frame. So they are in video memory the processor writes (a GPU upload heap), or, where
+// D3D12 or the machine has none, a segment starts with copying its chunk there, which the processor fills until the list is
+// submitted (40 us more per frame)
+static const uint32_t kCbChunk = 16384, kCbChunks = 512;   // an evaluate takes about 5: far fewer are in flight
 static const uint32_t kInfoBytes = kMaxSamplers * 16 + kMaxImages * 4 * 2;
 static const uint32_t kBpSlot = 4096, kBpSlots = 1024;
 static const uint32_t kGrpMaxMembers = 48;
@@ -381,9 +386,10 @@ struct Exec {
     UINT dxViewInc = 0, dxSmpInc = 0;
     ID3D12Resource* dxInfo = nullptr;            // upload: the info words
     uint8_t* dxInfoMap = nullptr;
-    ID3D12Resource* dxCb = nullptr;              // upload: per-launch constant buffers (ring)
+    ID3D12Resource* dxCb = nullptr;              // (GPU) upload: per-launch constant buffers, kCbChunk bytes per chunk (ring)
     uint8_t* dxCbMap = nullptr;
-    uint64_t dxCbNext = 0;
+    std::vector<ID3D12Resource*> dxCbGpu;        // without a GPU upload heap: a chunk's copy in video memory
+    uint64_t dxCbNext = 0;                       // chunks taken so far
     ID3D12RootSignature* dxRs = nullptr;
     bool dxTried = false, dxOk = false;
     uint64_t infoGen = 1, dxInfoGen = 0;
@@ -1780,6 +1786,7 @@ struct Chain {
     std::atomic<bool> dirty{false};
     bool closed = false;
     bool dxBound = false;
+    uint32_t dxCbChunk = 0, dxCbUsed = 0;   // the segment's parameters: the chunk and the bytes taken of it
     bool dxNeedsBarrier = false;
     uint64_t dxSpan = 0;
     ID3D12Resource* dxSpanRes = nullptr;
@@ -2754,21 +2761,40 @@ bool dxInit()
     g.dxSmpInc = g.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     g.dxViewsCpu = (uint8_t*)g.dxViews->GetCPUDescriptorHandleForHeapStart().ptr;
     g.dxSamplersCpu = (uint8_t*)g.dxSamplers->GetCPUDescriptorHandleForHeapStart().ptr;
-    auto upload = [](uint64_t size, ID3D12Resource** r, uint8_t** map) {
-        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+    auto upload = [](uint64_t size, ID3D12Resource** r, uint8_t** map, bool gpu = false) {
+        D3D12_HEAP_PROPERTIES hp{gpu ? (D3D12_HEAP_TYPE)5 : D3D12_HEAP_TYPE_UPLOAD};   // (5: D3D12_HEAP_TYPE_GPU_UPLOAD)
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         rd.Width = size;
         rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        return SUCCEEDED(g.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+        return SUCCEEDED(g.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                        gpu ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_GENERIC_READ,
                                                         nullptr, __uuidof(ID3D12Resource), (void**)r)) &&
                SUCCEEDED((*r)->Map(0, nullptr, (void**)map));
     };
-    if (!upload(kInfoBytes, &g.dxInfo, &g.dxInfoMap) || !upload(16ull << 20, &g.dxCb, &g.dxCbMap)) {
+    const bool direct = upload((uint64_t)kCbChunk * kCbChunks, &g.dxCb, &g.dxCbMap, true);
+    logf("DXIL route: launch parameters %s", direct ? "in a GPU upload heap" : "copied to video memory");
+    if (!upload(kInfoBytes, &g.dxInfo, &g.dxInfoMap) || (!direct && !upload((uint64_t)kCbChunk * kCbChunks, &g.dxCb, &g.dxCbMap))) {
         logf("DXIL route: upload buffers failed");
         return false;
+    }
+    for (uint32_t i = 0; !direct && i < kCbChunks; i++) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = kCbChunk;
+        rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ID3D12Resource* r = nullptr;
+        if (FAILED(g.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  __uuidof(ID3D12Resource), (void**)&r))) {
+            logf("DXIL route: parameter buffers failed");
+            return false;
+        }
+        g.dxCbGpu.push_back(r);
     }
     // descriptors registered before the heaps existed
     for (auto& kv : g.viewSlots) {
@@ -3296,10 +3322,23 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
         memcpy(g.dxInfoMap, g.info, kInfoBytes);
         g.dxInfoGen = g.infoGen;
     }
-    if (g.dxCbNext + 4352 > (16ull << 20)) g.dxCbNext = 0;   // ~3800 launches per lap: frames in flight are far fewer
-    uint64_t off = g.dxCbNext;
-    g.dxCbNext += 4352;
-    uint8_t* cb = g.dxCbMap + off;
+    using Copy = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
+    using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
+    const uint32_t cbBytes = (32 + psize + 255) & ~255u;
+    ID3D12Resource* cbNew = nullptr;
+    if (!c->dxBound || c->dxCbUsed + cbBytes > kCbChunk) {
+        c->dxCbChunk = (uint32_t)(g.dxCbNext++ % kCbChunks);
+        c->dxCbUsed = 0;
+        if (!g.dxCbGpu.empty()) {   // before the barrier below: it runs beside the work before this launch
+            cbNew = g.dxCbGpu[c->dxCbChunk];
+            orig<Copy>(t, 15)(t, cbNew, 0, g.dxCb, (uint64_t)c->dxCbChunk * kCbChunk, kCbChunk);
+        }
+    }
+    const uint64_t chunkAt = (uint64_t)c->dxCbChunk * kCbChunk;
+    uint8_t* cb = g.dxCbMap + chunkAt + c->dxCbUsed;
+    const D3D12_GPU_VIRTUAL_ADDRESS cbAddress =
+        (g.dxCbGpu.empty() ? g.dxCb->GetGPUVirtualAddress() + chunkAt : g.dxCbGpu[c->dxCbChunk]->GetGPUVirtualAddress()) + c->dxCbUsed;
+    c->dxCbUsed += cbBytes;
     uint32_t ext[8] = {(uint32_t)span, (uint32_t)(span >> 32), 0, (uint32_t)(spanSize - 16), grid[0], grid[1], grid[2], 0};
     memcpy(cb, ext, sizeof ext);
     if (pbuf && psize) memcpy(cb + 32, pbuf, psize);
@@ -3308,8 +3347,14 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     using SetPso = void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
     using SetView = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
     using Disp = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
-    using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
-    if (!c->dxBound || c->dxNeedsBarrier) dxUavBarrier(t, spanRes);
+    D3D12_RESOURCE_BARRIER before[2] = {};
+    UINT barriers = 0;
+    if (!c->dxBound || c->dxNeedsBarrier) before[barriers++].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    if (cbNew) {   // (a buffer is COMMON at a list's start and becomes COPY_DEST by the copy)
+        before[barriers].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        before[barriers++].Transition = {cbNew, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+    }
+    if (barriers) orig<Barrier>(t, 26)(t, barriers, before);
     if (!c->dxBound) {
         if (g_cfg.kernelTiming) dxStamp(t, nullptr);
         ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
@@ -3331,7 +3376,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
         orig<SetPso>(t, 25)(t, pso);
         c->dxPso = pso;
     }
-    orig<SetView>(t, 37)(t, 0, g.dxCb->GetGPUVirtualAddress() + off);
+    orig<SetView>(t, 37)(t, 0, cbAddress);
     orig<Disp>(t, 14)(t, grid[0], grid[1], grid[2]);
     if (g_cfg.kernelTiming) dxStamp(t, &fn);
     c->dxNeedsBarrier = true;
