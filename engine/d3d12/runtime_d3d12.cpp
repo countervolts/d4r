@@ -1,4 +1,5 @@
 #include "runtime_d3d12.h"
+#include "parameter_writer.h"
 #include "runtime_m_rdna3.h"
 #include <algorithm>
 #include <cmath>
@@ -22,7 +23,7 @@ void check(HRESULT result, const char* operation) {
 
 // The reserved register space AMD's driver reads the WMMA intrinsics from (ags_wmma.hlsli).
 constexpr UINT AgsSpace = 0x7fff0ade;
-// Engine-owned per-frame parameter blocks, one buffer: written by WriteBufferImmediate at the start of every
+// Engine-owned per-frame parameter blocks, one buffer: copied into place (parameter_writer.h) at the start of every
 // recording, read by the stages as structured views (and the exposure pass writes its fields into the first two).
 // Structured views use multiples of their block size. CBV layers instead use
 // 256-byte-aligned addresses and a 512-byte stride for their 448-byte blocks.
@@ -513,6 +514,7 @@ struct Engine::Impl {
     Model::Impl& model;
     Shape shape;
     ID3D12Device* device;
+    ParameterWriter values;                 // the frame's blocks in params and expParams
     ComPtr<ID3D12Resource> params, expParams, dummy, dummySrv, exposureSums, exposureState;
     std::array<ComPtr<ID3D12Resource>, 2> main;
     std::array<ComPtr<ID3D12Resource>, 5> skip;
@@ -911,8 +913,11 @@ void Engine::recordInitialize(ID3D12GraphicsCommandList* list) {
     auto writableParams = transition(e.params.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     list->ResourceBarrier(1, &writableParams);
     std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> constants;
+    const std::vector<char> zeros(ParamsBytes);
+    e.values.known(e.params.Get(), 0, zeros.data(), zeros.size());
     for (unsigned i = 0; i < KLayers; ++i) {
         const auto address = e.params->GetGPUVirtualAddress() + e.model.layerParamOffset(i) + sizeof(LayerShape);
+        e.values.known(e.params.Get(), e.model.layerParamOffset(i) + sizeof(LayerShape), e.model.data.offsets[i].data(), sizeof(e.model.data.offsets[i]));
         for (unsigned j = 0; j < e.model.data.offsets[i].size(); ++j)
             constants.push_back({address + j * sizeof(UINT32), e.model.data.offsets[i][j]});
     }
@@ -987,8 +992,6 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     if (e.external) throw std::runtime_error("this engine's network is external: record the front and the back");
     if (!e.initialized || !e.model.uploaded || !e.frameSet) throw std::runtime_error("initialize/upload/setFrame before recording inference");
     if (e.recorded != SIZE_MAX) throw std::runtime_error("the previous recording was neither submitted nor discarded");
-    ComPtr<ID3D12GraphicsCommandList2> list2;
-    DXCHECK(list->QueryInterface(IID_PPV_ARGS(&list2)));
     auto& b = e.bindings[e.current];
     const UINT base = Impl::BindingBase + b.block * Impl::BlockSlots;
     const auto& src = e.history[e.previous]; const auto& dest = e.history[1 - e.previous];
@@ -1005,17 +1008,11 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     if (!e.borrowedOutput) { entry.push_back(transition(e.final.Get(), srv, uav)); exit.push_back(transition(e.final.Get(), uav, srv)); }
     if (e.reset) for (auto* r : src.all()) entry.push_back(transition(r, srv, uav));
     list->ResourceBarrier(UINT(entry.size()), entry.data());
-    // the frame's parameters live in the command list, so frames may be recorded while earlier ones are queued
-    std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
-    const auto at = e.params->GetGPUVirtualAddress();
-    auto putBase = [&](UINT64 gpuAddr, const void* data, size_t bytes) {
-        for (size_t i = 0; i < bytes; i += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + i, 4); values.push_back({gpuAddr + i, v}); }
-    };
-    auto put = [&](UINT64 offset, const void* data, size_t bytes) { putBase(at + offset, data, bytes); };
+    auto put = [&](UINT64 offset, const void* data, size_t bytes) { e.values.put(e.params.Get(), offset, data, bytes); };
     put(InputOffset, &e.input, sizeof(InputParams));
     put(OutputOffset, &e.output, sizeof(OutputParams));
     if (e.exposureOn) {
-        if (e.model.hasExpOne) putBase(e.expParams->GetGPUVirtualAddress(), &e.exposure, sizeof(ExposureParams));
+        if (e.model.hasExpOne) e.values.put(e.expParams.Get(), 0, &e.exposure, sizeof(ExposureParams));
         else put(ExposureOffset, &e.exposure, sizeof(ExposureParams));
     }
     // The offsets that follow the shape were initialized once in recordInitialize.
@@ -1028,7 +1025,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             put(e.model.layerParamOffset(i) + sizeof(KLayerParams), flow.data(), sizeof(flow));
         }
     }
-    list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
+    e.values.record(list);
     const bool readParamsAfterWrite = e.model.srvParamsHead && !e.exposureOn;
     std::vector<D3D12_RESOURCE_BARRIER> wr{transition(e.params.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readParamsAfterWrite ? ParamsReadState : uav)};
     if (e.exposureOn && e.model.hasExpOne) wr.push_back(transition(e.expParams.Get(), D3D12_RESOURCE_STATE_COPY_DEST, srv));
@@ -1230,8 +1227,6 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     if (!e.initialized || !e.model.uploaded || !e.frameSet) throw std::runtime_error("initialize/upload/setFrame before recording inference");
     if (e.recorded != SIZE_MAX) throw std::runtime_error("the previous recording was neither submitted nor discarded");
     if (e.frontDone) throw std::runtime_error("recordFront before recordBack");
-    ComPtr<ID3D12GraphicsCommandList2> list2;
-    DXCHECK(list->QueryInterface(IID_PPV_ARGS(&list2)));
     auto& b = e.bindings[e.current];
     const UINT base = Impl::BindingBase + b.block * Impl::BlockSlots;
     const auto& src = e.history[e.previous]; const auto& dest = e.history[1 - e.previous];
@@ -1247,19 +1242,14 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     if (!e.borrowedOutput) { entry.push_back(transition(e.final.Get(), srv, uav)); exit.push_back(transition(e.final.Get(), uav, srv)); }
     if (e.reset) for (auto* r : src.all()) entry.push_back(transition(r, srv, uav));
     list->ResourceBarrier(UINT(entry.size()), entry.data());
-    std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
-    const auto at = e.params->GetGPUVirtualAddress();
-    auto putBase = [&](UINT64 gpuAddr, const void* data, size_t bytes) {
-        for (size_t i = 0; i < bytes; i += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + i, 4); values.push_back({gpuAddr + i, v}); }
-    };
-    auto put = [&](UINT64 offset, const void* data, size_t bytes) { putBase(at + offset, data, bytes); };
+    auto put = [&](UINT64 offset, const void* data, size_t bytes) { e.values.put(e.params.Get(), offset, data, bytes); };
     put(InputOffset, &e.input, sizeof(InputParams));
     put(OutputOffset, &e.output, sizeof(OutputParams));
     if (e.exposureOn) {
-        if (e.model.hasExpOne) putBase(e.expParams->GetGPUVirtualAddress(), &e.exposure, sizeof(ExposureParams));
+        if (e.model.hasExpOne) e.values.put(e.expParams.Get(), 0, &e.exposure, sizeof(ExposureParams));
         else put(ExposureOffset, &e.exposure, sizeof(ExposureParams));
     }
-    list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
+    e.values.record(list);
     const bool readParamsAfterWrite = e.model.srvParamsHead && !e.exposureOn;
     std::vector<D3D12_RESOURCE_BARRIER> wr{transition(e.params.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readParamsAfterWrite ? ParamsReadState : uav)};
     if (e.exposureOn && e.model.hasExpOne) wr.push_back(transition(e.expParams.Get(), D3D12_RESOURCE_STATE_COPY_DEST, srv));

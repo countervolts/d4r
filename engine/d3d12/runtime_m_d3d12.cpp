@@ -1,4 +1,5 @@
 #include "runtime_m_d3d12.h"
+#include "parameter_writer.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -266,6 +267,7 @@ struct MEngine::Impl {
     MModel::Impl& model;
     ID3D12Device* device;
     uint32_t maxRw, maxRh, ow, oh, hw, hh, rw = 0, rh = 0, gw = 0, gh = 0;
+    ParameterWriter values;
     ComPtr<ID3D12Resource> enc0P, dec0P, postP, downP, expP, layerP, expSums, expState, dummyIn, dummyOut, ags, packed;
     ComPtr<ID3D12Resource> tokens, skip1, merged1, skip2, merged2, tubeA, tubeB, dec2Out, dec1Out;
     std::array<ComPtr<ID3D12Resource>, 4> tubeMore;    // chained: a buffer for every tube block, as nothing says when one is read
@@ -612,6 +614,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         auto b = transition(e.layerP.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &b);
         list->CopyBufferRegion(e.layerP.Get(), 0, up.Get(), 0, blocks.size());
+        e.values.known(e.layerP.Get(), 0, blocks.data(), blocks.size());
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list->ResourceBarrier(1, &b);
     });
@@ -694,8 +697,6 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     if (e.external) throw std::runtime_error("this engine's network is external: record the front and the back");
     if (!e.frameSet) throw std::runtime_error("setFrame before recording");
     if (e.recorded != SIZE_MAX) throw std::runtime_error("the previous recording was neither submitted nor discarded");
-    ComPtr<ID3D12GraphicsCommandList2> list2;
-    DXCHECK(list->QueryInterface(IID_PPV_ARGS(&list2)));
     auto& b = e.bindings[e.current];
     const UINT base = Impl::BlockBase + b.block * Impl::BlockSlots;
     const unsigned i = e.parity;
@@ -706,11 +707,9 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     ID3D12DescriptorHeap* heaps[] = {e.heap.Get()};
     list->SetDescriptorHeaps(1, heaps);
     // the frame's parameters, in the command list (frames may be recorded while earlier ones are queued)
-    std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
     auto put = [&](ID3D12Resource* r, UINT64 offset, const void* data, size_t bytes) {
         e.use(r, D3D12_RESOURCE_STATE_COPY_DEST);
-        const auto at = r->GetGPUVirtualAddress() + offset;
-        for (size_t k = 0; k < bytes; k += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + k, 4); values.push_back({at + k, v}); }
+        e.values.put(r, offset, data, bytes);
     };
     put(e.enc0P.Get(), 0, &e.enc0, sizeof(e.enc0)); put(e.dec0P.Get(), 0, &e.dec0, sizeof(e.dec0));
     put(e.postP.Get(), 0, &e.post, sizeof(e.post)); put(e.downP.Get(), 0, &e.down, sizeof(e.down));
@@ -739,7 +738,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
         put(e.layerP.Get(), 512 * MLayers, lin, sizeof(lin)); put(e.layerP.Get(), 512 * (MLayers + 1), lex, sizeof(lex));
     }
     e.flush(list);
-    list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
+    e.values.record(list);
     // earlier work on the game's textures and the engine's resources (a previous frame) completes first
     D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     e.barriers.push_back(uav);
@@ -798,8 +797,6 @@ void MEngine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     if (!e.frameSet) throw std::runtime_error("setFrame before recording");
     if (e.recorded != SIZE_MAX) throw std::runtime_error("the previous recording was neither submitted nor discarded");
     if (e.frontDone) throw std::runtime_error("recordFront before recordBack");
-    ComPtr<ID3D12GraphicsCommandList2> list2;
-    DXCHECK(list->QueryInterface(IID_PPV_ARGS(&list2)));
     auto& b = e.bindings[e.current];
     const UINT base = Impl::BlockBase + b.block * Impl::BlockSlots;
     const unsigned i = e.parity;
@@ -809,11 +806,9 @@ void MEngine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     e.now = e.rest;
     ID3D12DescriptorHeap* heaps[] = {e.heap.Get()};
     list->SetDescriptorHeaps(1, heaps);
-    std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
     auto put = [&](ID3D12Resource* r, UINT64 offset, const void* data, size_t bytes) {
         e.use(r, D3D12_RESOURCE_STATE_COPY_DEST);
-        const auto at = r->GetGPUVirtualAddress() + offset;
-        for (size_t k = 0; k < bytes; k += 4) { UINT32 v; std::memcpy(&v, static_cast<const char*>(data) + k, 4); values.push_back({at + k, v}); }
+        e.values.put(r, offset, data, bytes);
     };
     put(e.enc0P.Get(), 0, &e.enc0, sizeof(e.enc0)); put(e.dec0P.Get(), 0, &e.dec0, sizeof(e.dec0));
     put(e.postP.Get(), 0, &e.post, sizeof(e.post)); put(e.downP.Get(), 0, &e.down, sizeof(e.down));
@@ -825,7 +820,7 @@ void MEngine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& 
         put(e.layerP.Get(), 512 * MLayers, lin, sizeof(lin)); put(e.layerP.Get(), 512 * (MLayers + 1), lex, sizeof(lex));
     }
     e.flush(list);
-    list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
+    e.values.record(list);
     D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     e.barriers.push_back(uav);
     mark(1);

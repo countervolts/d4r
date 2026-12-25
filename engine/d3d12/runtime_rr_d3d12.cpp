@@ -1,4 +1,5 @@
 #include "runtime_rr_d3d12.h"
+#include "parameter_writer.h"
 #include "../rr_camera.h"
 #include <algorithm>
 #include <cmath>
@@ -378,6 +379,7 @@ struct REngine::Impl
     std::array<ComPtr<ID3D12Resource>, RStages> params;
     std::array<ComPtr<ID3D12Resource>, RStages> scratch;
     std::array<std::vector<uint8_t>, RStages> blocks;
+    ParameterWriter values;
     ComPtr<ID3D12Resource> arena, expP, expSums, expState, ags, zero;
     std::array<ComPtr<ID3D12Resource>, 6> s112, s120;
     std::array<ComPtr<ID3D12Resource>, 5> s128, d112, d120;
@@ -727,23 +729,15 @@ void REngine::Impl::uploadParameters(ID3D12GraphicsCommandList *list)
 {
     auto &e = *this;
     auto &b = bindings[current];
-    ComPtr<ID3D12GraphicsCommandList2> list2;
-    DXCHECK(list->QueryInterface(IID_PPV_ARGS(&list2)));
-    std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> values;
     auto put = [&](ID3D12Resource *r, const void *data, size_t size) {
         e.use(r, D3D12_RESOURCE_STATE_COPY_DEST);
-        for (size_t i = 0; i < size; i += 4)
-        {
-            uint32_t v;
-            std::memcpy(&v, static_cast<const char *>(data) + i, 4);
-            values.push_back({r->GetGPUVirtualAddress() + i, v});
-        }
+        values.put(r, 0, data, size);
     };
     for (unsigned i = 0; i < RStages; ++i)
         put(e.params[i].Get(), e.blocks[i].data(), e.blocks[i].size());
     put(e.expP.Get(), &e.exposure, sizeof(e.exposure));
     e.flush(list);
-    list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
+    values.record(list);
     if (e.reset)
     {
         const FLOAT z[4] = {};
