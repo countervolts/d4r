@@ -61,14 +61,12 @@ docs/archive
 /d4r-optiscaler-sdk/
 /d4r-discord-mcp/
 
-# Local agent configuration, instructions, and conversation state (any directory)
+# Local agent configuration and conversation state (any directory); AGENTS.md and CLAUDE.md are shared project rules
 .agents/
 .claude/
 .cursor/
 .gemini/
-AGENTS.md
 AGENTS.override.md
-CLAUDE.md
 GEMINI.md
 
 # Local working notes
