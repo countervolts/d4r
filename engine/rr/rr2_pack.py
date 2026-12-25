@@ -95,9 +95,57 @@ def qk_low_rank(dll, stage, r=16):
     return dll
 
 
+OPT_FLOOR, OPT_DEF = [], []
+EWD_KEEP = list(range(34)) + [36, 37, 40, 41, 44, 45, 48, 49, 52]   # 43 live embedding feature rows
+
+# OPT_FSC ("fsc"): the factors of the 43 features in rr2_gather10.glsl, in that order (F0's pairs)
+FEATURE_FACTOR = [1, 1, .5, .5, 1, 2, .5, .5, 2, 2, .5, .5, 2, 2, .5, .5, 2, 2, .5, .5, 2, 2, 4, 4, 2, 2, 4, 4, 2, .5, 1, 1, 1, 1, 1, 2, 2, 2, .5, 4, 4, 4, 4]
+
+
+def round_weights(v, scale, cov, damp=0.3):
+    """int8 codes for v (inputs x outputs) at the outputs' scales, chosen one input at a time so that the errors made so far cancel for inputs
+    with this covariance (GPTQ, Frantar et al. 2022); the mean's share goes into the biases"""
+    k = v.shape[0]
+    w, q = np.asarray(v, np.float64) / np.maximum(scale, 1e-30), np.zeros(v.shape)
+    h = np.asarray(cov, np.float64).copy()
+    dead = np.diag(h) <= 1e-12
+    h[dead, dead] = 1.0
+    h[np.diag_indices(k)] += damp * np.mean(np.diag(h)[~dead])
+    order = np.argsort(-np.diag(h))
+    w, h = w[order], h[np.ix_(order, order)]
+    u = np.linalg.cholesky(np.linalg.inv(h)).T      # upper triangular
+    qo = np.zeros_like(w)
+    for i in range(k):
+        qo[i] = np.clip(np.rint(w[i]), -127, 127)
+        w[i + 1:] -= np.outer(u[i, i + 1:] / u[i, i], w[i] - qo[i])
+    q[order] = qo
+    return (q * scale).astype(np.float32)
+
+
+def feature_factors():
+    return np.asarray(FEATURE_FACTOR, np.float32)
+
+
+CUBIC_C, CUBIC_K = 0.55615234375, 0.92724609375     # the softmax cubic: u = 1.375 + K m - m^3 for m clamped to +-C
+
+
+def x_head(stage):
+    """rr2_q8.comp OPT_HEAD (D4R_RR_G10_OPT "head"): the single-shader stages"""
+    return 'head' in os.environ.get('D4R_RR_G10_OPT', '').split() and not stage.startswith(('enc3', 'enc4', 'enc5', 'dec4', 'dec3'))
+
+
+def own_first(raw, k, nt):
+    """q8 tiles whose output rows 8 .. 15 have their K words in the order 2 3 0 1"""
+    a = np.frombuffer(raw, '<u4').copy().reshape(nt, 16 + 4 * k)
+    t = a[:, 16:].reshape(nt, k // 16, 16, 4)
+    t[:, :, 8:] = t[:, :, 8:, [2, 3, 0, 1]].copy()
+    return a.tobytes()
+
+
 def main():
     stage, dll, out_bin, out_h = sys.argv[1:5]
     image = bytearray(open(dll, 'rb').read())
+    dll_image = bytes(image)
     if stage in qk_rank_env():
         image = qk_low_rank(image, stage)
     w = dll_weights(bytes(image), stage)
@@ -263,6 +311,8 @@ def main():
                 t = (t * np.float32(2.0 ** -16)).astype(np.float32)
             if lean:
                 t = (t * LEAN_CUBIC_SCALE).astype(np.float32)
+                if x_head(stage):   # the score mapped so that the cubic's clamp range is [0, 1]
+                    t = (t / np.float32(2 * CUBIC_C) + np.float32(0.5)).astype(np.float32)
             f[name + '_f'] = ('F', t)
         elif kd == 'H':
             f[name + '_f'] = ('F', np.asarray(a, np.float32))
@@ -302,8 +352,145 @@ def main():
                 wvf = e4m3(e[f'wv{h}'][1].astype(np.uint8)).astype(np.float32)
                 wof = e4m3(e[f'wo{h}'][1].astype(np.uint8)).astype(np.float32)
                 m_over[f'q_wv{h}'] = q8_tiles_f(wvf @ wof, 1, order)
+        X = set(os.environ.get('D4R_RR_G10_OPT', '').split())
+        if lean:
+            # the residuals' factors s1 and s2 (constants of the DLL, the argument blocks' bytes 94 .. 97) folded into the scales
+            # and biases of the attention's and the MLP's sums
+            from rr2_templates import values
+            s1, s2 = (float(v) for v in np.frombuffer(values(bytes(dll_image))[stage][94], np.float16))
+            if kind == 5:   # dec0's translated tail multiplies by s2 itself
+                s2 = 1.0
+            scales = lambda name: np.max([np.abs(tensor(f'{name}{k}')).max(0) for k in range(NH if name == 'wo' else NB)], axis=0) / np.float32(127.0)
+            fold_ = C == 32 and ('all' in wofold or stage in wofold)
+            ats = np.full(C, s1) if fold_ else scales('wo') * s1
+            if stage in os.environ.get('D4R_RR_G10_ACC16', '').split():   # their sums are held at 1 / 64 (rr2_q8.comp Q8_JOINT_SCALE)
+                ats = np.asarray(ats) * 64.0
+            f32 = lambda name: np.asarray(e[name + '_f'][1], np.float64)
+            e['ats_f'], e['atb_f'] = ('F', np.asarray(ats, np.float32)), ('F', np.asarray(f32('bo') * s1, np.float32))
+            e['atb'] = ('H', np.asarray(f32('bo') * s1, np.float16))
+            e['mlb'] = ('H', np.asarray(f32('bu') * s2, np.float16))
+            e['mls_f'], e['mlb_f'] = ('F', np.asarray(scales('wu') * s2 * (64.0 if stage in os.environ.get('D4R_RR_G10_ACC16', '').split() else 1.0), np.float32)), ('F', np.asarray(f32('bu') * s2, np.float32))
+            if 'wh' in w:   # the guide head's four used rows in int8, one scale a row; rows 2 and 3 with their K words in the order 2 3 0 1
+                v = tensor('wh')[:, :4]
+                sc = np.maximum(np.abs(v).max(0), 1e-9) / 127.0
+                c8 = np.clip(np.rint(v / sc), -127, 127).astype(np.int8).view(np.uint8).reshape(C // 16, 4, 4, 4)   # [kt][word][byte][row]
+                c8 = c8.transpose(0, 3, 1, 2)[..., list(order)]
+                words = np.ascontiguousarray(c8).view('<u4')[..., 0]
+                words[:, 2:] = words[:, 2:, [2, 3, 0, 1]].copy()
+                e['whq_f'], e['whs_f'] = ('F', np.ascontiguousarray(words).view(np.float32)), ('F', np.asarray(sc, np.float32))
+            if kind == 4 and 'enc' in X:    # the embedding: one scale per branch, output scales shared by both
+                floor, inverse, big = 0.0, [], np.max([np.abs(tensor(f'ewu{b}')).max(0) for b in range(2)], axis=0)
+                for b in range(2):
+                    v = np.zeros((48, 32), np.float32)
+                    v[:len(EWD_KEEP)] = tensor(f'ewd{b}')[EWD_KEEP]
+                    if 'fsc' in X:
+                        v[:len(EWD_KEEP)] /= feature_factors()[:, None]
+                    top = float(np.abs(v).max())
+                    m_over[f'q_ewd{b}'] = _q8_pack_float(v, 1, order, None)
+                    m_over[f'q_ewu{b}'] = _q8_pack_float(tensor(f'ewu{b}'), 1, order, big)
+                    inverse.append(127.0 / top)
+                    floor = max(floor, float(np.abs(f32(f'ebd{b}')).max()) * 127.0 / top * 127.0 / 2 ** 21)
+                if 'cal' in X:     # better rounding of the embedding's matrices from sample features (rows of the 43 features)
+                    act = lambda h: h * (0.5 + np.clip(h, -2, 2) * (0.412109375 - 0.0810546875 * np.abs(np.clip(h, -2, 2))))
+                    fs = np.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rr2_calib.npz'))['features'] / 64.0
+                    ff = fs * (feature_factors() if 'fsc' in X else 1.0)
+                    hidden = []
+                    for b in range(2):
+                        bd_ = f32(f'ebd{b}')
+                        v = np.zeros((48, 32), np.float32)
+                        v[:43] = tensor(f'ewd{b}')[EWD_KEEP]
+                        true = fs @ v[:43].astype(np.float64)
+                        if 'fsc' in X:
+                            v[:43] /= feature_factors()[:, None]
+                        sc = np.abs(v).max(0) / 127.0
+                        c = np.zeros((48, 48)); c[:43, :43] = np.cov(ff.T)
+                        n = round_weights(v, sc, c)
+                        m_over[f'q_ewd{b}'] = _q8_pack_float(n, 1, order, sc * np.float32(127.0))
+                        e[f'ebd{b}_f'] = ('F', np.asarray(f32(f'ebd{b}') - ff.mean(0) @ (n - v)[:43], np.float32))
+                        hidden.append(act(true + bd_))
+                    hs, v = np.concatenate(hidden, 1), np.concatenate([tensor(f'ewu{b}') for b in range(2)])
+                    n = round_weights(v, big / 127.0, np.cov(hs.T))
+                    for b in range(2):
+                        m_over[f'q_ewu{b}'] = _q8_pack_float(n[32 * b:32 * b + 32], 1, order, big)
+                    cal_x = hs @ v + f32('ebu')      # the block's tokens for the sample windows
+                    e['ebu_f'] = ('F', np.asarray(f32('ebu') - hs.mean(0) @ (n - v), np.float32))
+                    err = lambda q: 10 * np.log10(np.mean((hs - hs.mean(0)) @ (q - v)) ** 2 + np.var((hs - hs.mean(0)) @ (q - v)))
+                    print('calibrated: ewu error', round(err(np.rint(v / (big / 127)) * (big / 127)), 2), '->', round(err(n), 2), 'dB')
+                e['ewdi_f'], e['ews_f'] = ('F', np.asarray(inverse, np.float32)), ('F', np.asarray(big / 127.0, np.float32))
+                OPT_DEF.append(f'#define OPT_EFLOOR {max(floor, 1e-3):.9g}')
+            if kind == 5 and 'tail' in X:   # the 18 output channels the output pass reads, 10 and 8 per half
+                cols = list(range(10)) + [None] * 6 + list(range(10, 18)) + [None] * 8
+                nat = {int(c): i for i, c in enumerate(IC)}     # natural channel -> slot
+                pick = lambda a: np.stack([a[..., nat[c]] if c is not None else np.zeros(a.shape[:-1], a.dtype) for c in cols], -1)
+                wu_ = [pick(tensor(f'wu{b}')) for b in range(NB)]
+                big = np.maximum(np.max([np.abs(v).max(0) for v in wu_], axis=0), 1e-9)
+                for b in range(NB):
+                    m_over[f'q_wu{b}'] = _q8_pack_float(wu_[b], 1, order, big)
+                s2t = float(np.frombuffer(values(bytes(dll_image))[stage][94], np.float16)[1])
+                e['tls_f'], e['tlb_f'] = ('F', np.asarray(big / 127.0 * s2t, np.float32)), ('F', np.asarray(pick(f32('bu')) * s2t, np.float32))
+            if x_head(stage):
+                assert fold_ or C != 32, stage
+                big = []
+                if fold_:   # one channel scale over the heads, applied to their sum
+                    wvo = [tensor(f'wv{h}') @ tensor(f'wo{h}') for h in range(NH)]
+                    largest = np.max([np.abs(v).max(0) for v in wvo], axis=0)
+                    for h in range(NH):
+                        m_over[f'q_wv{h}'] = _q8_pack_float(wvo[h], 1, order, largest)
+                    vs = largest / np.float32(127.0)
+                    e['ats_f'] = ('F', np.asarray(vs * s1, np.float32))
+                else:   # the value matrix's channel scales go into the out-projection's rows
+                    vs = np.concatenate([np.abs(tensor(f'wv{h}')).max(0) / np.float32(127.0) for h in range(NH)])
+                    wo_ = [tensor(f'wo{h}') * vs[32 * h:32 * h + 32, None] for h in range(NH)]
+                    largest = np.max([np.abs(v).max(0) for v in wo_], axis=0)
+                    for h in range(NH):
+                        m_over[f'q_wo{h}'] = own_first(_q8_pack_float(wo_[h], 1, order, largest), 32, C // 16)
+                    e['ats_f'] = ('F', np.asarray(largest / 127.0 * s1, np.float32))
+                e['vs_f'] = ('F', np.asarray(vs, np.float32))
+                k0 = 1.375 - CUBIC_K * CUBIC_C + CUBIC_C ** 3
+                k2 = 12 * CUBIC_C ** 3 + 2 * CUBIC_C * (CUBIC_K - 3 * CUBIC_C ** 2)
+                OPT_DEF.extend([f'#define OPT_VSMAX {vs.max():.9g}', f'#define OPT_VLIM {448.0 / vs.min():.9g}',
+                              f'#define OPT_CUBIC_IN {float(LEAN_CUBIC_SCALE) / (2 * CUBIC_C):.9g}',
+                              f'#define OPT_CUBIC_0 {k0:.9g}', f'#define OPT_CUBIC_2 {k2:.9g}', f'#define OPT_CUBIC_3 {-8 * CUBIC_C ** 3:.9g}'])
+            if 'mlp' in X:
+                floor, inverse = 0.0, []
+                for b in range(NB):   # one scale for all 32 hidden units of a branch, and its inverse
+                    v = tensor(f'wd{b}')
+                    big = float(np.abs(v).max())
+                    m_over[f'q_wd{b}'] = _q8_pack_float(v, 1, order, np.full(v.shape[1], big, np.float32))
+                    inverse.append(127.0 / big)
+                    floor = max(floor, float(np.abs(f32(f'bd{b}')).max()) * 127.0 / big * 127.0 / 2 ** 21)
+                OPT_FLOOR.append(floor)
+                e['wdi_f'] = ('F', np.asarray(inverse, np.float32))
+        if lean and kind == 4 and 'cal' in X:   # the block's own matrices, from its activations on the sample windows
+            x = cal_x.reshape(-1, 64, C)[:, inter(64)]
+            at_ = np.zeros_like(x)
+            for h in range(NH):
+                qk = x @ tensor(f'wqk{h}').astype(np.float64)
+                m = np.clip((qk @ qk.transpose(0, 2, 1) + np.asarray(e[f'bias{h}'][1], np.float64)) * float(LEAN_CUBIC_SCALE), -CUBIC_C, CUBIC_C)
+                u = np.asarray(1.375 + CUBIC_K * m - m ** 3, np.float16).view(np.uint16)
+                pr = ((u.astype(np.uint32) << 5) & 0x7fe0).astype(np.uint16).view(np.float16).astype(np.float64)
+                px = (pr / pr.sum(2, keepdims=True)) @ x
+                at_ += px @ wvo[h].astype(np.float64)
+            r_ = (x + s1 * (at_ + f32('bo'))).reshape(-1, C)
+            act = lambda h: h * (0.5 + np.clip(h, -2, 2) * (0.412109375 - 0.0810546875 * np.abs(np.clip(h, -2, 2))))
+            hs = []
+            for b in range(NB):
+                v, bd_ = tensor(f'wd{b}'), f32(f'bd{b}')
+                hs.append(act(r_ @ v.astype(np.float64) + bd_))
+                top = np.full(32, np.abs(v).max(), np.float32)
+                n = round_weights(v, top / 127.0, np.cov(r_.T))
+                m_over[f'q_wd{b}'] = _q8_pack_float(n, 1, order, top)
+                bd_ = bd_ - r_.mean(0) @ (n - v)
+                e[f'bd{b}'], e[f'bd{b}_f'] = ('H', np.asarray(bd_, np.float16)), ('F', np.asarray(bd_, np.float32))
+            hs, v = np.concatenate(hs, 1), np.concatenate([tensor(f'wu{b}') for b in range(NB)])
+            top = np.abs(v).max(0)
+            n = round_weights(v, top / 127.0, np.cov(hs.T))
+            for b in range(NB):
+                m_over[f'q_wu{b}'] = _q8_pack_float(n[32 * b:32 * b + 32], 1, order, top)
+            bu_ = (f32('bu') - hs.mean(0) @ (n - v)) * s2
+            e['mlb_f'], e['mlb'] = ('F', np.asarray(bu_, np.float32)), ('H', np.asarray(bu_, np.float16))
         q = {}
-        ewd_keep = list(range(34)) + [36, 37, 40, 41, 44, 45, 48, 49, 52]   # 43 live embedding feature rows
+        ewd_keep = EWD_KEEP
         for name, (kd, a) in e.items():
             if kd in ('A', 'B') and name != 'wh':
                 if ('q_' + name) in m_over:
@@ -354,7 +541,7 @@ def main():
         else:
             defines.append(f'#define W_{name.upper()} {off}u   // {kd} {a.shape}')
     shape = [f'#define KIND {kind}', f'#define C {C}', f'#define NH {NH}', f'#define NB {NB}', f'#define CM {CM}',
-             f'#define CL {CL}', f'#define GUIDE {guide}']
+             f'#define CL {CL}', f'#define GUIDE {guide}', f'#define LEVEL {stage[3]}'] + [f'#define OPT_RFLOOR {v:.9g}' for v in OPT_FLOOR] + OPT_DEF
     side = out_h + '.f16pos.npz'
     if os.path.exists(side):
         os.remove(side)

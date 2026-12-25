@@ -61,11 +61,14 @@ VkDriverId driverId(VkPhysicalDevice physical) {
 //   light-barriers   no L2 write-back between compute stages (LightBarriers below)
 //   fixed-ranges N   M / L: layer_m_rdna2.comp's int8 ranges, three numbers a layer (m_shared.h foldRdna2Weights)
 //   folded-outer     L: layer_l_rdna2.comp's folded matrices
+//   tok8 1           M: the *_tok8.spv stages, with m_tok8_ranges.txt beside them (m_shared.h foldTok8). The number is that of the formats
+//                    the shaders and foldTok8 share: raise it here and in compile_m.py when one of them changes
 // The first two depend on how RADV implements events and barriers, so another driver ignores them. The overlap waits on
 // its events with a stage mask Vulkan does not allow (Overlap::wait) and is limited to the Mesa release it was checked
 // with; D4R_ENGINE_OVERLAP=0 turns it off, 1 allows it on any RADV.
 struct Rdna2Tuning {
-    bool overlap = false, lightBarriers = false, foldedOuter = false, fixedRanges = false;
+    bool overlap = false, lightBarriers = false, foldedOuter = false, fixedRanges = false, tok8 = false;
+    bool tokenScales = false, shortTiles = false, skipPadding = false;   // runtime_rr2.inc
     std::array<std::array<double, 3>, m_detail::MLayers> ranges{};
     static Rdna2Tuning load(VkPhysicalDevice physical, const std::string& directory) {
         Rdna2Tuning t;
@@ -79,6 +82,14 @@ struct Rdna2Tuning {
             if (word == "overlap") t.overlap = true;
             else if (word == "light-barriers") t.lightBarriers = true;
             else if (word == "folded-outer") t.foldedOuter = true;
+            else if (word == "tok8") {
+                unsigned formats = 0;
+                if (!(in >> formats) || formats != 1) throw std::runtime_error("unsupported tok8 formats in " + file + ": build the models again");
+                t.tok8 = true;
+            }
+            else if (word == "token-scales") t.tokenScales = true;
+            else if (word == "short-tiles") t.shortTiles = true;
+            else if (word == "skip-padding") t.skipPadding = true;
             else if (word == "fixed-ranges") {
                 t.fixedRanges = true;
                 for (auto& layer : t.ranges) for (double& r : layer)
@@ -95,6 +106,8 @@ struct Rdna2Tuning {
         t.overlap = t.overlap && radv && hasDispatchBase() && (env ? std::strcmp(env, "0") != 0 : checked);
         return t;
     }
+    // M's and L's layers take four consecutive windows of the frame's list a workgroup (layer_m_rdna2.comp, layer_m_tok8.comp)
+    bool packedWindows() const { return fixedRanges || tok8; }
     // the bands are dispatched with a base workgroup
     VkPipelineCreateFlags pipelineFlags() const { return overlap ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0; }
 };
@@ -410,7 +423,8 @@ void dispatch(VkCommandBuffer cb, const Pipeline& pipeline, VkDescriptorSet set,
 // reused within the two layers that can be in flight (Engine and MEngine then allocate more of them).
 struct Overlap {
     struct Band { double end; VkEvent written; };        // every image row above `end` is written once the event is set
-    static constexpr double FirstShare = 0.7, LeastShare = 0.2;
+    static constexpr double LeastShare = 0.2;
+    double firstShare = 0.7;         // (preset M: 0.8)
     static constexpr double All = 1e30;
     // a stage's workgroup rows: `px` image rows each, the first one starting `off` above the image; `pad` is how many
     // image rows a workgroup reads below its own
@@ -426,6 +440,7 @@ struct Overlap {
     // writes them from the prefetch parser, which can run ahead of those waits.
     void begin(VkCommandBuffer cb, VkDevice dev) {
         device = dev;
+        waiting.clear();
         previous.clear();
         for (size_t i = 0; i < used; ++i) vkCmdResetEvent(cb, events[i], VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
         used = 0;
@@ -448,10 +463,72 @@ struct Overlap {
         b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdWaitEvents(cb, 1, &e, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &b, 0, nullptr, 0, nullptr);
     }
+    // Diagonal order (bands > 2, small pictures, where one layer does not fill the GPU): the stages are collected, cut into up to
+    // `bands` bands of rows each and sent in the order stage * Delta + band, so that parts of three or more stages are in flight.
+    // Every band waits for the band of the stage before that completes the rows it reads. The same workgroups as in stage(),
+    // in another order.
+    struct Stage { VkPipeline pipeline; VkPipelineLayout layout; VkDescriptorSet set; uint32_t x, rows, z; Rows at; uint32_t packedX; };
+    struct Piece { uint32_t first, last; int needs; double end; VkEvent written; bool sent; };
+    std::vector<Stage> waiting;
+    int bands = 2;                   // set by preset M for small pictures
+    static constexpr int Delta = 3;
+    static constexpr double Least = 0.1;
+    static void dispatchRows(VkCommandBuffer cb, const Stage& s, uint32_t y0, uint32_t n) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 0, 1, &s.set, 0, nullptr);
+        if (s.packedX) {
+            const uint32_t a = y0 * s.packedX / 4, b = y0 + n == s.rows ? (s.rows * s.packedX + 3) / 4 : (y0 + n) * s.packedX / 4;
+            if (b > a) vkCmdDispatchBase(cb, a, 0, 0, b - a, 1, 1);
+        }
+        else if (y0) vkCmdDispatchBase(cb, 0, y0, 0, s.x, n, s.z);
+        else vkCmdDispatch(cb, s.x, n, s.z);
+    }
+    void sendAll(VkCommandBuffer cb) {
+        std::vector<std::vector<Piece>> all;
+        for (const Stage& s : waiting) {
+            const auto end = [&](uint32_t r) { return r == s.rows ? All : double(s.packedX ? (r * s.packedX / 4 * 4) / s.packedX : r) * s.at.px - s.at.off; };
+            const uint32_t least = std::max<uint32_t>(1, uint32_t(std::lround(Least * s.rows)));
+            std::vector<Piece> now; uint32_t from = 0;
+            if (all.empty()) now.push_back({0, s.rows, -1, All, VK_NULL_HANDLE, false});
+            else for (size_t k = 0; k < all.back().size(); ++k) {
+                const double have = all.back()[k].end;
+                const uint32_t to = have >= All ? s.rows : uint32_t(std::clamp(std::floor((have + s.at.off - s.at.pad) / s.at.px), 0.0, double(s.rows)));
+                // the mirrored rows at the top edge come from the same band
+                if (to < s.rows && (to < from + least || s.rows - to < least || have < 2 * s.at.off + s.at.px / 8)) continue;
+                if (to > from) { now.push_back({from, to, int(k), end(to), VK_NULL_HANDLE, false}); from = to; }
+            }
+            while (int(now.size()) < bands) {
+                size_t big = 0;
+                for (size_t k = 1; k < now.size(); ++k) if (now[k].last - now[k].first > now[big].last - now[big].first) big = k;
+                Piece a = now[big], b = a;
+                if (a.last - a.first < 2 * least) break;
+                a.last = b.first = (a.first + a.last + 1) / 2; a.end = end(a.last);
+                now[big] = a; now.insert(now.begin() + big + 1, b);
+            }
+            all.push_back(std::move(now));
+        }
+        const auto send = [&](auto&& self, size_t i, size_t j) -> void {
+            Piece& b = all[i][j];
+            if (b.sent) return;
+            b.sent = true;
+            if (b.needs >= 0) { self(self, i - 1, size_t(b.needs)); wait(cb, all[i - 1][size_t(b.needs)].written); }
+            dispatchRows(cb, waiting[i], b.first, b.last - b.first);
+            b.written = signal(cb);
+        };
+        for (int d = 0; d < int(all.size()) * Delta + bands + 8; ++d)
+            for (size_t i = 0; i < all.size(); ++i) {
+                const int j = d - int(i) * Delta;
+                if (j >= 0 && j < int(all[i].size())) send(send, i, size_t(j));
+            }
+        previous.clear();
+        if (!all.empty()) for (const Piece& b : all.back()) previous.push_back({b.end, b.written});
+        waiting.clear();
+    }
     // One stage of x * rows * z workgroups. packedX: a row holds this many windows and a workgroup takes four
     // consecutive ones of the frame's row-by-row list (layer_m_rdna2.comp); x and z are then unused.
     void stage(VkCommandBuffer cb, VkPipeline pipeline, VkPipelineLayout layout, VkDescriptorSet set,
                uint32_t x, uint32_t rows, uint32_t z, Rows at, uint32_t packedX = 0) {
+        if (bands > 2) { waiting.push_back({pipeline, layout, set, x, rows, z, at, packedX}); return; }
         const auto run = [&](uint32_t y0, uint32_t n) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
@@ -480,7 +557,7 @@ struct Overlap {
             if (first < rows) run(first, rows - first);
         } else {
             if (!previous.empty()) wait(cb, previous.back().written);
-            first = rows < 2 ? rows : std::clamp<uint32_t>(uint32_t(std::lround(FirstShare * rows)), 1, rows - 1);
+            first = rows < 2 ? rows : std::clamp<uint32_t>(uint32_t(std::lround(firstShare * rows)), 1, rows - 1);
             run(0, first);
             if (first < rows) {
                 now.push_back({end(first), signal(cb)});
@@ -491,7 +568,8 @@ struct Overlap {
         previous = std::move(now);
     }
     void finish(VkCommandBuffer cb) {
-        if (!previous.empty()) wait(cb, previous.back().written);
+        if (!waiting.empty()) { sendAll(cb); for (const Band& b : previous) wait(cb, b.written); }
+        else if (!previous.empty()) wait(cb, previous.back().written);
         previous.clear();
     }
 };

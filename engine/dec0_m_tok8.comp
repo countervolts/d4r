@@ -1,0 +1,100 @@
+#version 460
+// d4r engine, preset M on RDNA2: the expansion stage (dec0_m.comp DOT2 INT8) written for few vector instructions and
+// little shared memory. Same algorithm and bindings. What differs:
+//  - the network's int8 tokens with fixed scales are read straight into the products (m_shared.h foldTok8)
+//  - only the 17 columns per pixel that something reads are multiplied (the matrix has 20: three outputs are never used)
+//  - no rounding of the products to FP8; the activations are computed (1 / (1 + exp2 x)) instead of looked up by FP8 code
+//  - the 8-bit stores' clamping and rounding are the image unit's
+//  - gates, shares and covariance go to the final stage in one image of 8 bytes a pixel (16 in three images before)
+//  - products packed without gaps: 9.5 KB of shared memory
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 128) in;      // four waves: 2x2 blocks of 16 tokens = 8x8 render pixels, two pixels per lane
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 size;
+    int tokW; uint reset;
+    vec2 rndOffs, rnd2hi, hiSize, histOffs;
+    float sigma, rho;
+    vec2 renderInv;
+} p;
+layout(set = 0, binding = 1) uniform sampler2D motionTex;
+layout(set = 0, binding = 2) uniform sampler2D featTex;
+layout(set = 0, binding = 3, rgba8_snorm) uniform writeonly image2D featOut;
+// what the final stage takes from here in eight bytes: gates 1 to 3, deviation x; shares 2 and 3 of the candidates (the first is the rest to 1), deviation y, correlation
+layout(set = 0, binding = 4, rg32ui) uniform writeonly uimage2D gateOut;
+layout(set = 0, binding = 7, std430) readonly buffer Tokens { uint a[]; } tok;             // [tokH][tokW][64] int8
+layout(set = 0, binding = 8, std430) readonly buffer W8 { uint w[]; } w8;                  // [16][80] int8 words, 80 scales, 80 constants
+#define ER 37                       // odd stride: a wave's rows start in different LDS banks
+shared uint EO[64 * ER];            // per sub-position nine binary16 pairs of the 17 values, ordered by SRC
+// output pair h holds values SRC[2 h], SRC[2 h + 1]: gates (0, 1), (10, 16: the correlation); feature (2..5) and its blend (6..9);
+// mix (11, 12), (13, -); deviations (14, 15)
+const uint SRC[18] = uint[18](0u, 1u, 10u, 16u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u, 13u, 13u, 14u, 15u);
+f16vec2 H2(uint w) { return unpackFloat2x16(w); }
+f16vec2 sig(f16vec2 x, float scale) { return float16_t(1.0) / (exp2(x * float16_t(-1.442695 * scale)) + float16_t(1.0)); }
+void main()
+{
+    const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
+    const ivec2 t0 = 8 * ivec2(gl_WorkGroupID.xy) + 4 * ivec2(wave & 1u, wave >> 1);
+    const uint first = 16u * wave;
+    {
+        // a lane reads tokens lane and lane + 32 itself; the constants hold the bias (m_shared.h foldTok8)
+        const uint c0 = 20u * wave;
+        int ia[2][17]; uint src[2];
+        [[unroll]] for (uint t = 0u; t < 2u; ++t)
+        {
+            const uint i = lane + 32u * t;
+            const ivec2 q = min(8 * ivec2(gl_WorkGroupID.xy) + 4 * ivec2((i >> 4) & 1u, i >> 5) + ivec2(i & 3u, (i >> 2) & 3u), (p.size - 1) / 2);
+            src[t] = uint(q.y * p.tokW + q.x) * 16u;
+            [[unroll]] for (uint n = 0u; n < 17u; ++n) ia[t][n] = 0x4B400000;
+        }
+        [[unroll]] for (uint kq = 0u; kq < 16u; kq += 4u)
+        {
+            const uvec4 f0 = uvec4(tok.a[src[0] + kq], tok.a[src[0] + kq + 1u], tok.a[src[0] + kq + 2u], tok.a[src[0] + kq + 3u]);
+            const uvec4 f1 = uvec4(tok.a[src[1] + kq], tok.a[src[1] + kq + 1u], tok.a[src[1] + kq + 2u], tok.a[src[1] + kq + 3u]);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) [[unroll]] for (uint n = 0u; n < 17u; ++n)
+            {
+                const int w = int(w8.w[(kq + j) * 80u + c0 + n]);
+                ia[0][n] += dotPacked4x8EXT(int(f0[j]), w); ia[1][n] += dotPacked4x8EXT(int(f1[j]), w);
+            }
+        }
+        [[unroll]] for (uint t = 0u; t < 2u; ++t)
+        {
+            float v[17];
+            [[unroll]] for (uint n = 0u; n < 17u; ++n) v[n] = fma(intBitsToFloat(ia[t][n]), uintBitsToFloat(w8.w[16u * 80u + c0 + n]), uintBitsToFloat(w8.w[17u * 80u + c0 + n]));
+            const uint at = (lane + 32u * t) * ER + wave * 9u;
+            [[unroll]] for (uint h = 0u; h < 9u; ++h) EO[at + h] = packHalf2x16(vec2(v[SRC[2u * h]], v[SRC[2u * h + 1u]]));
+        }
+    }
+    memoryBarrierShared(); barrier();
+    // history position of a pixel centre f: texel coordinates f * size / hiSize + histOffs, clamped to the texel centres
+    const vec2 toRender = vec2(p.size) / p.hiSize;
+    [[unroll]] for (uint hv = 0u; hv < 2u; ++hv)
+    {
+        const uint px = lane & 7u, py = (lane >> 3) + 4u * hv;
+        const ivec2 at = 2 * t0 + ivec2(px, py);
+        if (at.x >= p.size.x || at.y >= p.size.y) continue;
+        const uint e = (first + (py >> 1) * 4u + (px >> 1)) * ER + ((py & 1u) * 2u + (px & 1u)) * 9u;
+        f16vec2 v[9];
+        [[unroll]] for (uint h = 0u; h < 9u; ++h) v[h] = H2(EO[e + h]);
+        vec2 f = fma(vec2(at) + 0.5 - p.rndOffs, p.rnd2hi, texelFetch(motionTex, at, 0).xy);
+        const bool inside = p.reset == 0u && f.x >= 0.0 && f.y >= 0.0 && f.x <= p.hiSize.x && f.y <= p.hiSize.y;
+        f16vec4 hist = f16vec4(textureLod(featTex, clamp(fma(f, toRender, p.histOffs), vec2(0.5), vec2(p.size) - 0.5) * p.renderInv, 0.0));
+        if (!inside) hist = f16vec4(0.0);
+        const f16vec2 ga = sig(v[0], 1.0); const float16_t gb = sig(v[1].xx, 1.0).x;
+        const float16_t top = max(max(v[6].x, v[6].y), v[7].x);
+        const f16vec2 m0 = exp2((v[6] - top) * float16_t(1.442695));
+        const float16_t m1 = exp2((v[7].x - top) * float16_t(1.442695)), norm = float16_t(1.0) / (m0.x + m0.y + m1);
+        const f16vec2 s = sig(v[8], 1.0) * float16_t(p.sigma);
+        // tanh(x) = 2 sig(2 x) - 1; for the correlation x = rho * value
+        const float16_t rho = fma(float16_t(1.0) / (exp2(v[1].y * float16_t(p.rho * -2.88539)) + float16_t(1.0)), float16_t(2.0), float16_t(-1.0));
+        imageStore(gateOut, at, uvec4(packUnorm4x8(vec4(ga, gb, s.x * float16_t(1.0 / p.sigma))), packUnorm4x8(vec4(f16vec2(m0.y, m1) * norm, s.y * float16_t(1.0 / p.sigma), fma(rho, float16_t(127.0 / 255.0), float16_t(128.0 / 255.0)))), 0u, 0u));
+        const f16vec2 g0 = sig(v[4], 1.0), g1 = sig(v[5], 1.0);
+        const f16vec2 n0 = fma(sig(v[2], 2.0), f16vec2(2.0), f16vec2(-1.0)), n1 = fma(sig(v[3], 2.0), f16vec2(2.0), f16vec2(-1.0));
+        imageStore(featOut, at, vec4(vec2(fma(g0, n0 - hist.xy, hist.xy)), vec2(fma(g1, n1 - hist.zw, hist.zw))));
+    }
+}

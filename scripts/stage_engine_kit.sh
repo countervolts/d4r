@@ -42,8 +42,8 @@ copy() {   # copy SRC_DIR DST_DIR PATTERN...: never tests
     done
   done
 }
-copy engine "$KIT/engine" '*.py' '*.comp' '*.glsl'
-copy engine/rr "$KIT/engine/rr" '*.py' '*.comp' '*.glsl' '*.txt' '*.npy' '*.sh'
+copy engine "$KIT/engine" '*.py' '*.comp' '*.glsl' 'm_tok8_ranges.txt'
+copy engine/rr "$KIT/engine/rr" '*.py' '*.comp' '*.glsl' '*.txt' '*.npy' '*.npz' '*.sh'
 copy engine/rr/ultra "$KIT/engine/rr/ultra" '*.comp' '*.glsl'   # [RayReconstruction] Speed = fast, and the exact RDNA3 model on Linux
 copy engine/cnn_sr "$KIT/engine/cnn_sr" '*.glsl'
 copy engine/sr "$KIT/engine/sr" '*.comp' '*.glsl'

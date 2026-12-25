@@ -1886,6 +1886,7 @@ Not useful:
 | `front_m64.comp`, `post_m64.comp`, `down_m64.comp` | Presets M and L, that f32 set's other stages: M's input and expansion, the reconstruction, the downsample |
 | `gather64.glsl`, `head64.glsl`, `w64_math.glsl` | Shared by them: the input features, the head's packed outputs, the activation and softmax (also Ray Reconstruction F's) |
 | `layer_m_rdna2.comp`, `merge_m_rdna2.comp`, `layer_l_rdna2.comp`, `k_offsets.glsl`, `rr/rr2_gather10.glsl`, `rr/rr_lean_post.py` | The installer's faster RDNA2 build of K, L, M and RR F fast ([docs/rdna2-speedups.md](../docs/rdna2-speedups.md)) |
+| `*_m_tok8.comp`, `tok8.glsl`, `m_tok8_ranges.txt` | Preset M in the same build: int8 tokens and attention with fixed scales, and the table those come from ([docs/rdna2-speedups.md](../docs/rdna2-speedups.md)) |
 | `layer_dot2.comp` | Preset K's network without cooperative matrices (RDNA2), `<layer>_dot2.spv` |
 | `layer_m_dot2.comp`, `merge_m_dot2.comp`, `fp8_soft.glsl` | Preset M's network and the encoders' patch merges without cooperative matrices or FP8 (RDNA2): v_dot2 and v_dot4 (int8 MLP and patch merges), FP8 in binary16 and integer arithmetic |
 | `m_model.py`, `layer_m.comp`, `test_m.py` | Preset M: logical weights and numpy model, layer shader, tiled FP8 packer and per-layer test |

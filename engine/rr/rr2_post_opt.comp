@@ -1,0 +1,162 @@
+#version 460
+// Native output pass for RDNA2 (engine/compile_rr2.py, OPT_POST), equivalent to the translated rr2_post_kernel. A lane does two
+// output rows of a 16 x 32 block: the 4 x 4 anisotropic filter over the network's image (packed binary16, both rows at
+// once), the history at up to four motion candidates (five bilinear taps of Catmull-Rom each, the heaviest first, until
+// 0.9 of the weight is in), the two blends and the three stores.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_quad : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer ParamBlock { uint w[]; } param;
+layout(set = 0, binding = 2, std430) buffer Arena32 { uint w[]; } arena;
+layout(set = 0, binding = 2, std430) buffer Arena16 { uint16_t h[]; } arena16;
+layout(set = 0, binding = 3) uniform sampler2D T24;     // the network's mask and the two blends
+layout(set = 0, binding = 4) uniform sampler2D T32;     // the candidates' weights
+layout(set = 0, binding = 5) uniform sampler2D T40;     // the filter's shape
+layout(set = 0, binding = 6) uniform sampler2D T48;     // history
+layout(set = 0, binding = 7) uniform sampler2D T56;     // motion candidates: 0 and 3
+layout(set = 0, binding = 8) uniform sampler2D T64;     // 2
+layout(set = 0, binding = 9) uniform sampler2D T72;     // 1
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D S96;
+layout(set = 0, binding = 11, rgb10_a2) uniform writeonly image2D S120;
+layout(set = 0, binding = 12, std430) readonly buffer ValBuf { uint w[]; } values;
+#define PU(o) param.w[(o) >> 2]
+#define PF(o) uintBitsToFloat(param.w[(o) >> 2])
+#define VF(i) uintBitsToFloat(values.w[i])
+const float ENC = 0.30103000998497 * 0.36, DEC = 3.32192809488736 / 0.36;   // log10(x) * 0.36 and back
+#define W_ 12u
+shared uvec2 SA[W_ * 21u];          // log colour, mask
+shared uvec3 SB[W_ * 21u];          // blends; the filter's x^2, y^2, xy
+
+// outside the image: the nearest texel inside it, as in ptx2rr.py
+vec4 fetch0(sampler2D t, ivec2 c) { return texelFetch(t, clamp(c, ivec2(0), textureSize(t, 0) - 1), 0); }
+void order(inout float wa, inout vec2 ma, inout float wb, inout vec2 mb)
+{
+    const bool s = wa < wb;
+    const float hi = max(wa, wb), lo = min(wa, wb);
+    const vec2 h = s ? mb : ma, l = s ? ma : mb;
+    wa = hi; wb = lo; ma = h; mb = l;
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationIndex, lx = tid & 15u, ly = tid >> 4u;
+    const ivec2 org = ivec2(PU(176), PU(180)), wg = ivec2(gl_WorkGroupID.xy) * ivec2(16, 32);
+    const vec2 scale = vec2(PF(132), PF(136)), shift = vec2(PF(140), PF(144)), isize = vec2(PF(200), PF(204));
+    const ivec2 first = ivec2(scale * vec2(org + wg)) - 2;     // the cached texels' origin
+    if (tid < W_ * 21u) {
+        const ivec2 c = ivec2(tid % W_, tid / W_);
+        const ivec2 g = clamp(first + c, ivec2(0), ivec2(PU(168), PU(172)) - 1);
+        const uint a = (PU(0) + (PU(8) * uint(g.y) + uint(g.x)) * 8u) >> 2u;
+        const f16vec2 rg = unpackFloat2x16(arena.w[a]);
+        const float b = float(unpackFloat2x16(arena.w[a + 1u]).x);
+        const vec3 col = log2(max(fma(vec3(rg, b), vec3(100.0), vec3(1.0)), vec3(1e-4))) * ENC;
+        const vec3 mk = texelFetch(T24, g, 0).xyz, sp = texelFetch(T40, g, 0).xyz * vec3(-0.72132498, -0.72132498, -1.44264996);
+        SA[tid] = uvec2(packFloat2x16(f16vec2(col.xy)), packFloat2x16(f16vec2(col.z, mk.x)));
+        SB[tid] = uvec3(packFloat2x16(f16vec2(mk.yz)), packFloat2x16(f16vec2(sp.xz)), packFloat2x16(f16vec2(sp.y, 0.0)));
+    }
+    barrier();
+    const ivec2 px = org + wg + ivec2(lx, 2u * ly);
+    const float cx = float(px.x) + 0.5;
+    const vec2 cy = vec2(px.y, px.y + 1) + 0.5;
+    const float ix = fma(cx, scale.x, shift.x);
+    const vec2 iy = fma(cy, vec2(scale.y), vec2(shift.y));
+    const float bx = floor(ix - 0.5), by = floor(iy.x - 0.5);
+    f16vec2 wsum = f16vec2(0.0), acc[6];
+    [[unroll]] for (uint i = 0u; i < 6u; ++i) acc[i] = f16vec2(0.0);
+    {
+        const float16_t kx0 = float16_t(bx - 0.5 - ix);
+        const f16vec2 ky0 = f16vec2(by - 0.5 - iy);
+        const uint base = uint(int(bx) - 1 - first.x) + W_ * uint(int(by) - 1 - first.y);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const f16vec2 ky = ky0 + float16_t(j);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const float16_t kx = kx0 + float16_t(i);
+                const uvec2 a = SA[base + W_ * j + i];
+                const uvec3 b = SB[base + W_ * j + i];
+                const f16vec2 t = unpackFloat2x16(b.y) * kx;       // kx * (x^2, xy)
+                const f16vec2 e = fma(ky, fma(ky, unpackFloat2x16(b.z).xx, t.yy), t.xx * kx);
+                const f16vec2 w = exp2(e), v0 = unpackFloat2x16(a.x), v1 = unpackFloat2x16(a.y), v2 = unpackFloat2x16(b.x);
+                wsum += w;
+                acc[0] = fma(w, v0.xx, acc[0]); acc[1] = fma(w, v0.yy, acc[1]); acc[2] = fma(w, v1.xx, acc[2]);
+                acc[3] = fma(w, v1.yy, acc[3]); acc[4] = fma(w, v2.xx, acc[4]); acc[5] = fma(w, v2.yy, acc[5]);
+            }
+        }
+    }
+    const ivec2 lim = min(ivec2(PU(184), PU(188)), ivec2(PU(148), PU(152)));   // the tile's end, the image's end
+    const vec2 fsize = vec2(ivec2(PU(148), PU(152))), inv = vec2(PF(160), PF(164));
+    const bool reset = (PU(208) & 0xffu) != 0u;
+    const float toHist = VF(0) / VF(1), frHist = VF(1) * VF(2);
+    vec3 half_ = vec3(0.0);
+    float count = 0.0;
+    [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+        if (px.x >= lim.x || px.y + int(r) >= lim.y) continue;
+        const vec2 at = vec2(cx, cy[r]);
+        const float iw = 1.0 / max(float(wsum[r]), 1e-10);
+        // 100 x + 1 of every colour from here on
+        const vec3 cur = exp2(clamp(vec3(acc[0][r], acc[1][r], acc[2][r]) * iw, 1e-4, 3.0) * DEC);
+        const vec2 uv = vec2(ix, iy[r]) * isize;
+        const ivec2 ip = ivec2(floor(vec2(ix, iy[r])));
+        vec4 cw = textureLod(T32, uv, 0.0);
+        const vec4 m03 = fetch0(T56, ip);
+        vec2 mv[4] = {m03.xy, textureLod(T72, uv, 0.0).xy, fetch0(T64, ip).xy, m03.zw};
+        // the heaviest first: 0-1, 2-3, 0-2, 1-3, 1-2
+        order(cw.x, mv[0], cw.y, mv[1]); order(cw.z, mv[2], cw.w, mv[3]);
+        order(cw.x, mv[0], cw.z, mv[2]); order(cw.y, mv[1], cw.w, mv[3]);
+        order(cw.y, mv[1], cw.z, mv[2]);
+        const float stop = 0.9 * max(cw.x + cw.y + cw.z + cw.w, 1e-10);
+        vec3 h = vec3(0.0);
+        float hw = 0.0;
+#define CANDIDATE(c, m) { \
+            const vec2 p = at + m; \
+            if (!reset && !any(lessThan(p, vec2(0.0))) && !any(greaterThan(p, fsize))) { \
+                const vec2 fl = floor(p - 0.5), f = p - 0.5 - fl; \
+                const vec2 w0 = f * fma(f, fma(f, vec2(-0.5), vec2(1.0)), vec2(-0.5)), w3 = f * f * fma(f, vec2(0.5), vec2(-0.5)); \
+                const vec2 w2 = f * fma(f, fma(f, vec2(-1.5), vec2(2.0)), vec2(0.5)), wm = 1.0 - w0 - w3; \
+                const vec2 u0 = fma(fl, inv, -0.5 * inv), um = fma(fl + w2 / wm, inv, 0.5 * inv), u3 = fma(fl, inv, 2.5 * inv); \
+                const float s = c / fma(wm.y, 1.0 - wm.x, wm.x);     /* the corners are left out */ \
+                const vec2 ws = wm * s; \
+                h += textureLod(T48, um, 0.0).rgb * (ws.x * wm.y); \
+                h += textureLod(T48, vec2(u0.x, um.y), 0.0).rgb * (ws.y * w0.x); \
+                h += textureLod(T48, vec2(um.x, u0.y), 0.0).rgb * (ws.x * w0.y); \
+                h += textureLod(T48, vec2(um.x, u3.y), 0.0).rgb * (ws.x * w3.y); \
+                h += textureLod(T48, vec2(u3.x, um.y), 0.0).rgb * (ws.y * w3.x); \
+            } else { \
+                h += log2(fma(cur, vec3(frHist), vec3(1.0 - frHist))) * (ENC * c); \
+            } \
+            hw += c; \
+        }
+        CANDIDATE(cw.x, mv[0])
+        if (hw < stop) {
+            CANDIDATE(cw.y, mv[1])
+            if (hw < stop) {
+                CANDIDATE(cw.z, mv[2])
+                if (hw < stop) CANDIDATE(cw.w, mv[3])
+            }
+        }
+        h /= hw;
+        const bool good = abs(h.x + h.y + h.z) <= 3.4e38;     // not a NaN: the new colour alone otherwise
+        vec3 old = fma(exp2(clamp(h, 1e-4, 3.0) * DEC), vec3(toHist), vec3(1.0 - toHist));
+        old = good ? old : cur;
+        const float boost = clamp(PF(128) * float(acc[3][r]), 0.0, 1.0);
+        const vec2 bl = vec2(acc[4][r], acc[5][r]) * iw, b = fma(vec2(boost), 1.0 - bl, bl);
+        const vec3 d = cur - old, keep = fma(d, vec3(b.x), old), show = fma(d, vec3(b.y), old);
+        const ivec2 q = ivec2(px.x, px.y + int(r));
+        imageStore(S96, q, vec4(log2(keep) * ENC, 0.0));
+        half_ += keep;
+        count += 1.0;
+        const ivec2 t = q - org;
+        if (t.x < int(PU(192)) && t.y < int(PU(196))) {
+            const f16vec3 o = f16vec3(log2(show) * ENC);
+            const uint k = PU(192) * uint(t.y) + uint(t.x);
+            arena.w[(PU(104) >> 2u) + k] = packFloat2x16(o.xy);
+            arena16.h[(PU(112) >> 1u) + k] = float16BitsToUint16(o.z);
+        }
+    }
+    // the 2 x 2 average for the next frame's encoder
+    const vec4 n = subgroupQuadSwapHorizontal(vec4(half_, count));
+    count += n.w;
+    if ((px.x & 1) == 0 && count >= 1.0)
+        imageStore(S120, px >> 1, vec4(clamp(log2((half_ + n.xyz) / count) * (ENC * 0.40816326), 0.0, 1.0), 1.0));
+}

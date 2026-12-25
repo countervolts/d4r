@@ -24,6 +24,8 @@ constexpr uint32_t R2ArenaUnits = 3152;
 // Decoder 0's two keep theirs: nothing is gained there (the stages are long and as wide as the GPU), the arena would grow by
 // another 1024 units, and encoder 0, which reads the last frame's image that dec0_1 writes, is surely done.
 constexpr uint32_t R2ChainMask = 0x3ffe;
+// models with int8 tokens ("token-scales" in rdna2.txt): one float a token, 1/8 of the regions, after them (rr2_q8.comp x_scale_at)
+constexpr uint32_t R2ScaleUnits = R2ArenaUnits / 8;
 // The window shift of a network stage (x | y << 16, argument 80): it alternates every frame
 uint32_t r2Shift(unsigned stage, uint32_t frame) {
     const bool even = (frame & 1u) == 0;
@@ -79,6 +81,12 @@ struct R2Model {
     bool merged = false;          // encoder 0's own shader gathers its features: R2Gather is not run
     bool post32 = false;          // optional rr2_post_kernel_3_2 (post32) for output/render < 4/3 (DLAA and near-native)
     bool lightBarriers = false;   // rdna2.txt (Rdna2Tuning)
+    bool overlap = false;         // two stages in flight (Overlap, runtime.cpp); needs an arena laid out for it ("arena UNITS" in rr.txt)
+    bool scales = false;          // token-scales: one float a token past the regions
+    bool shortTiles = false;      // output tiles of 270 rows: their slots are used again while the cache still holds them
+    bool skipPadding = false;     // leave out decoder windows that hold only padding
+    uint32_t arenaUnits = R2ArenaUnits;
+    bool ownArena = false;        // rr.txt has its own "arena UNITS"
     bool gfx11 = false;           // "arithmetic gfx11" (RDNA3: f16 matrices, engine/rr/rr_gfx11.glsl)
     bool gfx10 = false;           // "arithmetic gfx10" (RDNA2: software CM on v_dot2_f32_f16, engine/rr/rr_gfx10.glsl)
     // AMD's own Windows driver (LLPC) crashes on preset F's encoder 0 and decoder 0 kernel 1 shaders (the translated
@@ -101,7 +109,7 @@ struct R2Model {
         std::call_once(st.once, [&] {
             const VkDevice dev = deviceHandle;
             traceStage(directory + "/" + st.file);
-            st.pipeline.create(dev, directory + "/" + st.file, st.types, st.subgroup, cache, st.bands ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
+            st.pipeline.create(dev, directory + "/" + st.file, st.types, st.subgroup, cache, (st.bands || (overlap && stage < R2Network)) ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
             for (int k = 0; k < 5; ++k)
                 if (!st.phaseFile[k].empty()) {
                     traceStage(directory + "/" + st.phaseFile[k]);
@@ -139,6 +147,7 @@ struct R2Model {
         while (std::getline(lines, line)) {
             std::istringstream f(line);
             std::string key; f >> key;
+            if (key == "arena") { f >> arenaUnits; ownArena = true; if (scales) arenaUnits += arenaUnits / 8; continue; }
             if (key == "arithmetic") { std::string kind; f >> kind; gfx11 = kind == "gfx11"; gfx10 = kind == "gfx10"; continue; }
             // "phases STAGE P1 P2 P3 P4 HEADS BRANCHES WORDS" (after the stage's own line); "phasesx ... WORDS P5" for a
             // decoder's first kernel, whose phase 5 computes the block's input once per window for the others (a line
@@ -161,7 +170,7 @@ struct R2Model {
                     st.phaseFile[k] = shaderFile(directory, files[k]);
                     if (st.deferred) continue;   // with the stage (ensureStage)
                     traceStage(directory + "/" + st.phaseFile[k]);
-                    st.phases[k].create(d.handle, directory + "/" + st.phaseFile[k], {b, b, b}, 32, cache, 0, specialization);
+                    st.phases[k].create(d.handle, directory + "/" + st.phaseFile[k], {b, b, b}, 32, cache, overlap ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
                 }
                 st.heads = heads; st.branches = branches; st.recordWords = words;
                 continue;
@@ -222,7 +231,7 @@ struct R2Model {
             st.deferred = llpc && stage < R2Network && exists(directory + "/hip/rr2_" + name + ".hsaco");
             if (!st.deferred) {
                 traceStage(directory + "/" + st.file);
-                st.pipeline.create(d.handle, directory + "/" + st.file, types, subgroup, cache, st.bands ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
+                st.pipeline.create(d.handle, directory + "/" + st.file, types, subgroup, cache, (st.bands || (overlap && stage < R2Network)) ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, specialization);
                 if (const auto w = flow.find(name); w != flow.end() && (stage < R2Network || stage == R2Post || stage == R2Down)) {
                     traceStage(directory + "/" + w->second.file);
                     st.chained.create(d.handle, directory + "/" + w->second.file, types, w->second.lanes, cache,
@@ -266,6 +275,8 @@ struct R2Engine {
     uint32_t nx, ny, maxW, maxH;              // output tiles and the largest tile rectangle (with its overlap)
     bool post32 = false;                      // use rr2_post_kernel_3_2 for this geometry
     uint64_t unit, tileB;                     // arena unit; where a tile slot's second region starts in it
+    uint64_t recordTurn = 0;                  // the second stage in flight has its own phase records
+    Overlap bands;
     uint64_t tileBytes = 0;                   // a tile slot's bytes
     std::vector<uint64_t> slotAt;             // each tile slot's place in the arena buffer
     // Tile slots (a pair of regions each) and tiles per group. The post passes of a group have a slot each and run
@@ -451,9 +462,10 @@ struct R2Engine {
     // of the stages without the barrier before them (0: every barrier)
     void planChains(bool never) {
         for (unsigned stage = 0; stage < R2Network; ++stage) regions[stage] = model.stages[stage].pointers;
+        arenaUnits = model.arenaUnits;
         const char* mask = std::getenv("D4R_ENGINE_RR_CHAIN");
         const uint32_t wanted = mask ? static_cast<uint32_t>(std::strtoul(mask, nullptr, 16)) : R2ChainMask;
-        if (never || !model.merged || std::getenv("D4R_ENGINE_RR_ARENA_SNAP")) return;
+        if (never || model.overlap || model.scales || !model.merged || std::getenv("D4R_ENGINE_RR_ARENA_SNAP")) return;
         bool any = false;
         for (unsigned stage = 1; stage < R2Network; ++stage)
             any |= chained[stage] = (wanted >> stage & 1u) && model.stages[stage].chained.handle && model.stages[stage - 1].chained.handle;
@@ -518,13 +530,18 @@ struct R2Engine {
         post32 = model.post32 && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh);
         cw = iw / 2; ch = ih / 2; qw = (cw + 1) / 2; qh = (ch + 1) / 2;
         // tiles: columns of at most 720 and rows of at most 1620 intermediate pixels, 4 pixels of overlap inside
-        nx = (iw + 719) / 720; ny = (ih + 1619) / 1620;
+        // (270 rows with shortTiles, cut at even output rows, so at multiples of three here; y0 stays even)
+        const bool even = model.shortTiles;
+        nx = (iw + 719) / 720; ny = even ? (ih + 269) / 270 : (ih + 1619) / 1620;
         const auto cut = [&] {
             for (uint32_t ty = 0; ty < ny; ++ty)
                 for (uint32_t tx = 0; tx < nx; ++tx) {
-                    const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx, y0 = ty * ih / ny, y1 = (ty + 1) * ih / ny;
-                    src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? y0 - 4 : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
-                    dst.push_back({tx * ow / nx, ty * oh / ny, (tx + 1) * ow / nx, (ty + 1) * oh / ny});
+                    const uint32_t r0 = even ? ty * (oh / 2) / ny * 2 : ty * oh / ny;
+                    const uint32_t r1 = even && ty + 1 < ny ? (ty + 1) * (oh / 2) / ny * 2 : (ty + 1) * oh / ny;
+                    const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx, y0 = even ? r0 * 3 / 2 : ty * ih / ny;
+                    const uint32_t y1 = even && ty + 1 < ny ? r1 * 3 / 2 : (ty + 1) * ih / ny;
+                    src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? (even ? (y0 - 4) & ~1u : y0 - 4) : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
+                    dst.push_back({tx * ow / nx, r0, (tx + 1) * ow / nx, r1});
                 }
         };
         cut();
@@ -625,7 +642,9 @@ struct R2Engine {
             for (unsigned stage = 0; stage < R2Network; ++stage)
                 for (unsigned other = 0; other < R2Network && !records[stage]; ++other)
                     records[stage] = records[other] && R2Level[other] == R2Level[stage];
-        uint64_t arenaTotal = std::max({tileEnd, model.gather ? tail + gatherTail : 0, recordsAt + recordBytes});
+        recordBytes = (recordBytes + 255) & ~uint64_t(255);
+        uint64_t arenaTotal = std::max({tileEnd, model.gather ? tail + gatherTail : 0, recordsAt + recordBytes * (model.overlap ? 2 : 1)});
+        recordTurn = model.overlap ? recordBytes : 0;
         for (unsigned stage = 0; stage + 1 < R2Network; ++stage)
             if (chained[stage + 1]) {
                 arenaTotal = (arenaTotal + 255) & ~uint64_t(255);
@@ -691,7 +710,7 @@ struct R2Engine {
         for (unsigned stage = 0; stage < R2Network; ++stage) {
             auto& p = blocks[stage];
             const int l = R2Level[stage];
-            if (records[stage]) put32(p, 104, static_cast<uint32_t>(recordsAt));
+            if (records[stage]) put32(p, 104, static_cast<uint32_t>(recordsAt + (stage & 1u) * recordTurn));
             put32(p, 0, lw(l)); put32(p, 4, lh(l));
             putF(p, 84, 1.0f / static_cast<float>(lw(l))); putF(p, 88, 1.0f / static_cast<float>(lh(l)));
             for (const auto& [offset, units] : regions[stage])
@@ -820,7 +839,7 @@ struct R2Engine {
         const uint32_t f = frame;
         if (const char* dir = std::getenv("D4R_ENGINE_RR_ARENA"); dir && f > 0 && arena.mapped) {
             std::ofstream(std::string(dir) + "/" + std::to_string(f) + "-arena.bin", std::ios::binary)
-                .write(static_cast<const char*>(arena.mapped), static_cast<std::streamsize>(unit * R2ArenaUnits));
+                .write(static_cast<const char*>(arena.mapped), static_cast<std::streamsize>(unit * model.arenaUnits));
             std::ofstream(std::string(dir) + "/" + std::to_string(f) + "-values.bin", std::ios::binary)
                 .write(static_cast<const char*>(values.mapped), 16);
         }
@@ -1044,6 +1063,13 @@ struct R2Engine {
         }
         step();
         stamp(1);
+        const bool overlap = model.overlap && !recorder;
+        if (overlap) bands.begin(cb, d.handle);
+        // a network stage: a dispatch and a barrier, or two bands that wait for the rows they read themselves
+        const auto run = [&](const Pipeline& pp, VkDescriptorSet set, uint32_t x, uint32_t rows, unsigned level, uint32_t sy) {
+            if (overlap) bands.stage(cb, pp.handle, pp.layout, set, x, rows, 1, Overlap::Rows{double(8u << level), double(sy << level)});
+            else { dispatch(cb, pp, set, x, rows); step(); }
+        };
         for (unsigned stage = 0; stage < R2Network; ++stage) {
             const int l = R2Level[stage];
             const uint32_t shift = r2Shift(stage, f), sx = shift & 0xffffu, sy = shift >> 16;
@@ -1092,20 +1118,35 @@ struct R2Engine {
             if (split[stage]) {   // the phases: heads, their sum and r, MLP branches, the rest
                 const uint32_t parts[4] = {st.heads, 1, st.branches, 1};
                 if (!st.phaseFile[4].empty()) {   // a decoder's first kernel: its input, once per window
-                    dispatch(cb, st.phases[4], b.network[stage][cur], gx, gy);
-                    step();
+                    run(st.phases[4], b.network[stage][cur], gx, gy, l, sy);
                 }
                 for (int k = 0; k < 4; ++k) {
-                    dispatch(cb, st.phases[k], b.network[stage][cur], gx * parts[k], gy);
-                    step();
+                    run(st.phases[k], b.network[stage][cur], gx * parts[k], gy, l, sy);
                 }
-            } else {
-                dispatch(cb, chains(stage) ? st.chained : st.pipeline, b.network[stage][cur], (gx + st.group - 1) / st.group, gy);
+            } else if (chains(stage)) {
+                dispatch(cb, st.chained, b.network[stage][cur], (gx + st.group - 1) / st.group, gy);
                 if (stage + 1 == R2Network || !chained[stage + 1]) step();
+            } else {
+                // skipPadding: nothing reads the tokens of a decoder window that holds only padding; from the visible rows and
+                // columns back through the kernels after this one
+                uint32_t ngx = gx, ngy = gy;
+                if (model.skipPadding && stage >= R2Dec0B - 5) {
+                    uint32_t need[2] = {rw, rh};
+                    for (unsigned k = R2Dec0B; ; --k) {
+                        const uint32_t sk = r2Shift(k, f), sh[2] = {sk & 0xffffu, sk >> 16}, size[2] = {uint32_t(lw(R2Level[k])), uint32_t(lh(R2Level[k]))};
+                        uint32_t g[2];
+                        for (int a = 0; a < 2; ++a) g[a] = (std::min(need[a], size[a]) - 1 + sh[a]) / 8 + 1;
+                        if (k == stage) { ngx = std::min(gx, g[0]); ngy = std::min(gy, g[1]); break; }
+                        // a second kernel reads the first's tokens (and the guide a level down, bilinear), a first the coarser level's
+                        for (int a = 0; a < 2; ++a) { need[a] = std::min(size[a], g[a] * 8 - sh[a]); if (k % 2 == 0) need[a] = need[a] / 2 + 1; }
+                    }
+                }
+                run(st.pipeline, b.network[stage][cur], (ngx + st.group - 1) / st.group, ngy, l, sy);
             }
             stageStamp();
             snapArena(cb, stage);
         }
+        if (overlap) { bands.finish(cb); step(); }
         stamp(2);
         // timing only: D4R_ENGINE_RR_SKIP=post,down,pooled leaves those passes out (the picture is wrong then)
         static const std::string skip = std::getenv("D4R_ENGINE_RR_SKIP") ? std::getenv("D4R_ENGINE_RR_SKIP") : "";

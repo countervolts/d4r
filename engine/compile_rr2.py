@@ -274,6 +274,7 @@ if G10_LEAN and (G10_INT8_GRP8 or G10_MLP_PAIR):
 G10_VZERO_OFF = {'enc0', 'enc5'}
 G10_INT8_WOFOLD = set(os.environ.get('D4R_RR_G10_INT8_WOFOLD', 'enc0 dec0_0 dec0_1').split())
 def C32_FOLD(stage): return stage in {'enc0', 'dec0_0', 'dec0_1'}
+from rr2_arena import ARENA16, relayout  # noqa: E402  ("overlap": two stages in flight, engine/rr/rr2_arena.py)
 def gfx11_defs(stage, allow_int8=True):
     int8_on = allow_int8 and G10_INT8 and ('all' in G10_INT8_STAGES or stage in G10_INT8_STAGES)
     pair_on = int8_on and ('all' in G10_MLP_PAIR or stage in G10_MLP_PAIR)
@@ -311,6 +312,10 @@ def gfx11_defs(stage, allow_int8=True):
         (['-DRR_G10_RV_OPAQUE'] if int8_on and ('all' in G10_RV_OPAQUE or stage in G10_RV_OPAQUE) else []) + \
         (['-DRR_G10_DFENCE'] if int8_on and ('all' in G10_DFENCE or stage in G10_DFENCE) else []) + \
         (['-DRR_G10_LEAN'] if G10_LEAN and int8_on else []) + \
+        ([f'-DOPT_{name.upper()}' for name, stages in G10_OPT.items()
+          if (not stages or stage in stages) and (name != 'head' or stage not in PHASED)] if G10_LEAN and int8_on else []) + \
+        ([f'-DOPT_ARENA16={ARENA16}'] if 'overlap' in G10_OPT and G10_LEAN and int8_on else []) + \
+        ([f'-DXG={G10_MLP_GROUP[stage]}'] if G10_LEAN and int8_on and stage in G10_MLP_GROUP else []) + \
         (['-DRR_G10_VZERO'] if G10_LEAN and int8_on and stage not in G10_VZERO_OFF else []) + \
         (['-DRR_G10_GRP8'] if int8_on and ('all' in G10_INT8_GRP8 or stage in G10_INT8_GRP8) else []) + \
         (['-DRR_G10_QK16'] if int8_on and stage in G10_QK16 else []) + \
@@ -411,6 +416,13 @@ GROUP = int(os.environ.get('D4R_RR2_GROUP', '1'))
 # identical at 3x and 2x scaling, 44 - 51 dB on temporal frames at 1.5x (capFQ, 2026-10-13); on random-motion noise
 # also at 2x (29 dB on the history frames, engine/rr/README.md). D4R_RR2_POOLED=rgba32f builds that reference form.
 POOLED = os.environ.get('D4R_RR2_POOLED', 'rgb10_a2')
+# With G10_LEAN: D4R_RR_G10_OPT="name name@stage,stage ..." (docs/rdna2-speedups.md): mlp, res, head, io, k2q8, sym, sch, tail, enc
+# (rr2_q8.comp OPT_*) and post (rr2_post_opt.comp); io needs mlp, res, tail and enc need io. D4R_RR_G10_MLP_GROUP="stage:N ...": the MLP
+# branches that share one hidden scale and its barriers (2 by default)
+G10_OPT = {x.partition('@')[0]: [s for s in x.partition('@')[2].split(',') if s] for x in os.environ.get('D4R_RR_G10_OPT', '').split()}
+G10_MLP_GROUP = dict(x.split(':') for x in os.environ.get('D4R_RR_G10_MLP_GROUP', '').split())
+if unknown := set(G10_OPT) - {'mlp', 'res', 'head', 'io', 'k2q8', 'sym', 'sch', 'tail', 'enc', 'post', 'overlap', 'off', 'fsc', 'fp2', 'cal'}:
+    raise SystemExit(f'D4R_RR_G10_OPT: unknown {sorted(unknown)}')
 # D4R_RR_POST_3_2=1 (opt-in) also builds post32.spv from NVIDIA's rr2_post_kernel_3_2: the output filter NGX runs
 # below 4/3 scaling (output/render < 4/3, DLAA and near-native). Default builds are unchanged (no post32 stage).
 POST32 = os.environ.get('D4R_RR_POST_3_2') == '1'
@@ -688,6 +700,8 @@ def main():
                 from rr_lean_post import lean_post
                 src = out / 'post.lean.comp'
                 src.write_text(lean_post(generated.read_text()))
+                if 'post' in G10_OPT:
+                    src = HERE / 'rr' / 'rr2_post_opt.comp'
             glsl(capped, [*GFX11_DEFS, str(src)], out / f'{stage}.spv')
             if exact:
                 subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'{stage}.spv')],
@@ -789,7 +803,10 @@ def main():
         subprocess.run([sys.executable, str(HERE / 'rr' / 'spv_exact_convert.py'), str(out / f'exposure_f{p}.spv')],
                        check=True, stdout=subprocess.DEVNULL)
     if G10_LEAN:   # for the runtime (runtime.cpp Rdna2Tuning)
-        (out / 'rdna2.txt').write_text('D4RRDNA2\nlight-barriers\n', newline='\n')
+        words = ['light-barriers', 'short-tiles', 'skip-padding'] + (['token-scales'] if 'io' in G10_OPT else []) + (['overlap'] if 'overlap' in G10_OPT else [])
+        if 'overlap' in G10_OPT:
+            lines = relayout(lines)
+        (out / 'rdna2.txt').write_text('\n'.join(['D4RRDNA2', *words]) + '\n', newline='\n')
     else:
         (out / 'rdna2.txt').unlink(missing_ok=True)
     (out / 'rr.txt').write_text('\n'.join(lines) + '\n', newline='\n')   # the runtimes read LF (Windows too)

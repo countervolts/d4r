@@ -75,6 +75,9 @@ struct MModel::Impl {
         const std::string soft = dir + "/" + stem + "_llpc.spv";
         return llpc && exists(soft) ? soft : dir + "/" + stem + ".spv";
     }
+    // the suffix of the v_dot2 stages' files: "_tok8" for preset M's int8 stages (Rdna2Tuning::tok8; never on LLPC, which
+    // does not load that file and keeps the plain stages of the same model)
+    std::string dot2Suffix() const { return !dot2 ? "" : rdna2.tok8 ? "_tok8" : "_dot2"; }
     // a cooperative-matrix stage file: on AMD's Windows driver the model's <stem>_llpc.spv (the module through
     // SPIRV-Tools' -O, compile_m.py), which that driver compiles where it crashes on glslang's module
     std::string matrixFile(const std::string& dir, const std::string& stem) const {
@@ -161,7 +164,7 @@ struct MModel::Impl {
     void createNetwork() {
         std::call_once(networkOnce, [this] {
             const auto b = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            const std::string variant = dot2 ? "_dot2" : "";
+            const std::string variant = dot2Suffix();
             const VkDevice dev = device.handle;
             for (unsigned i = 0; i < MLayers; ++i) {
                 const std::string file = dot2 ? dot2File(directory, MShader[i] + variant) :
@@ -172,7 +175,7 @@ struct MModel::Impl {
             }
             if (dot2)
                 for (unsigned i = 0; i < 2; ++i)
-                    mergeDot2[i].create(dev, directory + "/m_merge" + std::to_string(i + 1) + "_dot2.spv", {b,b,b,b,b}, 32, cache, rdna2.pipelineFlags());
+                    mergeDot2[i].create(dev, directory + "/m_merge" + std::to_string(i + 1) + variant + ".spv", {b,b,b,b,b}, 32, cache, rdna2.pipelineFlags());
         });
     }
     // The front and expansion stages of the internal (Vulkan) network. An engine with an external network never
@@ -249,6 +252,23 @@ static void tileFront(std::vector<char>& b8, size_t embed, size_t expand) {
     };
     tile(embed, 128, 64, 80, [](size_t k) { return k / 20 * 32 + slots[k % 20]; });
     tile(expand, 64, 80, 64, [](size_t k) { return k; });
+}
+// m_tok8_ranges.txt: lines "key layer count values..." (m_shared.h foldTok8)
+static std::map<std::string, std::vector<double>> readRanges(const std::string& file) {
+    const auto text = read(file);
+    std::istringstream in(std::string(text.begin(), text.end()));
+    std::map<std::string, std::vector<double>> table;
+    std::string key;
+    unsigned layer = 0;
+    size_t count = 0;
+    while (in >> key) {
+        if (!(in >> layer >> count) || !count || count > 1024) throw std::runtime_error("invalid " + file);
+        auto& values = table[key + " " + std::to_string(layer)];
+        values.resize(count);
+        for (double& v : values)     // the ranges are divided by; the statistics ("mean.", "rms.") may be 0
+            if (!(in >> v) || !(v > 0 || key.find('.') != std::string::npos)) throw std::runtime_error("invalid " + file);
+    }
+    return table;
 }
 MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& directory, VkPipelineCache cache, bool dot2, bool wide)
     : impl(std::make_unique<Impl>(physical, device)) {
@@ -348,13 +368,17 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     else if (m.dot2) {
         m.bytes8 = m.presetL ? widenM(b8, m.layers, m.enc0, m.dec0, true, true, &m.lEnc0, &m.lDec0, true)
                              : widenM(b8, m.layers, m.enc0, m.dec0, m.qvInt8, m.stageInt8, nullptr, nullptr, true);
-        foldRdna2Weights(m.bytes8, m.bytes16, b8, m.layers, m.rdna2.fixedRanges ? &m.rdna2.ranges : nullptr, &m.lEnc0, &m.lDec0,
+        if (m.rdna2.tok8) {
+            if (m.presetL || !m.stageInt8) throw std::runtime_error("tok8 stages need a D4RM0007 model: build the models again");
+            foldTok8(m.bytes8, m.bytes16, b8, m.layers, m.enc0, m.dec0, readRanges(directory + "/m_tok8_ranges.txt"));
+        }
+        else foldRdna2Weights(m.bytes8, m.bytes16, b8, m.layers, m.rdna2.fixedRanges ? &m.rdna2.ranges : nullptr, &m.lEnc0, &m.lDec0,
                          m.presetL && m.rdna2.foldedOuter);
         m.w16x.create(m.device, m.bytes8.size(), usage);
     }
     else { m.w8.create(m.device, b8.size(), usage); m.bytes8 = b8; }
     const auto b = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, t = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, s = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    const std::string variant = m.dot2 ? "_dot2" : "";
+    const std::string variant = m.dot2Suffix();
     m.directory = directory; m.cache = cache;
     // preset L's input stage merges its pixel-resolution output into the network's tokens as a stage of its own
     // layer_m.comp's L stages: bindings 0-6 of a layer, then the stage's own (layer_m.comp KIND 3 and 4)
@@ -440,7 +464,7 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     // and the wide models', the format of NGX's surface (CUDA format 80), where the CUDA backend's kernels only have an
     // RGBA32F array to hold its codes: at 1080p 0.09 ms (M) and 0.11 ms (L) faster to write and filter
     // (RDNA4's fast set, 1080p -> 4K: the input stage 316 -> 217 us, which samples it four times a pixel)
-    const std::string pv = m.dot2 ? "_dot2" : m.wide ? "_wide" : m.fast ? "_w64f" : "";
+    const std::string pv = m.dot2 ? variant : m.wide ? "_wide" : m.fast ? "_w64f" : "";
     m.halfRgb10 = !pv.empty() && exists(directory + "/" + po + pv + ".spv");
     const std::string postSuffix = m.halfRgb10 ? pv : "";
     const std::string postFile = m.turns ? "_w64c" : postSuffix;
@@ -482,7 +506,7 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
         const std::vector<VkDescriptorType> fusedTypes{b,t,t,t,t,t,t,t,t,s,s,b,t,b,s};
         static const char* const fusedNames[MModel::Impl::FusedStores] = {"", "_rgb10", "_rgba8", "_r11g11b10", "_rgba32f", "_bgra8", "_e5b9g9r9"};
         for (unsigned tier = 0; tier < 2 && !(fusedEnv && !std::strcmp(fusedEnv, "0")); ++tier) {
-            const std::string stem = directory + "/postdown_" + (m.presetL ? "l" : "m") + (tier ? "_q" : "") + (m.wide ? "_wide" : "_dot2");
+            const std::string stem = directory + "/postdown_" + (m.presetL ? "l" : "m") + (tier ? "_q" : "") + (m.wide ? "_wide" : variant);
             if (!exists(stem + ".spv")) continue;
             for (unsigned k = 0; k < MModel::Impl::FusedStores; ++k) {
                 if (!exists(stem + fusedNames[k] + ".spv")) continue;
@@ -652,7 +676,8 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     for (auto& t : e.mvA) t.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT);
     e.mvB.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT); e.mvC.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16_SFLOAT);
     for (auto& t : e.feat) t.create(d, renderWidth, renderHeight, VK_FORMAT_R8G8B8A8_SNORM);
-    e.gates.create(d, renderWidth, renderHeight, VK_FORMAT_R8G8B8A8_UNORM); e.mix.create(d, renderWidth, renderHeight, VK_FORMAT_R8G8B8A8_UNORM);
+    // tok8: gates, shares and covariance in this one image (dec0_m_tok8.comp); mix and cov stay bound and unused
+    e.gates.create(d, renderWidth, renderHeight, e.model.rdna2.tok8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R8G8B8A8_UNORM); e.mix.create(d, renderWidth, renderHeight, VK_FORMAT_R8G8B8A8_UNORM);
     e.cov.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16B16A16_SFLOAT);
     for (auto& t : e.hist) t.create(d, e.hw, e.hh, VK_FORMAT_R16G16B16A16_SFLOAT);
     // The native formatted RGB10 history has RGBA32F backing. UNORM filtering differs by up to three ulps.
@@ -990,7 +1015,14 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     // preset L's input block grid uses the frame's horizontal shift (2 / 0): with shift 0 the last 8-pixel block
     // column lies wholly outside the rounded grid and is skipped (its pixels write nothing)
     const uint32_t sxDispatch = (m.dot2 && m.presetL) ? (2u ^ ((e.frame & 1u) * 2u)) : 2u;
-    if (e.overlap) e.bands.begin(cb, m.device.handle);
+    if (e.overlap) {
+        if (!m.presetL && m.rdna2.packedWindows()) {
+            // below half of 960x540 one layer does not fill the GPU: four bands in diagonal order
+            e.bands.firstShare = 0.8;
+            e.bands.bands = uint64_t(e.gw) * e.gh < 260000 ? 4 : 2;
+        }
+        e.bands.begin(cb, m.device.handle);
+    }
     e.stage(cb, e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + sxDispatch + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks, {8.0 * blocks, 2});
     if (m.dot2 && m.presetL) { e.stageBarrier(cb); e.stage(cb, e.external ? m.mergePlanes : m.mergeL, e.mergeLSet, (e.gw / 2 + 7) / 8, (e.gh / 2 + 7) / 8, {16}); }
     stamp();
@@ -1075,7 +1107,7 @@ void MEngine::recordFrame(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
         const uint32_t w = e.gw / 2 / MScale[l], h = e.gh / 2 / MScale[l];
         const uint32_t sx = MShift[l] ^ ((e.frame & 1u) * 2u), sy = MShift[l];
         const double token = 2.0 * MScale[l];   // image rows per token
-        if (m.rdna2.fixedRanges) e.stage(cb, m.network[l], e.layerSets[l], 1, (h + sy + 3) / 4, {4 * token, sy * token}, (w + sx + 3) / 4);
+        if (m.rdna2.packedWindows()) e.stage(cb, m.network[l], e.layerSets[l], 1, (h + sy + 3) / 4, {4 * token, sy * token}, (w + sx + 3) / 4);
         else e.stage(cb, m.network[l], e.layerSets[l], (w + sx + 7) / 8, (h + sy + 7) / 8, {8 * token, sy * token});
         if (!m.chained || l + 1 == MLayers) layerBarrier();
         if (m.dot2 && l < 2) { e.stage(cb, m.mergeDot2[l], e.mergeSets[l], (w / 2 + 7) / 8, (h / 2 + 7) / 8, {16 * token}); layerBarrier(); }
@@ -1099,7 +1131,7 @@ std::vector<MEngine::DebugResource> MEngine::debugResources() const {
                                  {"tubeA", e.tubeA.handle, VK_NULL_HANDLE, e.tubeA.size, 0, 0},
                                  {"tubeB", e.tubeB.handle, VK_NULL_HANDLE, e.tubeB.size, 0, 0},
                                  {"dec2", e.dec2Out.handle, VK_NULL_HANDLE, e.dec2Out.size, 0, 0},
-                                 {"gates", VK_NULL_HANDLE, e.gates.handle, VkDeviceSize(w) * h * 4, w, h},
+                                 {"gates", VK_NULL_HANDLE, e.gates.handle, VkDeviceSize(w) * h * (e.model.rdna2.tok8 ? 8 : 4), w, h},
                                  {"mix", VK_NULL_HANDLE, e.mix.handle, VkDeviceSize(w) * h * 4, w, h},
                                  {"cov", VK_NULL_HANDLE, e.cov.handle, VkDeviceSize(w) * h * 8, w, h},
                                  {"mvA", VK_NULL_HANDLE, e.mvA[1 - e.current].handle, VkDeviceSize(w) * h * 4, w, h},

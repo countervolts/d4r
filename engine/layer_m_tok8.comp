@@ -1,0 +1,596 @@
+#version 460
+// d4r engine, preset M: one Swin block over 4x4-token windows for RDNA2, the build compile_m.py --rdna2 makes. Mathematics and
+// bindings of layer_m_dot2.comp (KIND 0 or 2), the dispatch of layer_m_rdna2.comp (preset L still uses that one), and int8 nearly
+// everywhere with fixed scales, which m_shared.h foldTok8 folds into the weights when the model loads. Not bit-identical to either.
+//  - The tokens in the buffers are int8 with one scale a channel (tok8.glsl), not FP8: an encoder's or tube layer's stored words are
+//    the queries' and values' operand as they are, and norm 1 is one factor a token, applied after the products.
+//  - Queries, values and softmax weights are int8 as well, so the scores and the attention output are integer products.
+//  - Each head's query and value matrices are in a basis in which their first 32 rows are triangular (the scores do not depend on the
+//    basis, the output projection is rotated back): the products with those zeros are left out. No weight is dropped.
+//  - The MLP's hidden values are int8 with a fixed range a unit.
+//  - An integer sum starts at the bits of 1.5 2^23, so it is read as f32 without a conversion. The first pass of every product
+//    loop is written out, so that this start value folds into the first product.
+//  - A workgroup takes four consecutive windows of the frame's list (winOrigin), so no workgroup is partly outside the picture
+//    except the last (the runtime's packed dispatch).
+//  - Two waves per head, 32 NW lanes; a lane owns tokens lane and lane + 32, sixteen consecutive ones are a window.
+//    The weights are wave-uniform (scalar memory): the waves split the output channels.
+//  - Attention runs in registers: the keys are the queries, a lane's window partners' come as DPP8 broadcasts within
+//    its group of eight lanes and a swap of the two groups.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_AMD_shader_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#include "tok8.glsl"
+// The first layer causes most of the picture's rounding error, so it is more careful: its queries' and values' operand is
+// rounded after norm 1, its values stay binary16, its attention output has a scale a token and head, its hidden values a scale a token.
+#if KIND == 0 && C == 64
+#define FIRST 1
+#else
+#define FIRST 0
+#endif
+// two waves per head, each taking one of a lane's two tokens through the attention
+#define NW (NH * 2)
+layout(local_size_x = 32 * NW) in;
+// offsets (PO): 0 g1, 2 g2, 3 b2's place, the first layer's or a decoder's extra gains (f16); per head h at 4 + 4h: q, v; 7 the output projection;
+//    per MLP chunk c at 20 + 3c: w1, 22 + 3c: w2; 68 the expansion. Behind each matrix are its scales and constants (m_shared.h foldTok8).
+//    o itself holds foldTok8's attention constants in its first twelve words
+layout(set = 0, binding = 0, std430) readonly buffer Pb { int W; int Hh; int sx; int sy; uint o[72]; } p;
+// Compile-time parameter offsets (D4RM0007 layout, test_m.pack_layer), the same in HDR and LDR packages
+#if C == 64 && NH == 2
+const uint PO[72] = uint[72](0u, 64u, 1088u, 1152u, 4096u, 6144u, 2176u, 0u, 8192u, 10240u, 2432u, 2048u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 12288u, 2688u, 14336u, 16384u, 3200u, 18432u, 20480u, 3712u, 22528u, 24576u, 4224u, 26624u, 28672u, 4736u, 30720u, 32768u, 5248u, 34816u, 36864u, 5760u, 38912u, 40960u, 6272u, 43008u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 45056u, 6784u, 0u, 0u);
+#elif C == 96 && NH == 4
+const uint PO[72] = uint[72](0u, 96u, 1632u, 1728u, 12288u, 15360u, 3264u, 0u, 18432u, 21504u, 3520u, 3072u, 24576u, 27648u, 3776u, 6144u, 30720u, 33792u, 4032u, 9216u, 36864u, 4288u, 39936u, 43008u, 4800u, 46080u, 49152u, 5312u, 52224u, 55296u, 5824u, 58368u, 61440u, 6336u, 64512u, 67584u, 6848u, 70656u, 73728u, 7360u, 76800u, 79872u, 7872u, 82944u, 86016u, 8384u, 89088u, 92160u, 8896u, 95232u, 98304u, 9408u, 101376u, 104448u, 9920u, 107520u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 110592u, 10432u, 0u, 0u);
+#elif C == 128 && NH == 4
+const uint PO[72] = uint[72](0u, 128u, 2176u, 2304u, 16384u, 20480u, 4352u, 0u, 24576u, 28672u, 4608u, 4096u, 32768u, 36864u, 4864u, 8192u, 40960u, 45056u, 5120u, 12288u, 49152u, 5376u, 53248u, 57344u, 5888u, 61440u, 65536u, 6400u, 69632u, 73728u, 6912u, 77824u, 81920u, 7424u, 86016u, 90112u, 7936u, 94208u, 98304u, 8448u, 102400u, 106496u, 8960u, 110592u, 114688u, 9472u, 118784u, 122880u, 9984u, 126976u, 131072u, 10496u, 135168u, 139264u, 11008u, 143360u, 147456u, 11520u, 151552u, 155648u, 12032u, 159744u, 163840u, 12544u, 167936u, 172032u, 13056u, 176128u, 0u, 0u, 0u, 0u);
+#else
+#error "layer_m_tok8.comp: no such layer"
+#endif
+layout(set = 0, binding = 1, std430) readonly buffer Wb { uint w[]; } wb;             // int8 words, scales and constants
+layout(set = 0, binding = 2, std430) readonly buffer W16 { uint w[]; } w16;           // f16 vectors, as pairs
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float dot2acc(f16vec2 a, f16vec2 b, float c);
+float d2(uint a, uint b, float c) { return dot2acc(unpackFloat2x16(a), unpackFloat2x16(b), c); }
+const uint UC = uint(C), CW = UC / uint(NW), HC = UC / 2u, NA = 32u * uint(NH);
+const uint HW = 32u / uint(NW);             // hidden columns per wave of a 32-channel MLP chunk
+
+// UNROLL 1: the products' loops over the input words unrolled (every layer but the C 128 ones, where it costs registers)
+#ifndef UNROLL
+#define UNROLL 0
+#endif
+#if UNROLL
+#define LOOP_K [[unroll]]
+#else
+#define LOOP_K [[dont_unroll]]
+#endif
+#ifndef GROUPS
+#define GROUPS 2                 // the MLP's hidden values share one int8 scale per token in GROUPS groups
+#endif
+#if (C / 16) % GROUPS
+#error "GROUPS must divide the chunk pairs"
+#endif
+const uint HG = UC / uint(GROUPS);                     // int8 words of a group's hidden values (4 C / GROUPS values)
+const uint HQ = UC / 4u;                               // int8 words of a normalised token
+const uint RS = HQ + (NA / 4u > HG ? NA / 4u : HG) + 4u, XA = 0u;
+const uint RSX = UC / 2u + 4u;                         // decoders: the binary16 rows of x0 before the block
+const uint LTOT = 64u * RS + 64u * uint(NW);
+const uint SUM = 64u * RS;                             // per wave and token: partial sums of squares, largest hidden value
+shared uint L[LTOT];
+uint lane, wave, gi;
+uvec4 lds4(uint i) { i &= ~3u; return uvec4(L[i], L[i + 1u], L[i + 2u], L[i + 3u]); }
+int mirror(int v, int n) { v = abs(v); return max(min(v, 2 * n - 2 - v), 0); }
+uint f16w(uint halfOffset) { return w16.w[halfOffset / 2u]; }
+// NVIDIA's softmax numerator of two scores, already times 0.0972222164273262 / sqrt(32), as binary16 pairs
+uint softmax2s(f16vec2 s)
+{
+    const f16vec2 lim = f16vec2(0.55615234375);
+    const f16vec2 t = clamp(s, -lim, lim);
+    return (packFloat2x16(fma(t, fma(t, -t, f16vec2(0.92730712890625)), f16vec2(1.375))) << 5) + 0x7FF88000u;
+}
+// RSQ16 of layer_m.comp (TEXL): the binary16 sum of squares plus 2^-13, the hardware reciprocal square root
+float16_t rsq16(float sumSquares) { return float16_t(inversesqrt(float(float16_t(sumSquares) + float16_t(0.0001220703125)))); }
+// window i of the grid shifted by (sx, sy), row by row; a workgroup takes four consecutive ones
+ivec2 winOrigin(uint k)
+{
+    const int nx = (p.W + p.sx + 3) / 4, id = 4 * int(gl_WorkGroupID.x) + int(k);
+    return ivec2(4 * (id % nx) - p.sx, 4 * (id / nx) - p.sy);
+}
+layout(set = 0, binding = 3, std430) readonly buffer IbU { uint a[]; } inu;           // int8 [H][W][C]; decoders [H/2][W/2][XC]
+layout(set = 0, binding = 5, std430) writeonly buffer O0U { uint a[]; } outu;         // int8 [H][W][C]
+layout(set = 0, binding = 4, std430) readonly buffer SkU { uint a[]; } sku;           // decoders: the skip connection, int8 [H][W][C]
+// integer sums start at 1.5 2^23's bits: the sum read as f32 is 12582912 + sum exactly (|sum| < 2^22), so no conversion;
+// the column constants stored behind the scales hold bias - 12582912 scale (m_shared.h foldTok8)
+const int KI = 0x4B400000;
+float fk(int v) { return intBitsToFloat(v); }
+// u in [0, 1] (saturated) to int8 -127 .. 127, two pairs (0, 2), (1, 3) to a word
+uint pack01(f16vec2 e, f16vec2 o)
+{
+    const uint a = packFloat2x16(fma(e, f16vec2(254.0), f16vec2(1409.0))), b = packFloat2x16(fma(o, f16vec2(254.0), f16vec2(1409.0)));
+    return (a & 0x00FF00FFu) | ((b << 8) & 0xFF00FF00u);
+}
+f16vec2 even(uint a, uint b) { return unpackFloat2x16((a & 0xFFFFu) | (b << 16)); }
+f16vec2 odd(uint a, uint b) { return unpackFloat2x16((a >> 16) | (b & 0xFFFF0000u)); }
+// layer_m_dot2.comp's GELU on a pair of halves h = x / 2: x P(clamp(x, -2, 2)) = h + |h| y (1.64867924 - 0.64865064 y), y = min(|h|, 1),
+// written as h + |h| sat(|h| (1 + sat(0.64865 (1 - |h|)))): both clamps are output modifiers
+f16vec2 geluHalf(f16vec2 h)
+{
+    const f16vec2 b = unpackFloat2x16(packFloat2x16(h) & 0x7FFF7FFFu);
+    const f16vec2 v = clamp(fma(b, f16vec2(-0.64865064), f16vec2(0.64865064)), f16vec2(0.0), f16vec2(1.0));
+    return fma(b, clamp(fma(b, v, b), f16vec2(0.0), f16vec2(1.0)), h);
+}
+uint bsel(uint m, uint a, uint b) { return (m & a) | (~m & b); }
+// -1.5 2^23 s, written so that the compiler does not turn a s - M s back into (a - M) s
+float negK(float s) { return uintBitsToFloat(floatBitsToUint(s * 1.5) + 0x8B800000u); }
+// even channels saturated in [0, 1], odd ones in units of 128 plus half a step, saturated by the snorm16 conversion into the high bytes
+uint pack01n(f16vec2 e, vec2 o) { return bsel(0x00FF00FFu, packFloat2x16(fma(e, f16vec2(254.0), f16vec2(1409.0))), packSnorm2x16(o)); }
+float wf(uint i) { return uintBitsToFloat(wb.w[i]); }
+void gemmHead(inout int acc[16], uint wbase, uint tb, uint nbase, const bool tri)
+{
+    if (tri) [[unroll]] for (uint kq = 0u; kq < 8u; kq += 4u)
+    {
+        const uvec4 a = lds4(XA + (lane + 32u * tb) * RS + kq);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j)
+            [[unroll]] for (uint n = 0u; n < 16u; ++n)
+            {
+                if ((nbase + n) / 4u > kq + j) continue;
+                acc[n] += dotPacked4x8EXT(int(a[j]), int(wb.w[wbase + (kq + j) * 32u + nbase + n]));
+            }
+    }
+#define GH(kq) \
+    { \
+        const uvec4 a = lds4(XA + (lane + 32u * tb) * RS + kq); \
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) \
+            [[unroll]] for (uint n = 0u; n < 16u; ++n) acc[n] += dotPacked4x8EXT(int(a[j]), int(wb.w[wbase + (kq + j) * 32u + nbase + n])); \
+    }
+    if (tri) { LOOP_K for (uint kq = 8u; kq < HQ; kq += 4u) GH(kq) }
+    else
+    {
+        GH(0u)
+        LOOP_K for (uint kq = 4u; kq < HQ; kq += 4u) GH(kq)
+    }
+}
+const uint PG = UC / 16u / uint(GROUPS);       // chunk pairs a group
+// the hidden values of chunk pair q of group g. One call a pair: a loop over q is not unrolled, because of the one inside, and its arrays then
+// go through a select for every element
+uint hh[2][PG][HW];                        // binary16: this wave's HW hidden columns of both chunks of a pair
+uint hq[2][PG][2][HW / 4u];                // the same as int8 words (not FIRST)
+f16vec2 mx[2];
+void hiddenPair(uint g, uint q)
+{
+            const uint c = 2u * (g * PG + q);
+            int ia[2][2][HW];
+            [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint k = 0u; k < 2u; ++k) [[unroll]] for (uint n = 0u; n < HW; ++n) ia[t][k][n] = KI;
+            const uint w1a = PO[20u + 3u * c] / 2u, w1b = PO[23u + 3u * c] / 2u;
+#define W1S(kq) \
+            { \
+                uvec4 a[2]; \
+                [[unroll]] for (uint t = 0u; t < 2u; ++t) a[t] = lds4(XA + (lane + 32u * t) * RS + kq); \
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) [[unroll]] for (uint n = 0u; n < HW; ++n) \
+                { \
+                    const uint at = wave * (HQ * HW) + (kq + j) * HW + n; \
+                    const int w0 = int(wb.w[w1a + at]), w1 = int(wb.w[w1b + at]); \
+                    [[unroll]] for (uint t = 0u; t < 2u; ++t) { ia[t][0][n] += dotPacked4x8EXT(int(a[t][j]), w0); ia[t][1][n] += dotPacked4x8EXT(int(a[t][j]), w1); } \
+                } \
+            }
+            W1S(0u)
+            LOOP_K for (uint kq = 4u; kq < HQ; kq += 4u) W1S(kq)
+            [[unroll]] for (uint k = 0u; k < 2u; ++k)
+            {
+                const uint sc = (k == 0u ? w1a : w1b) + HQ * 32u + wave * HW;
+                [[unroll]] for (uint t = 0u; t < 2u; ++t)
+                {
+                    // pairs (0, 2), (1, 3) of each four columns
+                    [[unroll]] for (uint n = 0u; n < HW; n += 4u)
+                    {
+#define XH(i) fma(fk(ia[t][k][n + i]), wf(sc + n + i), wf(sc + 32u + n + i))
+                        const f16vec2 x02 = f16vec2(XH(0u), XH(2u)), x13 = f16vec2(XH(1u), XH(3u));
+#if !FIRST
+                        const uint u8 = (k == 0u ? w1a : w1b) + HQ * 32u + 64u + wave * HW + n;
+                        hq[t][q][k][n / 4u] = tok8Pack(clamp(fma(geluHalf(x02), unpackFloat2x16(wb.w[u8]), unpackFloat2x16(wb.w[u8 + 2u])), f16vec2(0.0), f16vec2(1.0)),
+                                                       clamp(fma(geluHalf(x13), unpackFloat2x16(wb.w[u8 + 1u]), unpackFloat2x16(wb.w[u8 + 3u])), f16vec2(0.0), f16vec2(1.0)));
+#else
+                        mx[t] = max(max(x02, x13), mx[t]);
+                        hh[t][q][k * HW / 2u + n / 2u] = packFloat2x16(geluHalf(x02)); hh[t][q][k * HW / 2u + n / 2u + 1u] = packFloat2x16(geluHalf(x13));
+#endif
+                    }
+                }
+            }
+}
+#define BC8(v, r) swizzleInvocationsMaskedAMD(v, uvec3(0x18u, r, 0u))
+void main()
+{
+    gi = gl_LocalInvocationID.x;
+    wave = gl_SubgroupID; lane = gl_SubgroupInvocationID;
+    // ------------------------------------------------------------ the block input x0 into the token rows (binary16)
+#if KIND == 2
+    {
+        // a lane computes four consecutive columns (sub-position q, channels c .. c + 3) of eight of the 16 low-resolution tokens, which
+        // are wave-uniform: their int8 words come from scalar memory, nothing is staged
+        const int W2 = p.W / 2, H2 = p.Hh / 2;
+        const uint r0 = 8u * (wave / (UC / 32u));
+        if (r0 < 16u)
+        {
+            uint lt[8];
+            [[unroll]] for (uint r = 0u; r < 8u; ++r)
+            {
+                const ivec2 wo = winOrigin((r0 + r) >> 2) >> 1;
+                lt[r] = uint(mirror(wo.y + int((r >> 1) & 1u), H2) * W2 + mirror(wo.x + int(r & 1u), W2)) * (uint(XC) / 4u);
+            }
+            const uint col = 4u * (gi % UC), q = col / UC, c = col % UC, wbase = PO[68] / 2u + col;
+            int ie[8][4];
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) [[unroll]] for (uint n = 0u; n < 4u; ++n) ie[r][n] = KI;
+#define EXS(kq) \
+            { \
+                uvec4 w[4]; \
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) \
+                { \
+                    const uint at = wbase + (kq + j) * 4u * UC; \
+                    w[j] = uvec4(wb.w[at], wb.w[at + 1u], wb.w[at + 2u], wb.w[at + 3u]); \
+                } \
+                [[unroll]] for (uint r = 0u; r < 8u; ++r) \
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) \
+                    { \
+                        const int a = int(inu.a[lt[r] + kq + j]); \
+                        [[unroll]] for (uint n = 0u; n < 4u; ++n) ie[r][n] += dotPacked4x8EXT(a, int(w[j][n])); \
+                    } \
+            }
+            EXS(0u)
+            [[dont_unroll]] for (uint kq = 4u; kq < uint(XC) / 4u; kq += 4u) EXS(kq)
+            const uint sat = wbase + (uint(XC) / 4u) * 4u * UC;
+            const vec4 sw = uintBitsToFloat(uvec4(wb.w[sat], wb.w[sat + 1u], wb.w[sat + 2u], wb.w[sat + 3u]));
+            const vec4 cw = uintBitsToFloat(uvec4(wb.w[sat + 4u * UC], wb.w[sat + 4u * UC + 1u], wb.w[sat + 4u * UC + 2u], wb.w[sat + 4u * UC + 3u]));
+            // sub-position q of low-resolution token r is block token (2 rx + (q & 1), 2 ry + (q >> 1)); channels (0, 2) and (1, 3) of each four
+            [[unroll]] for (uint r = 0u; r < 8u; ++r)
+            {
+                const uint lr = r0 + r, tok = 16u * (lr >> 2) + 4u * (2u * ((lr >> 1) & 1u) + (q >> 1u)) + 2u * (lr & 1u) + (q & 1u);
+#define EX(n) fma(fk(ie[r][n]), sw[n], cw[n])
+                L[XA + tok * RSX + c / 2u] = packHalf2x16(vec2(EX(0u), EX(2u)));
+                L[XA + tok * RSX + c / 2u + 1u] = packHalf2x16(vec2(EX(1u), EX(3u)));
+            }
+        }
+    }
+#endif
+    float s2[2] = {0.0, 0.0};
+    const uint WC = CW / 4u;                 // words of a token's channels of this wave
+    f16vec2 xe[2][WC], xo[2][WC];            // x0, channels (0, 2) and (1, 3) of each word
+    float acc[2][CW];
+    const uint wob = PO[7] / 2u + (NA / 4u) * UC, wo32 = wob + UC + wave * CW;
+#if KIND == 2
+    barrier();
+#endif
+    [[unroll]] for (uint t = 0u; t < 2u; ++t)
+    {
+#if KIND == 2
+        // the expanded tokens plus the skip connection
+        const uint tk = lane + 32u * t;
+        const ivec2 bp = winOrigin(tk >> 4) + ivec2(tk & 3u, (tk >> 2) & 3u);
+        const uint src = uint(mirror(bp.y, p.Hh) * p.W + mirror(bp.x, p.W)) * (UC / 4u) + wave * WC;
+        [[unroll]] for (uint d = 0u; d < WC; ++d)
+        {
+            const uint r = XA + tk * RSX + (wave * CW) / 2u + 2u * d, g0 = f16w(PO[3] + wave * CW + 4u * d), g1 = f16w(PO[3] + wave * CW + 4u * d + 2u);
+            f16vec2 ie, io; tok8Ints(sku.a[src + d], ie, io);
+            xe[t][d] = fma(ie, even(g0, g1), unpackFloat2x16(L[r])); xo[t][d] = fma(io, odd(g0, g1), unpackFloat2x16(L[r + 1u]));
+        }
+#else
+        // the stored int8 words are the queries' and values' operand as they are: norm 1 is a factor of the products
+        const uint tk = lane + 32u * t;
+        const ivec2 bp = winOrigin(tk >> 4) + ivec2(tk & 3u, (tk >> 2) & 3u);
+        const uint src = uint(mirror(bp.y, p.Hh) * p.W + mirror(bp.x, p.W)) * (UC / 4u) + wave * WC;
+        [[unroll]] for (uint d = 0u; d < WC; ++d)
+        {
+            const uint w = inu.a[src + d], g0 = f16w(PO[0] + wave * CW + 4u * d), g1 = f16w(PO[0] + wave * CW + 4u * d + 2u);
+            f16vec2 ie, io;
+#if C == 64       // the input stage's tokens are 8-bit floats in the channels' ranges: the int8 operand is made here
+            e3m4Values(w, ie, io);
+#if !FIRST
+            const f16vec2 ks = f16vec2(127.0 / E3Max), kc = f16vec2(1536.0);
+            L[XA + tk * RS + wave * WC + d] = bsel(0x00FF00FFu, packFloat2x16(fma(ie, ks, kc)), packFloat2x16(fma(io, ks, kc)) << 8);
+#endif
+#else
+            L[XA + tk * RS + wave * WC + d] = w;
+            tok8Ints(w, ie, io);
+#endif
+            xe[t][d] = ie * even(g0, g1); xo[t][d] = io * odd(g0, g1);
+        }
+#endif
+        [[unroll]] for (uint d = 0u; d < WC; ++d)
+        {
+            s2[t] = d2(packFloat2x16(xe[t][d]), packFloat2x16(xe[t][d]), s2[t]); s2[t] = d2(packFloat2x16(xo[t][d]), packFloat2x16(xo[t][d]), s2[t]);
+            acc[t][4u * d] = float(xe[t][d].x) + wf(wo32 + 4u * d); acc[t][4u * d + 1u] = float(xo[t][d].x) + wf(wo32 + 4u * d + 1u);
+            acc[t][4u * d + 2u] = float(xe[t][d].y) + wf(wo32 + 4u * d + 2u); acc[t][4u * d + 3u] = float(xo[t][d].y) + wf(wo32 + 4u * d + 3u);
+        }
+    }
+#define SUMS_OUT(v0, v1) L[SUM + wave * 64u + lane] = floatBitsToUint(v0); L[SUM + wave * 64u + lane + 32u] = floatBitsToUint(v1);
+    // normalised tokens as int8 with a fixed scale: h / (2 FIX) + 0.5 saturated (the gains hold g / (2 FIX))
+#define NORMQ(GAIN) \
+    [[unroll]] for (uint t = 0u; t < 2u; ++t) \
+    { \
+        float sum = 0.0; \
+        [[unroll]] for (uint w = 0u; w < uint(NW); ++w) sum += uintBitsToFloat(L[SUM + w * 64u + lane + 32u * t]); \
+        const f16vec2 rn = f16vec2(rsq16(sum)); \
+        [[unroll]] for (uint d = 0u; d < WC; ++d) \
+        { \
+            const uint g0 = f16w(GAIN + wave * CW + 4u * d), g1 = f16w(GAIN + wave * CW + 4u * d + 2u); \
+            const f16vec2 e = clamp(fma(xe[t][d] * even(g0, g1), rn, f16vec2(0.5)), f16vec2(0.0), f16vec2(1.0)); \
+            const f16vec2 o = clamp(fma(xo[t][d] * odd(g0, g1), rn, f16vec2(0.5)), f16vec2(0.0), f16vec2(1.0)); \
+            L[XA + (lane + 32u * t) * RS + wave * WC + d] = pack01(e, o); \
+        } \
+    }
+    SUMS_OUT(s2[0], s2[1])
+    barrier();
+#if KIND == 0 && !FIRST
+    float sum1 = 0.0;
+    [[unroll]] for (uint w = 0u; w < uint(NW); ++w) sum1 += uintBitsToFloat(L[SUM + w * 64u + lane + 32u * (wave & 1u)]);
+    const f16vec2 r1 = f16vec2(rsq16(sum1));
+#define NORM1(v) packFloat2x16(unpackFloat2x16(v) * r1)
+    const f16vec2 r1q = r1 * f16vec2(128.0);
+#else
+#define NORM1(v) (v)
+#if FIRST
+    NORMQ(PO[3])
+#else
+    NORMQ(PO[0])
+#endif
+    barrier();
+#endif
+    // ------------------------------------------------------------ attention
+    {
+        const uint h = wave / 2u, tb = wave & 1u;
+        // queries (= keys) as int8 with a step that no token can exceed (a normalised token has length 1), values with a range a channel; the values
+        // transposed in quads of lanes, so that a word holds one channel of four window tokens; the softmax weights as int8, a scale a query
+        uint q8[8], v8[8];
+#if FIRST
+        uint ve[8], vo[8];       // channels (0, 2), (1, 3) of each four
+#endif
+        [[unroll]] for (uint m = 0u; m < 2u; ++m)
+        {
+            const uint wq = PO[4u + m + 4u * h] / 2u, sc = wq + HQ * 32u;
+            [[unroll]] for (uint b = 0u; b < 32u; b += 16u)
+            {
+                int ia[16];
+                [[unroll]] for (uint n = 0u; n < 16u; ++n) ia[n] = KI;
+                gemmHead(ia, wq, tb, b, m == 0u || FIRST == 0);
+#define YH(i) fma(fk(ia[n + i]), wf(sc + b + n + i), wf(sc + 32u + b + n + i))
+                [[unroll]] for (uint n = 0u; n < 16u; n += 4u)
+                {
+#if FIRST
+                    if (m == 0u) q8[(b + n) / 4u] = bsel(0x00FF00FFu, packHalf2x16(vec2(YH(0u), YH(2u))), packHalf2x16(vec2(YH(1u), YH(3u))) << 8);     // 1536.5 + q, rounded towards zero
+                    else { ve[(b + n) / 4u] = packHalf2x16(vec2(YH(0u), YH(2u))); vo[(b + n) / 4u] = packHalf2x16(vec2(YH(1u), YH(3u))); }
+#elif KIND == 0
+                    const f16vec2 e = unpackFloat2x16(packHalf2x16(vec2(YH(0u), YH(2u)))), o = unpackFloat2x16(packHalf2x16(vec2(YH(1u), YH(3u))));
+                    if (m == 0u) q8[(b + n) / 4u] = bsel(0x00FF00FFu, packFloat2x16(fma(e, r1q, f16vec2(1536.0))), packFloat2x16(fma(o, r1q, f16vec2(1536.0))) << 8);
+                    else v8[(b + n) / 4u] = pack01(clamp(fma(e, r1, f16vec2(0.5)), f16vec2(0.0), f16vec2(1.0)), clamp(fma(o, r1, f16vec2(0.5)), f16vec2(0.0), f16vec2(1.0)));
+#else
+                    if (m == 0u) q8[(b + n) / 4u] = bsel(0x00FF00FFu, packHalf2x16(vec2(YH(0u), YH(2u))), packHalf2x16(vec2(YH(1u), YH(3u))) << 8);     // 1536.5 + q, rounded towards zero
+                    else v8[(b + n) / 4u] = pack01n(f16vec2(clamp(float16_t(YH(0u)), float16_t(0.0), float16_t(1.0)), clamp(float16_t(YH(2u)), float16_t(0.0), float16_t(1.0))), vec2(YH(1u), YH(3u)));
+#endif
+                }
+            }
+        }
+#if FIRST      // a channel of this token and its neighbour's: the pair the products want
+        const uint vm = (lane & 1u) != 0u ? 0xFFFF0000u : 0x0000FFFFu;
+        uint vc[32];
+        [[unroll]] for (uint d = 0u; d < 8u; ++d) [[unroll]] for (uint c = 0u; c < 2u; ++c)
+        {
+            const uint own = c == 0u ? ve[d] : vo[d], other = subgroupShuffleXor(own, 1u), rot = (other >> 16) | (other << 16);
+            vc[2u * d + c] = (own & vm) | (rot & ~vm);      // even lanes channel c, odd lanes channel c + 2
+        }
+#else
+        {
+            const bool o1 = (lane & 1u) != 0u, o2 = (lane & 2u) != 0u;
+            const uint m1 = o1 ? 0xFF00FF00u : 0x00FF00FFu, m2 = o2 ? 0xFFFF0000u : 0x0000FFFFu, sh = o1 ? 8u : 24u;
+            [[unroll]] for (uint d = 0u; d < 8u; ++d)
+            {
+                const uint a = subgroupShuffleXor(v8[d], 1u), x = (v8[d] & m1) | (((a >> sh) | (a << (32u - sh))) & ~m1);
+                const uint b = subgroupShuffleXor(x, 2u); v8[d] = (x & m2) | (((b >> 16) | (b << 16)) & ~m2);
+            }
+        }
+#endif
+        const uint og = (lane >> 3) & 1u, qr = lane & 15u, ob = PO[4u + 4u * h] / 2u + HQ * 32u + 128u + qr * 16u;
+        const float ss = uintBitsToFloat(p.o[4u + h]), sk = uintBitsToFloat(p.o[8u + h]);
+        f16vec2 e[2][4]; f16vec2 em = f16vec2(0.0);
+        [[unroll]] for (uint g = 0u; g < 2u; ++g)
+        {
+            int s[8];
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) s[r] = int(wb.w[ob + 8u * (og ^ g) + r]);
+            [[unroll]] for (uint kp = 0u; kp < 8u; ++kp)
+            {
+                const uint k = g == 0u ? q8[kp] : subgroupShuffleXor(q8[kp], 8u);
+#define SC(r) s[r] += dotPacked4x8EXT(int(BC8(k, r)), int(q8[kp]));
+                SC(0u) SC(1u) SC(2u) SC(3u) SC(4u) SC(5u) SC(6u) SC(7u)
+#undef SC
+            }
+            // keys (0, 2) and (1, 3) of each four
+#define SF(r) fma(fk(s[r]), ss, sk)
+            [[unroll]] for (uint j = 0u; j < 4u; ++j)
+            {
+#if FIRST
+                e[g][j] = unpackFloat2x16(softmax2s(f16vec2(SF(2u * j), SF(2u * j + 1u))));
+#else
+                const uint r = 4u * (j >> 1) + (j & 1u);
+                e[g][j] = unpackFloat2x16(softmax2s(f16vec2(SF(r), SF(r + 2u)))); em = max(em, e[g][j]);
+#endif
+            }
+#undef SF
+        }
+#if FIRST
+        float sum = 0.0;
+        [[unroll]] for (uint g = 0u; g < 2u; ++g) [[unroll]] for (uint j = 0u; j < 4u; ++j) sum = d2(packFloat2x16(e[g][j]), 0x3c003c00u, sum);
+        float o[32], mo = 1e-3;
+        [[unroll]] for (uint n = 0u; n < 32u; ++n) o[n] = 0.0;
+        [[unroll]] for (uint g = 0u; g < 2u; ++g)
+            [[unroll]] for (uint k = 0u; k < 16u; ++k)
+            {
+                const uint v = g == 0u ? vc[k] : subgroupShuffleXor(vc[k], 8u), n0 = 4u * (k >> 1) + (k & 1u);
+#define PV(rp, c) o[n0 + 2u * c] = d2(BC8(v, 2u * rp + c), packFloat2x16(e[g][rp]), o[n0 + 2u * c]);
+                PV(0u, 0u) PV(0u, 1u) PV(1u, 0u) PV(1u, 1u) PV(2u, 0u) PV(2u, 1u) PV(3u, 0u) PV(3u, 1u)
+#undef PV
+            }
+        [[unroll]] for (uint n = 0u; n < 32u; n += 2u) mo = max(mo, max(abs(o[n]), abs(o[n + 1u])));
+        L[XA + (lane + 32u * tb) * RS + HQ + NA / 4u + h] = floatBitsToUint(uintBitsToFloat(floatBitsToUint(mo / (127.0 * sum)) & 0xFFFFFFFCu));      // the step; two bits less: 1.5 2^23 times it is exact
+        const f16vec2 io = f16vec2(127.0 / mo);
+        [[unroll]] for (uint n = 0u; n < 32u; n += 4u)
+            L[XA + (lane + 32u * tb) * RS + HQ + 8u * h + n / 4u] = bsel(0x00FF00FFu, packFloat2x16(fma(f16vec2(o[n], o[n + 2u]), io, f16vec2(1536.0))), packFloat2x16(fma(f16vec2(o[n + 1u], o[n + 3u]), io, f16vec2(1536.0))) << 8);
+#else
+        const f16vec2 ei = f16vec2(127.0 / float(max(em.x, em.y)));
+        uint ew[2][2]; int es = 0;
+        [[unroll]] for (uint g = 0u; g < 2u; ++g) [[unroll]] for (uint j = 0u; j < 2u; ++j)
+        {
+            const uint a = packFloat2x16(fma(e[g][2u * j], ei, f16vec2(1536.0))), b = packFloat2x16(fma(e[g][2u * j + 1u], ei, f16vec2(1536.0)));
+            ew[g][j] = (a & 0x00FF00FFu) | ((b << 8) & 0xFF00FF00u);
+            es += dotPacked4x8EXT(int(ew[g][j]), 0x01010101);
+        }
+        const float rc = uintBitsToFloat(p.o[h]) / float(es), ro = fma(-12582912.0, rc, 0.5);
+        int oi[32];
+        [[unroll]] for (uint n = 0u; n < 32u; ++n) oi[n] = KI;
+        [[unroll]] for (uint g = 0u; g < 2u; ++g)
+            [[unroll]] for (uint d = 0u; d < 8u; ++d)
+            {
+                const uint v = g == 0u ? v8[d] : subgroupShuffleXor(v8[d], 8u);
+#define PV(j, c) oi[4u * d + c] += dotPacked4x8EXT(int(BC8(v, 4u * j + c)), int(ew[g][j]));
+                PV(0u, 0u) PV(0u, 1u) PV(0u, 2u) PV(0u, 3u) PV(1u, 0u) PV(1u, 1u) PV(1u, 2u) PV(1u, 3u)
+#undef PV
+            }
+        const float rd = rc * 1.984436, rp = fma(ro, 1.984436, -0.98831176);
+#define UO(i) clamp(float16_t(fma(fk(oi[n + i]), rc, ro)), float16_t(0.0), float16_t(1.0))
+        [[unroll]] for (uint n = 0u; n < 32u; n += 4u)
+            L[XA + (lane + 32u * tb) * RS + HQ + 8u * h + n / 4u] = pack01n(f16vec2(UO(0u), UO(2u)), vec2(fma(fk(oi[n + 1u]), rd, rp), fma(fk(oi[n + 3u]), rd, rp)));
+#endif
+    }
+    barrier();
+    // ------------------------------------------------------------ the output projection
+    {
+        const uint wq = PO[7u] / 2u, c0 = wave * CW;
+#if FIRST
+        [[unroll]] for (uint h = 0u; h < uint(NH); ++h)
+        {
+            int ia[2][CW];
+            [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < CW; ++n) ia[t][n] = KI;
+            [[unroll]] for (uint kq = 0u; kq < 8u; kq += 4u)
+            {
+                uvec4 a[2];
+                [[unroll]] for (uint t = 0u; t < 2u; ++t) a[t] = lds4(XA + (lane + 32u * t) * RS + HQ + 8u * h + kq);
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) [[unroll]] for (uint n = 0u; n < CW; ++n)
+                {
+                    const int w = int(wb.w[wq + (8u * h + kq + j) * UC + c0 + n]);
+                    [[unroll]] for (uint t = 0u; t < 2u; ++t) ia[t][n] += dotPacked4x8EXT(int(a[t][j]), w);
+                }
+            }
+            [[unroll]] for (uint t = 0u; t < 2u; ++t)
+            {
+                const float cs = uintBitsToFloat(L[XA + (lane + 32u * t) * RS + HQ + NA / 4u + h]), ck = negK(cs);
+                [[unroll]] for (uint n = 0u; n < CW; ++n) acc[t][n] = fma(fma(fk(ia[t][n]), cs, ck), wf(wob + c0 + n), acc[t][n]);
+            }
+        }
+#else
+        int ia[2][CW];
+        [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < CW; ++n) ia[t][n] = KI;
+#define WOS(kq) \
+        { \
+            uvec4 a[2]; \
+            [[unroll]] for (uint t = 0u; t < 2u; ++t) a[t] = lds4(XA + (lane + 32u * t) * RS + HQ + kq); \
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) [[unroll]] for (uint n = 0u; n < CW; ++n) \
+            { \
+                const int w = int(wb.w[wq + (kq + j) * UC + c0 + n]); \
+                [[unroll]] for (uint t = 0u; t < 2u; ++t) ia[t][n] += dotPacked4x8EXT(int(a[t][j]), w); \
+            } \
+        }
+        WOS(0u)
+        LOOP_K for (uint kq = 4u; kq < NA / 4u; kq += 4u) WOS(kq)
+        [[unroll]] for (uint n = 0u; n < CW; ++n) { const float sw = wf(wob + c0 + n); [[unroll]] for (uint t = 0u; t < 2u; ++t) acc[t][n] = fma(fk(ia[t][n]), sw, acc[t][n]); }
+#endif
+    }
+    // ------------------------------------------------------------ norm 2
+    s2[0] = 0.0; s2[1] = 0.0;
+    {
+        const uint b2 = PO[22] / 2u + 9u * UC + wave * CW;
+        [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint d = 0u; d < WC; ++d)
+        {
+            const uint a = packHalf2x16(vec2(acc[t][4u * d], acc[t][4u * d + 2u])), b = packHalf2x16(vec2(acc[t][4u * d + 1u], acc[t][4u * d + 3u]));
+            s2[t] = d2(a, a, s2[t]); s2[t] = d2(b, b, s2[t]); xe[t][d] = unpackFloat2x16(a); xo[t][d] = unpackFloat2x16(b);
+        }
+    }
+    SUMS_OUT(s2[0], s2[1])
+    barrier();
+    NORMQ(PO[2])
+    barrier();
+    // ------------------------------------------------------------ the MLP: a group of chunks' hidden values with one int8
+    // scale per token, one epilogue per group
+    [[dont_unroll]] for (uint g = 0u; g < uint(GROUPS); ++g)
+    {
+        mx[0] = f16vec2(0.09); mx[1] = f16vec2(0.09);   // gelu(x) <= max(x, 0.18): the largest x / 2 bounds the magnitudes
+        hiddenPair(g, 0u);
+        if (PG > 1u) hiddenPair(g, min(1u, PG - 1u));
+        if (PG > 2u) hiddenPair(g, min(2u, PG - 1u));
+        if (PG > 3u) hiddenPair(g, min(3u, PG - 1u));
+#if !FIRST
+        if (g > 0u) barrier();          // every wave has read the previous group's
+        [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint q = 0u; q < PG; ++q) [[unroll]] for (uint k = 0u; k < 2u; ++k) [[unroll]] for (uint n = 0u; n < HW; n += 4u)
+            L[XA + (lane + 32u * t) * RS + HQ + 16u * q + 8u * k + (wave * HW + n) / 4u] = hq[t][q][k][n / 4u];
+#else
+        SUMS_OUT(2.0 * float(max(mx[0].x, mx[0].y)), 2.0 * float(max(mx[1].x, mx[1].y)))
+        barrier();
+        float cs[2], ck[2];
+        [[unroll]] for (uint t = 0u; t < 2u; ++t)
+        {
+            float m = 0.0;
+            [[unroll]] for (uint w = 0u; w < uint(NW); ++w) m = max(m, uintBitsToFloat(L[SUM + w * 64u + lane + 32u * t]));
+            const f16vec2 inv = f16vec2(127.0 / m), c1536 = f16vec2(1536.0);
+            cs[t] = uintBitsToFloat(floatBitsToUint(m * (1.0 / 127.0)) & 0xFFFFFFFCu); ck[t] = negK(cs[t]);      // two bits less: 1.5 2^23 times it is exact
+            [[unroll]] for (uint q = 0u; q < PG; ++q) [[unroll]] for (uint k = 0u; k < 2u; ++k) [[unroll]] for (uint n = 0u; n < HW; n += 4u)
+            {
+                const uint a = packFloat2x16(fma(unpackFloat2x16(hh[t][q][k * HW / 2u + n / 2u]), inv, c1536)), b = packFloat2x16(fma(unpackFloat2x16(hh[t][q][k * HW / 2u + n / 2u + 1u]), inv, c1536));
+                L[XA + (lane + 32u * t) * RS + HQ + 16u * q + 8u * k + (wave * HW + n) / 4u] = (a & 0x00FF00FFu) | ((b << 8) & 0xFF00FF00u);
+            }
+        }
+#endif
+        barrier();
+        const uint c0 = wave * CW;
+        int ia[2][CW];
+        [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < CW; ++n) ia[t][n] = KI;
+#define W2S(k) \
+        { \
+            const uint wq = PO[22u + 3u * (2u * g * PG + k)] / 2u; \
+            [[unroll]] for (uint kq = 0u; kq < 8u; kq += 4u) \
+            { \
+                uvec4 a[2]; \
+                [[unroll]] for (uint t = 0u; t < 2u; ++t) a[t] = lds4(XA + (lane + 32u * t) * RS + HQ + 8u * k + kq); \
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) [[unroll]] for (uint n = 0u; n < CW; ++n) \
+                { \
+                    const int w = int(wb.w[wq + (kq + j) * UC + c0 + n]); \
+                    [[unroll]] for (uint t = 0u; t < 2u; ++t) ia[t][n] += dotPacked4x8EXT(int(a[t][j]), w); \
+                } \
+            } \
+        }
+        W2S(0u)
+        [[dont_unroll]] for (uint k = 1u; k < 2u * PG; ++k) W2S(k)
+        const uint ws = PO[22u + 6u * g * PG] / 2u + 8u * UC;
+        [[unroll]] for (uint n = 0u; n < CW; ++n) { const float sw = wf(ws + c0 + n); [[unroll]] for (uint t = 0u; t < 2u; ++t)
+#if !FIRST
+            acc[t][n] = fma(fk(ia[t][n]), sw, acc[t][n]); }
+#else
+            acc[t][n] = fma(fma(fk(ia[t][n]), cs[t], ck[t]), sw, acc[t][n]); }
+#endif
+    }
+    // ------------------------------------------------------------ out: every wave its channels
+    [[unroll]] for (uint t = 0u; t < 2u; ++t)
+    {
+        const uint tk = lane + 32u * t;
+        const ivec2 bp = winOrigin(tk >> 4) + ivec2(tk & 3u, (tk >> 2) & 3u);
+        const int ty = bp.y, tx = bp.x;
+        if (ty >= 0 && ty < p.Hh && tx >= 0 && tx < p.W)
+        {
+            const uint at = uint(ty * p.W + tx) * (UC / 4u) + wave * WC;
+            [[unroll]] for (uint d = 0u; d < WC; ++d)
+            {
+                // scales and constants (b2 included) for pack01n
+                const uint ko = PO[22] / 2u + 9u * UC + wave * CW + 4u * d;
+#define OT(i) fma(acc[t][4u * d + i], wf(ko + i), wf(ko + UC + i))
+                outu.a[at + d] = pack01n(f16vec2(clamp(float16_t(OT(0u)), float16_t(0.0), float16_t(1.0)), clamp(float16_t(OT(2u)), float16_t(0.0), float16_t(1.0))), vec2(OT(1u), OT(3u)));
+            }
+        }
+    }
+}

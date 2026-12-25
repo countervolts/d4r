@@ -1,0 +1,242 @@
+#version 460
+// d4r engine, preset M on RDNA2: the input stage (enc0_m.comp DOT2) on int8 products. The same algorithm and bindings: per render
+// pixel 20 features (the colour, four colours of the previous result along three motion candidates, the recurrent feature, a
+// motion-change measure), an embedding of each 2x2-pixel token into 64 channels, and the motion candidates. What differs:
+//  - A pixel is five words of int8: 15 colour values and half the motion change with one scale a token, and the four recurrent
+//    features, which are snorm8 texels, at 127. NGX's dither is kept, its rounding to FP8 is not.
+//  - The matrix is int8, rounded when the model loads (m_shared.h foldTok8). Its constants hold the bias and the channels' ranges.
+//  - The tokens are written as 8-bit floats with 3 exponent bits (tok8.glsl), 16 bytes a store.
+// A workgroup is four blocks of 4x4 tokens (2x2), so the product runs with two tokens a lane and wave-uniform weights.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#include "tok8.glsl"
+layout(local_size_x = 128) in;      // four waves: 2x2 blocks of 16 tokens = 8x8 render pixels, two pixels per lane
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 size;             // render size
+    ivec2 shift;            // pixels the block grid is shifted by
+    ivec2 tok;              // token grid
+    vec2 jitter, prevJitter;
+    vec2 mvScale, mvOffs;   // motion texel -> pixels of the 3x image
+    vec2 rnd2hi, hi2rnd;
+    vec2 hiSize;
+    float changeScale, changeGain;
+    uint depthFlag, reset, frame;
+    float expo, expoPrev;
+    float halfInvX, halfInvY, renderInvX, renderInvY; // host-rounded CUDA texture coordinates
+    // display-resolution motion (MVLowRes clear: NGX's rrlite_enc0_4x4_mvhi_*): a pixel's one vector is the motion
+    // texel at floor((pixel + 0.5 - jitter) * mvPix), clamped to [0, mvMax]; it serves all three candidates
+    uint displayMv;
+    ivec2 mvMax;
+    vec2 mvPix;             // output / render
+}
+p;
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 2) uniform sampler2D motionTex;
+layout(set = 0, binding = 3) uniform sampler2D depthTex;
+layout(set = 0, binding = 4) uniform sampler2D prevMvTex;      // candidate A of the previous frame, bilinear
+layout(set = 0, binding = 5) uniform sampler2D halfTex;        // half-resolution previous result, bilinear
+layout(set = 0, binding = 6) uniform sampler2D featTex;        // recurrent feature, bilinear
+layout(set = 0, binding = 7, rg16f) uniform writeonly image2D mvAOut;
+layout(set = 0, binding = 8, rg16f) uniform writeonly image2D mvBOut;
+layout(set = 0, binding = 9, rg16f) uniform writeonly image2D mvCOut;
+layout(set = 0, binding = 10, std430) readonly buffer W8 { uint w[]; } w8;             // [20][64] int8 words, then 2 x (64 scales, 64 constants): m_shared.h foldTok8
+layout(set = 0, binding = 12, std430) readonly buffer Noise { uint16_t n[]; } noise;   // 8 x 16 x 16
+layout(set = 0, binding = 13, std430) writeonly buffer QOut { uvec4 a[]; } outq;      // [tok.y][tok.x][64] tok8.glsl e3m4
+// the workgroup's 64 tokens (four blocks of 16, block-major): rows of 20 int8 words, then a scale a token
+shared uint FE[64 * 21];
+const float L10 = 3.3219281;
+// LDR (NGX's *_ldr_* kernels, the game did not set the HDR flag): display-referred colour, no exposure and no
+// range compression anywhere.
+#ifndef LDR
+#define LDR 0
+#endif
+#if LDR
+float compress1(float v) { return v; }
+#else
+float compress1(float v) {
+    precise float mapped = fma(v, 100.0, 1.0);
+    precise float lg = log2(max(mapped, 1e-4));
+    precise float base10 = lg * 0.30103;
+    precise float result = base10 * 0.36;
+    return result;
+}
+#endif
+vec3 compress(vec3 v) { return vec3(compress1(v.x), compress1(v.y), compress1(v.z)); }
+ivec2 texel(ivec2 t) { return clamp(t, ivec2(0), p.size - 1); }
+vec2 motion(ivec2 t) { return p.mvScale * (p.mvOffs + texelFetch(motionTex, texel(t), 0).xy); }
+uint dn;        // the pixel's dither, 0 .. 127
+// The twenty features of block pixel pi (enc0_features.glsl gives the same as 32 dithered FP8 slots) and its motion candidates.
+void gatherFeatures(uint pi, ivec2 block, float e1, float e2, out vec4 fe[5])
+{
+    const uint px = pi & 7u, py = pi >> 3;
+    const ivec2 raw = block + ivec2(px, py), a = abs(raw);
+    const ivec2 m = ivec2(a.x < p.size.x ? a.x : 2 * p.size.x - a.x - 2, a.y < p.size.y ? a.y : 2 * p.size.y - a.y - 2);
+    const bool outside = raw.x < 0 || raw.y < 0 || a.x >= p.size.x || a.y >= p.size.y;
+    const vec2 centre = vec2(m) + 0.5, f = centre - p.jitter, inv = 1.0 / vec2(p.size);
+    vec2 mvA, mvB, mvC;
+    const bool displayMv = p.displayMv != 0u;
+    if (displayMv)
+    {
+        // one vector per pixel, no depth: the display-resolution texel the pixel's unjittered centre falls in
+        const ivec2 t = ivec2(floor(f * p.mvPix));
+        mvA = p.mvScale * (p.mvOffs + texelFetch(motionTex, clamp(t, ivec2(0), p.mvMax), 0).xy);
+        mvB = mvA; mvC = mvA;
+    }
+    else
+    {
+        // the neighbours with the smallest and the largest depth
+        ivec2 lo = m, hi = m;
+        float dlo = texelFetch(depthTex, texel(m), 0).r, dhi = dlo;
+        const ivec2 offs[8] = ivec2[8](ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1), ivec2(-1, 0), ivec2(1, 0), ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1));
+        for (int k = 0; k < 8; ++k)
+        {
+            const float d = texelFetch(depthTex, texel(m + offs[k]), 0).r;
+            if (d < dlo) { dlo = d; lo = m + offs[k]; }
+            if (d > dhi) { dhi = d; hi = m + offs[k]; }
+        }
+        // A: the nearest surface's motion (the largest depth when the flag is set, NGX's P216 byte; the ZLUDA capture
+        // of the moving-box scene, flags 0x4b, matches this on every pixel and the opposite roles on 99.7%)
+        mvA = motion(p.depthFlag != 0u ? hi : lo); mvB = motion(p.depthFlag != 0u ? lo : hi); mvC = motion(m);
+    }
+    if (!outside)
+    {
+        imageStore(mvAOut, m, vec4(mvA, 0.0, 0.0)); imageStore(mvBOut, m, vec4(mvB, 0.0, 0.0)); imageStore(mvCOut, m, vec4(mvC, 0.0, 0.0));
+    }
+    // infinities and NaNs become 0 here: every value after this is finite
+    vec3 own = texelFetch(colorTex, texel(m), 0).rgb;
+    own = min(vec3(abs(own.r) <= 65504.0 ? own.r : 0.0, abs(own.g) <= 65504.0 ? own.g : 0.0, abs(own.b) <= 65504.0 ? own.b : 0.0), 32752.0);
+    // how much the motion changed since the previous frame
+    vec2 prevPixel = clamp(((f + p.prevJitter) + mvA * p.hi2rnd) * vec2(p.renderInvX, p.renderInvY), vec2(0.0), vec2(p.size) * vec2(p.renderInvX, p.renderInvY));
+    if (any(notEqual(textureSize(prevMvTex, 0), p.size)))
+        prevPixel = clamp(prevPixel, 0.5 * vec2(p.renderInvX, p.renderInvY),
+                          (vec2(p.size) - 0.5) * vec2(p.renderInvX, p.renderInvY));
+    const vec2 prev = textureLod(prevMvTex, prevPixel, 0.0).xy;
+    const vec2 dm = (p.changeScale * 540.0 / float(p.size.y)) * (mvA * p.hi2rnd - p.hi2rnd * prev);
+    const float d2 = fma(dm.x, dm.x, dm.y * dm.y);
+    const float change = p.changeGain * (log2(d2 > 0.0 ? sqrt(d2) + 1.0 : 1.0) * 0.6931472);
+    // the previous result along the candidates
+    precise vec2 q[4];
+    if (displayMv)
+    {
+        // the display-resolution kernel fuses the product into the one vector (rrlite_enc0_4x4_mvhi_*)
+        q[0] = fma(f, p.rnd2hi, mvA); q[1] = q[0]; q[2] = q[0];
+    }
+    else
+    {
+        q[0] = mvA + f * p.rnd2hi; q[1] = mvC + f * p.rnd2hi; q[2] = mvB + f * p.rnd2hi;
+    }
+    q[3] = centre * p.rnd2hi + mvC;
+    vec3 h[4];
+    for (int k = 0; k < 4; ++k)
+    {
+        // the same position as an earlier candidate (a NaN is never equal, and +0 and -0 sample the same texels)
+        if (k > 0 && all(equal(q[k], q[0]))) { h[k] = h[0]; continue; }
+        if (k > 1 && all(equal(q[k], q[1]))) { h[k] = h[1]; continue; }
+        precise vec3 s = own;
+        if (!(q[k].x < 0.0 || q[k].y < 0.0 || q[k].x > p.hiSize.x || q[k].y > p.hiSize.y || p.reset != 0u))
+#if LDR
+            s = textureLod(halfTex, q[k] * vec2(p.halfInvX, p.halfInvY), 0.0).rgb;
+#else
+        {
+            precise vec3 packedHistory = textureLod(halfTex, q[k] * vec2(p.halfInvX, p.halfInvY), 0.0).rgb * 2.45;
+            precise vec3 scaled = clamp(packedHistory, 1e-4, 3.0) * (1.0 / 0.36);
+            precise vec3 exponent = scaled * L10;
+            precise vec3 linear = (exp2(exponent) - 1.0) * (1.0 / 100.0);
+            s = linear * (1.0 / e2);
+        }
+#endif
+        h[k] = compress(e1 * s);
+    }
+    vec4 feat = vec4(0.0);
+    float mf = 0.0;
+    if (p.reset == 0u)
+    {
+        mf = change;
+        if (!(q[0].x < 0.0 || q[0].y < 0.0 || q[0].x > p.hiSize.x || q[0].y > p.hiSize.y))
+        {
+            precise vec2 normalized = fma(q[0], 1.0 / p.hiSize, p.prevJitter * inv);
+            precise vec2 texels = normalized * vec2(p.size);
+            if (any(notEqual(textureSize(featTex, 0), p.size)))
+                texels = clamp(texels, vec2(0.5), vec2(p.size) - 0.5);
+            precise vec2 uv = texels * vec2(p.renderInvX, p.renderInvY);
+            feat = textureLod(featTex, uv, 0.0);
+        }
+    }
+    const vec3 col = compress(e1 * own);
+    fe[0] = vec4(col, min(mf, 16.0) * 0.5); fe[1] = vec4(h[0], h[1].r); fe[2] = vec4(h[1].gb, h[2].rg); fe[3] = vec4(h[2].b, h[3]); fe[4] = feat;
+    dn = uint(noise.n[(p.frame << 8) | uint((a.y & 15) << 4) | uint(a.x & 15)]) >> 9;
+}
+
+uvec4 fe4(uint i) { return uvec4(FE[i], FE[i + 1u], FE[i + 2u], FE[i + 3u]); }
+// NGX's dither to three mantissa bits as one integer addition and a mask (a carry into the exponent leaves a zero mantissa, as there)
+f16vec2 dth(vec2 v) { return unpackFloat2x16((packFloat2x16(f16vec2(v)) + dn * 0x10001u) & 0xFF80FF80u); }
+uint i8w(vec4 v, float inv)
+{
+    const f16vec2 i2 = f16vec2(inv), c = f16vec2(1536.0);
+    const uint a = packFloat2x16(fma(dth(v.xz), i2, c)), b = packFloat2x16(fma(dth(v.yw), i2, c));
+    return (a & 0x00FF00FFu) | ((b << 8) & 0xFF00FF00u);
+}
+void main()
+{
+    const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, e2 = p.expoPrev == 0.0 ? 1.0 : p.expoPrev;
+    const ivec2 org = 16 * ivec2(gl_WorkGroupID.xy) - p.shift;
+    const uint RW = 20u, TS = 64u * RW;
+    [[dont_unroll]] for (uint e = 0u; e < 2u; ++e)
+    {
+        const uint pi = lane + 32u * e, px = pi & 7u, py = pi >> 3;
+        vec4 fe[5];
+        gatherFeatures(pi, org + 8 * ivec2(wave & 1u, wave >> 1), e1, e2, fe);
+        f16vec2 q[8]; u16vec2 m = u16vec2(0us);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        {
+            q[2u * i] = dth(fe[i].xz); q[2u * i + 1u] = dth(fe[i].yw);
+            m = max(m, max(unpack16(packFloat2x16(q[2u * i]) & 0x7FFF7FFFu), unpack16(packFloat2x16(q[2u * i + 1u]) & 0x7FFF7FFFu)));
+        }
+        uint mm = uint(max(m.x, m.y));
+        mm = max(mm, subgroupShuffleXor(mm, 1u)); mm = max(mm, subgroupShuffleXor(mm, 8u));
+        const float mx = max(float(uint16BitsToFloat16(uint16_t(mm))), 0.002);
+        const f16vec2 inv = f16vec2(127.0 / mx), c1536 = f16vec2(1536.0);
+        const uint tok = 16u * wave + (py >> 1) * 4u + (px >> 1), pix = (py & 1u) * 2u + (px & 1u);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        {
+            const uint a = packFloat2x16(fma(q[2u * i], inv, c1536)), b = packFloat2x16(fma(q[2u * i + 1u], inv, c1536));
+            FE[tok * RW + pix * 4u + i] = (a & 0x00FF00FFu) | ((b << 8) & 0xFF00FF00u);
+        }
+        FE[tok * RW + 16u + pix] = i8w(fe[4], 127.0);
+        if (pix == 0u) FE[TS + tok] = floatBitsToUint(mx * (1.0 / 127.0));
+    }
+    barrier();
+    const uint c0 = 16u * wave;
+    int ic[2][16], ih[2][16];
+    [[unroll]] for (uint t = 0u; t < 2u; ++t) [[unroll]] for (uint n = 0u; n < 16u; ++n) { ic[t][n] = 0x4B400000; ih[t][n] = 0x4B400000; }
+    [[unroll]] for (uint kq = 0u; kq < 20u; kq += 4u)
+    {
+        const uvec4 f0 = fe4(lane * RW + kq), f1 = fe4((lane + 32u) * RW + kq);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) [[unroll]] for (uint n = 0u; n < 16u; ++n)
+        {
+            const int w = int(w8.w[(kq + j) * 64u + c0 + n]);
+            if (kq < 16u) { ic[0][n] += dotPacked4x8EXT(int(f0[j]), w); ic[1][n] += dotPacked4x8EXT(int(f1[j]), w); }
+            else { ih[0][n] += dotPacked4x8EXT(int(f0[j]), w); ih[1][n] += dotPacked4x8EXT(int(f1[j]), w); }
+        }
+    }
+    const f16vec2 CL = f16vec2(E3Max);          // the constants hold the channels' ranges
+    [[unroll]] for (uint t = 0u; t < 2u; ++t)
+    {
+        const uint tr = lane + 32u * t, r = tr & 15u, b = tr >> 4;
+        const ivec2 tk = ((org + 8 * ivec2(b & 1u, b >> 1)) >> 1) + ivec2(int(r & 3u), int(r >> 2));
+        const float s = uintBitsToFloat(FE[TS + tr]);
+        if (tk.x < 0 || tk.y < 0 || tk.x >= p.tok.x || tk.y >= p.tok.y) continue;
+#define WC(r, n) uintBitsToFloat(w8.w[(r) * 64u + c0 + n])
+#define EO(n) float16_t(fma(fma(intBitsToFloat(ic[t][n]), WC(20u, n), WC(21u, n)), s, fma(intBitsToFloat(ih[t][n]), WC(22u, n), WC(23u, n))))
+        uvec4 o;           // one 16-byte store: four single ones cost a third of this stage
+        [[unroll]] for (uint n = 0u; n < 16u; n += 4u)
+            o[n / 4u] = e3m4Pack(clamp(f16vec2(EO(n), EO(n + 2u)), -CL, CL), clamp(f16vec2(EO(n + 1u), EO(n + 3u)), -CL, CL));
+        outq.a[uint(tk.y * p.tok.x + tk.x) * 4u + wave] = o;
+    }
+}

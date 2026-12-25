@@ -70,10 +70,52 @@ RDNA2_RANGES = {
 }
 
 
-def network_dot2(a, glsl, flags):
-    """the v_dot2 network's stages; with --rdna2 the ones on fixed ranges, for RADV (AMD's Windows driver keeps the others)"""
+# Preset M's int8 stages (--rdna2; docs/rdna2-speedups.md): the table m_shared.h foldTok8 reads when the model loads, copied into the
+# model. Its first line names the weights it was measured with (weights_id): the queries' and values' ranges hold in a basis made
+# from the weights, so other weights take the stages on RDNA2_RANGES instead. It holds ranges and statistics of the network's
+# activations on d4r's own synthetic scenes, no weights.
+TOK8_RANGES = HERE / 'm_tok8_ranges.txt'
+TOK8_FORMATS = 1    # of the formats the shaders and foldTok8 share (runtime.cpp Rdna2Tuning)
+
+
+def weights_id(w8, w16):
+    return hashlib.sha256(np.concatenate(w8).tobytes() + np.concatenate(w16).tobytes()).hexdigest()
+
+
+def tok8_table(weights):
+    """the table's text for the model folder, or None when it belongs to other weights"""
+    first, table = TOK8_RANGES.read_text().split('\n', 1)
+    if first.split() == ['weights', weights]: return table
+    print(f'note: {TOK8_RANGES.name} was measured with other preset M weights; building the RDNA2 stages without int8 tokens', file=sys.stderr)
+    return None
+
+
+def stages_tok8(glsl, flags, ldr=()):
+    """preset M's int8 stages, *_tok8.spv: every stage of the v_dot2 route that reads or writes one of their formats. The runtime takes
+    them for rdna2.txt's "tok8" (RADV); the plain *_dot2.spv stay in the model for AMD's Windows driver (LLPC)."""
+    ldr = list(ldr)
+    for name, out in SHADERS.items():
+        c, heads, _, expand = mm.LAYERS[name]
+        # UNROLL as in network_dot2
+        glsl('layer_m_tok8.comp', out + '_tok8.spv', [f'-DC={c}', f'-DNH={heads}', f'-DKIND={2 if expand else 0}', f'-DXC={expand or 16}']
+             + ([] if name == 'enc3_tube' else ['-DUNROLL=1']) + flags)
+    for name, out in (('enc1', 'm_merge1'), ('enc2', 'm_merge2')):
+        glsl('merge_m_tok8.comp', out + '_tok8.spv', dot2_merge_defines(name) + (['-DUNROLL=1'] if name == 'enc1' else []) + flags)
+    glsl('enc0_m_tok8.comp', 'enc0_m_tok8.spv', flags + ldr)
+    glsl('dec0_m_tok8.comp', 'dec0_m_tok8.spv', flags)
+    # only the formats a v_dot2 model writes directly (runtime_m.inc MModel::Impl::downFor)
+    for (define, store), (tier, hmax) in itertools.product((('', ''), ('OUTPUT_RGB10', '_rgb10'), ('OUTPUT_R11G11B10', '_r11g11b10')),
+                                                           (('', []), ('_q', ['-DHMAX_N=9', '-DHMAX_D=20']))):
+        glsl('postdown_m_tok8.comp', f'postdown_m{tier}_tok8{store}.spv', hmax + ([f'-D{define}=1'] if define else []) + flags + ldr)
+    for out, tile in (('post_m', []), ('post_m_q', ['-DTILE_W=15', '-DTILE_H=15']), ('post_m_c', ['-DTILE_W=11', '-DTILE_H=11'])):
+        glsl('post_m.comp', out + '_tok8.spv', ['-DHALF_RGB10=1', '-DM_TOK8=1'] + tile + flags + ldr)
+
+
+def network_dot2(a, glsl, flags, tok8=False):
+    """the v_dot2 network's stages; with --rdna2 the ones on fixed ranges, for RADV (AMD's Windows driver keeps the others). tok8: the
+    model has stages_tok8 for that, so these are the standard ones"""
     merges = (('enc1', 'm_merge1'), ('enc2', 'm_merge2'))
-    if not a.rdna2:
+    if not a.rdna2 or tok8:
         for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name) + flags)
         for name, out in merges: glsl('merge_m_dot2.comp', out + '_dot2.spv', dot2_merge_defines(name) + flags)
         return
@@ -85,11 +127,19 @@ def network_dot2(a, glsl, flags):
     for name, out in merges: glsl('merge_m_rdna2.comp', out + '_dot2.spv', dot2_merge_defines(name) + (['-DUNROLL=1'] if name == 'enc1' else []) + flags)
 
 
-def write_tuning(a, preset):
-    """rdna2.txt: what the --rdna2 stages need from the runtime (runtime.cpp Rdna2Tuning)"""
-    file = a.output / 'rdna2.txt'
+def write_tuning(a, preset, tok8=None):
+    """rdna2.txt: what the --rdna2 stages need from the runtime (runtime.cpp Rdna2Tuning). tok8: preset M's int8 stages, their range table.
+    A runtime that does not know them refuses the word instead of running them with weights in another format."""
+    file, table = a.output / 'rdna2.txt', a.output / TOK8_RANGES.name
+    if tok8 is None:
+        table.unlink(missing_ok=True)
+        for stale in a.output.glob('*_tok8*.spv'): stale.unlink()
     if not a.rdna2:
         file.unlink(missing_ok=True)
+        return
+    if tok8 is not None:
+        table.write_text(tok8, newline='\n')
+        file.write_text(f'D4RRDNA2\noverlap\nlight-barriers\ntok8 {TOK8_FORMATS}\n', newline='\n')
         return
     lines = ['D4RRDNA2', 'overlap', 'light-barriers'] + (['folded-outer'] if preset == 'L' else []) + ['fixed-ranges']
     file.write_text('\n'.join(lines + [' '.join(map(str, r)) for r in RDNA2_RANGES[preset]]) + '\n', newline='\n')
@@ -471,6 +521,7 @@ def main():
         o, b8, b16 = pack_layer(mm.plain_layer(P, name), name)
         check_offsets(name, o)
         layers.append((add8(b8), add16(b16), o))
+    tok8 = tok8_table(weights_id(w8, w16)) if a.rdna2 else None
     blob8, blob16 = fp8_blob(w8), np.concatenate(w16)
     blob8.tofile(a.output / 'weights8.bin'); blob16.tofile(a.output / 'weights16.bin')
     head = struct.pack('<8sII', b'D4RM0007', blob8.size, blob16.size) + struct.pack('<5I', *enc0, *dec0)
@@ -515,7 +566,8 @@ def main():
     # matrices widened to binary16 at load (layer_m_dot2.comp, runtime_m.inc widenM dot2Layout), the relaxed build's
     # arithmetic. These dot2 stages are intentionally approximate relative to the cooperative-matrix stages.
     FP8_DOT2 = ['-DD4R_FP8_DOT2=1']
-    network_dot2(a, glsl, FP8_DOT2)
+    network_dot2(a, glsl, FP8_DOT2, tok8 is not None)
+    if tok8 is not None: stages_tok8(glsl, FP8_DOT2, ['-DLDR=1'] if a.ldr else [])
     glsl('enc0_m.comp', 'enc0_m_dot2.spv', ['-DDOT2=1'] + FP8_DOT2 + (['-DLDR=1'] if a.ldr else []))
     glsl('dec0_m.comp', 'dec0_m_dot2.spv', ['-DDOT2=1', '-DINT8=1'] + FP8_DOT2)
     # AMD's Windows driver (LLPC) crashes compiling the FP8 cooperative-matrix network and front stages and rejects
@@ -533,7 +585,7 @@ def main():
         glsl('down_m.comp', out + '.spv', ['-DSEG=2'] + flags + (['-DLDR=1'] if a.ldr else []))
     if a.hip:
         package_hip(a, Ps)
-    write_tuning(a, 'M')
+    write_tuning(a, 'M', tok8)
     marker = a.output / 'ldr'      # tells the runtime to skip exposure
     if a.ldr: marker.write_text('1\n')
     elif marker.exists(): marker.unlink()

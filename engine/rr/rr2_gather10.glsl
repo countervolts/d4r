@@ -140,6 +140,9 @@ void rr2_gather(uvec2 window)
     const ivec2 cq = g_at(152u);
     const vec3 raw = texelFetch(T144, cq, 0).rgb;
     vec3 col = ex * raw; col = vec3(pminf(g_fin(col.x), 65504.0), pminf(g_fin(col.y), 65504.0), pminf(g_fin(col.z), 65504.0));
+#ifdef OPT_ENC
+    col = mix(col, vec3(0.0), lessThan(col, vec3(-65504.0)));     // minus infinity counts as a NaN does: it would spread through the guides
+#endif
     const vec3 al = texelFetch(T160, g_at(168u), 0).rgb, sp = texelFetch(T176, g_at(184u), 0).rgb;
     float x288 = 0.0, x320 = 0.0, x304 = 0.0;
     [[branch]] if (GSET(288u)) x288 = g_slog(ex * texelFetch(T288, cq, 0).x);
@@ -172,9 +175,45 @@ void rr2_gather(uvec2 window)
     float eA = 0.0, eS = 0.0;
     if (!reset) { eA = pminf(GPF(576u) * (log2(occ + la) * uintBitsToFloat(0x3F317218u)), 1000.0); eS = pminf(GPF(576u) * (log2(occ + lb) * uintBitsToFloat(0x3F317218u)), 1000.0); }
 
-    const uint r = 14u * ((l & ~31u) | (((l & 15u) >> 1u) << 2u) | (l & 1u) | (((l >> 4u) & 1u) << 1u));
     nr = vec4(pminf(nr.x, 2.0), pminf(nr.y, 2.0), pminf(nr.z, 2.0), pminf(nr.w, 2.0));
     const vec3 a2 = vec3(pminf(al.x, 2.0), pminf(al.y, 2.0), pminf(al.z, 2.0)), s2 = vec3(pminf(sp.x, 2.0), pminf(sp.y, 2.0), pminf(sp.z, 2.0));
+#ifdef OPT_ENC
+    // the 43 features with weights as int8 with one scale (the byte order of rr2_q8.comp), rows of 11 words and a pad
+    // (their 8-bit floats' dithered truncation stays: the network's input has it)
+#define GD(v) unpackFloat2x16(g_dith(packFloat2x16(v)))
+    const f16vec2 F0[22] = {f16vec2(lc.xy), f16vec2(a2.yz), f16vec2(lc.z, h0.x), f16vec2(s2.xy), f16vec2(h0.yz), f16vec2(s2.z, nr.x), f16vec2(h1.xy), f16vec2(nr.yz),
+        f16vec2(h1.z, h2.x), f16vec2(nr.w, eA), f16vec2(h2.yz), f16vec2(fA.xy), f16vec2(h3.xy), f16vec2(fA.zw), f16vec2(h3.z, a2.x), f16vec2(x320, x288),
+        f16vec2(x304, x352), f16vec2(uintBitsToFloat(GX256_32(12u)), h4.x), f16vec2(h4.yz), f16vec2(eS, fS.x), f16vec2(fS.yz), f16vec2(fS.w, 0.0)};
+    f16vec2 F[22];
+    [[unroll]] for (uint i = 0u; i < 22u; ++i) F[i] = GD(F0[i]);
+#ifdef OPT_FSC
+    // fixed power-of-two factors (rr2_pack.py FEATURE_FACTOR holds the inverses in the weights): the normals would otherwise set the scale of every
+    // pixel and leave the histories and the recurrent features a fraction of the int8 range
+    const f16vec2 FF[22] = {f16vec2(1.0), f16vec2(0.5), f16vec2(1.0, 2.0), f16vec2(0.5), f16vec2(2.0), f16vec2(0.5), f16vec2(2.0), f16vec2(0.5),
+        f16vec2(2.0), f16vec2(0.5), f16vec2(2.0), f16vec2(4.0), f16vec2(2.0), f16vec2(4.0), f16vec2(2.0, 0.5), f16vec2(1.0),
+        f16vec2(1.0), f16vec2(1.0, 2.0), f16vec2(2.0), f16vec2(0.5, 4.0), f16vec2(4.0), f16vec2(4.0, 0.0)};
+    [[unroll]] for (uint i = 0u; i < 22u; ++i) if (FF[i] != f16vec2(1.0)) F[i] *= FF[i];
+#endif
+    float16_t fm = float16_t(0.0);
+    [[unroll]] for (uint i = 0u; i < 22u; ++i) fm = q8_max3(F[i], fm);
+    const bool fsat = !(float(fm) < Q8_MAX_VAL);     // the original's 8-bit floats end at 448
+#ifdef OPT_FP2
+    // 127 / fM a power of two: an 8-bit float has four significant bits, so all but the smallest features are exact int8 codes
+    const float fM = fsat ? 508.0 : 0.9921875 * uintBitsToFloat((floatBitsToUint(max(float(fm), OPT_EFLOOR) * 1.00787401) + 0x7fffffu) & 0x7f800000u);
+#else
+    const float fM = fsat ? Q8_MAX_VAL : max(float(fm), OPT_EFLOOR);
+#endif
+    const f16vec2 finv = f16vec2(float16_t((127.0 / 256.0) / fM));
+    const uint slot = uninter(l);
+    if (subgroupAny(fsat)) {
+        [[unroll]] for (uint i = 0u; i < 11u; ++i)
+            KV(slot * Q8_FEAT_STRIDE + i) = q8_pack4_16(packFloat2x16(q8_sat2(F[2u * i])), packFloat2x16(q8_sat2(F[2u * i + 1u])), finv);
+    } else {
+        [[unroll]] for (uint i = 0u; i < 11u; ++i) KV(slot * Q8_FEAT_STRIDE + i) = q8_pack4_16(packFloat2x16(F[2u * i]), packFloat2x16(F[2u * i + 1u]), finv);
+    }
+    XTS[slot] = fM * (1.0 / 127.0);
+#else
+    const uint r = 14u * ((l & ~31u) | (((l & 15u) >> 1u) << 2u) | (l & 1u) | (((l >> 4u) & 1u) << 1u));
     GREC[r] = g_wordp(vec4(lc.xy, a2.yz));
     GREC[r + 1u] = g_word(vec4(lc.z, h0.x, s2.xy));
     GREC[r + 2u] = g_word(vec4(h0.yz, s2.z, nr.x));
@@ -189,6 +228,7 @@ void rr2_gather(uvec2 window)
     GREC[r + 11u] = g_half(vec2(eS, fS.x));
     GREC[r + 12u] = g_half(fS.yz);
     GREC[r + 13u] = g_half(vec2(fS.w, 0.0));
-    const uint cr = 896u + 6u * (l & 31u) + 3u * (l >> 5u);
+#endif
+    const uint cr = OPT_COL + 6u * (l & 31u) + 3u * (l >> 5u);
     GREC[cr] = uint(float16BitsToUint16(float16_t(col.x))); GREC[cr + 1u] = uint(float16BitsToUint16(float16_t(col.y))); GREC[cr + 2u] = uint(float16BitsToUint16(float16_t(col.z)));
 }

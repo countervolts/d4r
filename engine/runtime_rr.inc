@@ -122,8 +122,14 @@ RModel::RModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     if (line.rfind("D4RR0002", 0) == 0) {
         m.preset = 6;
         m.v2 = std::make_unique<R2Model>();
-        m.v2->lightBarriers = Rdna2Tuning::load(physical, directory).lightBarriers;
+        const auto tuning = Rdna2Tuning::load(physical, directory);
+        m.v2->lightBarriers = tuning.lightBarriers;
+        m.v2->shortTiles = tuning.shortTiles; m.v2->skipPadding = tuning.skipPadding;
+        m.v2->overlap = tuning.overlap;
+        m.v2->scales = tuning.tokenScales;
+        if (tuning.tokenScales) m.v2->arenaUnits += R2ScaleUnits;
         m.v2->load(m.device, directory, lines, cache, int64Atomics, specialization, amdProprietaryDriver(physical), rWave64(physical));
+        if (m.v2->overlap && !m.v2->ownArena) throw std::runtime_error("rdna2.txt: overlap needs an arena laid out for it (rr.txt)");
         return;
     }
     if (line.rfind("D4RR0003", 0) == 0) {

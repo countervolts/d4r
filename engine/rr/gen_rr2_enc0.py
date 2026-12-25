@@ -356,6 +356,7 @@ def main():
     load.append('        }')
     # the native block's source, without its #version line (this shader has its own)
     # D4R_RR2_BLOCK_DIR: where rr2_m.comp comes from (compile_rr2.py's ultra build: engine/rr/ultra)
+    native = 'tail' in os.environ.get('D4R_RR_G10_OPT', '').split()
     here = Path(__file__).resolve().parent
     block_dir = Path(os.environ.get('D4R_RR2_BLOCK_DIR') or here)
     block = ((here / 'rr2_w.comp') if one_wave else (block_dir / block_arg)).read_text().split('\n', 1)[1]
@@ -403,6 +404,9 @@ def main():
                 "    // the gather's index arithmetic the tail reads\n" + '\n'.join(recomputed) + '\n' +
                 '\n'.join(load + keep) + '\n' + '\n'.join(tail) + '\n    }\n')
             valid = 'gl_SubgroupID < 1u && gl_WorkGroupID.x < rr2_gx'
+        if native:   # rr2_q8.comp OPT_TAIL writes the guide itself
+            tail_block, hdv, body, nd, where = '', '', [], 0, ''
+            valid = 'true'
         text = (
             head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n' +
             ('#define RR2_GATHER_SHARED 1\n' if gather else '#define RR2_XF_ARENA 1\n') +
@@ -421,7 +425,7 @@ def main():
             gx, gy = '((param.w[0] + (param.w[20] & 0xffffu) + 7u) / 8u)', '((param.w[1] + (param.w[20] >> 16u) + 7u) / 8u)'
             text = text.replace('gl_WorkGroupID.x', f'({gx} - 1u - gl_WorkGroupID.x)').replace(
                 'gl_WorkGroupID.y', f'({gy} - 1u - gl_WorkGroupID.y)')
-        else:
+        elif not gather:   # (with the gather in the block there are no records, and the runtime may split the dispatch: Overlap)
           text = text.replace('gl_WorkGroupID.x', '(gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x)').replace(
             'gl_WorkGroupID.y', '(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y)')
         Path(out).write_text(on_wave64(text) if '--wave64' in sys.argv else text)
@@ -432,6 +436,10 @@ def main():
     # same instructions on the same values as on one wave, so the outputs are the same.
     if TW > 1 and not (dec and G == 1 and not one_wave):
         raise SystemExit('--tail-waves is for dec0_1 with one window per workgroup, on the four-wave block')
+    if native:   # rr2_q8.comp OPT_TAIL: the outputs are written on the MLP's lanes
+        Path(out).write_text(head + '\n#extension GL_GOOGLE_include_directive : require\n#define RR2_EMBED 1\n#define RR2_GROUP 1\n' + block +
+                             '\nvoid main() { rr2_block(); }\n')
+        return
     wx = (lambda t: t) if one_wave or TW > 1 else (lambda t: t.replace('gl_WorkGroupID.x', f'({G}u * gl_WorkGroupID.x + gl_SubgroupID)'))
     stores = [i for i, l in enumerate(tail) if STORE.match(l)]
     if TW > 1 and len(stores) % TW:

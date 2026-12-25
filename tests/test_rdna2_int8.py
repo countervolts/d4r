@@ -271,7 +271,7 @@ class Rdna2Int8Test(unittest.TestCase):
         for token in ('TW = int(sys.argv[sys.argv.index(\'--tail-waves\') + 1]) if \'--tail-waves\' in sys.argv else 1',
                       'gl_SubgroupID < {TW}u && gl_WorkGroupID.x < rr2_gx'):
             self.assertIn(token, gen)
-        self.assertEqual(q8.count('Q8_ACT(hv_, '), 7)    # act formula: phased/single/pair, token-lane MLP (C 32, C 64/96, MLPSPLIT) + enc0 embedding
+        self.assertEqual(q8.count('Q8_ACT(hv_, '), 8)    # act formula: phased/single/pair, token-lane MLP (C 32, C 64/96, MLPSPLIT, OPT_MLP) + enc0 embedding
         self.assertIn('#define Q8_ACT(d, x) precise f16vec2 h_ = x;', (ROOT / 'engine' / 'rr' / 'rr_gfx10_int8.glsl').read_text())
         # Session 7: C 64 / 96 token-lane cores, opaque packed r / x, the down-projection fence
         for token in ('#define RR_TOKLW_QK 1', '#define RR_TOKLW_MLP 1', 'shared uint TLX[128];',
@@ -284,7 +284,7 @@ class Rdna2Int8Test(unittest.TestCase):
         for token in ('#ifdef RR_G10_ACC16', 'struct G10P8', '#define Q8ACC G10P8', '#define Q8_ACC_SET',
                       '#define Q8_ACC_GET', '#define Q8_ACC_ADD_P', 'Q8_ACC_ADD(AT[m], sum, sa, osc)',
                       'Q8_ACC_ADD(ML[m], sum, sa, hsc)', '#ifdef RR_G10_QK16', '#define Q8_QKT 1u',
-                      'if (tl_hh == 0u)', '#if defined(RR_TOKL) && defined(RR_G10_MLPSPLIT)'):
+                      'if (tl_hh == 0u)', '#elif defined(RR_TOKL) && defined(RR_G10_MLPSPLIT)'):
             self.assertIn(token, q8)
         self.assertIn('float16_t q8_acc_fma(float a, float b, float16_t c)', glsl)
         pack_src = (ROOT / 'engine' / 'rr' / 'rr2_pack.py').read_text()
@@ -306,13 +306,13 @@ class Rdna2Int8Test(unittest.TestCase):
             for token in ('RR_NH_RUN', 'RR_NB_RUN', 'RR_G10_HSTAT', 'S9_STUB', 'D4R_RR_G10_PRUNE',
                           'g10_prune_defs', 'prune_env', 'hstat_tables'):
                 self.assertNotIn(token, src, f'{rel}: {token}')
-        self.assertEqual(q8.count('RV_PACK_OPAQUE;'), 2)
+        self.assertEqual(q8.count('RV_PACK_OPAQUE;'), 3)
         self.assertNotIn('g11_wid2', q8)   # direct int8 quantisation (no intermediate e4m3 rounding)
         # Session 3: packed cubic mask keeps both f16 halves' low 10 bits (bits 5..14) in one packed operation.
         self.assertIn('(packFloat2x16(u_) & 0x03ff03ffu) << 5u', q8)
         self.assertNotIn('uint16BitsToFloat16(uint16_t((uint(float16BitsToUint16(u_.x)) << 5u)', q8)
         # Session 3: merge computes each CM tile once (guard instead of clamping duplicate waves onto the last tile).
-        self.assertEqual(q8.count('if (m < CM / 16u) {'), 3)
+        self.assertEqual(q8.count('if (m < CM / 16u) {'), 5)
         self.assertNotIn('min(wv + 4u * j, CM / 16u - 1u)', q8)
         # Session 3: exact two-feature guide head (Q8G2) replaces the full 8-element RAC/HAC guide product.
         for token in ('Q8G2 hv;', 'BV(BH, 2u * hl)', 'LDAG(a0, W_WH, C, 0u, kt)', 'q8_g2_k32b(', 'q8_g2_k32bf(',

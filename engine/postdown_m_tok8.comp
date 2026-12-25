@@ -1,0 +1,406 @@
+#version 460
+// d4r engine, preset M on RDNA2: postdown_m.comp (EXCHANGE = 1, 48x48 blocks) written for few vector instructions, which
+// bound that stage (513 of its 606 us at 540p), not memory. Same algorithm and bindings. What differs from postdown_m.comp:
+//  - gates, shares and covariance come from one image (dec0_m_tok8.comp)
+//  - the history is rounded to nearest before the store: the image unit cuts the last bits off
+//  - the three tile planes are ordered for packed binary16 instructions; two pixels of a column go through the taps, the
+//    candidate sort and the gates together; weights are binary16 and carry a factor 2^WB so that none is a denormal
+//  - colours are handled as 100 x + 1, where range compression is a single logarithm; constants are folded
+//  - bicubic weights factored, u = t - t^2: w0 + w3 = -u / 2
+//  - rgb10 rounding and clamping are left to the image unit
+//  - the downsample filters raw codes, two rows (then two columns) per thread, and shares its window minima and maxima
+//  - threads = 384: the 1152 column pairs are exactly three passes
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_quad : require
+#include "output_store.glsl"
+#define OWN 48                      // reconstruction pixels a workgroup owns per axis (runtime_m.inc MFusedOwn)
+#define OUTB (OWN / 3 * 2)          // output pixels per axis
+#define HALO 5
+#define REG (OWN + HALO)
+#define OUTX (OUTB + 4)             // the last column (row) of workgroups writes two more outputs, whole segments
+#define ROWS (OWN + 8)              // horizontal result rows, whole pairs
+#define THREADS 384
+layout(local_size_x = THREADS) in;
+layout(set = 0, binding = 0, std430) readonly buffer Params
+{
+    ivec2 colOrigin;
+    ivec2 hiSize, rndSize;
+    vec2 hi2rnd, rndOffs;
+    vec2 invRnd;
+    float gain;
+    uint reset;
+    float expo, expoPrev;
+    ivec2 mvSize;
+    vec2 mvScale, mvOffs;
+} p;
+layout(set = 0, binding = 13, std430) readonly buffer DownParams
+{
+    ivec2 srcSize;
+    ivec2 outOrigin;
+    ivec2 colOrigin, colSize;
+    vec2 out2rnd, rndOffs;
+    float expo;
+} dp;
+layout(set = 0, binding = 1) uniform sampler2D colorTex;
+layout(set = 0, binding = 3) uniform usampler2D gateTex;            // gates, shares and covariance (dec0_m_tok8.comp)
+layout(set = 0, binding = 5) uniform sampler2D histTex;
+layout(set = 0, binding = 6) uniform sampler2D mvATex;
+layout(set = 0, binding = 7) uniform sampler2D mvBTex;
+layout(set = 0, binding = 8) uniform sampler2D mvCTex;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D histOut;
+#define HIST(q) textureLod(histTex, q, 0.0).rgb
+layout(set = 0, binding = 10, rgb10_a2) uniform writeonly image2D halfOut;
+layout(set = 0, binding = 12) uniform sampler2D motionTex;
+layout(set = 0, binding = 14, FINAL_OUTPUT_FORMAT) uniform writeonly FINAL_OUTPUT_IMAGE outImg;
+layout(set = 0, binding = 11, std430) coherent buffer Exchange { uint word[]; } ex;
+#define STRIP (OWN * HALO)
+#ifndef HMAX_N
+#define HMAX_N 1
+#define HMAX_D 3
+#endif
+#define TILE ((2 * OWN - 1) * HMAX_N / (2 * HMAX_D) + 5)
+#define TILE_N (TILE * TILE)
+#define PAIRS (OUTX / 2)
+#define BIG_N (3 * TILE_N > ROWS * PAIRS ? 3 * TILE_N : ROWS * PAIRS)
+shared uvec2 big[BIG_N];            // the tile planes, then the horizontal results' red and green, two columns an element
+shared uint blue[ROWS * PAIRS];     // the horizontal results' blue, two columns an element
+shared uint codes[REG * REG];
+#define WB 11.0                     // weights times 2^11: at most 9 * 2^11 * 2.4 < 65504, at least 2^-12
+#ifndef LDR
+#define LDR 0
+#endif
+#if LDR
+const float PACK = 1.0;
+#else
+const float LK = 0.30103 * 0.36;            // compress(x) = LK * log2(100 x + 1)
+const float EK = 3.3219281 / 0.36;          // expand(v) = (exp2(EK * v) - 1) / 100
+const float PACK = 0.4081632490158081;
+#endif
+// Colours between here and the stores are "lifted": 100 x + 1 (LDR: x). lower() is compress() of a lifted colour times s.
+#if LDR
+#define LOWER(v, s) ((v) * (s))
+#else
+#define LOWER(v, s) (log2(v) * (LK * (s)))
+#endif
+// n / d and n % d for n < 1024 and a constant d < 64 without a high product
+int DIV(int n, int d) { return int((uint(n) * uint(65536 / d + 1)) >> 16); }
+int MOD(int n, int d) { return n - DIV(n, d) * d; }
+f16vec2 H2(uint w) { return unpackFloat2x16(w); }
+uint U2(f16vec2 v) { return packFloat2x16(v); }
+// the bicubic history sample around x (the position less half a pixel), not normalised: xyz and the sum of the weights
+vec4 history(vec2 x, vec2 inv)
+{
+    const vec2 c = floor(x);
+    const f16vec2 t = f16vec2(x - c);
+    const f16vec2 u = fma(-t, t, t), h = u * float16_t(-0.5);
+    const f16vec2 w12 = fma(u, f16vec2(0.5), f16vec2(1.0)), w3 = h * t, w0 = h - w3;
+    const f16vec2 w2 = fma(u, fma(t, f16vec2(1.5), f16vec2(-0.5)), t);
+    const f16vec2 r = w2 * (float16_t(1.0) / w12);
+    const vec2 lo = fma(c, inv, -0.5 * inv), hi = fma(c, inv, 2.5 * inv), mid = fma(c + vec2(r), inv, 0.5 * inv);
+    const f16vec2 l = w0 * w12.yx, g = w3 * w12.yx;      // (left, upper), (right, lower)
+    const float16_t m = w12.x * w12.y;
+    vec3 s = HIST(vec2(lo.x, mid.y)) * float(l.x);
+    s = fma(HIST(vec2(mid.x, lo.y)), vec3(l.y), s);
+    s = fma(HIST(mid), vec3(m), s);
+    s = fma(HIST(vec2(mid.x, hi.y)), vec3(g.y), s);
+    s = fma(HIST(vec2(hi.x, mid.y)), vec3(g.x), s);
+    return vec4(s, float(l.x) + float(l.y) + float(m) + float(g.x) + float(g.y));
+}
+// what the first frame, a reset and a position outside the previous image take instead: the colour texel, compressed
+vec3 colourHistory(vec2 pos, float e2)
+{
+    const ivec2 t = clamp(ivec2(floor(pos)), ivec2(0), p.rndSize - 1);
+    const vec3 c = e2 * texelFetch(colorTex, p.colOrigin + t, 0).rgb;
+#if LDR
+    return c;
+#else
+    return LK * log2(max(fma(c, vec3(100.0), vec3(1.0)), vec3(1e-4)));
+#endif
+}
+// Reconstruction pixels (x, y0) and (x, y0 + 1), y0 even: their codes at region index ri and ri + REG, their history,
+// and their lifted results for the half-resolution mean.
+void pairOf(const int x, const int y0, const ivec2 origin, const int ri, out vec3 outA0, out vec3 outA1)
+{
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, e2 = p.expoPrev == 0.0 ? 1.0 : p.expoPrev;
+    const float px = fma(float(x) + 0.5, p.hi2rnd.x, p.rndOffs.x);
+    const vec2 py = fma(vec2(float(y0)) + vec2(0.5, 1.5), vec2(p.hi2rnd.y), vec2(p.rndOffs.y));
+    const float bx = floor(px - 0.5), by = floor(py.x - 0.5);
+    // offsets of the first tap's column and row; the second pixel's nearest row may be the next one, its taps are then one down
+    const float16_t dx0 = float16_t(bx + 0.5 - px);
+    const f16vec2 dy0 = f16vec2(by + 0.5 - py.x, by + 0.5 - py.y);
+    const bool next = floor(py.y - 0.5) != by;
+    const int k0 = int(fma(by - float(origin.y), float(TILE), bx - float(origin.x)));
+    f16vec2 w = f16vec2(0.0), cr = w, cg = w, cb = w, mx = w, my = w, mz = w, gx = w, gy = w, gz = w;   // (upper, lower)
+    [[unroll]] for (int i = -1; i <= 1; ++i)
+    {
+        const float16_t dx = dx0 + float16_t(i);
+        const f16vec2 dq = f16vec2(dx * dx, dx);
+        [[unroll]] for (int j = -1; j <= 1; ++j)
+        {
+            const int k = k0 + j * TILE + i;
+            const uvec2 a = big[k], b = big[TILE_N + k], c = big[2 * TILE_N + k];
+            const f16vec2 dy = dy0 + float16_t(j);
+            const f16vec2 q = fma(H2(c.y), dq, f16vec2(WB, 0.0)), cy = H2(c.x).yy;
+            const f16vec2 v = exp2(fma(fma(dy, cy, q.yy), dy, q.xx));
+            w += v;
+            cr = fma(v, H2(a.x).xx, cr); cg = fma(v, H2(a.x).yy, cg); cb = fma(v, H2(a.y).xx, cb);
+            mx = fma(v, H2(a.y).yy, mx); my = fma(v, H2(b.x).xx, my); mz = fma(v, H2(b.x).yy, mz);
+            gx = fma(v, H2(b.y).xx, gx); gy = fma(v, H2(b.y).yy, gy); gz = fma(v, H2(c.x).xx, gz);
+        }
+    }
+    // the gates
+    const vec2 inv = vec2(1.0) / vec2(w);
+    const f16vec2 iw = f16vec2(inv);
+    const f16vec2 g0 = clamp(gx * float16_t(p.gain * exp2(-WB)), f16vec2(0.0), f16vec2(1.0));
+    const f16vec2 g1 = gy * iw, g2 = gz * iw;
+    const f16vec2 ga = fma(g0, float16_t(1.0) - g1, g1), gb = fma(g0, float16_t(1.0) - g2, g2);
+    // the two heaviest of the three candidates and their shares
+    const bvec2 s1 = lessThan(mx, my);
+    const f16vec2 hi1 = max(mx, my), lo1 = min(mx, my);
+    const bvec2 s2 = lessThan(lo1, mz);
+    const f16vec2 se = max(lo1, mz);
+    const bvec2 s3 = lessThan(hi1, se);
+    const f16vec2 first = max(hi1, se), second = min(hi1, se);
+    const f16vec2 cut = w * float16_t(0.05);
+    const f16vec2 k1 = min(fma(first, f16vec2(1.1), -cut), w), k2 = max(fma(second, f16vec2(1.1), -cut), f16vec2(0.0));
+    const f16vec2 share = k2 * (float16_t(1.0) / (k1 + k2));
+    const bool displayMv = p.mvSize.x > 0;
+    const bool clampMv = any(notEqual(textureSize(mvCTex, 0), p.rndSize));
+    const vec2 size = vec2(p.hiSize), ih = 1.0 / size;
+    const float r21 = e1 * (1.0 / e2);
+    vec2 q[2], qs[2];
+    bool out1[2], two[2];
+    [[unroll]] for (int r = 0; r < 2; ++r)
+    {
+        const vec2 at = vec2(x, y0 + r), pos = vec2(px, py[r]);
+        if (displayMv)
+        {
+            const ivec2 t = clamp(ivec2(((at + 0.5) * ih) * vec2(p.mvSize)), ivec2(0), p.mvSize - 1);
+            q[r] = fma(p.mvScale, texelFetch(motionTex, t, 0).xy + p.mvOffs, at);
+            qs[r] = q[r]; two[r] = false;
+        }
+        else
+        {
+            const ivec2 near = ivec2(floor(pos));
+            const uint A = U2(f16vec2(texelFetch(mvATex, near, 0).xy)), B = U2(f16vec2(texelFetch(mvBTex, near, 0).xy));
+            const uint C = U2(f16vec2(textureLod(mvCTex, (clampMv ? clamp(pos, vec2(0.5), vec2(p.rndSize) - 0.5) : pos) * p.invRnd, 0.0).xy));
+            const uint h = s1[r] ? C : A, l = s2[r] ? B : (s1[r] ? A : C);
+            const uint f = s3[r] ? l : h, s = s3[r] ? h : l;
+            q[r] = at + vec2(H2(f)); qs[r] = at + vec2(H2(s));
+            two[r] = share[r] >= float16_t(1.0 / 255.0) && f != s;
+        }
+        // q is half a pixel less than the position, which must lie in [0, size]
+        out1[r] = p.reset != 0u || q[r].x < -0.5 || q[r].y < -0.5 || q[r].x > size.x - 0.5 || q[r].y > size.y - 0.5;
+    }
+    vec4 h[2];
+    [[unroll]] for (int r = 0; r < 2; ++r) h[r] = history(q[r], ih);
+    [[unroll]] for (int r = 0; r < 2; ++r)
+    {
+        const vec2 pos = vec2(px, py[r]);
+        [[branch]] if (out1[r]) h[r] = vec4(colourHistory(pos, e2), 1.0);
+#if LDR
+        const float E = 1.0;
+#else
+        const float E = EK;
+#endif
+        vec3 v = h[r].rgb * (E / h[r].w);
+        [[branch]] if (two[r])
+        {
+            vec3 v2 = v;
+            const bool outside = p.reset != 0u || qs[r].x < -0.5 || qs[r].y < -0.5 || qs[r].x > size.x - 0.5 || qs[r].y > size.y - 0.5;
+            if (!outside) { const vec4 b = history(qs[r], ih); v2 = b.rgb * (E / b.w); }
+            else if (!out1[r]) v2 = colourHistory(pos, e2) * E;
+            v = mix(v, v2, float(share[r]));
+        }
+        const vec3 cur = vec3(cr[r], cg[r], cb[r]) * (inv[r] * E);
+#if LDR
+        const vec3 lin = cur, hist = v * r21;
+#else
+        // a lifted colour is at least 1 and the clamps let no NaN through, so what follows needs neither checks nor limits
+        const vec3 lin = exp2(max(cur, vec3(0.0))), hist = fma(exp2(clamp(v, vec3(0.0), vec3(3.0 * EK))), vec3(r21), vec3(1.0 - r21));
+#endif
+        const vec3 d = lin - hist;
+#if LDR
+        const vec3 outA = fma(d, vec3(ga[r]), hist), outB = fma(d, vec3(gb[r]), hist);
+#else
+        const vec3 outA = max(fma(d, vec3(ga[r]), hist), vec3(1e-4)), outB = fma(d, vec3(gb[r]), hist);
+#endif
+        // rounded to nearest here: the image unit would truncate (the binary16 maximum, which changes nothing, keeps the compiler from dropping the conversion)
+        const vec3 kv = LOWER(outA, 1.0);
+        const f16vec2 kxy = max(f16vec2(kv.xy), f16vec2(0.0)), kz = max(f16vec2(kv.z, 0.0), f16vec2(0.0));
+        const f16vec4 keep = f16vec4(kxy, kz);
+        imageStore(histOut, ivec2(x, y0 + r), vec4(keep));
+        const vec3 code = fma(clamp(LOWER(outB, PACK), vec3(0.0), vec3(1.0)), vec3(2047.0, 2047.0, 1023.0), vec3(0.5));
+        codes[ri + r * REG] = uint(code.r) | (uint(code.g) << 11) | (uint(code.b) << 22);
+        if (r == 0) outA0 = outA; else outA1 = outA;
+    }
+}
+// ---------------------------------------------------------------- the downsample
+#define W0 uint16BitsToFloat16(uint16_t(0xA94Bu))
+#define W1 uint16BitsToFloat16(uint16_t(0x2D96u))
+#define W2 uint16BitsToFloat16(uint16_t(0x38F6u))
+#define W3 uint16BitsToFloat16(uint16_t(0x35F4u))
+#define W4 uint16BitsToFloat16(uint16_t(0xA8E7u))
+f16vec2 taps(f16vec2 a, f16vec2 b, f16vec2 c, f16vec2 d, f16vec2 e, float16_t w0, float16_t w1, float16_t w3, float16_t w4)
+{
+    return fma(f16vec2(w4), e, fma(f16vec2(w3), d, fma(f16vec2(W2), c, fma(f16vec2(w1), b, w0 * a))));
+}
+// four outputs of ten consecutive texels: windows 0-4, 2-6, 3-7, 5-9, each result within its window's range
+void row4(f16vec2 t[10], out f16vec2 o[4])
+{
+    const f16vec2 n34 = min(t[3], t[4]), n56 = min(t[5], t[6]), n234 = min(t[2], n34), n567 = min(n56, t[7]);
+    const f16vec2 x34 = max(t[3], t[4]), x56 = max(t[5], t[6]), x234 = max(t[2], x34), x567 = max(x56, t[7]);
+    o[0] = min(max(taps(t[0], t[1], t[2], t[3], t[4], W0, W1, W3, W4), min(min(t[0], t[1]), n234)), max(max(t[0], t[1]), x234));
+    o[1] = min(max(taps(t[2], t[3], t[4], t[5], t[6], W4, W3, W1, W0), min(n234, n56)), max(x234, x56));
+    o[2] = min(max(taps(t[3], t[4], t[5], t[6], t[7], W0, W1, W3, W4), min(n34, n567)), max(x34, x567));
+    o[3] = min(max(taps(t[5], t[6], t[7], t[8], t[9], W4, W3, W1, W0), min(n567, min(t[8], t[9]))), max(x567, max(t[8], t[9])));
+}
+// rows 2 k and 2 k + 1 of the region, outputs 4 s .. 4 s + 3; the filtered values are the raw codes (exact in binary16)
+void horizontal(const int k, const int s, const ivec2 lo, const bool edge)
+{
+    int ra = 2 * k, rb = 2 * k + 1;
+    if (edge) { ra = clamp(lo.y + ra, 0, dp.srcSize.y - 1) - lo.y; rb = clamp(lo.y + rb, 0, dp.srcSize.y - 1) - lo.y; }
+    ra *= REG; rb *= REG;
+    f16vec2 ta[10], tb[10], tz[10], oa[4], ob[4], oz[4];
+    [[unroll]] for (int i = 0; i < 10; ++i)
+    {
+        int c = 6 * s + i;
+        if (edge) c = clamp(lo.x + c, 0, dp.srcSize.x - 1) - lo.x;
+        const uint a = codes[ra + c], b = codes[rb + c];
+        ta[i] = f16vec2(u16vec2(a & 2047u, bitfieldExtract(a, 11, 11)));
+        tb[i] = f16vec2(u16vec2(b & 2047u, bitfieldExtract(b, 11, 11)));
+        tz[i] = f16vec2(u16vec2(a >> 22, b >> 22));
+    }
+    row4(ta, oa); row4(tb, ob); row4(tz, oz);
+    [[unroll]] for (int i = 0; i < 2; ++i)
+    {
+        const int at = 2 * k * PAIRS + 2 * s + i;
+        big[at] = uvec2(U2(oa[2 * i]), U2(oa[2 * i + 1])); blue[at] = U2(f16vec2(oz[2 * i].x, oz[2 * i + 1].x));
+        big[at + PAIRS] = uvec2(U2(ob[2 * i]), U2(ob[2 * i + 1])); blue[at + PAIRS] = U2(f16vec2(oz[2 * i].y, oz[2 * i + 1].y));
+    }
+}
+void main()
+{
+    const int li = int(gl_LocalInvocationIndex);
+    const ivec2 wg = ivec2(gl_WorkGroupID.xy);
+    const ivec2 rs = OWN * wg, lo = rs - HALO;              // the first pixel reconstructed here, the region's first pixel
+    const ivec2 ob = OUTB * wg - 2;                         // the first output pixel
+    const ivec2 origin = ivec2(p.hi2rnd * vec2(rs)) - 2;    // the render tile
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo;
+    for (int te = li; te < TILE_N; te += THREADS)
+    {
+        const ivec2 t = clamp(origin + ivec2(MOD(te, TILE), DIV(te, TILE)), ivec2(0), p.rndSize - 1);
+        const vec3 c = e1 * texelFetch(colorTex, p.colOrigin + t, 0).rgb;
+        vec3 l;
+#if LDR
+        [[unroll]] for (int k = 0; k < 3; ++k) l[k] = isinf(c[k]) || isnan(c[k]) ? 0.0 : min(c[k], 32752.0);
+#else
+        [[unroll]] for (int k = 0; k < 3; ++k) l[k] = LK * log2(max(isinf(c[k]) || isnan(c[k]) ? 1.0 : fma(min(c[k], 32752.0), 100.0, 1.0), 1e-4));
+#endif
+        const f16vec3 z = f16vec3(l);
+        const uvec2 n = texelFetch(gateTex, t, 0).xy;
+        const f16vec4 na = f16vec4(unpackUnorm4x8(n.x)), nb = f16vec4(unpackUnorm4x8(n.y));
+        const f16vec2 dv = f16vec2(na.w, nb.z) * float16_t(8.0);        // MDec0Params::sigma, the same in every mode
+        const f16vec2 dk = dv * dv * float16_t(-0.721325);
+        big[te] = uvec2(U2(z.xy), U2(f16vec2(z.z, float16_t(1.0) - (nb.x + nb.y))));
+        big[TILE_N + te] = uvec2(U2(nb.xy), U2(na.xy));
+        big[2 * TILE_N + te] = uvec2(U2(f16vec2(na.z, dk.y)), U2(f16vec2(dk.x, dv.x * dv.y * fma(nb.w, float16_t(-1.44265 * 255.0 / 127.0), float16_t(1.44265 * 128.0 / 127.0)))));
+    }
+    memoryBarrierShared(); barrier();
+    const int wave = li >> 5, col = (li & 7) + 8 * MOD(wave, OWN / 8), row = ((li >> 3) & 3) + 4 * DIV(wave, OWN / 8);
+    for (int pass = 0; pass < OWN / 2; pass += THREADS / OWN)
+    {
+        const int rp = pass + row;
+        const ivec2 px = rs + ivec2(col, 2 * rp);
+        const bool valid = rp < OWN / 2 && px.x < p.hiSize.x && px.y < p.hiSize.y;
+        vec3 a0 = vec3(0.0), a1 = vec3(0.0);
+        if (valid) pairOf(px.x, px.y, origin, (HALO + 2 * rp) * REG + HALO + col, a0, a1);
+        if (px.y + 1 >= p.hiSize.y) a1 = vec3(0.0);
+        const vec3 sum = a0 + a1, both = sum + subgroupQuadSwapHorizontal(sum);
+        if (valid && (col & 1) == 0)
+        {
+            const float n = (px.x + 1 < p.hiSize.x ? 0.5 : 1.0) * (px.y + 1 < p.hiSize.y ? 0.5 : 1.0);
+            imageStore(halfOut, px >> 1, vec4(LOWER(both * n, PACK), 0.0));
+        }
+    }
+    memoryBarrierShared(); barrier();
+    // publish the last HALO columns and rows (postdown_m.comp), then take the neighbours'
+    // (counts from the parameters: the stage may be dispatched in bands)
+    const int nx = (dp.srcSize.x + OWN - 1) / OWN, self = wg.y * nx + wg.x, base = dp.srcSize.x * dp.srcSize.y;
+    for (int it = li; it < 2 * STRIP; it += THREADS)
+    {
+        const bool lastRows = it >= STRIP;
+        const int k = lastRows ? it - STRIP : it;
+        const ivec2 q = lastRows ? ivec2(MOD(k, OWN), OWN - HALO + DIV(k, OWN)) : ivec2(OWN - HALO + MOD(k, HALO), DIV(k, HALO));
+        ex.word[2 * STRIP * self + it] = codes[(HALO + q.y) * REG + HALO + q.x];
+    }
+    memoryBarrierBuffer(); barrier();
+    const uint epoch = ex.word[base];
+    if (li == 0) atomicExchange(ex.word[base + 1 + self], epoch);
+    if (li < 3)
+    {
+        const ivec2 n = wg - ivec2(li == 1 ? 0 : 1, li == 0 ? 0 : 1);
+        if (n.x >= 0 && n.y >= 0)
+            for (int spin = 0; spin < (1 << 18) && atomicOr(ex.word[base + 1 + n.y * nx + n.x], 0u) != epoch; ++spin) {}
+    }
+    memoryBarrierBuffer(); barrier();
+    for (int it = li; it < 2 * STRIP + HALO * HALO; it += THREADS)
+    {
+        const int which = it < STRIP ? 0 : it < 2 * STRIP ? 1 : 2, k = it - which * STRIP;
+        const ivec2 n = wg - ivec2(which == 1 ? 0 : 1, which == 0 ? 0 : 1);
+        if (n.x >= 0 && n.y >= 0)
+        {
+            const int at = 2 * STRIP * (n.y * nx + n.x);
+            if (which == 0) codes[(HALO + DIV(k, HALO)) * REG + MOD(k, HALO)] = ex.word[at + k];
+            else if (which == 1) codes[DIV(k, OWN) * REG + HALO + MOD(k, OWN)] = ex.word[at + STRIP + k];
+            else codes[DIV(k, HALO) * REG + MOD(k, HALO)] = ex.word[at + STRIP + DIV(k, HALO) * OWN + OWN - HALO + MOD(k, HALO)];
+        }
+    }
+    memoryBarrierShared(); barrier();
+    const bool lastX = wg.x + 1 == nx, lastY = (wg.y + 1) * OWN >= dp.srcSize.y;
+    const bool edge = wg.x == 0 || wg.y == 0 || any(greaterThan(lo + REG, dp.srcSize)) || lastX || lastY;
+    const int segs = lastX ? OUTX / 4 : OUTB / 4, rows2 = lastY ? ROWS / 2 : (REG - 1) / 2;
+    const ivec2 outs = ivec2(lastX ? OUTX : OUTB, lastY ? OUTX : OUTB);
+    for (int it = li; it < rows2 * segs; it += THREADS)
+        if (edge) horizontal(lastX ? DIV(it, OUTX / 4) : it / (OUTB / 4), lastX ? MOD(it, OUTX / 4) : it & (OUTB / 4 - 1), lo, true); else horizontal(int(uint(it) / (OUTB / 4)), it & (OUTB / 4 - 1), lo, false);
+    memoryBarrierShared(); barrier();
+#if LDR
+    const vec3 E = vec3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
+#else
+    const vec3 E = vec3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0) * (EK / PACK);
+    const float s = 0.01 / (dp.expo == 0.0 ? 1.0 : dp.expo);
+#endif
+    const int wide = outs.x >> 1;
+    for (int it = li; it < wide * ((outs.y + 7) & ~7); it += THREADS)
+    {
+        const int cx = lastX ? MOD(it, PAIRS) : (it & 3) + ((it >> 5) & (OUTB / 8 - 1)) * 4, y = lastX ? DIV(it, PAIRS) : ((it >> 2) & 7) + int(uint(it) / (4 * OUTB)) * 8;
+        // the output row's middle tap is region row 2 + floor(1.5 y + 0.75); its parity picks the weights' order
+        const int at = ((3 * y + 1) >> 1) * PAIRS + cx;
+        const bool odd = (y & 1) != 0;
+        const f16vec2 w04 = odd ? f16vec2(W4, W0) : f16vec2(W0, W4), w13 = odd ? f16vec2(W3, W1) : f16vec2(W1, W3);
+        f16vec2 v[3];
+        [[unroll]] for (int c = 0; c < 3; ++c)
+        {
+            f16vec2 t[5];
+            [[unroll]] for (int i = 0; i < 5; ++i) t[i] = H2(c < 2 ? big[at + i * PAIRS][c] : blue[at + i * PAIRS]);
+            const f16vec2 r = taps(t[0], t[1], t[2], t[3], t[4], w04.x, w13.x, w13.y, w04.y);
+            v[c] = min(max(r, min(min(min(t[0], t[1]), min(t[2], t[3])), t[4])), max(max(max(t[0], t[1]), max(t[2], t[3])), t[4]));
+        }
+        [[unroll]] for (int c = 0; c < 2; ++c)
+        {
+            const ivec2 pix = ob + ivec2(2 * cx + c, y);
+            const vec3 f = vec3(v[c].x, v[c].y, v[2][c]) * E;
+#if LDR
+            const vec3 lin = f;
+#else
+            const vec3 lin = fma(exp2(f), vec3(s), vec3(-s));
+#endif
+            if (edge && (y >= outs.y || pix.x < 0 || pix.y < 0 || 3 * pix.x >= 2 * dp.srcSize.x || 3 * pix.y >= 2 * dp.srcSize.y)) continue;
+            const ivec2 r = clamp(ivec2(floor((vec2(pix) + 0.5) * dp.out2rnd + dp.rndOffs)), ivec2(0), dp.colSize - 1) + dp.colOrigin;
+            imageStore(outImg, dp.outOrigin + pix, finalOutputValue(vec4(lin, texelFetch(colorTex, r, 0).a)));
+        }
+    }
+}

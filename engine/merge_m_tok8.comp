@@ -1,0 +1,91 @@
+#version 460
+// d4r engine, preset M on RDNA2: an encoder's patch merge, dispatched after the encoder's layer_m_tok8.comp block. The products of
+// merge_m_rdna2.comp on int8 tokens with fixed scales (tok8.glsl): the operand is the encoder's output as stored, so there is no
+// scale to find or exchange. A workgroup is 8x8 merged tokens and NW waves; the waves split the XC output channels, two merged
+// tokens a lane, so the weights are wave-uniform (scalar memory).
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#include "tok8.glsl"
+#ifndef UNROLL
+#define UNROLL 0
+#endif
+#if UNROLL
+#define LOOP_K [[unroll]]
+#else
+#define LOOP_K [[dont_unroll]]
+#endif
+#ifndef NW
+#define NW 4
+#endif
+layout(local_size_x = 32 * NW) in;
+// the encoder layer's parameter block and weights (m_shared.h foldTok8): o[68] is the merge matrix, its scales and constants behind it
+layout(set = 0, binding = 0, std430) readonly buffer Pb { int W; int Hh; int sx; int sy; uint o[72]; } p;
+// Compile-time merge matrix / bias offsets (identical in M and L shared encoder blocks, HDR/LDR)
+#if C == 64 && XC == 96
+const uint PO[72] = uint[72](0u, 64u, 1088u, 1152u, 4096u, 6144u, 2176u, 0u, 8192u, 10240u, 2432u, 2048u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 12288u, 2688u, 14336u, 16384u, 3200u, 18432u, 20480u, 3712u, 22528u, 24576u, 4224u, 26624u, 28672u, 4736u, 30720u, 32768u, 5248u, 34816u, 36864u, 5760u, 38912u, 40960u, 6272u, 43008u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 45056u, 6784u, 0u, 0u);
+#elif C == 96 && XC == 128
+const uint PO[72] = uint[72](0u, 96u, 1632u, 1728u, 12288u, 15360u, 3264u, 0u, 18432u, 21504u, 3520u, 3072u, 24576u, 27648u, 3776u, 6144u, 30720u, 33792u, 4032u, 9216u, 36864u, 4288u, 39936u, 43008u, 4800u, 46080u, 49152u, 5312u, 52224u, 55296u, 5824u, 58368u, 61440u, 6336u, 64512u, 67584u, 6848u, 70656u, 73728u, 7360u, 76800u, 79872u, 7872u, 82944u, 86016u, 8384u, 89088u, 92160u, 8896u, 95232u, 98304u, 9408u, 101376u, 104448u, 9920u, 107520u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 110592u, 10432u, 0u, 0u);
+#else
+#define PO p.o
+#endif
+layout(set = 0, binding = 1, std430) readonly buffer Wb { uint w[]; } wb;
+layout(set = 0, binding = 3, std430) readonly buffer Ib { uvec4 a[]; } inb;            // int8 [H][W][C]: the block output
+layout(set = 0, binding = 4, std430) writeonly buffer Ob { uint a[]; } outb;          // int8 [H/2][W/2][XC]
+const uint UC = uint(C), XW = uint(XC) / uint(NW), QS = UC / 4u + 4u, NT = 32u * uint(NW);
+const uint NQ = UC / 4u, RW = 4u * NQ + 4u, PER = 256u / NT;       // sub-tokens a lane loads
+shared uint L[64u * RW];
+uvec4 lds4(uint i) { i &= ~3u; return uvec4(L[i], L[i + 1u], L[i + 2u], L[i + 3u]); }
+void main()
+{
+    const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID, col0 = wave * XW, wbase = PO[68] / 2u + col0;
+    const int W2 = p.W / 2, H2 = p.Hh / 2;
+    [[unroll]] for (uint e = 0u; e < PER; ++e)
+    {
+        const uint i = gl_LocalInvocationID.x + e * NT, tok = i >> 2, s = i & 3u;
+        const int mx = min(8 * int(gl_WorkGroupID.x) + int(tok & 7u), W2 - 1), my = min(8 * int(gl_WorkGroupID.y) + int(tok >> 3), H2 - 1);
+        const uint src = uint((2 * my + int(s >> 1)) * p.W + 2 * mx + int(s & 1u)) * (NQ / 4u);
+        [[unroll]] for (uint d = 0u; d < NQ / 4u; ++d)
+        {
+            const uvec4 w = inb.a[src + d]; const uint to = (tok * RW + s * NQ + 4u * d) & ~3u;
+            L[to] = w.x; L[to + 1u] = w.y; L[to + 2u] = w.z; L[to + 3u] = w.w;
+        }
+    }
+    barrier();
+    int ia[2][XW]; uint at[2]; bool inside[2]; ivec2 m[2];
+    [[unroll]] for (uint t = 0u; t < 2u; ++t)
+    {
+        const uint tok = lane + 32u * t;
+        m[t] = 8 * ivec2(gl_WorkGroupID.xy) + ivec2(tok & 7u, tok >> 3);
+        inside[t] = m[t].x < W2 && m[t].y < H2;
+        at[t] = uint(2 * min(m[t].y, H2 - 1) * p.W + 2 * min(m[t].x, W2 - 1)) * (NQ / 4u);
+        [[unroll]] for (uint n = 0u; n < XW; ++n) ia[t][n] = 0x4B400000;
+    }
+    [[unroll]] for (uint s = 0u; s < 4u; ++s)
+        LOOP_K for (uint kq = 0u; kq < NQ; kq += 4u)
+        {
+            const uvec4 a0 = lds4(lane * RW + s * NQ + kq), a1 = lds4((lane + 32u) * RW + s * NQ + kq);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) [[unroll]] for (uint n = 0u; n < XW; ++n)
+            {
+                const int w = int(wb.w[wbase + (s * NQ + kq + j) * uint(XC) + n]);
+                ia[0][n] += dotPacked4x8EXT(int(a0[j]), w); ia[1][n] += dotPacked4x8EXT(int(a1[j]), w);
+            }
+        }
+    const uint sc = wbase + UC * uint(XC);
+    [[unroll]] for (uint t = 0u; t < 2u; ++t)
+        if (inside[t])
+        {
+            // consecutive words at one address, so that they become stores of 12 or 16 bytes (single ones are slow)
+            const uint to = uint(m[t].y * W2 + m[t].x) * (uint(XC) / 4u) + wave * (XW / 4u);
+            uint o[XW / 4u];
+            [[unroll]] for (uint n = 0u; n < XW; n += 4u)
+            {
+#define OUT(i) fma(intBitsToFloat(ia[t][n + i]), uintBitsToFloat(wb.w[sc + n + i]), uintBitsToFloat(wb.w[sc + uint(XC) + n + i]))
+                o[n / 4u] = tok8Pack4n(OUT(0u), OUT(1u), OUT(2u), OUT(3u));
+            }
+            [[unroll]] for (uint d = 0u; d < XW / 4u; ++d) outb.a[to + d] = o[d];
+        }
+}

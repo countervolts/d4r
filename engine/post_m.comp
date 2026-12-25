@@ -99,7 +99,14 @@ D4R_SAMPLER(motionTex, t12, s12)
 #else
 layout(set = 0, binding = 1) uniform sampler2D colorTex;        // render resolution, linear HDR
 layout(set = 0, binding = 2) uniform sampler2D mixTex;          // three candidate weights
+#ifndef M_TOK8
+#define M_TOK8 0                    // 1 (compile_m.py --rdna2, preset M): the expansion stage's values in one image, and the history rounded to nearest
+#endif
+#if M_TOK8
+layout(set = 0, binding = 3) uniform usampler2D gateTex;        // gates, weights and covariance in one texel (dec0_m_tok8.comp)
+#else
 layout(set = 0, binding = 3) uniform sampler2D gateTex;         // three gates
+#endif
 layout(set = 0, binding = 4) uniform sampler2D covTex;          // covariance (xx, yy, xy)
 layout(set = 0, binding = 5) uniform sampler2D histTex;         // previous result, range-compressed; bilinear
 layout(set = 0, binding = 6) uniform sampler2D mvATex;
@@ -258,7 +265,14 @@ void main()
 #else
             for (int k = 0; k < 3; ++k) l[k] = max(isinf(c[k]) || isnan(c[k]) ? 1.0 : fma(min(c[k], 32752.0), 100.0, 1.0), 1e-4);
 #endif
+#if !defined(D4R_HLSL) && M_TOK8
+            const uvec2 gp = texelFetch(gateTex, t, 0).xy;
+            const vec4 g = unpackUnorm4x8(gp.x), nb = unpackUnorm4x8(gp.y), m = vec4(1.0 - (nb.x + nb.y), nb.x, nb.y, 0.0);
+            const vec2 dv = vec2(g.w, nb.z) * 8.0;      // MDec0Params::sigma
+            const vec4 cov = vec4(dv * dv, dv.x * dv.y * (nb.w * (255.0 / 127.0) - 128.0 / 127.0), 0.0);
+#else
             const vec4 m = texelFetch(mixTex, t, 0), g = texelFetch(gateTex, t, 0), cov = texelFetch(covTex, t, 0);
+#endif
 #if D4R_AMD_DXC
 #if LDR
             const f16vec4 v0 = f16vec4(vec4(l, m.x));
@@ -503,7 +517,12 @@ void main()
             if (isinf(outA.x + outA.y + outA.z) || isnan(outA.x + outA.y + outA.z)) outA = lin;
             vec3 outB = fma(lin - hist, vec3(gb), hist);
             if (isinf(outB.x + outB.y + outB.z) || isnan(outB.x + outB.y + outB.z)) outB = lin;
+#if !defined(D4R_HLSL) && M_TOK8     // the image unit would cut the last bits off
+            const vec3 kv = compress(outA);
+            imageStore(histOut, pix, vec4(vec3(max(f16vec3(kv), f16vec3(0.0))), 0.0));
+#else
             imageStore(histOut, pix, vec4(compress(outA), 0.0));
+#endif
             // precise: the reference rounds compress(outB) * PACK to f32 (mul.ftz.f32) and only then scales it with an
             // fma. Without the qualifier RADV folds the constant PACK*2047 into one f32 constant and reassociates the
             // chain, which biases the scaled value by up to one ulp and flips the 11-11-10 truncation at ~2e-5 of
