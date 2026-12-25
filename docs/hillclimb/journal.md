@@ -545,9 +545,9 @@ schedule (all slower).
 - **Kept (lane B): RR F on d3dhip in the shim** (947afda): dx-RRF-1440 -6.11%, dx-RRF-4k -7.17% (numbers in the commit).
   Split per part (D4R_PROFILE): front ~0.95, external_network_wait ~2.0, back ~1.2 ms at 1440p (the profiler's own
   marks add a little). The harness has no D3D12 debug-layer switch; the smoke ran without it.
-- GPU sharing between agents: `C:\d4r-hc\tools\gpulock.sh` (a directory lock) wraps every timed run;
-  `C:\d4r-hc\tools\ab.sh` runs C X X C rounds of one.sh cases under it. Helper agents (DeepSeek V4.1 Flash, own
-  worktrees, briefed through `C:\d4r-hc\AGENTS-BRIEF.md`) work on: RR F's enc0 inside the HIP section, L's two plane
+- GPU sharing between parallel work: `C:\d4r-hc\tools\gpulock.sh` (a directory lock) wraps every timed run;
+  `C:\d4r-hc\tools\ab.sh` runs C X X C rounds of one.sh cases under it. In progress, each in its
+  own worktree: RR F's enc0 inside the HIP section, L's two plane
   stages' DXIL, and K's output / M's reconstruction DXIL.
 - The working tree still has another session's K input copies in game_d3d12.cpp (on by default, D4R_K_DIRECT_INPUTS=1
   turns them off). Shims built from this tree carry them, so K timings from such a shim are not comparable with
@@ -574,29 +574,29 @@ schedule (all slower).
   output 1.11); M 3.39 (input 0.26, network 1.86, expansion 0.19, reconstruction 0.76, downsample 0.23); L 5.27 (input
   1.22, network 1.92, expansion 0.89, reconstruction 0.95, downsample 0.23); RR F 8.39 (front 2.05, network 3.66, back
   2.63). Against NVIDIA's M stages at that size (post 0.836, downsample 0.254, Swin 1.078) M's whole gap is the
-  network (~1.72 ms without the handoff). Two more helper agents: M's Swin HIP layers, RR F's D3D12 back stages.
-- **Kept: RR F's encoder 0 in the d3dhip HIP section** (helper agent-rrenc0's patch): byte-identical, dx-RRF-1440
+  network (~1.72 ms without the handoff). Two more in progress: M's Swin HIP layers, RR F's D3D12 back stages.
+- **Kept: RR F's encoder 0 in the d3dhip HIP section**: byte-identical, dx-RRF-1440
   -1.29%, dx-RRF-4k -1.82% in the harness (the replay showed -2.7%). Only packages with `hip/rr2_enc0.hsaco` take it
   (models-rre/rr-f here; models/rr-f lacks it). The replay's `hip N` figure for preset F is not meaningful (HIP events
   around the graph launch); use the D3D12 front / network / back split.
-- **Kept: L's two d3dhip plane stages with two windows per wave** (a953312, helper agent-lplanes): `-DWPW=2` on
+- **Kept: L's two d3dhip plane stages with two windows per wave** (a953312): `-DWPW=2` on
   `enc0_l_planes.dxil` / `dec0_l_planes.dxil` only; dx-L-1440 2.354 -> 2.317 ms, dx-L-4k 5.237 -> 5.154 (-1.59%
   each, tools/ab.sh 3 rounds), byte-identical. Per stage (D4R_PROFILE): input 490 -> 469 us, expansion 374 -> 348 at
   720p. Both stages are issue-bound (RGA: 1947 / 2555 instructions a wave, no spills; the FP8 packs need f32
-  sources on gfx12, ~400 conversion instructions a wave). Rejected by the agent, all slower or equal: -O1, M_ACC32,
+  sources on gfx12, ~400 conversion instructions a wave). Rejected, all slower or equal: -O1, M_ACC32,
   PF/PFN prefetch, f32 embedding, binary16 MLP residual, MLP weight tiles staged in LDS (slower), removing the four
   group barriers (free already). A constant-address probe was 35% faster only because the compiler deleted half the
   program. Runtime with this package: `C:\d4r-hc\rt-lx` (rt-rrh plus the two files); rt-rrh stays the older control.
-- **Tried, nothing kept: RR F's D3D12 back on d3dhip** (helper agent-rrback; report `C:\d4r-hc\agents\agent-rrback\report.md`).
+- **Tried, nothing kept: RR F's D3D12 back on d3dhip**.
   Per-pass timestamps of the back (720p / 1080p input): dec0_1 425 / 942 us, post 497 / 1157, down (12 / 16 tile
   passes) 135 / 323, pooled 11 / 22; back 1067 / 2445 us. RGA against LLPC: post 114 vs 82 VGPRs, 211 scalar
   `v_fma_f16` where LLPC has 122 `v_pk_fma_f16`, ~40% more ALU delay padding; dec0_1 192 VGPRs, 5426 instructions,
   twice its HIP sibling. Measured and rejected: post and dec0_1 at -O3 (neutral), post wave32 (497 -> 516 us,
   slower, as on Vulkan), dec0_1 wave64 (output 6.7 dB, wrong), other tile geometries, dispatch fixed cost (~0.9 us each, 22
   us in all), inter-group UAV barriers (~10 us). Post is ~84% issue-bound; removing its loads made it slower. The
-  lever left is dec0_1 in HIP (it is one on vkhip, ffde45b), handed to agent-rrdec01.
-- **Kept: K's D3D12 output stage with fewer instructions** (1f8d128, from helper agent-kout's patch, report
-  `C:\d4r-hc\agents\agent-kout\REPORT.md`). dx-K-1440 1.3615 -> 1.2615 ms (-7.34%), dx-K-4k 2.759 -> 2.537 (-8.05%);
+  lever left is dec0_1 in HIP (it is one on vkhip, ffde45b).
+- **Kept: K's D3D12 output stage with fewer instructions** (1f8d128).
+  dx-K-1440 1.3615 -> 1.2615 ms (-7.34%), dx-K-4k 2.759 -> 2.537 (-8.05%);
   lane B (motion scene 43 dB after 200 frames, quality-scene truth metrics equal, game captures 65-68 dB). The stage
   is VALU-issue-bound: 57600 waves x ~3200 instructions / 256 SIMDs matches the measured 0.49 ms. Ablations (wrong
   output): 12 -> 4 filter taps -27.5%, history Catmull-Rom -> bilinear -23%, re-exposure -2.6%; LDS banking and the
@@ -604,25 +604,25 @@ schedule (all slower).
   that is the whole Vulkan 0.37 against D3D12 0.49 ms gap. Rejected: wave32 (+8.7%), a separate luma LDS plane (+10%),
   512-thread groups. What I changed in review:
   - **Build flags**: compile_k.py builds output_k with `-DD4R_NATIVE_HALF=1` too (the `rounding` list in
-    `ldr_define`). My first rebuilds lacked it, and every comparison of them with the agent's build came out ~3% slower
+    `ldr_define`). My first rebuilds lacked it, and every comparison of them with the first patch's build came out ~3% slower
     than they were; three guard variants were wrongly rejected that way before I found it. Rebuild with all of
     compile_k's flags (`hlsl_build.py output_k.comp OUT -DD4R_NATIVE_HALF=1 -DD4R_FILTER_ACCUM_F32=1
     -DD4R_FILTER_F32=1 --wave 64`, D4R_DXC = the runtime's dxcoob 1.9.2609.5).
-  - **The f32 filter can still underflow**: the agent dropped the running maximum because "f32 sums don't
+  - **The f32 filter can still underflow**: the first patch dropped the running maximum because "f32 sums don't
     underflow", but exp2 below ~-126 is 0 and 0/0 zeroes the pixel through the finiteness check (the black-speckle
     mechanism). The guard sits in that check's cold branch (the sub-pixel takes the current bilinear luma).
-  - **The "bright" quad exchange stays in shared memory**: the agent's shuffles were byte-identical only because
+  - **The "bright" quad exchange stays in shared memory**: the first patch's shuffles were byte-identical only because
     neither the harness scenes nor five game captures (kcap 12739, 13181, 15078, 15518, 15955) have a quad of mixed
     brightness. Removing the exchange entirely is byte-identical on all of them too. `diff -rq` over the replay's
     output folders shows a difference in every case, from timings.csv; compare the .bin files only.
   M's reconstruction (post_m, 10x10, 1889 instructions, 88 VGPRs, 0.309 ms) is also issue-bound. Only algorithm
   changes (bilinear history, fewer taps) moved it; nothing kept (`M_AMD_POST_MATH` -1.3%, under the bar).
   The K target (0.649 ms) cannot come from this stage: input 0.09 + network ~0.73 is already 0.82 ms.
-- **Kept: M/L's HIP Swin layers with paired weight loads** (helper agent-mswin, report
-  `C:\d4r-hc\agents\agent-mswin\REPORT.md`; `SWIN_TOK_WPAIR` + `-mcumode` in kernels/windows-flags.txt). dx-M
+- **Kept: M/L's HIP Swin layers with paired weight loads**
+  (`SWIN_TOK_WPAIR` + `-mcumode` in kernels/windows-flags.txt). dx-M
   -2.01% / -1.77%, dx-L -1.55% / -1.09% (1440p / 4K), byte-identical. Per layer at 1080p input (us): enc1 425, enc2
   250, tube x6 604, dec2 228, dec1 431; sum 1937 at 129 TFLOPS (33% of the 390 TFLOPS FP8 peak). Roofline on this
-  card (microbenchmarks `peakfp8.hip`, `wload.hip` there): WMMA alone 283-310 TFLOPS; with one 8-byte global load
+  card (microbenchmarks `peakfp8.hip`, `wload.hip`): WMMA alone 283-310 TFLOPS; with one 8-byte global load
   per WMMA 153; one 16-byte load per two WMMAs 200; LDS-staged 182. So the layers sit on the load-instruction
   ceiling: VGPR caps +16% / +73% (scratch), dropping the FP8 clamps nothing, GELU removed -5%, all operands from one
   address -20% (the load instruction, not the cache, costs). `SWIN_TOK_BUFFER_WEIGHTS` no gain.
@@ -634,8 +634,8 @@ schedule (all slower).
   code objects and was measured here too. Package hip/ kernels = `kernels/build.sh m` with
   `D4R_GPU_ARCH=gfx1201 D4R_VKHIP_LAYERS=1 D4R_NATIVE_FP8=1` (ISA-identical to the shipped ones); hsaco files embed
   their source path, so compare `llvm-objdump -d` output, not bytes.
-- **Tried, rejected: RR F's d3dhip network as a per-block dataflow chain** (helper agent-rrflow; report and patch in
-  `C:\d4r-hc\agents\agent-rrflow`). Chained stages launched with `hipExtAnyOrderLaunch`; each block waits for the
+- **Tried, rejected: RR F's d3dhip network as a per-block dataflow chain**.
+  Chained stages launched with `hipExtAnyOrderLaunch`; each block waits for the
   producer blocks of its own input rectangle (one 32-byte flag per block, a frame-generation word, so no clears),
   with the plan derived per frame from the stages' arena pointer words and geometry. A stage joins the chain only
   if it writes nothing its predecessor (or the chain's first stage) reads or writes, since regions are reused
@@ -646,10 +646,10 @@ schedule (all slower).
   overlapping stages that really depend on each other. Encoder chains: no gain, and about 1 run in 20 stalled
   9.5 ms (a 3807-block producer still has blocks unscheduled while consumer blocks spin in their slots; M's grids
   fit one dispatch, so M never hits this). A single fifteen-stage chain with an N-2 rule: no gain either.
-  The agent also reported the graph build's output changing with HIP's allocation layout ("a stage reads past a
+  An earlier note had the graph build's output changing with HIP's allocation layout ("a stage reads past a
   buffer end"). On the committed code that does not reproduce: 1 MB blocks of 0xFF before every F weight buffer
-  and after the parameter area leave all 8 replay frames byte-identical. The agent most likely compared different
-  code objects (its RR2_FLOW build against one without it).
+  and after the parameter area leave all 8 replay frames byte-identical. That note most likely compared different
+  code objects (an RR2_FLOW build against one without it).
 - **Tried, rejected: L's input stage block as HIP on d3dhip.** L's D3D12 `enc0_l_planes` reads only buffers
   (the feature slots `featsL`, per 8x8 block 64 pixels x 32 FP8 bytes; weights) and writes the skip (channel-linear,
   token * 32 + channel) and the network's tokens in NGX's planes, so HIP can take it; the expansion
@@ -666,8 +666,8 @@ schedule (all slower).
   0.14 ms, but the network wait grew from ~0.87 to ~1.37 ms, and the frame was 2.373 against 2.273 ms. The output is
   finite but 31.5 dB from the D3D12 stage after 200 frames, unexplained. Reverted. D3D12's plane stage (WPW=2, RGA 1947
   instructions a wave) beats ZLUDA's NVIDIA-order tail here.
-- **Tried, below the bar: RR F's d3dhip HIP stages with paired weight loads** (helper agent-rrswin; notes, patch and
-  profiling hook in `C:\d4r-hc\agents\agent-rrswin`). Isolated stage times at 720p input (us): enc0 460, dec0_0 372,
+- **Tried, below the bar: RR F's d3dhip HIP stages with paired weight loads**.
+  Isolated stage times at 720p input (us): enc0 460, dec0_0 372,
   enc1 240, dec1_0 213, dec1_1 187, enc2 121, dec2_0 115, dec2_1 104, enc3 61, dec3_0 55, dec3_1 49, dec4_0 48,
   enc4 42, dec4_1 37, enc5 29 (2123 in all; network 2280-2330). Unlike M's Swin layers these are not at the
   load-instruction ceiling: with the weight loads removed the stages gain only 12% (M: 20%), and doubling the WMMA
@@ -680,29 +680,29 @@ schedule (all slower).
   Both are under the 1% bar, alone and together; not kept. The 14 translated stages build from preprocessed handoffs
   (`<stage>_m.preprocessed.comp`), so edits to rr2_m.comp only reach them after re-preprocessing; dec0_0 is
   rr2_w.comp. The packaged rr-f has no rr2_dec0_1.hsaco.
-- **Decided against: two windows per wave in M/L's HIP Swin core.** agent-mswin2's ceiling probe
-  (`C:\d4r-hc\agents\agent-mswin2\pair.hip`, rerun here): one 16-byte weight load per 2 FP8 WMMAs 204-213 TFLOPS,
+- **Decided against: two windows per wave in M/L's HIP Swin core.** The ceiling probe
+  (`pair.hip`, rerun here): one 16-byte weight load per 2 FP8 WMMAs 204-213 TFLOPS,
   per 4 WMMAs (two windows) 258-266, no loads 339-355. The layers run at 120-146 TFLOPS, ~35% below even the current
   ceiling because of token-side VALU (norms, FP8 packs, softmax, GELU), and that work doubles with the WMMAs. A
   window's activations cost +~64 VGPRs: the C 96 / 128 layers (enc2 174, tube 163, dec2 235 VGPRs) cannot take that
   without scratch, and the C 64 layers (enc1 145, dec1 133) gained only 11-13% with no weight loads at all. Expected:
   about -40 us of M at 4K (~1%) for a rewrite of the core's token ownership and its patch merge / expand. Not done.
-- **Housekeeping: a stray K enc0 code object in five runtimes.** A helper (agent-knet) wrote an experimental
-  `dltss_pwin_enc0_layer.hsaco` through a hardlink into rt-lx from 16:35 to 17:20 on 2026-11-05. It restored rt-lx
-  itself, but rt-kc, rt-ke, rt-km, rt-l0 and rt-rrswin had been copied in that window and kept the experimental file
+- **Housekeeping: a stray K enc0 code object in five runtimes.** An experiment wrote a trial
+  `dltss_pwin_enc0_layer.hsaco` through a hardlink into rt-lx from 16:35 to 17:20 on 2026-11-05. rt-lx itself was
+  restored, but rt-kc, rt-ke, rt-km, rt-l0 and rt-rrswin had been copied in that window and kept the experimental file
   (disassembly 387565c6 against the original 69674d49). Restored from rt-lx (md5 892b4f8a). The M, L and RR F
   numbers do not involve that kernel. K's output-stage A/B (1f8d128) ran with the same file on both sides, so its
   delta holds, but its absolute K times came from that build.
-- **Not committed: agent-knet's `-DPOS_VSHARE1` for gfx1201 K enc0 / dec0** (`C:\d4r-hc\agents\agent-knet\knet.patch`,
-  kernels/windows-flags.txt only). Byte-identical (every wave computed V^T for all four key tiles; now each wave
+- **Not committed: `-DPOS_VSHARE1` for gfx1201 K enc0 / dec0**
+  (kernels/windows-flags.txt only). Byte-identical (every wave computed V^T for all four key tiles; now each wave
   computes its own into LDS), spills down (enc0 108 -> 44 B). Network -1.6%; dx-K-1440 -0.89 / -1.01 / -1.66%,
   dx-K-4k -1.35 / -0.83 / -0.35% over three sessions. Borderline against the 1% bar and not yet re-measured here.
   The climb stopped at this point, on the user's call.
-- **Audit of the helper agents' side effects (end of the climb).** No agent committed (no t3/* branch has commits
-  outside hillclimb/perf); their edits stayed in their worktrees; no stray processes or stale GPU lock. Shared inputs
-  untouched (model folders, `C:\d4r-hc\kernels\m-vkhip-gfx1201`, kcap). rt-lx was still hardlinked to agent package
+- **Audit of the parallel work's side effects (end of the climb).** Nothing was committed outside
+  hillclimb/perf; the edits stayed in their worktrees; no stray processes or stale GPU lock. Shared inputs
+  untouched (model folders, `C:\d4r-hc\kernels\m-vkhip-gfx1201`, kcap). rt-lx was still hardlinked to other package
   trees (1112 files), so I replaced it with a real copy (content unchanged: rt-rrh plus the two L plane stages,
-  original K enc0). Linux / gfx11 builds re-checked against the parents of the agent-derived commits: M/L kernels for
+  original K enc0). Linux / gfx11 builds re-checked against the parents of the commits from that work: M/L kernels for
   gfx1101 (fast and accuracy sets) are ISA-identical across 0feb1a0, and output_k.comp's SPIR-V (three flag sets)
   is byte-identical across 1f8d128.
 

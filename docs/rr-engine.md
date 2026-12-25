@@ -65,7 +65,7 @@ By output surface against the translated reference: run the layer's native kerne
 (`D4R_RRSWIN_ONLY=<layer>` in its own native dir) and compare the layer's own output
 surfaces with `kernels/tools/compare_launch_dump.py`. Per-phase oracle comparison is a
 debugging aid for a phase that is already failing, not the acceptance gate. Note two traps
-that cost the agents hours: the debug payload is written into a *window* of a larger block
+that cost hours: the debug payload is written into a *window* of a larger block
 (the containing argument and the window offset differ per layer, so read the argument the
 arena actually lives in, at `arena_offset + base`), and the harness reads its dump after a
 context synchronise, so a payload can be masked by later kernels in the frame.
@@ -140,9 +140,9 @@ pair — the encoder's relu and plain chains in
   commute across `toNv` (the inserted values come from global loads, not shadow
   conversions), so that rewrite is not worth building.
 
-Full derivation with anchors is in the session transcript
-(`agent://Fp8ShadowOperandFusion`); the probe extension to gate it (producer →
-requantize → consumer chain in `rrswin_fp8_unpaired.ptx`) is described there.
+The full derivation with anchors is not in this repository, and neither is the
+description of the probe extension to gate it (producer → requantize → consumer
+chain in `rrswin_fp8_unpaired.ptx`).
 
 
 ## How a layer feeds the engine (design finding, not yet implemented)

@@ -65,8 +65,8 @@ Create `scripts/hillclimb/` with these pieces:
 - `scenarios.json`: the scenario list (format below). Scenarios are data. Adding a scenario never needs a code
   change in the gate.
 - `scoreboard.md` (committed): one line per kept commit, `<sha> score=<n>/<total> perf=<geomean ms> note`.
-- `journal.md` (committed): what you tried, what failed, and why, so a later context window (after
-  compaction) or another agent doesn't redo dead ends.
+- `journal.md` (committed): what you tried, what failed, and why, so nobody redoes
+  dead ends later.
 
 ### Tiers
 
@@ -149,7 +149,7 @@ you construct on purpose, before you trust it:
 Theo's trick for things that don't have exact outputs. For each game run, take screenshots at fixed points (the
 main menu, after load, after 30 s of camera movement if the game can be driven) in three versions: native
 resolution with no upscaler, FSR/the game's own TAA upscaler at the same internal resolution, and d4r. Give them to
-**three independent judge subagents**. Each judge gets only the images and this rubric: *edge bars/banding, black
+**three independent automated judges**. Each judge gets only the images and this rubric: *edge bars/banding, black
 or frozen regions, ghosting trails, shimmering, wrong exposure/colour, softness compared with FSR*. Each judge
 returns pass/fail per item with one sentence per item. A run passes when at least 2 of the 3 judges pass every
 item. Judges never see your code or your expectations, and you never edit a judge's verdict.

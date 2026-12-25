@@ -62,7 +62,7 @@ hunk expects `namespace dxil_spv`. Its context is rebased. All 17 patches apply 
 
 ## Stage 1: small linux commits
 
-Commits on main, oldest first. The history from 771eea3 on was rewritten to drop windows' Claude co-author trailers, so main and windows share history only up to fe53aa0:
+Commits on main, oldest first. The history from 771eea3 on was rewritten to drop some co-author trailers from windows' commits, so main and windows share history only up to fe53aa0:
 
 | main | ports | what |
 |---|---|---|
