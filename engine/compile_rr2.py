@@ -380,6 +380,10 @@ D3D12_WAVE64 = ('enc0 enc1 enc2 enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1 dec2_
     os.environ.get('D4R_RR_MIX') != '1' and os.environ.get('D4R_RR2_D3D12_WAVE64', '1') != '0') else []
 
 
+# D4R_RR2_FOLDFIT: rr/rr2_fold_fit.py's output, the 32-channel stages' queries and keys in 16 directions, for these shaders only
+D3D12_FOLDFIT = os.environ.pop('D4R_RR2_FOLDFIT', '')
+
+
 def pack_d3d12_wave64(stage, dll, work):
     if stage not in D3D12_WAVE64:
         return
@@ -387,7 +391,7 @@ def pack_d3d12_wave64(stage, dll, work):
     subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, dll, str(work / 'w64' / 'weights.bin'),
                     str(work / 'w64' / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL,
                    env={**os.environ, 'D4R_RR_WAVE64': '1', 'D4R_RR2_FOLD': '0',
-                        'D4R_RR2_XF12': '1', 'D4R_RR2_BANDS': '1'})
+                        'D4R_RR2_XF12': '1', 'D4R_RR2_BANDS': '1', 'D4R_RR2_FOLDFIT': D3D12_FOLDFIT})
 # the native downsampler (rr2_down_opt.comp) instead of the translated one
 NATIVE_DOWN = RELAXED >= 3 and not GFX11 and sys.platform != 'win32' and os.environ.get('D4R_RR2_NATIVE_DOWN', '1') != '0'
 # ... and, with the lean arithmetic, the native output filter and downsampler for a 64-lane wave (rr2_post64.comp,

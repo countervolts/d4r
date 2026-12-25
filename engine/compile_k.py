@@ -482,6 +482,25 @@ def fold_ends(index, weights, gelu=1.0):
 STREAM_LAYERS = ('enc1', 'enc2', 'enc3', 'dec3', 'dec2', 'dec1')
 
 
+def qk16(e, source, limit=1e-3):
+    """A layer's query and key matrices (C x 32 each) as C x 16 with the same scores, or None. The scores need the product
+    Wq Wk^T only, and in the middle layers that has rank 16: what the rest holds (its share of the energy) is below LIMIT in
+    every head. The directions are mixed by an orthogonal matrix, so that no column carries most of a score."""
+    if e['posattn']:
+        return None
+    mix, pairs, c = np.ones((1, 1)), [], e['C']
+    while len(mix) < 16:
+        mix = np.block([[mix, mix], [mix, -mix]])
+    for h in range(e['H']):
+        q, k = (source[o:o + c * 32].view('<f2').reshape(c, 32).astype(np.float64) for o in e['qkv'][3 * h:3 * h + 2])
+        u, s, v = np.linalg.svd(q @ k.T)
+        if (s[16:] ** 2).sum() > limit * (s ** 2).sum():
+            return None
+        root = np.sqrt(s[:16])
+        pairs.append([(m * root @ mix / 4.0).astype('<f2').view('<u2') for m in (u[:, :16], v[:16].T)])
+    return pairs
+
+
 def stream_weights(index, weights, names):
     """weights_stream_d3d12.bin's tensors, and per layer of NAMES the byte offsets layer_k_stream.hlsl is compiled with. The
     numbers are d3d12_weight_tiles', but the MLPs' second matrices are halved (the shader's activation is twice the GELU);
@@ -503,8 +522,13 @@ def stream_weights(index, weights, names):
         # a head: Q, K, V by channel tile (a constant attention: V), then O by output tile; an MLP branch: the same
         projected = lambda o: tiles(o, 32, c).transpose(1, 0, 2, 3).ravel()
         half = lambda w: (w.view('<f2') * np.float16(0.5)).view('<u2')
+        low = qk16(e, source) if os.environ.get('K_QK16', '1') != '0' else None
+        narrow = lambda m: m.reshape(c // 16, 16, 16).transpose(0, 2, 1)       # C x 16 -> [C / 16][n][k]
+        # (in 16 directions: a tile of Q and one of K by turns)
+        asked = lambda h: ([np.stack([narrow(m) for m in low[h]], 1).ravel(), tiles(e['qkv'][3 * h + 2], c, 32).ravel()] if low else
+                           [tiles(o, c, 32).ravel() for o in e['qkv'][3 * h + (2 if e['posattn'] else 0):3 * h + 3]])
         d['S_MAIN'] = add(np.concatenate(
-            [np.concatenate([tiles(o, c, 32).ravel() for o in e['qkv'][3 * h + (2 if e['posattn'] else 0):3 * h + 3]] + [projected(e['wo'][h])])
+            [np.concatenate(asked(h) + [projected(e['wo'][h])])
              for h in range(e['H'])] + [np.concatenate([tiles(a, c, 32).ravel(), half(projected(b))]) for a, b in zip(e['w1'], e['w2'])]))
         d['S_TABLE'] = add(np.concatenate([source[o:o + 4096].reshape(4, 16, 4, 16).transpose(0, 2, 1, 3).ravel() for o in e['table']]))
         d['S_BO'], d['S_B2'] = (add(source[e[key]:e[key] + c]) for key in ('bo', 'b2'))
@@ -514,7 +538,7 @@ def stream_weights(index, weights, names):
         if e['kind'] == 'dec':
             d['S_EXPAND'] = add(tiles(e['expand_w'], e['X'], 4 * c).reshape(-1, 4, c // 16, 16, 16).transpose(1, 0, 2, 3, 4))
             d['S_EXPAND_B'] = add(source[e['expand_b']:e['expand_b'] + 4 * c])
-        offsets[name] = [f'-D{key}={value}u' for key, value in d.items()]
+        offsets[name] = [f'-D{key}={value}u' for key, value in d.items()] + (['-DK_QK16=1'] if low else [])
     return b''.join(parts), offsets
 
 

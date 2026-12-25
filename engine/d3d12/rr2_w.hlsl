@@ -1,16 +1,20 @@
 // ../rr/rr2_w.comp with RR2_LEAN, RR2_WAVE64 and RR2_TILE for AMD's D3D12 driver: preset F's 32-channel stages
 // with one 64-lane wave per 8x8-token window, a token a pixel. KIND 4 is encoder 0 with NVIDIA's feature gather and guide
 // around its block (rr2_gather64.hlsli), KIND 2 decoder 0's first kernel, KIND 5 its second with the tail behind it
-// (rr2_tail64.hlsli). See rr2_x.hlsl for what differs from the GLSL. The attention is the whole one, not the Linux build's
-// folded one (compile_rr2.py D4R_RR2_FOLD: 16 of a head's 32 query and key directions, the value and output projections in
-// one): folded, these stages' outputs have other means, which tints a still picture by up to 0.4 / 255 a channel.
+// (rr2_tail64.hlsli). See rr2_x.hlsl for what differs from the GLSL. The attention is not the Linux build's folded one
+// (compile_rr2.py D4R_RR2_FOLD: 16 of a head's 32 query and key directions, the value and output projections in one): folded
+// from the weights alone, these stages' outputs have other means, which tints a still picture by up to 0.4 / 255 a channel.
+// RR2_QK16 (rr2_stage.h) is its first half with matrices fitted to recorded tokens (../rr/rr2_fold_fit.py), without that.
 #include "rr2_stage.h"
 groupshared uint SM[1280];    // KIND 2: the expansion, 4: the features; then the scores; then the output's twelve pairs of channels per pixel
 #include "rr64.hlsli"
 #if !(KIND == 2 || KIND == 4 || KIND == 5) || C != 32
 #error rr2_w.hlsl: a 32-channel stage
 #endif
-static const uint MT = 2u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
+#ifndef RR2_QK16
+#define RR2_QK16 0
+#endif
+static const uint MT = 2u, QKC = RR2_QK16 ? 1u : 2u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
 #if KIND == 4
 groupshared float4 HD[64];    // the guide head per pixel
 #include "rr2_gather64.hlsli"
@@ -59,6 +63,9 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             }
         }
         FOR(wv, 4) FOR(m, MT) x[wv][m] = q8(X[wv][m] * (1.0 / ACT_SCALE));
+#ifdef RR2_KEEP_X       // (development, rr2_fold_fit.py: the tokens of the upper two thirds, in arena words nothing holds yet)
+        FOR(wv, 4) if (win_in[wv] && y0 + 8 < ey * 2 / 3) FOR(m, MT) arena.Store(4u * win_at[wv] + outOff + plane / 2u * 3u + cb + 16u * m, x[wv][m]);
+#endif
         WAVE_SYNC
     }
 #elif KIND == 5
@@ -98,12 +105,12 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 #endif
     ROLLED(hd, NH) {
         const uint hw = RW + HEAD * hd, hv = RW + HEADX * hd, hf = 4u * cb + 64u * col + HEAD * hd;
-        uint key[4][2], val[2][4], wk[2][MT], wv_[2][MT], o[4][2];
-        FOR(kt, MT) { FOR(d, 2) wk[d][kt] = TA(hw, W_WQK0, C, d, kt); FOR(c, 2) wv_[c][kt] = TV(hv, kt, c); }
+        uint key[4][QKC], val[2][4], wk[QKC][MT], wv_[2][MT], o[4][2];
+        FOR(kt, MT) { FOR(d, QKC) wk[d][kt] = TA(hw, W_WQK0, C, d, kt); FOR(c, 2) wv_[c][kt] = TV(hv, kt, c); }
         float4 pos[5];
         FOR(kt, 5) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + (kt == 4u ? 9u : kt * 4u) * 1024u)));
         FOR(n, 4) {
-            FOR(d, 2) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[d][0], x[n][0], wk[d][1], x[n][1]));
+            FOR(d, QKC) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[d][0], x[n][0], wk[d][1], x[n][1]));
             FOR(c, 2) val[c][n] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), x[n][0], wv_[c][0], x[n][1], wv_[c][1]));
         }
         FOR(wv, 4) {
@@ -114,7 +121,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                     e[kt] = scoreGet(wv, kt);
                 } else {
                     float4 s = pos[kt == 2u && wv == 1u ? 4u : kt - wv];
-                    FOR(d, 2) s = mma(key[kt][d], key[wv][d], s);
+                    FOR(d, QKC) s = mma(key[kt][d], key[wv][d], s);
                     e[kt] = softmaxE(s);
                     if (kt > wv) scorePut(kt, wv, e[kt]);
                 }

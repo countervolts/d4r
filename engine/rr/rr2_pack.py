@@ -154,7 +154,15 @@ def main():
     # (D4R_RR2_QK16): queries / keys of rank 16. The scores are q . q^T with q = x . Wqk, so
     # Wqk = U S V^T gives the same scores from x . U S; its first 16 columns go to the head's first channel tile
     # (slots 0 - 15), the rest are zero and rr2_m.comp RR2_QK16 skips them
-    if fold and stage in os.environ.get('D4R_RR2_QK16', '').split():
+    # D4R_RR2_FOLDFIT: a directory of rr2_fold_fit.py's STAGE.npz, the same with the matrices and biases fitted to recorded tokens
+    fitted = os.path.join(os.environ.get('D4R_RR2_FOLDFIT', ''), stage + '.npz')
+    fitted = dict(np.load(fitted)) if os.environ.get('D4R_RR2_FOLDFIT') and os.path.exists(fitted) else {}
+    if fitted:
+        rows = np.zeros((len(w['wqk']), 32, 32))
+        rows[:, :, inter(32)[:16]] = fitted['qk']
+        w['wqk'] = np.array([q8(m) for m in rows], np.asarray(w['wqk'][0]).dtype)
+        w['bias'], w['bo'] = fitted['bias'].astype(np.float16), fitted['bo'].astype(np.float16)
+    elif fold and stage in os.environ.get('D4R_RR2_QK16', '').split():
         i32 = inter(32)
         heads = []
         for m in w['wqk']:   # C (k order) x 32 FP8 codes
@@ -540,7 +548,7 @@ def main():
             defines.append(f'#define W_{name.upper()} {off // 4}u   // Q {len(a)}')
         else:
             defines.append(f'#define W_{name.upper()} {off}u   // {kd} {a.shape}')
-    shape = [f'#define KIND {kind}', f'#define C {C}', f'#define NH {NH}', f'#define NB {NB}', f'#define CM {CM}',
+    shape = (['#define RR2_QK16 1'] if fitted else []) + [f'#define KIND {kind}', f'#define C {C}', f'#define NH {NH}', f'#define NB {NB}', f'#define CM {CM}',
              f'#define CL {CL}', f'#define GUIDE {guide}', f'#define LEVEL {stage[3]}'] + [f'#define OPT_RFLOOR {v:.9g}' for v in OPT_FLOOR] + OPT_DEF
     side = out_h + '.f16pos.npz'
     if os.path.exists(side):

@@ -10,6 +10,9 @@
 #ifndef PADT
 #define PADT 4
 #endif
+#ifndef K_QK16
+#define K_QK16 0
+#endif
 #ifndef QD          // divides C / 8 (C / 16 with a constant attention's odd counts)
 #define QD (C / 16)
 #endif
@@ -66,7 +69,11 @@ static const uint UC = uint(C), NT = uint(C) / 16u;
 #else
 #define VSH_OFF (64u * uint(SQ))
 #define KV_WORDS ((64 * SQ + 32 * SV) / 2)
+#if K_QK16          // the queries and keys in 16 directions (compile_k.py qk16): a pair of tiles is one of Q's and one of K's
+#define HEAD_STEPS (3 * (C / 16))
+#else
 #define HEAD_STEPS (4 * (C / 16))       // Q, K, V, O
+#endif
 #endif
 #ifndef S4_PAD
 #define S4_PAD 4
@@ -266,6 +273,14 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID)
         { [unroll] for (uint kt = 0u; kt < 4u; ++kt) st[kt] = loadU4Mat(wb_w.Load4(table + kt * 512u)); HERE }
 #if !POSATTN
         MatH Q0 = zero, Q1 = zero, p0 = zero, p1 = zero;
+#if K_QK16
+        [unroll] for (uint k = 0u; k < NT; ++k) {
+            Q0 = matrixMultiplyAdd(PAIR(k)[0], xn[k], Q0); p0 = matrixMultiplyAdd(PAIR(k)[1], xn[k], p0);
+            NEXT(run, k)
+        }
+        matrixSharedStore(MatrixAcc16 | 0x80u, (mt * 16u * SQ) >> 1u, uint(SQ) >> 1u, p0);
+#define VSTEP NT
+#else
         [unroll] for (uint k = 0u; k < NT; ++k) {
             Q0 = matrixMultiplyAdd(PAIR(k)[0], xn[k], Q0); Q1 = matrixMultiplyAdd(PAIR(k)[1], xn[k], Q1);
             NEXT(run, k)
@@ -277,6 +292,7 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID)
         matrixSharedStore(MatrixAcc16 | 0x80u, (mt * 16u * SQ) >> 1u, uint(SQ) >> 1u, p0);
         matrixSharedStore(MatrixAcc16 | 0x80u, (mt * 16u * SQ + 16u) >> 1u, uint(SQ) >> 1u, p1);
 #define VSTEP (2u * NT)
+#endif
 #else
 #define VSTEP 0u
 #endif
@@ -299,10 +315,12 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID)
             }
 #if !POSATTN
             MatH ka[2][4];
-            [unroll] for (uint kc = 0u; kc < 2u; ++kc) [unroll] for (uint kt = 0u; kt < 4u; ++kt)
+            [unroll] for (uint kc = 0u; kc < (K_QK16 ? 1u : 2u); ++kc) [unroll] for (uint kt = 0u; kt < 4u; ++kt)
                 ka[kc][kt] = matrixSharedLoad(MatrixA16, (kt * 16u * SQ + kc * 16u) >> 1u, uint(SQ) >> 1u);
             [unroll] for (uint kt1 = 0u; kt1 < 4u; ++kt1) st[kt1] = matrixMultiplyAdd(ka[0][kt1], Q0, st[kt1]);
+#if !K_QK16
             [unroll] for (uint kt2 = 0u; kt2 < 4u; ++kt2) st[kt2] = matrixMultiplyAdd(ka[1][kt2], Q1, st[kt2]);
+#endif
 #if K_SOFTMAX16
             float part[4] = { 0.0, 0.0, 0.0, 0.0 };
             [unroll] for (uint kt3 = 0u; kt3 < 4u; ++kt3) [unroll] for (uint i3 = 0u; i3 < 4u; ++i3) {
