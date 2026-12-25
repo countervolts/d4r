@@ -11,8 +11,22 @@ static void expect(const std::wstring& got, const wchar_t* want, const char* wha
     std::printf("%s: got '%ls', want '%ls'\n", what, got.c_str(), want);
 }
 
-int main()
+static std::wstring in_text(const std::wstring& text)       // as it lies in a program's data
 {
+    const std::wstring data = std::wstring(37, L'x') + text + std::wstring(40, L'\0');
+    return engine_in(reinterpret_cast<const unsigned char*>(data.data()), data.size() * 2);
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    if (argc > 1) { std::printf("%ls\n", engine_in_file(argv[1]).c_str()); return 0; }     // a game's program file
+    expect(in_text(L"++UE5+Release-5.4"), L"UnrealEngine5.4", "Epic's branch");
+    expect(in_text(L"++UE4+Release-4.26-CL-0"), L"UnrealEngine4.26", "with a changelist");
+    expect(in_text(L"++UE5+Main"), L"", "a branch without a version");
+    expect(in_text(L"++UE5+Release-Next ++UE5+Release-5.6"), L"UnrealEngine5.6", "the second one names it");
+    expect(in_text(L"++Studio+Release-1.2"), L"", "a studio's branch");
+    expect(engine_in(nullptr, 0), L"", "no data");
+    expect(engine_in_file(L"C:\\no such file.exe"), L"", "no file");
     expect(engine_name(1, "5.7"), L"UnrealEngine5.7", "Unreal 5.7");
     expect(engine_name(1, "4.27.2"), L"UnrealEngine4.27", "Unreal with a patch number");
     expect(engine_name(2, "2022.3"), L"", "Unity");

@@ -16,9 +16,12 @@
 // the program was still unpacking itself, and the driver was reading its shader cache (preload below). No AMD GPU, no
 // amd_ags_x64.dll, Wine, an engine d4r does not know yet: the game runs as before.
 //
-// Which engine: NGX tells (NVSDK_NGX_*_Init_ProjectID carries the engine type and version), but only after the device
-// exists, so it is kept per game in %LOCALAPPDATA%\d4r\driver-profile.ini and used from the next start on. The driver
-// compiles its shaders again once, when the profile first applies.
+// Which engine: a game built from Epic's own branch carries that branch's name ("++UE5+Release-5.4"), read from its file
+// before the first device exists, so the profile is there from the first start. A studio's own engine branch does not
+// name it. For those NGX tells (NVSDK_NGX_*_Init_ProjectID carries the engine type and version), but only after the
+// device exists, so it is kept per game in %LOCALAPPDATA%\d4r\driver-profile.ini and used from the next start on; the
+// driver then compiles its shaders again once, when the profile first applies.
+// amd_ags_x64.dll: d4r\ags, else %LOCALAPPDATA%\d4r\ags (one copy for every game, for packages without it).
 // d4r.ini [Driver] EngineProfile = auto | off | a name to register (UnrealEngine5.4); AppName = auto | a project name.
 #include <windows.h>
 #include <d3d12.h>
@@ -76,6 +79,68 @@ inline std::wstring engine_name(int engineType, const char* version)
     unsigned major = 0, minor = 0;
     if (sscanf(version, "%u.%u", &major, &minor) != 2 || major < 4 || major > 9 || minor > 99) return {};
     return L"UnrealEngine" + std::to_wstring(major) + L"." + std::to_wstring(minor);
+}
+
+// The same from the branch name Unreal compiles in (BUILT_FROM_BRANCH, UTF-16): L"++UE5+Release-5.4", also with a changelist
+// behind it. BYTES: a program file or a part of one.
+inline std::wstring engine_in(const unsigned char* bytes, size_t size)
+{
+    static const wchar_t mark[] = L"++UE";
+    unsigned long long want = 0, have = 0;
+    static_assert(sizeof(wchar_t) == 2, "UTF-16");
+    memcpy(&want, mark, 8);
+    for (size_t at = 0; at + 64 <= size; at += 2) {      // a string literal is aligned to its characters
+        memcpy(&have, bytes + at, 8);
+        if (have != want) continue;
+        wchar_t text[33] = {};
+        memcpy(text, bytes + at, 64);
+        unsigned branch = 0, major = 0, minor = 0;
+        if (swscanf(text, L"++UE%u+Release-%u.%u", &branch, &major, &minor) != 3 || branch != major) continue;
+        const std::string version = std::to_string(major) + "." + std::to_string(minor);
+        const std::wstring name = engine_name(1, version.c_str());
+        if (!name.empty()) return name;
+    }
+    return {};
+}
+// From the program's file rather than its memory: a protected program is still unpacking itself at this point. Only its
+// read-only data is looked at (some tens of MB).
+inline std::wstring engine_in_file(const std::wstring& exe)
+{
+    HANDLE file = CreateFileW(exe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    std::wstring name;
+    LARGE_INTEGER size{};
+    std::vector<unsigned char> head(4096), data;
+    DWORD got = 0;
+    if (GetFileSizeEx(file, &size) && ReadFile(file, head.data(), DWORD(head.size()), &got, nullptr) && got == head.size()) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(head.data());
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(head.data() + dos->e_lfanew);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && size_t(dos->e_lfanew) + sizeof(*nt) < head.size() &&
+            nt->Signature == IMAGE_NT_SIGNATURE) {
+            const auto* section = IMAGE_FIRST_SECTION(nt);
+            for (unsigned i = 0; i < nt->FileHeader.NumberOfSections && name.empty(); ++i, ++section) {
+                if (reinterpret_cast<const unsigned char*>(section + 1) > head.data() + head.size()) break;
+                if (memcmp(section->Name, ".rdata", 7) || section->SizeOfRawData > (512u << 20)) continue;
+                LARGE_INTEGER at{};
+                at.QuadPart = section->PointerToRawData;
+                constexpr DWORD kBlock = 8u << 20, kOverlap = 64;
+                data.resize(kBlock + kOverlap);
+                size_t kept = 0;
+                if (!SetFilePointerEx(file, at, nullptr, FILE_BEGIN)) break;
+                for (DWORD left = section->SizeOfRawData; left && name.empty();) {
+                    if (!ReadFile(file, data.data() + kept, (std::min)(left, kBlock), &got, nullptr) || !got) break;
+                    left -= got;
+                    const size_t have = kept + got;
+                    name = engine_in(data.data(), have);
+                    kept = (std::min)(have, size_t(kOverlap));       // a name across two blocks
+                    memmove(data.data(), data.data() + have - kept, kept);
+                }
+            }
+        }
+    }
+    CloseHandle(file);
+    return name;
 }
 
 // The Unreal project's name, as FApp::GetProjectName() has it: <Project>-Win64-Shipping.exe, else the folder above
@@ -301,6 +366,7 @@ inline bool plan()
     s.engine = ini_value(ini, L"Driver", L"EngineProfile");
     if (!_wcsicmp(s.engine.c_str(), L"off") || !_wcsicmp(s.engine.c_str(), L"false")) { say("off in d4r.ini"); return false; }
     if (s.engine.empty() || !_wcsicmp(s.engine.c_str(), L"auto")) s.engine = ini_value(store_path(), L"Engine", game_key().c_str());
+    if (s.engine.empty()) s.engine = engine_in_file(game_path());
     if (s.engine.empty()) { say("engine not known yet (used from the next start if NGX names one)"); return false; }
     s.app = ini_value(ini, L"Driver", L"AppName");
     if (s.app.empty() || !_wcsicmp(s.app.c_str(), L"auto"))
@@ -318,6 +384,8 @@ inline bool register_device(IUnknown* named)
     if (!held.adapter || vendor == 0x1414) return false;
     if (vendor == 0x1002 && !s.evenAsAmd) { say("the game sees the AMD GPU and registers itself"); return true; }
     s.ags = LoadLibraryW((s.root + L"\\ags\\amd_ags_x64.dll").c_str());
+    if (!s.ags && !store_path().empty())
+        s.ags = LoadLibraryW((store_path().substr(0, store_path().find_last_of(L'\\')) + L"\\ags\\amd_ags_x64.dll").c_str());
     if (!s.ags) { say("no ags\\amd_ags_x64.dll (error %lu)", GetLastError()); return true; }
     auto entry = [&](const char* symbol) { return reinterpret_cast<void*>(GetProcAddress(s.ags, symbol)); };
     auto initialize = reinterpret_cast<AgsInitialize>(entry("agsInitialize"));
