@@ -176,3 +176,26 @@ copy it and read the X clipboard with `tools/rgp_clip.c`; analyze with
 Local traces, screenshots and table exports remain under
 `build/fsr4-reference-20261029/`. Runtime DLLs, models and shader ISA are not
 included in the published summary data.
+
+## FSR 4.1.2 versus preset K on Windows, 2026-12-25
+
+RX 9070 XT, AMD's D3D12 driver 32.0.32031.5009, 1712x960 to 2560x1440. The signed 4.1.2 runtime ran in
+`fsr_upscale_probe` with a timestamp before every dispatch; the arithmetic is from instruction-traced RGP captures.
+
+| us | FSR 4.1.2 | K |
+|---|---:|---:|
+| before the network (FSR: with automatic exposure) | 171 | 78 |
+| network | 311 | 416 |
+| reconstruction | 153 | 305 |
+| all | 640 | 805 |
+
+- One WGP's vector arithmetic a frame: 1.47 M cycles for FSR, 2.45 M for K, 29 and 30 % of it matrix products. It fills
+  74 % of FSR's time and 98 % of K's. FSR is faster because it computes less, not because it uses the GPU better.
+- Its reconstruction is one 3x3 Gaussian on RGB for each output pixel, with a blend and four recurrent channels. K's is
+  twelve taps for each of four sub-pixels, over a luma history of twice the output's size.
+- K's output stage is bound by memory: its stores alone take 97 us; reading the luma history adds
+  68 us, whether with 4 gathers or 15 loads; the three colour history planes add 63 us. All told about 570 GB/s.
+- Exponentials and reciprocals in it cost nothing measurable: they issue beside the other arithmetic.
+- FSR creates its textures with ALLOW_RENDER_TARGET besides ALLOW_UNORDERED_ACCESS. For d4r's that changes no time.
+- Not taken: FSR reprojects once, in its prepass. K's input stage could hand its output stage the dilated motion, which
+  would save it the depth texture (16 us less there, part of it spent on the extra store).

@@ -42,6 +42,9 @@ RWTexture2D<float4> histAOut : register(u15);
 static Params p;
 
 #define ROW 24
+#ifndef TIE
+#define TIE 1e-4
+#endif
 groupshared uint2 tileC[576];      // binary16: compressed Y, Co | Cg, alpha of the footprint, ROW texels per row
 groupshared float tileD[576];
 groupshared float tileY[576];
@@ -293,6 +296,27 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float4 eMax = -60000.0, yMax = 0.0;
     // (Skipping the outer two rows where a compact kernel gives them no weight costs more than it saves: 99% of the groups
     // have a pixel that needs them.)
+    // Where the kernel falls by 2^-24 and more from one tap of a row to the next (all but one wave in 3000), a row's middle
+    // tap and the nearer of its outer two are the whole row: the third is below an f32's last bit beside them. The outer
+    // tap's exponent is the middle one's and the parabola's step.
+    // (TIE: of two equally strong taps the later one counts, so the one before the middle loses a tie and the one after it wins.)
+    [branch] if (WaveActiveAllTrue(e1 < -24.0))
+    {
+        [unroll] for (int r = 0; r < 4; ++r)
+        {
+            const float row = a0 + float(r), mid = round(mad(row - cA, slope, cB));
+            const float2 dA = row - posA, db = mid - posB, cross_ = dA * e2, square = dA * dA * e0, fall = e1 * db;
+            const uint ti = uint(mad(row, stepA, mid * stepB)), dt = alongX ? 1u : uint(ROW);
+            const float y0 = tileY[ti - dt], y1 = tileY[ti], y2 = tileY[ti + dt];
+            const float4 u = fall.xyxy + cross_.xxyy, step_ = u + (fall + TIE).xyxy;
+            const float4 E1 = mad(u, db.xyxy, square.xxyy), E2 = E1 + (e1 + abs(step_));
+            const float4 yo = select(step_ >= 0.0, y2.xxxx, y0.xxxx), w1 = exp2(E1), w2 = exp2(E2);
+            const bool4 s1_ = E1 >= eMax; eMax = max(eMax, E1); yMax = select(s1_, y1.xxxx, yMax);
+            const bool4 s2_ = E2 >= eMax; eMax = max(eMax, E2); yMax = select(s2_, yo, yMax);
+            sumW += w1 + w2; sumY = mad(w2, yo, mad(w1, y1, sumY));
+        }
+    }
+    else
     [unroll] for (int r = 0; r < 4; ++r)
     {
         const float row = a0 + float(r);
