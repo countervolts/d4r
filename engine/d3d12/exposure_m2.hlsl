@@ -30,18 +30,21 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     const Params p = p_buf.Load<Params>(0);
     const uint t = lid.x;
     if ((p.flags & 1u) != 0u) {
-        const int2 base = int2(wgid.xy) * 32 + int2(t & 7u, t >> 3) * 4;
+        // Sixteen blocks of 8x8 samples, a lane a sample of each: a load reads neighbouring texels, and all of them are on
+        // their way before the first is waited for
         const int2 grid = p.sampleSize;
+        const float2 toTexel = float2(p.size - 1);
+        int2 at[16];
+        float3 c[16];
+        [unroll] for (uint i = 0u; i < 16u; ++i) {
+            at[i] = int2(wgid.xy) * 32 + int2(i & 3u, i >> 2) * 8 + int2(t & 7u, t >> 3);
+            c[i] = colorTex.Load(int3(p.origin + int2(floor(mad(float2(min(at[i], grid - 1)) / float2(grid - 1), toTexel, float2(0.5, 0.5)))), 0)).rgb;
+        }
         float sum = 0.0;
-        for (int y = 0; y < 4; ++y)
-            for (int x = 0; x < 4; ++x) {
-                const int2 at = base + int2(x, y);
-                if (at.x >= grid.x || at.y >= grid.y) continue;
-                const int2 sampleAt = int2(floor(mad(float2(at) / float2(grid - 1), float2(p.size - 1), float2(0.5, 0.5))));
-                const float3 c = colorTex.Load(int3(p.origin + sampleAt, 0)).rgb;
-                const float luma = p.scale * (0.25 * c.r + 0.5 * c.g + 0.25 * c.b);
-                sum += p.invCount * min(max(luma, 0.0), 10000.0);
-            }
+        [unroll] for (uint k = 0u; k < 16u; ++k) {
+            const float luma = p.scale * (0.25 * c[k].r + 0.5 * c[k].g + 0.25 * c[k].b);
+            if (all(at[k] < grid)) sum += p.invCount * min(max(luma, 0.0), 10000.0);
+        }
         part[t] = sum;
         GroupMemoryBarrierWithGroupSync();
         if (t == 0u) {

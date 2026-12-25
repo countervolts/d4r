@@ -1,6 +1,8 @@
 // d4r-m-engine MODEL RW RH OW OH OUTPUT_PREFIX|- REPEATS -- COLOR MOTION DEPTH JX JY ...
 // Preset M (or K: a package with d3d12_layer_cbv.bin, through GameUpscaler) through the engine the shim uses (runtime_m_d3d12.cpp), on replay_m_d3d12.cpp's raw frames: the frames once as a
 // sequence (each output written unless the prefix is -), then REPEATS times more for the stages' median GPU times.
+// D4R_BENCH_EXPOSURE=1: preset K measures the exposure. D4R_BENCH_OUTPUT=rgb10|e5|rgba8: the output's format (the frames are
+// written as raw texels of it).
 #include "game_d3d12.h"
 #include "runtime_m_d3d12.h"
 #include <memory>
@@ -72,7 +74,12 @@ int main(int argc, char** argv) try {
         Res* r[] = {&i.color, &i.motion, &i.depth}; const UINT texel[] = {8, 4, 4};
         for (int k = 0; k < 3; ++k) { d.use(*r[k], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); d.flushBarriers(); auto data = slurp(a[k]); copy(d, r[k]->get(), r[k]->state, data, true, texel[k]); }
     }
-    auto output = d.texture(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const char* outputEnv = std::getenv("D4R_BENCH_OUTPUT"); const std::string outputName = outputEnv ? outputEnv : "";
+    const DXGI_FORMAT outputFormat = outputName == "rgb10" ? DXGI_FORMAT_R10G10B10A2_UNORM : outputName == "e5" ? DXGI_FORMAT_R9G9B9E5_SHAREDEXP :
+                                     outputName == "rgba8" ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const UINT outputTexel = outputFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+    const bool measure = std::getenv("D4R_BENCH_EXPOSURE") != nullptr;
+    auto output = d.texture(ow, oh, outputFormat);
     d.use(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); d.submit();
     ComPtr<ID3D12QueryHeap> queries; D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, marks, 0};
     CK(d.dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&queries)));
@@ -88,10 +95,11 @@ int main(int argc, char** argv) try {
             g.settings.motionScale[0] = float(ow) / float(rw); g.settings.motionScale[1] = float(oh) / float(rh);
             const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             g.color = {in[f].color.get(), srv, t.color.format}; g.motion = {in[f].motion.get(), srv, t.motion.format}; g.depth = {in[f].depth.get(), srv, t.depth.format};
-            g.output = {output.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_R16G16B16A16_FLOAT};
+            g.output = {output.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, outputFormat};
+            g.settings.autoExposure = measure;
             engineK->record(d.list.Get(), g, profiler);
         } else {
-        engine->setFrame(t, s, {output.get(), DXGI_FORMAT_R16G16B16A16_FLOAT});
+        engine->setFrame(t, s, {output.get(), outputFormat});
         engine->recordFrame(d.list.Get(), profiler);
         }
         d.list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, marks, stamps.get(), 0);
@@ -100,7 +108,7 @@ int main(int argc, char** argv) try {
         UINT64* v; CK(stamps.r->Map(0, nullptr, reinterpret_cast<void**>(&v)));
         if (run) { for (UINT m = 1; m < marks; ++m) times[m].push_back(double(v[m] - v[m - 1]) * 1e6 / hz); times[0].push_back(double(v[marks - 1] - v[0]) * 1e6 / hz); }
         stamps.r->Unmap(0, nullptr);
-        if (!run && prefix != "-") { std::vector<char> data; copy(d, output.get(), output.state, data, false, 8); std::ofstream(prefix + "-" + std::to_string(f) + ".rgba16f", std::ios::binary).write(data.data(), std::streamsize(data.size())); }
+        if (!run && prefix != "-") { std::vector<char> data; copy(d, output.get(), output.state, data, false, outputTexel); std::ofstream(prefix + "-" + std::to_string(f) + ".rgba16f", std::ios::binary).write(data.data(), std::streamsize(data.size())); }
     }
     const char* names[] = {"total", "parameters", "exposure", "input", "network", "expansion", "reconstruction", "downsample"};
     const char* namesK[] = {"total", "parameters", "exposure", "input", "enc0", "enc1", "enc2", "enc3", "enc4", "dec5", "dec4", "dec3", "dec2", "dec1", "dec0", "reconstruction", "end"};
