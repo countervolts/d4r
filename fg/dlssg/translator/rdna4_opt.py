@@ -10,9 +10,10 @@ checks are against that runtime. Here:
 - always on a gfx12 cache: the changes exact by construction (2D group ids, wave64 whose halves are the kernel's 32-lane
   warps, 128-bit loads and stores of the same values, the same products in registers): aff0f846, the image kernels at the
   end of this text and the network's layers
-- only with NVX_HLSL_FAST=1, like the runtime's other assumptions: the direct UAV writes of 7947c805 / 7185c71d (they
-  read the surface handle once per wave, NVX_RDNA4_FAST's wave-uniform descriptor assumption) and the 2b9970f9 rewrite
-  (written against NVX_RDNA4_FAST's texture helpers)
+- also always on: the direct UAV writes of 7185c71d / 6323b61a (their surface handles are launch parameters, the same
+  for the whole wave) and the 2b9970f9 / d5bd8c06 rewrite (byte-identical frames)
+- only with NVX_HLSL_FAST=1, like the runtime's other assumptions: the direct UAV writes of 7947c805 (they read the
+  surface handle once per wave, NVX_RDNA4_FAST's wave-uniform descriptor assumption)
 
 Measured with [Host] AccFast=1 TexHw=1 (the defaults), so they apply to the .fa / .hw variants those load:
 - aff0f846 BlendCandidatesFGLite.hw: native 2D 16x16 groups + wave64 (0.351 -> 0.277 ms)

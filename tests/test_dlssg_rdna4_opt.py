@@ -35,16 +35,32 @@ class Rdna4OptTest(unittest.TestCase):
         self.assertIn('wave64', missed)
 
     def test_fast_only_transforms_wait_for_nvx_hlsl_fast(self):
-        for name in ('7947c805_Kernel_DownsampleRGBAndEstimateUIFused', '7185c71d_Kernel_Prev2CurrUnpackPull'):
-            self.assertEqual(rdna4_opt.apply(name, ENTRY, fast=False), (ENTRY, None), name)
-        # without it the scatter keeps its generated source, only as wave64 (exact)
-        out, missed = rdna4_opt.apply('2b9970f9_Kernel_EstimateIntermMvecsScatter', ENTRY, fast=False)
-        self.assertIsNone(missed)
-        self.assertEqual(out.replace('#undef NVX_WAVE\n#define NVX_WAVE 64\n', ''), ENTRY)
-        out, missed = rdna4_opt.apply('2b9970f9_Kernel_EstimateIntermMvecsScatter', ENTRY, fast=True)
-        self.assertIsNone(missed)
-        self.assertTrue(out.startswith('// dxc: -T cs_6_6 -E main\n'))   # the generated flags line is kept
-        self.assertIn('void main(uint3 nvx_g : SV_GroupID, uint tid : SV_GroupIndex)', out)
+        name = '7947c805_Kernel_DownsampleRGBAndEstimateUIFused'
+        self.assertEqual(rdna4_opt.apply(name, ENTRY, fast=False), (ENTRY, None))
+        self.assertIn('surface stores', rdna4_opt.apply(name, ENTRY, fast=True)[1])
+
+    def test_scatter_is_replaced_on_both_runtimes(self):
+        for name in ('2b9970f9_Kernel_EstimateIntermMvecsScatter', 'd5bd8c06_main_kernel'):
+            for fast in (False, True):
+                out, missed = rdna4_opt.apply(name, ENTRY, fast=fast)
+                self.assertIsNone(missed)
+                self.assertTrue(out.startswith('// dxc: -T cs_6_6 -E main\n'))   # the generated flags line is kept
+                self.assertIn('void main(uint3 nvx_g : SV_GroupID, uint tid : SV_GroupIndex)', out)
+
+    def test_unpack_pull_keeps_a_source_it_does_not_know(self):
+        out, missed = rdna4_opt.apply('7185c71d_Kernel_Prev2CurrUnpackPull', ENTRY, fast=False)
+        self.assertEqual(out, ENTRY)
+        self.assertIn('7185c71d', missed)
+
+    def test_adjacent_words_become_one_access(self):
+        load = '    r_r1 = nvx_ld_NvxU32(r_rd5);\n    r_r2 = nvx_ld_NvxU32((r_rd5 + 4ull));\n'
+        self.assertEqual(rdna4_opt.vec_load2(load, 1, 't'),
+                         '    { uvec2 _v2 = nvx_ld_NvxU32x2(r_rd5); r_r1 = _v2.x; r_r2 = _v2.y; }\n')
+        store = '    nvx_st_NvxU32(r_rd5, r_r1);\n    nvx_st_NvxU32((r_rd5 + 4ull), r_r2);\n'
+        self.assertEqual(rdna4_opt.vec_store2(store, 1, 't'), '    nvx_st_NvxU32x2(r_rd5, uvec2(r_r1, r_r2));\n')
+        # a store in between can write the second word: the two loads stay apart
+        with self.assertRaises(rdna4_opt.Miss):
+            rdna4_opt.vec_load2(load.replace('\n    r_r2', '\n    nvx_st_NvxU32(r_rd7, r_r3);\n    r_r2'), 1, 't')
 
     def test_build_hlsl_only_on_gfx12_caches(self):
         text = (ROOT / 'fg/dlssg/translator/build_hlsl.py').read_text(encoding='utf-8')
