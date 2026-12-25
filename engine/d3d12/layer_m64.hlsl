@@ -26,8 +26,8 @@
 #include "w64.hlsli"
 ByteAddressBuffer prm : register(t0);
 #ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
-RWByteAddressBuffer w8 : register(u1);        // (never written, see HERE)
-RWByteAddressBuffer w16 : register(u2);
+ByteAddressBuffer w8 : register(t1);
+ByteAddressBuffer w16 : register(t2);
 globallycoherent RWByteAddressBuffer inb : register(u3);
 globallycoherent RWByteAddressBuffer skb : register(u4);
 globallycoherent RWByteAddressBuffer out0 : register(u5);
@@ -46,6 +46,7 @@ ByteAddressBuffer skb : register(t4);
 RWByteAddressBuffer out0 : register(u5);
 RWByteAddressBuffer out1 : register(u6);
 #endif
+#define HOLD_IN out0
 static const uint UC = uint(C), NT = uint(C) / 16u, UXC = uint(XC), LT = uint(XC) / 16u;
 // Where a weight sits in the layer's pack (test_m.py pack_layer; ../layer_m64.comp): FP8 in bytes, binary16 in values
 static const uint HB = 32u * uint(NH) * UC, MB = 3u * HB, EB = MB + 8u * UC * UC;
@@ -54,10 +55,6 @@ static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 
 float4 half4_(uint2 v) { return float4(unhalf(v.x), unhalf(v.y)); }
 float4 vec(uint at) { return half4_(w16.Load2(2u * cb + 2u * at)); }                       // a vector's values cb ... cb + 3
 float4 vecAt(uint rw, uint at) { return half4_(w16.Load2(rw + 2u * at)); }
-// Two waves a SIMD do not hide a load that each of them waits for, so the weights of a step are asked for while the step
-// before computes, into the registers it is done with. AMD's compiler moves a load down to its use, but not past a
-// memory barrier nor a point where paths join: HERE is both, in a branch that is never taken, which the driver cannot know.
-#define HERE [branch] if (opaqueZero != 0u) { DeviceMemoryBarrier(); }
 int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 // 1 / sqrt(the token's sum of squares), and the normalised token in FP8
 float norm(float4 x[NT])
@@ -169,7 +166,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                     Q[w][m] = q8(q);
                 }
                 FOR(j, NT) wv[m][j] = TILE(rq, HB + 32u * UC, j, 32, m);
-                HERE
+                HOLD(FOR(i, NT) keep ^= wv[m][i];)
             }
             // V transposed: rows are the tokens (the keys), columns the head's channels
             FOR(m1, 2)
@@ -182,7 +179,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 }
                 FOR(j, NT / 2u) FOR(i, 2) wo[m1 * (NT / 2u) + j][i] = TILE(ro, 0u, i, C, m1 * (NT / 2u) + j);
                 if (m1 == 0u) bias = uint2(w16.Load(rb + 2u * HB16), w16.Load(rb + (2u * HB16 + 16u)));
-                HERE
+                HOLD(FOR(j, NT / 2u) FOR(i, 2) keep ^= wo[m1 * (NT / 2u) + j][i]; if (m1 == 0u) keep ^= bias.x ^ bias.y;)
             }
             // (the scores: rows are the keys (token cb / 2, the next one, and both 8 further), columns the queries, on the
             // relative position bias [query][key])
@@ -198,7 +195,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             {
                 FOR(w, 4) RES[w][n] = k32(RES[w][n], wo[n][0], o[w][0], wo[n][1], o[w][1]);
                 FOR(j, 2) ASK_Q(rq, (2u * n + j) / NT, (2u * n + j) % NT)
-                HERE
+                HOLD(FOR(i, 2) keep ^= wq[(2u * n + i) / NT][(2u * n + i) % NT];)
             }
         }
     }
@@ -235,15 +232,16 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                     g[w][m] = q8(act2(h));
                 }
                 FOR(j, NT / 2u) FOR(i, 2) w2[m * (NT / 2u) + j][i] = TILE(rw, MB + 32u * UC, i, C, m * (NT / 2u) + j);
-                HERE
+                HOLD(FOR(j, NT / 2u) FOR(i, 2) keep ^= w2[m * (NT / 2u) + j][i];)
             }
             rw += 64u * UC; rb += 1024u;
             ASK_B(rb)
+            HOLD(FOR(i, 2) keep ^= b16[i].x;)
             FOR(n, NT)
             {
                 FOR(w, 4) RES[w][n] = k32(RES[w][n], w2[n][0], g[w][0], w2[n][1], g[w][1]);
                 FOR(j, 2) ASK_1(rw, (2u * n + j) / NT, (2u * n + j) % NT)
-                HERE
+                HOLD(FOR(i, 2) keep ^= w1[(2u * n + i) / NT][(2u * n + i) % NT];)
             }
         }
     }

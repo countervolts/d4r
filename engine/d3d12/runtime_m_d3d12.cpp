@@ -48,7 +48,6 @@ uint32_t exposureGrid(uint32_t render, uint32_t output) { return output / 2 <= r
 const std::vector<Binding> LayerB{R, R, R, R, R, UR, UR};
 // the layers that wait for one another themselves (layer_m.hlsl M_CHAIN): tokens as coherent UAVs, and the flags
 const std::vector<Binding> ChainB{R, R, R, UR, UR, UR, UR, UR};
-const std::vector<Binding> ChainFastB{R, UR, UR, UR, UR, UR, UR, UR};       // (the weights too: layer_m64.hlsl HERE)
 const std::vector<Binding> Enc0B{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR};
 const std::vector<Binding> Dec0B{R, T, TL, UT, UT, UT, UT, R, R, R};
 const std::vector<Binding> Dec0LB{R, R, R, R, R, UR, UR, R, UT, UT, UT, UT};
@@ -209,7 +208,7 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     const char* chainEnv = std::getenv("D4R_ENGINE_M_CHAIN");
     m.chained = !(chainEnv && !std::strcmp(chainEnv, "0"));
     for (unsigned l = 0; l < MLayers; ++l) m.chained = m.chained && std::filesystem::exists(path(MShader[l] + w + "_chain"));
-    if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + w + "_chain"), m.fast ? ChainFastB : ChainB);
+    if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + w + "_chain"), ChainB);
     if (!m.fast && std::filesystem::exists(path("m_tube_w2"))) m.tubeW2.create(device, path("m_tube_w2"), LayerB);
     if (const char* g = std::getenv("D4R_ENGINE_M_TUBE_W2_GROUPS")) m.tubeW2Groups = uint32_t(std::strtoul(g, nullptr, 10));
     m.enc0.create(device, path(in + w), Enc0B); m.dec0.create(device, path(ex + w), m.presetL ? Dec0LB : Dec0B);

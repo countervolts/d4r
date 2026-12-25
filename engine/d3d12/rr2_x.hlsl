@@ -10,9 +10,6 @@
 #error rr2_x.hlsl: a 64-, 96- or 128-channel stage
 #endif
 static const uint MT = uint(C) / 16u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
-#ifndef HOIST
-#define HOIST 3
-#endif
 groupshared uint SM[16 * C];        // KIND 2: the expansion; then the scores; then the merge's rows
 #if KIND != 2
 groupshared float4 HV[64];          // the guide head per token, then the guide output
@@ -101,58 +98,58 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 #if KIND != 2
     FOR(m, MT) { const float4 b = bias(W_BO_F + 64u * m); FOR(wv, 4) AT[wv][m] = mad(e4(x[wv][m]), g1, b); }
 #endif
+    uint wk[2][MT];
+    uint hw = RW, hv = RW, hf = 4u * cb + 64u * col;
+#define ASK_K(c, kt) wk[c][kt] = TA(hw, W_WQK0, C, c, kt);
+    FOR(c0, 2) FOR(k0, MT) ASK_K(c0, k0)
     ROLLED(hd, NH) {
-        const uint hw = RW + HEAD * hd, hv = RW + HEADX * hd, hf = 4u * cb + 64u * col + HEAD * hd;
-        uint key[4][2], val[2][4], wk[2][MT], wv_[2][MT], wo[MT][2];
-#if HOIST & 1
-        FOR(c, 2) FOR(kt, MT) { wk[c][kt] = TA(hw, W_WQK0, C, c, kt); wv_[c][kt] = TV(hv, kt, c); }
-#endif
-        FOR(m, MT) FOR(c, 2) wo[m][c] = TA(hw, W_WO0, 32, m, c);
+        uint key[4][2], val[2][4], wv_[2][MT], wo[MT][2], o[4][2];
+        float4 pos[5];
+        FOR(c1, 2) {
+            FOR(n, 4) {
+                float4 q = 0.0;
+                [unroll] for (uint kt = 0u; kt < MT; kt += 2u) q = k32(q, wk[c1][kt], x[n][kt], wk[c1][kt + 1u], x[n][kt + 1u]);
+                key[n][c1] = q8(q);
+            }
+            FOR(j, MT) wv_[c1][j] = TV(hv, j, c1);
+            HOLD(FOR(i, MT) keep ^= wv_[c1][i];)
+        }
         // The position bias depends on the tokens' distance alone: key tile kt, query tile wv has the tile (kt - wv, 0) of
         // the first query tile, except (2, 1), whose neighbours lie the other way round
-        float4 pos[5];
-#if HOIST & 2
-        FOR(kt, 5) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + (kt == 4u ? 9u : kt * 4u) * 1024u)));
-#endif
-        FOR(c, 2) {
-#if !(HOIST & 1)
-            FOR(kt, MT) { wk[c][kt] = TA(hw, W_WQK0, C, c, kt); wv_[c][kt] = TV(hv, kt, c); }
-#endif
+#define ASK_POS(kt) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + ((kt) == 4u ? 9u : (kt) * 4u) * 1024u)));
+        FOR(c2, 2) {
+            if (c2 == 0u) { FOR(j, 3) ASK_POS(j) HOLD(FOR(i, 3) keep ^= asuint(pos[i].x);) }
             FOR(n, 4) {
-            float4 q = 0.0, v = 0.0;
-            [unroll] for (uint kt = 0u; kt < MT; kt += 2u) {
-                q = k32(q, wk[c][kt], x[n][kt], wk[c][kt + 1u], x[n][kt + 1u]);
-                v = k32(v, x[n][kt], wv_[c][kt], x[n][kt + 1u], wv_[c][kt + 1u]);
+                float4 v = 0.0;
+                [unroll] for (uint kt = 0u; kt < MT; kt += 2u) v = k32(v, x[n][kt], wv_[c2][kt], x[n][kt + 1u], wv_[c2][kt + 1u]);
+                val[c2][n] = q8(v);
             }
-            key[n][c] = q8(q); val[c][n] = q8(v);
-        } }
-#if !(HOIST & 2)
-        FOR(kt, 5) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + (kt == 4u ? 9u : kt * 4u) * 1024u)));
-#endif
+            if (c2 == 0u) { FOR(j, 2) ASK_POS(3u + j) HOLD(FOR(i, 2) keep ^= asuint(pos[3u + i].x);) }
+        }
         FOR(wv, 4) {
             if (wv > 0u) WAVE_SYNC
             float4 e[4];         // [key tile]: this lane's keys
             FOR(kt, 4) {
                 if (kt < wv) {
-                    const uint at = SLOT(wv, kt) + cb * 8u + (col >> 1), half_ = 16u * (col & 1u);
-                    FOR(i, 4) e[kt][i] = f16tof32(SM[at + 8u * i] >> half_);
+                    e[kt] = scoreGet(wv, kt);
                 } else {
                     e[kt] = softmaxE(k32(pos[kt == 2u && wv == 1u ? 4u : kt - wv], key[kt][0], key[wv][0], key[kt][1], key[wv][1]));
-                    if (kt > wv) {
-                        const uint at = SLOT(kt, wv) + col * 8u + (cb >> 1);
-                        const uint2 h = h4(e[kt]);
-                        SM[at] = h.x; SM[at + 1u] = h.y;
-                    }
+                    if (kt > wv) scorePut(kt, wv, e[kt]);
                 }
             }
             const float r = 1.0 / columnSum((e[0] + e[1]) + (e[2] + e[3]));
             uint p[4];
             FOR(kt, 4) p[kt] = q8(e[kt] * r);
-            uint o[2];
-            FOR(c, 2) o[c] = q8(k32(k32(float4(0.0, 0.0, 0.0, 0.0), val[c][0], p[0], val[c][1], p[1]), val[c][2], p[2], val[c][3], p[3]));
-            FOR(m, MT) AT[wv][m] = k32(AT[wv][m], wo[m][0], o[0], wo[m][1], o[1]);
+            FOR(c, 2) o[wv][c] = q8(k32(k32(float4(0.0, 0.0, 0.0, 0.0), val[c][0], p[0], val[c][1], p[1]), val[c][2], p[2], val[c][3], p[3]));
+            if (wv == 1u) { FOR(m, MT) FOR(c, 2) wo[m][c] = TA(hw, W_WO0, 32, m, c); HOLD(FOR(m, MT) FOR(c, 2) keep ^= wo[m][c];) }
         }
         WAVE_SYNC
+        hw += HEAD; hv += HEADX; hf += HEAD;
+        FOR(m, MT) {
+            FOR(wv, 4) AT[wv][m] = k32(AT[wv][m], wo[m][0], o[wv][0], wo[m][1], o[wv][1]);
+            FOR(j, 2) ASK_K((2u * m + j) / MT, (2u * m + j) % MT)
+            HOLD(FOR(i, 2) keep ^= wk[(2u * m + i) / MT][(2u * m + i) % MT];)
+        }
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
@@ -161,20 +158,32 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const float4 b = ACT_SCALE * bias(W_BU_F + 64u * m);
         FOR(wv, 4) { x[wv][m] = q8(AT[wv][m] * f1); ML[wv][m] = mad(AT[wv][m], g2, b); }
     }
+    // the branches: into the 32 hidden channels for the four slices, then out of them
+    uint wd[2][MT];
+    float4 bd[2];
+    uint bw = RW, bb = 0u;
+#define ASK_D(c, kt) wd[c][kt] = TA(bw, W_WD0, C, c, kt);
+#define ASK_B FOR(i, 2) bd[i] = bias(bb + (W_BD0_F + 64u * i));
+    ASK_B
+    FOR(c3, 2) FOR(k3, MT) ASK_D(c3, k3)
     ROLLED(br, NB) {
-        const uint bw = RW + BRANCH * br;
-        uint wd[2][MT], wu[MT][2];
-        float4 bd[2];
-        FOR(c, 2) { bd[c] = bias(BRANCH * br + (W_BD0_F + 64u * c)); FOR(kt, MT) wd[c][kt] = TA(bw, W_WD0, C, c, kt); }
-        FOR(m, MT) FOR(c, 2) wu[m][c] = TA(bw, W_WU0, 32, m, c);
-        FOR(j, 4) {
-            uint h[2];
-            FOR(c, 2) {
+        uint wu[MT][2], h[4][2];
+        FOR(c, 2) {
+            FOR(j, 4) {
                 float4 a = bd[c];
                 [unroll] for (uint kt = 0u; kt < MT; kt += 2u) a = k32(a, wd[c][kt], x[j][kt], wd[c][kt + 1u], x[j][kt + 1u]);
-                h[c] = q8(act2(a));
+                h[j][c] = q8(act2(a));
             }
-            FOR(m, MT) ML[j][m] = k32(ML[j][m], wu[m][0], h[0], wu[m][1], h[1]);
+            FOR(m, MT / 2u) FOR(i, 2) { const uint n = c * (MT / 2u) + m; wu[n][i] = TA(bw, W_WU0, 32, n, i); }
+            HOLD(FOR(m, MT / 2u) FOR(i, 2) keep ^= wu[c * (MT / 2u) + m][i];)
+        }
+        bw += BRANCH; bb += BRANCH;
+        ASK_B
+        HOLD(FOR(i, 2) keep ^= asuint(bd[i].x);)
+        FOR(m, MT) {
+            FOR(j, 4) ML[j][m] = k32(ML[j][m], wu[m][0], h[j][0], wu[m][1], h[j][1]);
+            FOR(i, 2) ASK_D((2u * m + i) / MT, (2u * m + i) % MT)
+            HOLD(FOR(i, 2) keep ^= wd[(2u * m + i) / MT][(2u * m + i) % MT];)
         }
     }
 

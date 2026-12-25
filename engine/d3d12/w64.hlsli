@@ -19,6 +19,12 @@ void lanes(uint2 group)
     opaqueZero = group.x >> 31;
 }
 #define ROLLED(i, n) [loop] for (uint i = 0u; i < uint(n) + opaqueZero; ++i)
+// Two waves a SIMD do not hide a load that each of them waits for, so the weights of a step are asked for while the step
+// before computes, into the registers it is done with. AMD's compiler moves a load down to its use, but not past a branch
+// that reads it: HOLD(x) is one that is never taken, which the driver cannot know; x folds the loaded words into `keep`.
+// (A UAV and a memory barrier keep them there too, but weights bound as a UAV cost RR F 3%.) The includer defines HOLD_IN,
+// a RWByteAddressBuffer
+#define HOLD(x) [branch] if (opaqueZero != 0u) { uint keep = 0u; x HOLD_IN.Store(0u, keep); }
 // the lane's word of a 256-byte weight tile (byte address); the tile's constant offset is added to it last, for the
 // load's immediate
 #define RW (16u * col + cb)

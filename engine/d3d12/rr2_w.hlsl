@@ -117,17 +117,12 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             float4 e[4];         // [key tile]: this lane's keys
             FOR(kt, 4) {
                 if (kt < wv) {
-                    const uint at = SLOT(wv, kt) + cb * 8u + (col >> 1), half_ = 16u * (col & 1u);
-                    FOR(i, 4) e[kt][i] = f16tof32(SM[at + 8u * i] >> half_);
+                    e[kt] = scoreGet(wv, kt);
                 } else {
                     float4 s = pos[kt == 2u && wv == 1u ? 4u : kt - wv];
                     FOR(d, QKC) s = mma(key[kt][d], key[wv][d], s);
                     e[kt] = softmaxE(s);
-                    if (kt > wv) {
-                        const uint at = SLOT(kt, wv) + col * 8u + (cb >> 1);
-                        const uint2 h = h4(e[kt]);
-                        SM[at] = h.x; SM[at + 1u] = h.y;
-                    }
+                    if (kt > wv) scorePut(kt, wv, e[kt]);
                 }
             }
             const float r = 1.0 / columnSum((e[0] + e[1]) + (e[2] + e[3]));

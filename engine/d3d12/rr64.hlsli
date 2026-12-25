@@ -7,6 +7,7 @@ ByteAddressBuffer weights : register(t1);
 globallycoherent
 #endif
 RWByteAddressBuffer arena : register(u2);
+#define HOLD_IN arena
 #define PRM(i) params.Load(4u * (i))
 #if RR2_FLOW     // without a barrier between the layers: RR2_FLOW is the place of the flow words in the parameters
 #define FLOW_FLAGS arena
@@ -51,4 +52,19 @@ void win_find(int x0, int y0, int ex, int ey)
 }
 // Score tiles are computed for key tiles >= the query tile, the others read back transposed: the score of key k and query q
 // is the one of key q and query k, which another lane holds. Slots: the cross quadrant 0 - 3; (1, 0), then (3, 2) in 4.
-#define SLOT(hi, lo) (((hi) == (lo) + 1u && ((lo) & 1u) == 0u ? 4u : ((hi) - 2u) * 2u + (lo)) * 128u)
+#define SLOT(hi, lo) (((hi) == (lo) + 1u && ((lo) & 1u) == 0u ? 4u : ((hi) - 2u) * 2u + (lo)) * 256u)
+// Binary16, in the order of the lane that reads them: its four are one load of eight bytes
+groupshared uint16_t SH[5 * 256];
+void scorePut(uint hi, uint lo, float4 e)
+{
+    const uint at = 16u * cb + col + opaqueZero;      // (or the driver makes the constants an OR, not the instruction's offset)
+    const uint2 h = h4(e);
+    FOR(i, 4) SH[at + SLOT(hi, lo) + 16u * i] = uint16_t(h[i >> 1] >> (16u * (i & 1u)));
+}
+float4 scoreGet(uint hi, uint lo)
+{
+    const uint at = 16u * col + cb + opaqueZero;
+    float4 e;
+    FOR(i, 4) e[i] = f16tof32(uint(SH[at + SLOT(hi, lo) + i]));
+    return e;
+}
