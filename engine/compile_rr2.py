@@ -366,6 +366,23 @@ LEAN_DEFS = ['-DRR2_LEAN'] if os.environ.get('D4R_RR2_LEAN', '1') != '0' else []
 # (rr2_flow.glsl), "chain STAGE SHADER.spv SUBGROUP WORD" in rr.txt, and the output filter and downsampler in turns;
 # D4R_RR2_CHAIN=0: none
 CHAIN = os.environ.get('D4R_RR2_CHAIN', '1') == '1' and bool(WAVE64) and bool(LEAN_DEFS)
+# The Windows build's D3D12 shaders for a 64-lane wave (d3d12/rr2_x.hlsl and rr2_w.hlsl, which compile_rr_dxil.py compiles):
+# their stages' weights and headers as the Linux default's, with its folded projections, in native-work/<stage>/w64 next to
+# the ones that the other shaders and the exact D3D12 build read. D4R_RR2_D3D12_WAVE64=0: none, all stages translated
+D3D12_WAVE64 = 'enc0 enc1 enc2 dec2_0 dec2_1 dec1_0 dec1_1 dec0_0 dec0_1'.split() if (
+    sys.platform == 'win32' and RELAXED >= 3 and not GFX11 and not FAST_ANY and not FUSE_DEFS and not WAVE64 and
+    os.environ.get('D4R_RR_MIX') != '1' and os.environ.get('D4R_RR2_D3D12_WAVE64', '1') != '0') else []
+
+
+def pack_d3d12_wave64(stage, dll, work):
+    if stage not in D3D12_WAVE64:
+        return
+    (work / 'w64').mkdir(exist_ok=True)
+    fold = 'enc0 dec0_0 dec0_1'
+    subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, dll, str(work / 'w64' / 'weights.bin'),
+                    str(work / 'w64' / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL,
+                   env={**os.environ, 'D4R_RR_WAVE64': '1', 'D4R_RR2_FOLD': '1', 'D4R_RR2_QK16': fold, 'D4R_RR2_VO': fold,
+                        'D4R_RR2_XF12': '1', 'D4R_RR2_BANDS': '1'})
 # the native downsampler (rr2_down_opt.comp) instead of the translated one
 NATIVE_DOWN = RELAXED >= 3 and not GFX11 and sys.platform != 'win32' and os.environ.get('D4R_RR2_NATIVE_DOWN', '1') != '0'
 # ... and, with the lean arithmetic, the native output filter and downsampler for a 64-lane wave (rr2_post64.comp,
@@ -528,6 +545,7 @@ def main():
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
                             str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL,
                            env={**os.environ, 'D4R_RR_WAVE64': '1' if stage in WAVE64 else '0'})
+            pack_d3d12_wave64(stage, a.native, work)
             wdef = widen(out / weights, work / 'rr2_stage.h')
             base_defs = ([] if G10_RELAX_LEVEL >= 2 else ['-DRR_EXACT_CONVERT']) + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS
             int8_on = G10_INT8 and ('all' in G10_INT8_STAGES or stage in G10_INT8_STAGES)
@@ -599,6 +617,7 @@ def main():
             subprocess.run([sys.executable, str(HERE / 'rr' / 'rr2_pack.py'), stage, a.native, str(out / weights),
                             str(work / 'rr2_stage.h')], check=True, stdout=subprocess.DEVNULL,
                            env={**os.environ, 'D4R_RR_WAVE64': '1' if stage in WAVE64 else '0'})
+            pack_d3d12_wave64(stage, a.native, work)
             defs = ([] if G10_RELAX_LEVEL >= 2 else ['-DRR_EXACT_CONVERT']) + (['-DRR_MIX'] if os.environ.get('D4R_RR_MIX') == '1' else []) + FUSE_DEFS + RELAX_DEFS + gfx11_defs(stage) + widen(out / weights, work / 'rr2_stage.h')
             int8_on = G10_INT8 and ('all' in G10_INT8_STAGES or stage in G10_INT8_STAGES)
             block_arg = ['--block', 'rr2_q8.comp'] if int8_on else []

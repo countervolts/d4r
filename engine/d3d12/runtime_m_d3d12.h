@@ -23,6 +23,7 @@ public:
     void upload();
     bool isLdr() const;              // NGX's LDR stages: no exposure measurement
     bool isPresetL() const;          // a preset L package (offsets.bin D4RL0002): its own input, expansion and reconstruction
+    bool isFast() const;             // the fast set, [DLSS] Speed = fast (*_w64.dxil)
     bool hasDisplayMotion() const;
     bool hasRgb10Output() const;
 private:

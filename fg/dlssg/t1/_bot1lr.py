@@ -26,11 +26,21 @@ def bot1(CB, TH, variant, groups, RPW=1, CNT=(4, 1, 3)):
     BOFF = W0 + 8 * S * 16              # bias rows [z][16][16]
     STG = BOFF + 3 * 256                # results [z][row][16 pixels][phase ay, ax][4 channels]
     TOT = STG + 3 * TH * 256
+    NBR, BSTR = 256, 16                 # bias halves per slice, row distance of its load
+    # the layer's weight of channel c, step t * CB + (kp >> 3), channel pair kp & 7, for the edge pixels
+    EDGEW = 'smem[(%du >> 1) + (c * %du + t * %du + (kp >> 3)) * 8u + (kp & 7u)]' % (W0, S, CB)
+    if TOT * 2 > _conv.LDS:
+        # the tiles take the place of the weights: the edge pixels read theirs from memory; one bias row, loaded 16 times
+        EDGEW = ('NvxU32(wp + uint64_t(((t * %du + (kp >> 3)) * 128u + ((kp >> 2) & 1u) * 64u + c * 8u + (kp & 3u) * 2u) * 2u)).v' % CB)
+        W0, STG = 3 * S * 256, 3 * TINZ
+        BOFF = max(W0 + 8 * S * 16, STG + 3 * TH * 256)
+        NBR, BSTR = 16, 0
+        TOT = BOFF + 3 * 16
     N = warps * 32
     NIN = 3 * 18 * (TH + 2) * (CIN // 8)
     g = dict(CB=CB, S=S, CIN=CIN, CP=CP, C8=CIN // 8, CS=CS, TH=TH, RPW=RPW, WPS=WPS, TINZ=TINZ, W0=W0, BOFF=BOFF,
              STG=STG, N=N, NIN=NIN, NPF=(NIN + N - 1) // N, NPX=18 * (TH + 2), CM=CM, NW=8 * S * 8,
-             CNT0=CNT[0], CNT1=CNT[1], CNT2=CNT[2], NRING=2 * 32 + 2 * 2 * TH, TH2=2 * TH)
+             EDGEW=EDGEW, NBR=NBR, BSH=NBR.bit_length() - 1, BSTR=BSTR, CNT0=CNT[0], CNT1=CNT[1], CNT2=CNT[2], NRING=2 * 32 + 2 * 2 * TH, TH2=2 * TH)
     g['PUTI'] = _conv.put8('(q / %(NPX)du) * %(TINZ)du + (q %% %(NPX)du) * %(CS)du + c8 * 8u' % g, 'pf[i_]')
     if variant == 'b0':
         g['PARAMS'] = r'''
@@ -130,8 +140,8 @@ void main() {
         uint kp = e & 7u, s = (e >> 3) %% %(S)du, c = (e >> 3) / %(S)du;
         smem[(%(W0)du >> 1) + e] = NvxU32(wp + uint64_t((s * 128u + (kp >> 2) * 64u + c * 8u + (kp & 3u) * 2u) * 2u)).v;
     }
-    for (uint e = lid; e < 3u * 256u; e += %(N)du) {
-        uint cl = e & 3u, zz = e >> 8;
+    for (uint e = lid; e < 3u * %(NBR)du; e += %(N)du) {
+        uint cl = e & 3u, zz = e >> %(BSH)d;
         smh[%(BOFF)du + e] = cl < CNT[zz] ? uint16BitsToFloat16(NvxU16(bp + uint64_t((BASE[zz] + cl) * 2u)).v) : float16_t(0.0);
     }
     barrier();
@@ -181,7 +191,7 @@ void main() {
         [[unroll]] for (uint rr = 0u; rr < %(RPW)du; rr++) {
             uint r = (w %% %(WPS)du) * %(RPW)du + rr;
             coopmat<float16_t, %(CM)s, gl_MatrixUseAccumulator> c16;
-            coopMatLoad(c16, smh, %(BOFF)du + z * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(c16, smh, %(BOFF)du + z * %(NBR)du, %(BSTR)du, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<float, %(CM)s, gl_MatrixUseAccumulator> acc = coopmat<float, %(CM)s, gl_MatrixUseAccumulator>(c16);
             [[unroll]] for (uint s = 0u; s < %(S)du; s++) {
                 uint t = s / %(CB)du, cb = s %% %(CB)du;
@@ -229,7 +239,7 @@ void main() {
                         }
                         [[unroll]] for (uint c = 0u; c < 8u; c++) {
                             uint zz = c < BASE[1] ? 0u : (c < BASE[2] ? 1u : 2u);
-                            float d = dot(u[zz], vec2(unpackFloat2x16(smem[(%(W0)du >> 1) + (c * %(S)du + t * %(CB)du + (kp >> 3)) * 8u + (kp & 7u)])));
+                            float d = dot(u[zz], vec2(unpackFloat2x16(%(EDGEW)s)));
                             if (c < 4u) s0[c] += d; else s1[c - 4u] += d;
                         }
                     }

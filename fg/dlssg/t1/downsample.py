@@ -86,6 +86,6 @@ CALL = '    if (nvx_p32(140u) == 2u && nvx_p8(168u) == 0u && nvx_p8(149u) == 0u 
 
 def patch(src):
     head, sep, body = src.partition('\nvoid main() {\n')
-    if not _conv.RDNA4 or not sep:     # (_conv.py: RDNA4 on Linux)
+    if not _conv.RDNA4 or not sep:     # (_conv.py)
         return None
     return head + '\n' + BODY + '\nvoid main() {\n' + CALL + body

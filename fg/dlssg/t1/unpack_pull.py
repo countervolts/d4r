@@ -200,6 +200,6 @@ void main() {
 
 def build(src):
     head, sep, _ = src.partition('\nvoid main() {')
-    if not _conv.RDNA4 or not sep or 'shared uint smem[980];\n' not in head:     # (_conv.py: RDNA4 on Linux)
+    if not _conv.RDNA4 or not sep or 'shared uint smem[980];\n' not in head:     # (_conv.py)
         return None
     return head.replace('shared uint smem[980];\n', SHARED, 1) + '\n' + BODY, ['t1_wave 64']

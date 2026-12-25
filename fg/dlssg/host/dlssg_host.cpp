@@ -1152,6 +1152,9 @@ struct Dumper {
             Pending pe{}; UINT64 total = 0;
             dev->GetCopyableFootprints(&d, 0, 1, 0, &pe.fp, &pe.rows, &pe.rowBytes, &total);
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+            // whole rows, as flush() maps and writes them: the footprint's total ends with the last row's pixels, and a Map
+            // range beyond the buffer fails (1708-wide motion and depth were left out of the capture without a word)
+            total = std::max<UINT64>(total, (UINT64)pe.fp.Footprint.RowPitch * pe.rows);
             D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total; bd.Height = 1;
             bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
             bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -1185,6 +1188,8 @@ struct Dumper {
                 writeFile(pe.file, m, (size_t)pe.fp.Footprint.RowPitch * pe.rows);
                 D3D12_RANGE w{0, 0}; pe.rb->Unmap(0, &w);
                 logf("dump: wrote %s", pe.file.c_str());
+            } else {
+                logf("dump: cannot map %s", pe.file.c_str());
             }
             pe.rb->Release();
             pend.erase(pend.begin() + i);
@@ -1198,16 +1203,17 @@ static Dumper g_dump;
 // - DLSSG.ClipToPrevClip / PrevClipToClip / ClipToLensClip passed as all zeros (some OptiScaler/Streamline paths) break
 //   DLSS-G's reprojection (heavy ghosting and warping): an identity matrix stands in.
 // - OptiScaler's FlipMeterFG_Dx12 (AMD frame pacing) calls NGX directly with DLSSG.IsRecording = 1: its depth, motion
-//   and HUD-less inputs are still in COPY_DEST, its MvecScale is in pixels rather than normalised units, and it fills
-//   only BackbufferSubrect*, not InputBackbufferSubrect*. A state the barrier tracker has seen is used instead of
-//   COPY_DEST (a mismatched transition hangs the GPU, as in #72). FlipMeterBridge=0 turns this part off.
+//   and HUD-less inputs are still in COPY_DEST, and it fills only BackbufferSubrect*, not InputBackbufferSubrect*. A
+//   state the barrier tracker has seen is used instead of COPY_DEST (a mismatched transition hangs the GPU, as in #72).
+//   Newer Streamline versions set IsRecording as well. FlipMeterBridge=0 turns this part off.
+// DLSSG.MvecScaleX/Y stay as the caller set them: DLSS-G takes them in motion vector pixels (1.0 for vectors in pixels)
+// and divides by the motion vectors' size itself. Dividing here as well left it without motion: the full model then
+// guesses it from the two pictures (-5 to -10 dB against the exact frame in a camera turn), Lite only cross-fades them.
 struct EvalFixup {
     static constexpr int kMatrices = 3, kInputs = 3;
     void* p = nullptr;
     ID3D12GraphicsCommandList* cl = nullptr;
     void* savedMatrix[kMatrices] = {};
-    bool scaleSaved = false;
-    float scaleX = 0.0f, scaleY = 0.0f;
     D3D12_RESOURCE_BARRIER barriers[kInputs] = {};
     UINT transitions = 0;
 
@@ -1237,11 +1243,9 @@ struct EvalFixup {
         unsigned recording = 0;
         if (!g_flipMeterBridge || !cl || failed(ms::getU(p, "DLSSG.IsRecording", &recording)) || recording != 1) return;
         static const char* inputs[kInputs] = {"DLSSG.Depth", "DLSSG.MVecs", "DLSSG.HUDLess"};
-        ID3D12Resource* motion = nullptr;
         for (int i = 0; i < kInputs; ++i) {
             ID3D12Resource* r = nullptr;
             if (failed(ms::getD3D12(p, inputs[i], &r)) || !r) continue;
-            if (i == 1) motion = r;
             bool seen = false;
             for (UINT j = 0; j < transitions; ++j) seen |= barriers[j].Transition.pResource == r;
             if (seen) continue;
@@ -1257,20 +1261,6 @@ struct EvalFixup {
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
         if (transitions) cl->ResourceBarrier(transitions, barriers);
-        unsigned mvW = 0, mvH = 0;
-        ms::getU(p, "DLSSG.MVecsSubrectWidth", &mvW);
-        ms::getU(p, "DLSSG.MVecsSubrectHeight", &mvH);
-        if ((!mvW || !mvH) && motion) {
-            const D3D12_RESOURCE_DESC d = motion->GetDesc();
-            if (!mvW) mvW = (unsigned)d.Width;
-            if (!mvH) mvH = d.Height;
-        }
-        float sx = 0.0f, sy = 0.0f;
-        if (mvW && mvH && !failed(ms::getF(p, "DLSSG.MvecScaleX", &sx)) && !failed(ms::getF(p, "DLSSG.MvecScaleY", &sy))) {
-            scaleX = sx; scaleY = sy; scaleSaved = true;
-            ms::setF(p, "DLSSG.MvecScaleX", sx / (float)mvW);
-            ms::setF(p, "DLSSG.MvecScaleY", sy / (float)mvH);
-        }
         unsigned inputWidth = 0, w = 0, h = 0, x = 0, y = 0;
         if ((failed(ms::getU(p, "DLSSG.InputBackbufferSubrectWidth", &inputWidth)) || !inputWidth) &&
             !failed(ms::getU(p, "DLSSG.BackbufferSubrectWidth", &w)) && w &&
@@ -1283,10 +1273,14 @@ struct EvalFixup {
             ms::setU(p, "DLSSG.InputBackbufferSubrectHeight", h);
         }
         static std::atomic<bool> loggedBridge{false};
-        if (!loggedBridge.exchange(true))
-            logf("Evaluate(FG): IsRecording = 1 (OptiScaler FlipMeter): motion %ux%u, MvecScale %.4f,%.4f -> %.6f,%.6f, "
-                 "%u input transition%s (FlipMeterBridge=0 in dlssg_host.ini turns this off; logged once)", mvW, mvH, sx, sy,
-                 mvW ? sx / (float)mvW : sx, mvH ? sy / (float)mvH : sy, transitions, transitions == 1 ? "" : "s");
+        if (!loggedBridge.exchange(true)) {
+            float sx = 0.0f, sy = 0.0f;
+            ms::getF(p, "DLSSG.MvecScaleX", &sx);
+            ms::getF(p, "DLSSG.MvecScaleY", &sy);
+            logf("Evaluate(FG): IsRecording = 1 (OptiScaler FlipMeter or Streamline): MvecScale %.6f,%.6f, %u input "
+                 "transition%s (FlipMeterBridge=0 in dlssg_host.ini turns this off; logged once)", sx, sy, transitions,
+                 transitions == 1 ? "" : "s");
+        }
     }
 
     ~EvalFixup()
@@ -1296,10 +1290,6 @@ struct EvalFixup {
             for (UINT i = 0; i < transitions; ++i)
                 std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
             cl->ResourceBarrier(transitions, barriers);
-        }
-        if (scaleSaved) {
-            ms::setF(p, "DLSSG.MvecScaleX", scaleX);
-            ms::setF(p, "DLSSG.MvecScaleY", scaleY);
         }
         for (int i = 0; i < kMatrices; ++i)
             if (savedMatrix[i]) ms::setPtr(p, kMatrixKeys[i], savedMatrix[i]);

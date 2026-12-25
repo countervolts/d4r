@@ -1,0 +1,61 @@
+// ../flow64.glsl for AMD's D3D12 driver: a network without a barrier between its layers. A window sets a flag once its
+// outputs are written; a window of the next layer waits for the flags of the windows that wrote the tokens it reads, at
+// most 3 x 3 (flow64.glsl says why that is enough for the skips too). Dispatches of one queue launch in order, so a waiting
+// window's producers already run; D3D12 does not promise it, so the wait is bounded: a lost flag costs pixels, not the GPU.
+// The token buffers and the flags are `globallycoherent` UAVs. The flags are read with an atomic that changes nothing: a
+// plain load in a loop without stores may be moved out of the loop.
+// The includer defines FLOW_WORD(i), the eight words below, FLOW_W and FLOW_H, this layer's tokens, and FLOW_FLAGS, a
+// globallycoherent RWByteAddressBuffer.
+#define FLOW_IN FLOW_WORD(0)          // the first flag of the layer waited for, 0: none
+#define FLOW_OUT FLOW_WORD(1)         // the first flag of this layer, 0: none
+#define FLOW_GX FLOW_WORD(2)          // the window columns and rows of the layer waited for
+#define FLOW_GY FLOW_WORD(3)
+#define FLOW_SHIFT FLOW_WORD(4)       // its window shift, x | y << 16
+#define FLOW_MODE FLOW_WORD(5)        // its tokens: 0 this layer's, 1 twice as fine (a merge), 2 half (an expansion)
+#define FLOW_COLS FLOW_WORD(6)        // this layer's window columns
+#define FLOW_EPOCH FLOW_WORD(7)       // the frame, never 0
+#ifndef FLOW_SPINS
+#define FLOW_SPINS (1u << 15)
+#endif
+int2 flowRange(int c0, int shift, int size, uint mode)
+{
+    int a = c0, b = c0 + 7;
+    if (mode == 2u) { a = c0 >> 1; b = (c0 + 7) >> 1; size >>= 1; }
+    int lo = max(a, 0), hi = min(b, size - 1);
+    if (a < 0) hi = max(hi, min(-a, size - 1));
+    if (b > size - 1) lo = min(lo, max(2 * size - 2 - b, 0));
+    if (mode == 1u) { lo = 2 * lo; hi = 2 * hi + 1; }
+    return (int2(lo, hi) + shift) >> 3;
+}
+void flowWait(uint lane, int x0, int y0)
+{
+    const uint first = FLOW_IN;
+    if (first != 0u && lane < 9u)
+    {
+        const uint shift = FLOW_SHIFT, mode = FLOW_MODE;
+        const int2 rx = flowRange(x0, int(shift & 0xffffu), FLOW_W, mode), ry = flowRange(y0, int(shift >> 16), FLOW_H, mode);
+        const int2 n = int2(rx.x + int(lane % 3u), ry.x + int(lane / 3u));
+        const int gx = int(FLOW_GX);
+        if (n.x <= rx.y && n.y <= ry.y && n.x < gx && n.y < int(FLOW_GY))
+        {
+            const uint at = 4u * (first + uint(n.y * gx + n.x)), epoch = FLOW_EPOCH;
+            uint seen = 0u;
+            [loop] for (uint spin = 0u; spin < FLOW_SPINS; ++spin)
+            {
+                FLOW_FLAGS.InterlockedOr(at, 0u, seen);
+                if (seen == epoch) break;
+            }
+        }
+    }
+    DeviceMemoryBarrierWithGroupSync();
+}
+void flowSignal(uint lane, uint2 group)
+{
+    const uint first = FLOW_OUT;
+    DeviceMemoryBarrierWithGroupSync();
+    if (first != 0u && lane == 0u)
+    {
+        uint before;
+        FLOW_FLAGS.InterlockedExchange(4u * (first + group.y * FLOW_COLS + group.x), FLOW_EPOCH, before);
+    }
+}

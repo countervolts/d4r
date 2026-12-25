@@ -593,6 +593,12 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
             shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
                              '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra),
                              str(HERE / 'd3d12' / 'layer_k_t.hlsl'), '-Fo', str(output / (name + '.dxil'))])
+            # the same layer without barriers to its neighbours (d3d12/flow.hlsli); K_CHAIN=0: none
+            (output / (name + '_chain.dxil')).unlink(missing_ok=True)
+            if os.environ.get('K_CHAIN', '1') != '0':
+                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                 '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra + ['-DK_CHAIN=1']),
+                                 str(HERE / 'd3d12' / 'layer_k_t.hlsl'), '-Fo', str(output / (name + '_chain.dxil'))])
             continue
         tpw = 2 if vkd3d and e['C'] == 32 and e['kind'] != 'dec0' else 1
         if e['C'] == 128:

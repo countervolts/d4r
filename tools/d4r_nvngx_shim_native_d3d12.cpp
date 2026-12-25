@@ -369,7 +369,8 @@ d4r::dx::MModel* native_engine_m(bool ldr, bool presetL)
                     return;
                 }
                 g_engineDx.modelM[presetL][ldr] = std::move(model);
-                logf("engine backend (D3D12): preset %s model %s loaded", name, directory.c_str());
+                logf("engine backend (D3D12): preset %s model %s loaded%s", name, directory.c_str(),
+                     g_engineDx.modelM[presetL][ldr]->isFast() ? " (Speed = fast)" : "");
                 return;
             }
             catch (const std::exception& error)
@@ -1007,7 +1008,8 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
 
 static bool engine_m_d3dhip_package(const std::string& directory, const d4r::dx::MModel& model)
 {
-    if (!engine_m_hip_allowed()) return false;
+    // [DLSS] Speed = fast: M's 64-lane set, faster than the HIP layers (RX 9070 XT, 720p -> 1440p: 1.04 against 1.74 ms)
+    if (!engine_m_hip_allowed() || model.isFast()) return false;
     const bool presetL = model.isPresetL();
     auto exists = [&](const char* name) {
         return GetFileAttributesA((directory + "/" + name).c_str()) != INVALID_FILE_ATTRIBUTES;

@@ -110,10 +110,23 @@ RWByteAddressBuffer out1 : register(u20);
 ByteAddressBuffer prm : register(t0);
 ByteAddressBuffer w8 : register(t1);
 ByteAddressBuffer w16 : register(t2);
+#ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
+globallycoherent RWByteAddressBuffer inb : register(u3);
+globallycoherent RWByteAddressBuffer skb : register(u4);
+globallycoherent RWByteAddressBuffer out0 : register(u5);
+globallycoherent RWByteAddressBuffer out1 : register(u6);
+globallycoherent RWByteAddressBuffer flowFlags : register(u7);
+#define FLOW_WORD(i) prm.Load(304u + 4u * (i))
+#define FLOW_W asint(prm.Load(0))
+#define FLOW_H asint(prm.Load(4))
+#define FLOW_FLAGS flowFlags
+#include "flow.hlsli"
+#else
 ByteAddressBuffer inb : register(t3);
 ByteAddressBuffer skb : register(t4);
 RWByteAddressBuffer out0 : register(u5);
 RWByteAddressBuffer out1 : register(u6);
+#endif
 #endif
 #if KIND == 4
 // L's expansion head: t7 the expansion parameters (MDec0Params: render size at 0, sigma at 48, rho at 52), u8-u11 the
@@ -416,6 +429,9 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     const uint row = lane & 15u, hf = lane >> 4, ch8 = 8u * hf;
     const int PW = asint(prm.Load(0)), PH = asint(prm.Load(4));
     const int X0 = 8 * int(gid.x) - asint(prm.Load(8)), Y0 = 8 * int(gid.y) - asint(prm.Load(12));
+#ifdef M_CHAIN
+    flowWait(lid.x, X0, Y0);
+#endif
 #define WINV const uint mt = mt0 + w; \
     const uint bxr = 4u * (mt & 1u) + (row & 3u), byr = 4u * (mt >> 1) + (row >> 2); \
     const int tx = X0 + int(bxr), ty = Y0 + int(byr); \
@@ -826,5 +842,8 @@ void main(uint3 lid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 #if PLANES
 #undef MADDR
 #endif
+#endif
+#ifdef M_CHAIN
+    flowSignal(lid.x, gid.xy);
 #endif
 }

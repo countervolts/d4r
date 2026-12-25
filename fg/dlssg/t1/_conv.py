@@ -26,6 +26,12 @@ ROUND = ROUND_FAST if FAST_ACC else ROUND_EXACT
 
 CM = 'gl_ScopeSubgroup, 16, 16'
 
+# Shared memory a workgroup may declare. Vulkan on AMD allows 64 KB, D3D12 32 KB: dlssg_setup.py sets NVX_T1_LDS=32768 for
+# the fast-accumulation pass on Windows, whose host runs the kernels as D3D12 compute (glsl2hlsl.py). The layers that need
+# more take another layout there (same products; conv2 adds them in another order).
+LDS = int(os.environ.get('NVX_T1_LDS') or 65536)
+SMALL_LDS = LDS < 65536
+
 # The persistent grids below were sized for RX 9070's 56 CUs (168 = 3 workgroups per CU, ...). A grid larger than the
 # GPU holds at once runs its last workgroups as a second wave (on a 54-CU RX 7700 XT, 168 workgroups at 3 per CU leave
 # 6 for later: almost twice the time). NVXRT_CUS (dlssg-setup reads it from KFD) rescales them; the tiles a workgroup
@@ -36,11 +42,8 @@ TUNED_CUS = 56
 GFX11 = os.environ.get('PTXC_LAYOUT') == 'gfx11'
 # RDNA3 on Windows: some layers are faster in other shapes with AMD's compiler (measured there; Linux keeps GFX11's)
 WIN11 = GFX11 and sys.platform == 'win32'
-# RDNA4 on Linux: kernels, operand layouts and grids of its own, measured with RADV. Native Windows keeps the earlier ones:
-# its D3D12 host compiles these sources through translator/glsl2hlsl.py, which has no uvec2 view of the shared memory, for
-# 32-lane waves, and dispatches a .fa kernel by the plain one's .meta (host/cubin_d3d12.cpp reads no .fa.meta).
-RDNA4 = not GFX11 and sys.platform != 'win32'
-WIN12 = not GFX11 and not RDNA4
+# RDNA4: kernels, operand layouts and grids of its own, measured with RADV and with AMD's D3D12 driver on Windows
+RDNA4 = not GFX11
 
 
 # Distance between the rows of a WMMA operand in LDS. LDS has 32 banks of one 32-bit word: rows that lie a multiple of 8
@@ -48,28 +51,26 @@ WIN12 = not GFX11 and not RDNA4
 # and the WMMAs wait for LDS. A lane reads a whole row (16 halves) on RDNA3 and half a row, as two 64-bit words, on RDNA4;
 # for both a row distance of 2 mod 4 words has no conflict: 4 halves of padding per input pixel, and the NT weight tiles of
 # a step side by side with 4 halves of padding per column. (RX 9070 XT: 3 to 36 % of the time of a kernel.)
-PAD = 8 if WIN12 else 4
+PAD = 4
 
 
 def b_stride(NT):
     """halves between two columns of a staged weight tile"""
-    return 16 if WIN12 else 16 * NT + 4
+    return 16 * NT + 4
 
 
 def b_halves(S, NT):
     """halves that the staged weights take: S steps x NT tiles of 16 x 16"""
-    return S * NT * 256 if WIN12 else S * 16 * b_stride(NT)
+    return S * 16 * b_stride(NT)
 
 
 def b_tile(NT, s, nt):
     """GLSL: start of weight tile (step s, channel tile nt) relative to WOFF, halves"""
-    return '(%s * %du + %s) * 256u' % (s, NT, nt) if WIN12 else '%s * %du + %s * 16u' % (s, 16 * b_stride(NT), nt)
+    return '%s * %du + %s * 16u' % (s, 16 * b_stride(NT), nt)
 
 
 def put8(dst, v):
     """GLSL statement: the 8 halves of the uvec4 v to LDS at half offset dst (the padding leaves 8-byte alignment)"""
-    if WIN12:
-        return 'smv[(%s) >> 3] = %s;' % (dst, v)
     if RDNA4:
         return '{ uvec4 v_ = %s; uint d_ = (%s) >> 2; smv2[d_] = v_.xy; smv2[d_ + 1u] = v_.zw; }' % (v, dst)
     return ('{ uvec4 v_ = %s; uint d_ = (%s) >> 1; '
@@ -100,7 +101,7 @@ def fit_tiles(tiles, per_cu, ngrp=1):
 
 def header(smem_halves):
     words = (smem_halves + 7) // 8 * 4
-    assert words * 4 <= 65536, 'shared memory over the 64 KB of a workgroup: %d bytes' % (words * 4)
+    assert words * 4 <= LDS, 'shared memory over the %d KB of a workgroup: %d bytes' % (LDS >> 10, words * 4)
     return (ptxc.HEADER +
             '#extension GL_EXT_shared_memory_block : require\n'
             '#extension GL_EXT_control_flow_attributes : require\n'
@@ -126,7 +127,7 @@ def conv2(C, TH, NT, warps=8, NTALL=None):
     BOFF = WOFF + b_halves(S, NT)    # bias rows: [nt][16][16]
     STG = BOFF + NT * 256            # per-warp epilogue staging [16 pixels][16 channels]
     TOT = STG + warps * 256
-    if not WIN12 and warps * 256 <= TIN:   # the staging reuses the input tile: two workgroups per CU have 32 KB each
+    if warps * 256 <= TIN:   # the staging reuses the input tile: two workgroups per CU have 32 KB each
         TOT, STG = STG, 0
     assert TIN % 8 == 0
     g = dict(TW=TW, TH=TH, C=C, CB=CB, S=S, CS=CS, NT=NT, NTALL=NTALL, WOFF=WOFF, BOFF=BOFF, STG=STG, CM=CM,
@@ -208,7 +209,48 @@ void main() {
 '''
     g['TW2'] = TW + 2
     g['C8'] = C // 8
+    if (TOT + 7) // 8 * 16 > LDS:
+        body, TOT = _conv2_phases(body, g)
     return header(TOT) + body % g, ['t1_block 32 %d 1' % warps]
+
+
+def _conv2_phases(body, g, PH=2):
+    """conv2 in PH phases of CB / PH channel blocks each: only one phase's input tile and weights are in shared memory.
+       The tap / channel block order of the accumulation changes (fast accumulation only)."""
+    CB, NT, warps = g['CB'], g['NT'], g['TH'] * g['NT']
+    assert FAST_ACC and CB % PH == 0
+    CBP, SP = CB // PH, g['S'] // PH
+    CS = 16 * CBP + PAD
+    TIN = (g['TW'] + 2) * (g['TH'] + 2) * CS
+    WOFF = TIN
+    BOFF = WOFF + b_halves(SP, NT)      # bias: one row per channel tile, loaded with a row distance of 0
+    TOT = BOFF + NT * 16
+    assert warps * 256 <= TIN
+    g.update(PH=PH, CBP=CBP, SP=SP, CS=CS, WOFF=WOFF, BOFF=BOFF, STG=0, C8P=2 * CBP, NB=NT * 16, NW=SP * NT * 32,
+             NIN=(g['TW'] + 2) * (g['TH'] + 2) * 2 * CBP, PUTI=put8('p * %du + c8 * 8u' % CS, 'v'),
+             PUTW=put8('%du + %s + n * %du + kh * 8u' % (WOFF, b_tile(NT, 'q / %du' % NT, 'nt'), b_stride(NT)),
+                       'NvxU32x4(wp + uint64_t((z * %du * 128u + s * 128u + kh * 64u + (n & 7u) * 8u) * 2u)).v' % g['S']))
+    def put(old, new):
+        nonlocal body
+        assert body.count(old) == 1, old
+        body = body.replace(old, new)
+    # the bias first, then per phase: input tile, weights, products
+    i, j = body.index('    // input tile with a 1-pixel halo'), body.index('    // bias rows (the C operand')
+    k = body.index('    barrier();\n    uint w = gl_SubgroupID')
+    loads, bias = body[i:j], body[j:k]
+    body = body[:i] + bias + '    uint w = gl_SubgroupID, r = w %% %(TH)du, nt_ = w / %(TH)du;\n' + body[k:]
+    put('    barrier();\n    uint w = gl_SubgroupID, r = w %% %(TH)du, nt = w / %(TH)du;\n', '    barrier();\n    uint nt = nt_;\n')
+    put('uint col = e & 15u, nt = e >> 8;', 'uint col = e & 15u, nt = e >> 4;')
+    put('%(BOFF)du + nt * 256u, 16u, gl_Coop', '%(BOFF)du + nt * 16u, 0u, gl_Coop')
+    loads = loads.replace('uint c8 = e %% %(C8)du, p = e / %(C8)du;', 'uint c8 = e %% %(C8P)du, p = e / %(C8P)du;')
+    loads = loads.replace('c8 * 8u) * 2u)).v;', '(ph * %(C8P)du + c8) * 8u) * 2u)).v;')
+    loads = loads.replace('s = q / %(NT)du;', 's = q / %(NT)du / %(CBP)du * %(CB)du + ph * %(CBP)du + q / %(NT)du %% %(CBP)du;')
+    assert loads.count('ph * ') == 2 and loads.count('%(C8P)du') == 3
+    put('    [[unroll]] for (uint s = 0u; s < %(S)du; s++) {\n        uint t = s / %(CB)du, cb = s %% %(CB)du;\n',
+        '    [[unroll]] for (uint ph = 0u; ph < %(PH)du; ph++) {\n    if (ph != 0u)\n        barrier();\n' + loads +
+        '    barrier();\n    [[unroll]] for (uint s = 0u; s < %(SP)du; s++) {\n        uint t = s / %(CBP)du, cb = s %% %(CBP)du;\n')
+    put('        %(ROUND)s\n    }%(STGB)s\n', '        %(ROUND)s\n    }\n    }\n    barrier();\n')
+    return body, TOT
 
 
 def conv_pool(CB, C_out, TH, NT, NTALL=None, warps=8, wl='frag', persistent=None, breg=False):
@@ -518,7 +560,7 @@ def _layout(CB, TH, NT, warps, TW=16):
     TOT = STG + warps * 256
     assert TIN % 8 == 0
     return dict(TW=TW, TW2=TW + 2, TH=TH, CB=CB, CIN=CIN, CP=CIN // 2, CQ=CIN // 8, S=S, CS=CS, NT=NT, WOFF=WOFF,
-                BOFF=BOFF, STG=STG, TOT=TOT, CM=CM, NPIX=(TW + 2) * (TH + 2), ROUND=ROUND % {'m': 'acc'},
+                BOFF=BOFF, STG=STG, TOT=TOT, TIN=TIN, CM=CM, NPIX=(TW + 2) * (TH + 2), ROUND=ROUND % {'m': 'acc'},
                 BS=b_stride(NT), BT=b_tile(NT, 's', 'nt'), PUTU=put8('p * %du + 8u * h_' % CS, 'o_'),
                 PUTW=put_frag(WOFF, S, NT))
 
@@ -552,7 +594,7 @@ void main() {
     barrier();
 %(MMA)s
     uint T = zt + nt, j = T / %(NTT)du, tt = T %% %(NTT)du;
-    uint64_t op = nvx_p64(56u + 8u * j);
+    uint64_t op = nvx_p64(56u + 8u * j);     // pointer parameters: 0 8 32 56 64 72
     bool doclamp = j >= %(CLAMPJ)du;
     uint16_t h001 = nvx_f2h(uintBitsToFloat(0x3C23D70AU)), h6 = nvx_f2h(uintBitsToFloat(0x40C00000U));
     uint k001 = uint(h001) | (uint(h001) << 16), k6 = uint(h6) | (uint(h6) << 16);
@@ -597,8 +639,57 @@ void main() {
                                   '    barrier();\n%(UPSAMPLE)s\n    barrier();\n%(MMA)s\n', 1)
         end = body.rindex('}')
         body = body[:end] + '    }\n' + body[end:]
+        if (g['TOT'] + 7) // 8 * 16 > LDS:
+            body = _bot0_registers(body, g)
         return header(g['TOT']) + body % g, ['t1_block 32 %d 1' % warps, 't1_fixed %d 1 1' % persistent]
     return header(g['TOT']) + body % g, ['t1_block 32 %d 1' % warps]
+
+
+def _bot0_registers(body, g):
+    """persistent bot0 whose warps keep their weight tiles and the bias in registers: the weights pass through shared memory
+       in parts, before the first conv tile, and only the tile and the results stay there"""
+    S, NT, TIN, warps = g['S'], g['NT'], g['TIN'], g['TH'] * g['NT']
+    STG = TIN
+    STEPS = max(n for n in range(1, S + 1) if S % n == 0 and b_halves(n, NT) + NT * 16 <= TIN + warps * 256)
+    BOFF = b_halves(STEPS, NT)
+    g.update(STG=STG, BOFF=BOFF, STEPS=STEPS, NW=STEPS * NT * 32, NB=NT * 16, TOT=max(STG + warps * 256, BOFF + NT * 16),
+             PUTW=put8('%s + n * %du + kh * 8u' % (b_tile(NT, 'q / %du' % NT, 'nt'), b_stride(NT)),
+                       'NvxU32x4(wp + uint64_t((z * %du * 128u + s * 128u + kh * 64u + (n & 7u) * 8u) * 2u)).v' % S))
+    def put(old, new):
+        nonlocal body
+        assert body.count(old) == 1, old
+        body = body.replace(old, new)
+    i, j = body.index('    for (uint e = lid; e < %(NW)du;'), body.index('    for (uint e = lid; e < %(NB)du;')
+    k = body.index('    for (uint tt_ = gl_WorkGroupID.x')
+    weights, bias = body[i:j], body[j:k]
+    weights = weights.replace('s = q / %(NT)du;', 's = q / %(NT)du + s0_;')
+    bias = bias.replace('nt = e >> 8;', 'nt = e >> 4;')
+    assert 's0_' in weights and 'e >> 4' in bias
+    body = body[:i] + '''    coopmat<float16_t, %(CM)s, gl_MatrixUseB> bw[%(S)d];
+    coopmat<float16_t, %(CM)s, gl_MatrixUseAccumulator> c16;
+    uint nt = gl_SubgroupID / %(TH)du;
+    [[unroll]] for (uint s0_ = 0u; s0_ < %(S)du; s0_ += %(STEPS)du) {
+''' + weights + '''    if (s0_ == 0u) {
+''' + bias + '''    }
+    barrier();
+    [[unroll]] for (uint s = 0u; s < %(STEPS)du; s++)
+        coopMatLoad(bw[s0_ + s], smh, %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);
+    if (s0_ == 0u)
+        coopMatLoad(c16, smh, %(BOFF)du + nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    }
+''' + body[k:]
+    mma = MMA
+    for old, new in (('r = w %% %(TH)du, nt = w / %(TH)du;', 'r = w %% %(TH)du;'),
+                     ('    coopmat<float16_t, %(CM)s, gl_MatrixUseAccumulator> c16;\n'
+                      '    coopMatLoad(c16, smh, %(BOFF)du + nt * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);\n', ''),
+                     ('        coopmat<float16_t, %(CM)s, gl_MatrixUseB> b;\n'
+                      '        coopMatLoad(b, smh, %(WOFF)du + %(BT)s, %(BS)du, gl_CooperativeMatrixLayoutColumnMajor);\n', ''),
+                     ('coopMatMulAdd(a, b, acc)', 'coopMatMulAdd(a, bw[s], acc)')):
+        assert mma.count(old) == 1, old
+        mma = mma.replace(old, new)
+    g['MMA'] = mma % g
+    return body
 
 
 def bot1(CB, TH, warps, variant, persistent=None):

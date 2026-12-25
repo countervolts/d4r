@@ -1,0 +1,200 @@
+// ../rr/rr2_w.comp with RR2_LEAN, RR2_WAVE64, RR2_TILE, RR2_QK16 and RR2_VO for AMD's D3D12 driver: preset F's 32-channel stages
+// with one 64-lane wave per 8x8-token window, a token a pixel. KIND 4 is encoder 0 with NVIDIA's feature gather and guide
+// around its block (rr2_gather64.hlsli), KIND 2 decoder 0's first kernel, KIND 5 its second with the tail behind it
+// (rr2_tail64.hlsli). See rr2_x.hlsl for what differs from the GLSL. The weights are the folded ones of compile_rr2.py's
+// Linux build (D4R_RR2_FOLD): 16 of a head's 32 query and key directions, and the value and output projections in one.
+#include "rr2_stage.h"
+#include "rr64.hlsli"
+#if !(KIND == 2 || KIND == 4 || KIND == 5) || C != 32
+#error rr2_w.hlsl: a 32-channel stage
+#endif
+#ifndef RR2_QK16        // 1: the first 16 of a head's 32 query and key directions (the weights must be rotated for it)
+#define RR2_QK16 1
+#endif
+static const uint MT = 2u, QKC = RR2_QK16 ? 1u : 2u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
+#if KIND == 2
+groupshared uint SM[640];     // the expansion; then the scores
+#else
+groupshared uint SM[768];     // the features; then the scores; then the output's twelve pairs of channels per pixel
+#endif
+#if KIND == 4
+groupshared float4 HD[64];    // the guide head per pixel
+#include "rr2_gather64.hlsli"
+static const uint EBRANCH = W_EWD1 - W_EWD0;
+#elif KIND == 5
+#include "rr2_tail64.hlsli"
+#endif
+
+[WaveSize(64)] [numthreads(64, 1, 1)]
+void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
+{
+    lanes(group.xy);
+    const int ex = int(PRM(0u)), ey = int(PRM(1u)), hx = ex / 2, hy = ey / 2;
+    const uint inOff = PRM(2u), skOff = PRM(4u), outOff = PRM(8u), shift = PRM(20u);
+    const float s1 = unhalf(PRM(23u)).y;
+    const float2 s23 = unhalf(PRM(24u));
+    const int x0 = 8 * int(group.x) - int(shift & 0xffffu), y0 = 8 * int(group.y) - int(shift >> 16);
+    const uint plane = uint(ex * ey) * 32u, lplane = uint(hx * hy) * 32u;
+#if KIND == 4
+    rr2_gather(int2(x0, y0));
+    WAVE_SYNC
+#endif
+    win_find(x0, y0, ex, ey);
+#if RR2_FLOW && KIND != 4
+    flowWait(index, x0, y0);
+#endif
+    const float f1 = s1, f2 = s23.x / ACT_SCALE, g1 = 1.0 / f1, g2 = f1 / f2;   // (rr2_x.hlsl)
+    uint x[4][MT];
+    float4 AT[4][MT], bo[MT];
+#if KIND == 4
+    // ---------------------------------------------------------------- x = bu + sum over two branches of Wu . act(Wd . features + bd)
+    {
+        uint fb[4][3];
+        float4 X[4][MT];
+        FOR(wv, 4) FOR(kt, 3) fb[wv][kt] = SM[(16u * wv + col) * 12u + cb / 4u + 4u * kt];
+        FOR(m, MT) { const float4 b = ACT_SCALE * bias(W_EBU_F + 64u * m); FOR(wv, 4) X[wv][m] = b; }
+        FOR(br, 2) {
+            uint wd[2][3], wu[MT][2];
+            float4 bd[2];
+            FOR(c, 2) { bd[c] = bias(W_EBD0_F + EBRANCH * br + 64u * c); FOR(kt, 3) wd[c][kt] = TA(RW, W_EWD0 + EBRANCH * br, 64u, c, kt); }
+            FOR(m, MT) FOR(c, 2) wu[m][c] = TA(RW, W_EWU0 + EBRANCH * br, 32u, m, c);
+            FOR(wv, 4) {
+                uint h[2];
+                FOR(c, 2) h[c] = q8(act2(mma(wd[c][2], fb[wv][2], k32(bd[c], wd[c][0], fb[wv][0], wd[c][1], fb[wv][1]))));
+                FOR(m, MT) X[wv][m] = k32(X[wv][m], wu[m][0], h[0], wu[m][1], h[1]);
+            }
+        }
+        FOR(wv, 4) FOR(m, MT) x[wv][m] = q8(X[wv][m] * (1.0 / ACT_SCALE));
+        WAVE_SYNC
+    }
+#elif KIND == 5
+    FOR(wv, 4) FOR(m, MT) x[wv][m] = arena.Load(4u * win_at[wv] + inOff + cb + 16u * m);
+#else
+    // ---------------------------------------------------------------- the 16 low tokens expanded to four sub-positions, x = dq(e) + dq(skip) * s3
+    {
+        const int X0 = x0 >> 1, Y0 = y0 >> 1;
+        uint lb[CL / 16], sk[4][MT];
+        const uint lt = inOff + uint(mirror(Y0 + int(col >> 2), hy) * hx + mirror(X0 + int(col & 3u), hx)) * 32u + cb;
+        FOR(kt, CL / 16) lb[kt] = arena.Load(lt + (kt >> 1) * lplane + 16u * (kt & 1u));
+        FOR(wv, 4) FOR(m, MT) sk[wv][m] = arena.Load(4u * win_at[wv] + skOff + cb + 16u * m);
+        uint w[4u * MT][CL / 16];
+        float4 a[4u * MT];
+        FOR(m, 4u * MT) { a[m] = bias(W_BE_F + 64u * m); FOR(kt, CL / 16) w[m][kt] = TA(RW, W_WE, CL, m, kt); }
+        FOR(m, 4u * MT) {
+            [unroll] for (uint kt = 0u; kt < CL / 16; kt += 2u) a[m] = k32(a[m], w[m][kt], lb[kt], w[m][kt + 1u], lb[kt + 1u]);
+            SM[col * uint(C) + 4u * m + cb / 4u] = q8(a[m]);
+        }
+        WAVE_SYNC
+        FOR(m, MT) bo[m] = bias(W_BO_F + 64u * m);
+        FOR(wv, 4) {
+            const uint eb = ((WIN_LY * 2u + (WIN_LX >> 1)) * uint(C) + (WIN_LX & 1u) * (uint(C) / 4u) + cb / 4u) + ((WIN_DY(wv) >> 1) * 4u * uint(C) + (WIN_DY(wv) & 1u) * (uint(C) / 2u));
+            FOR(m, MT) {
+                const float4 v = mad(e4(sk[wv][m]), s23.y, e4(SM[eb + 4u * m]));
+                AT[wv][m] = mad(v, g1, bo[m]);
+                x[wv][m] = q8(v);
+            }
+        }
+        WAVE_SYNC
+    }
+#endif
+
+    // ---------------------------------------------------------------- attention
+#if KIND != 2
+    FOR(m, MT) { bo[m] = bias(W_BO_F + 64u * m); FOR(wv, 4) AT[wv][m] = mad(e4(x[wv][m]), g1, bo[m]); }
+#endif
+    ROLLED(hd, NH) {
+        const uint hw = RW + HEAD * hd, hv = RW + HEADX * hd, hf = 4u * cb + 64u * col + HEAD * hd;
+        uint key[4][QKC], val[2][4], wk[QKC][MT], wv_[2][MT];
+        FOR(kt, MT) { FOR(d, QKC) wk[d][kt] = TA(hw, W_WQK0, C, d, kt); FOR(c, 2) wv_[c][kt] = TV(hv, kt, c); }
+        float4 pos[5];
+        FOR(kt, 5) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + (kt == 4u ? 9u : kt * 4u) * 1024u)));
+        FOR(n, 4) {
+            FOR(d, QKC) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[d][0], x[n][0], wk[d][1], x[n][1]));
+            FOR(c, 2) val[c][n] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), x[n][0], wv_[c][0], x[n][1], wv_[c][1]));
+        }
+        FOR(wv, 4) {
+            if (wv > 0u) WAVE_SYNC
+            float4 e[4];         // [key tile]: this lane's keys
+            FOR(kt, 4) {
+                if (kt < wv) {
+                    const uint at = SLOT(wv, kt) + cb * 8u + (col >> 1), half_ = 16u * (col & 1u);
+                    FOR(i, 4) e[kt][i] = f16tof32(SM[at + 8u * i] >> half_);
+                } else {
+                    float4 s = pos[kt == 2u && wv == 1u ? 4u : kt - wv];
+                    FOR(d, QKC) s = mma(key[kt][d], key[wv][d], s);
+                    e[kt] = softmaxE(s);
+                    if (kt > wv) {
+                        const uint at = SLOT(kt, wv) + col * 8u + (cb >> 1);
+                        const uint2 h = h4(e[kt]);
+                        SM[at] = h.x; SM[at + 1u] = h.y;
+                    }
+                }
+            }
+            const float r = 1.0 / columnSum((e[0] + e[1]) + (e[2] + e[3]));
+            uint p[4];
+            FOR(kt, 4) p[kt] = q8(e[kt] * r);
+            FOR(c, 2) AT[wv][c] = k32(k32(AT[wv][c], val[c][0], p[0], val[c][1], p[1]), val[c][2], p[2], val[c][3], p[3]);
+        }
+        WAVE_SYNC
+    }
+
+    // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
+    float4 ML[4][MT];            // times ACT_SCALE
+    FOR(m, MT) {
+        const float4 b = ACT_SCALE * bias(W_BU_F + 64u * m);
+        FOR(wv, 4) { x[wv][m] = q8(AT[wv][m] * f1); ML[wv][m] = mad(AT[wv][m], g2, b); }
+    }
+    ROLLED(bn, NB) {
+        const uint bw = RW + BRANCH * bn;
+        uint wd[2][MT], wu[MT][2];
+        float4 bd[2];
+        FOR(c, 2) { bd[c] = bias(BRANCH * bn + (W_BD0_F + 64u * c)); FOR(kt, MT) wd[c][kt] = TA(bw, W_WD0, C, c, kt); }
+        FOR(m, MT) FOR(c, 2) wu[m][c] = TA(bw, W_WU0, 32, m, c);
+        FOR(j, 4) {
+            uint h[2];
+            FOR(c, 2) h[c] = q8(act2(k32(bd[c], wd[c][0], x[j][0], wd[c][1], x[j][1])));
+            FOR(m, MT) ML[j][m] = k32(ML[j][m], wu[m][0], h[0], wu[m][1], h[1]);
+        }
+    }
+
+#if KIND == 5
+    // ---------------------------------------------------------------- y for the tail: the pairs of natural channels 2k, 2k + 1
+    // for k < 9, twelve words a pixel
+    FOR(wv, 4) {
+        const uint t = 12u * inter(16u * wv + col);
+        const uint2 a = h4(ML[wv][0] * f2), b = h4(ML[wv][1] * f2);
+        SM[t + cb / 4u] = a.x; SM[t + 4u + cb / 4u] = b.x; SM[t + 8u + cb / 4u] = a.y;
+    }
+    WAVE_SYNC
+    rr2_tail(int2(x0, y0));
+#else
+    // ---------------------------------------------------------------- the stage's tokens
+#if KIND == 4
+    uint wh[MT];
+    FOR(kt, MT) wh[kt] = TA(RW, W_WH, C, 0u, kt);
+    const float4 bh = bias(W_BH_F);
+#endif
+    FOR(wv, 4) {
+        const uint o = 4u * win_at[wv] + outOff + cb;   // (a token inside the picture is not mirrored)
+        uint w[MT];
+        FOR(m, MT) w[m] = q8(ML[wv][m] * f2);
+        [branch] if (win_whole) { FOR(m, MT) arena.Store(o + 16u * m, w[m]); }
+        else {
+            FOR(m, MT) w[m] = pinned(w[m]);
+            if (win_in[wv]) FOR(m, MT) arena.Store(o + 16u * m, w[m]);
+        }
+#if KIND == 4
+        float4 hv = k32(bh, wh[0], w[0], wh[1], w[1]);
+        hv = asfloat(asuint(hv) | opaqueZero);
+        if (lane < 16u) HD[inter(16u * wv + col)] = hv;
+#endif
+    }
+#if KIND == 4
+    WAVE_SYNC
+    rr2_guide();
+#endif
+#endif
+#if RR2_FLOW && KIND != 5
+    flowSignal(index, group.xy);
+#endif
+}

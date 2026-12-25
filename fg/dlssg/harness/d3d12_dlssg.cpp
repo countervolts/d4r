@@ -793,8 +793,9 @@ int main(int argc, char** argv)
             ms::setPtr(p, "DLSSG.ClipToLensClip", ident);
             ms::setPtr(p, "DLSSG.ClipToPrevClip", ident);
             ms::setPtr(p, "DLSSG.PrevClipToClip", ident);
-            ms::setF(p, "DLSSG.MvecScaleX", 1.0f / RW);
-            ms::setF(p, "DLSSG.MvecScaleY", 1.0f / RH);
+            // the vectors are in render pixels, as DLSS-G wants them (it divides by their size itself)
+            ms::setF(p, "DLSSG.MvecScaleX", 1.0f);
+            ms::setF(p, "DLSSG.MvecScaleY", 1.0f);
             ms::setF(p, "DLSSG.JitterOffsetX", 0.0f);
             ms::setF(p, "DLSSG.JitterOffsetY", 0.0f);
             ms::setF(p, "DLSSG.CameraNear", 0.1f);
@@ -887,8 +888,9 @@ int main(int argc, char** argv)
             ms::setPtr(p, "DLSSG.ClipToLensClip", ident);
             ms::setPtr(p, "DLSSG.ClipToPrevClip", ident);
             ms::setPtr(p, "DLSSG.PrevClipToClip", ident);
-            ms::setF(p, "DLSSG.MvecScaleX", 1.0f / RW);
-            ms::setF(p, "DLSSG.MvecScaleY", 1.0f / RH);
+            // the vectors are in render pixels, as DLSS-G wants them (it divides by their size itself)
+            ms::setF(p, "DLSSG.MvecScaleX", 1.0f);
+            ms::setF(p, "DLSSG.MvecScaleY", 1.0f);
             ms::setF(p, "DLSSG.JitterOffsetX", 0.0f);
             ms::setF(p, "DLSSG.JitterOffsetY", 0.0f);
             ms::setF(p, "DLSSG.CameraNear", 0.1f);

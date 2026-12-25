@@ -239,6 +239,11 @@ struct Model::Impl {
     };
     std::array<Pipeline, KLayers> network;
     std::array<SplitLayer, KLayers> split;
+    // <layer>_chain.dxil: the layer without a barrier to its neighbours that have one too (layer_k_t.hlsl K_CHAIN)
+    std::array<Pipeline, KLayers> chain;
+    bool chained(unsigned i) const { return i > 0 && i < KLayers && chain[i].state && chain[i - 1].state; }   // no barrier before layer i
+    bool chains(unsigned i) const { return chained(i) || chained(i + 1); }                                  // runs its chain shader
+    bool hasChain = false;
     bool hasSplit = false;
     Pipeline input, output, outputRgb10, tok;
     // a compact-head package's output stages for the 40 head values an external network writes (output_k*_h40)
@@ -360,7 +365,15 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         if (portable && m.split[i].active) continue;
         try { m.network[i].create(device, shader(layer), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens), true, m.layerCbv, KLayerNames[i]); }
         catch (const std::exception& e) { throw std::runtime_error(std::string(KLayerNames[i]) + " (AMD WMMA): " + e.what()); }
+        const char* chainEnv = std::getenv("D4R_ENGINE_K_CHAIN");      // 0: a barrier before every layer
+        if (!(chainEnv && !std::strcmp(chainEnv, "0")) && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs && !m.split[i].active &&
+            fileExists(directory + "/" + layer + "_chain.dxil")) {
+            auto table = layerBindings(true, false, i == KLayers - 1 && m.dec0TokOut, true);
+            table.push_back({Bind::RwRaw});
+            m.chain[i].create(device, shader(layer + "_chain"), std::move(table), true, true, (layer + "_chain").c_str());
+        }
     }
+    for (unsigned i = 1; i < KLayers; ++i) m.hasChain = m.hasChain || m.chained(i);
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, "input_k");
     unsigned linear = 0;
     if (const char* v = std::getenv("D4R_ENGINE_K_LINEAR_LIGHTING")) linear = unsigned(std::strtoul(v, nullptr, 10));
@@ -468,6 +481,26 @@ struct Engine::Impl {
     std::array<ComPtr<ID3D12Resource>, 2> main;
     std::array<ComPtr<ID3D12Resource>, 5> skip;
     ComPtr<ID3D12Resource> splitScratch;
+    // with chained layers a buffer per layer boundary (else the two of `main` in turn), and the windows' flags
+    std::array<ComPtr<ID3D12Resource>, KLayers - 1> between;
+    ComPtr<ID3D12Resource> flags;
+    std::array<uint32_t, KLayers> flagsAt{};
+    uint32_t epoch = 0;
+    ID3D12Resource* activation(unsigned i) const {      // layer i's input, layer i - 1's output
+        return between[0] && i > 0 && i < KLayers ? between[i - 1].Get() : main[i % 2].Get();
+    }
+    std::array<uint32_t, 8> flow(unsigned i) const {    // flow.hlsli's words
+        std::array<uint32_t, 8> f{};
+        const auto& to = shape.layers[i];
+        if (model.chained(i + 1)) f[1] = flagsAt[i];
+        f[6] = uint32_t(to.w + to.sx + 7) / 8; f[7] = epoch;
+        if (model.chained(i)) {
+            const auto& from = shape.layers[i - 1];
+            f[0] = flagsAt[i - 1]; f[2] = uint32_t(from.w + from.sx + 7) / 8; f[3] = uint32_t(from.h + from.sy + 7) / 8;
+            f[4] = uint32_t(from.sx) | uint32_t(from.sy) << 16; f[5] = i <= 5 ? 1 : 2;
+        }
+        return f;
+    }
     // color: RGBA16F, or with the model's history planes the Y, Co image (RG16F) beside cg and alpha (R16F)
     struct History {
         ComPtr<ID3D12Resource> color, luma, feature, cg, alpha;
@@ -482,7 +515,8 @@ struct Engine::Impl {
     ComPtr<ID3D12Resource> final;           // the engine's own output, created on first use
     Heap heap;
     // Static descriptors: the layers' tables (plus an alternate parity table for dec0 tokOut), split layer tables, then history clear UAVs.
-    static constexpr UINT LayerSlots = 6, Dec0AltSlot = KLayers * LayerSlots, SplitSlots = 7, SplitBase = (KLayers + 1) * LayerSlots, ClearBase = SplitBase + KLayers * SplitSlots, ClearCount = 11, BindingBase = ClearBase + ClearCount;
+    static constexpr UINT LayerSlots = 6, Dec0AltSlot = KLayers * LayerSlots, SplitSlots = 7, SplitBase = (KLayers + 1) * LayerSlots, ClearBase = SplitBase + KLayers * SplitSlots, ClearCount = 11,
+                          ChainSlots = 7, ChainBase = ClearBase + ClearCount, BindingBase = ChainBase + (KLayers + 1) * ChainSlots;
     // One block per distinct set of borrowed resources (the Vulkan runtime's cached descriptor sets): exposure
     // passes 0 and 1, then input and output for each history parity (OutputStride: bindings 0 - 15).
     static constexpr UINT BlockSlots = 80, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, OutputSlot = 40, OutputStride = 16,
@@ -572,7 +606,8 @@ struct Engine::Impl {
         if (p.layerCbv) {
             UINT64 off = cbvOffset;
             if (off == UINT64_MAX) {
-                const UINT layerIdx = (table >= SplitBase && table < ClearBase) ? ((table - SplitBase) / SplitSlots)
+                const UINT layerIdx = table >= ChainBase && table < BindingBase ? std::min((table - ChainBase) / ChainSlots, KLayers - 1)
+                                    : (table >= SplitBase && table < ClearBase) ? ((table - SplitBase) / SplitSlots)
                                     : (table == Dec0AltSlot ? (KLayers - 1) : (table / LayerSlots));
                 off = model.layerParamOffset(layerIdx);
             }
@@ -694,6 +729,16 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             e.main[i] = buffer(d, capacity[i], D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         for (unsigned i = 0; i < 5; ++i)
             e.skip[i] = buffer(d, kSkipBytes(shape, i), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (e.model.hasChain) {
+            uint32_t words = 1;     // (0: none)
+            for (unsigned i = 0; i < KLayers; ++i) {
+                e.flagsAt[i] = words;
+                words += uint32_t((shape.layers[i].w + 14) / 8) * uint32_t((shape.layers[i].h + 14) / 8);
+                if (i + 1 < KLayers)
+                    e.between[i] = buffer(d, kLayerInputBytes(shape, i + 1), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            }
+            e.flags = buffer(d, UINT64(words) * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        }
         if (e.model.hasSplit) {
             UINT64 need = 256;
             for (unsigned i = 0; i < KLayers; ++i) {
@@ -732,17 +777,17 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
         const UINT s = i * Impl::LayerSlots;
         if (!e.model.layerCbv) e.bufferView(s + 0, e.params.Get(), lb[0], e.model.layerParamOffset(i), sizeof(KLayerParams));
         e.bufferView(s + 1, e.model.weights.Get(), lb[1]);
-        e.bufferView(s + 2, e.main[i % 2].Get(), lb[2]);
+        e.bufferView(s + 2, e.activation(i), lb[2]);
         e.bufferView(s + 3, i >= 6 ? e.skip[10 - i].Get() : (e.model.srvLayerInputs ? e.dummySrv.Get() : e.dummy.Get()), lb[3]);
-        e.bufferView(s + 4, e.main[(i + 1) % 2].Get(), lb[4]);
+        e.bufferView(s + 4, e.activation(i + 1), lb[4]);
         if (i == KLayers - 1 && e.model.dec0TokOut) {
             e.imageView(e.heap.cpuHandle(s + 5), e.history[1].feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             const UINT a = Impl::Dec0AltSlot;
             if (!e.model.layerCbv) e.bufferView(a + 0, e.params.Get(), lb[0], e.model.layerParamOffset(i), sizeof(KLayerParams));
             e.bufferView(a + 1, e.model.weights.Get(), lb[1]);
-            e.bufferView(a + 2, e.main[i % 2].Get(), lb[2]);
+            e.bufferView(a + 2, e.activation(i), lb[2]);
             e.bufferView(a + 3, e.skip[10 - i].Get(), lb[3]);
-            e.bufferView(a + 4, e.main[(i + 1) % 2].Get(), lb[4]);
+            e.bufferView(a + 4, e.activation(i + 1), lb[4]);
             e.imageView(e.heap.cpuHandle(a + 5), e.history[0].feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         } else {
             e.bufferView(s + 5, i < 5 ? e.skip[i].Get() : e.dummy.Get(), lb[5]);
@@ -752,11 +797,24 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             const UINT sp = Impl::SplitBase + i * Impl::SplitSlots;
             if (!e.model.layerCbv) e.bufferView(sp + 0, e.params.Get(), sb[0], e.model.layerParamOffset(i), sizeof(KLayerParams));
             e.bufferView(sp + 1, e.model.weights.Get(), sb[1]);
-            e.bufferView(sp + 2, e.main[i % 2].Get(), sb[2]);
+            e.bufferView(sp + 2, e.activation(i), sb[2]);
             e.bufferView(sp + 3, i >= 6 ? e.skip[10 - i].Get() : e.dummy.Get(), sb[3]);
-            e.bufferView(sp + 4, e.main[(i + 1) % 2].Get(), sb[4]);
+            e.bufferView(sp + 4, e.activation(i + 1), sb[4]);
             e.bufferView(sp + 5, i < 5 ? e.skip[i].Get() : e.dummy.Get(), sb[5]);
             e.bufferView(sp + 6, e.splitScratch.Get(), sb[6]);
+        }
+        if (e.model.chains(i)) {        // the layer's table and the flags; dec0 has one more for the other feature history
+            const auto copy = [&](UINT to, UINT from) {
+                for (UINT k = 1; k < Impl::LayerSlots; ++k)
+                    if (k != 5 || i != KLayers - 1 || !e.model.dec0TokOut) {
+                        ID3D12Resource* r[] = {nullptr, e.model.weights.Get(), e.activation(i), i >= 6 ? e.skip[10 - i].Get() : e.dummy.Get(),
+                                               e.activation(i + 1), i < 5 ? e.skip[i].Get() : e.dummy.Get()};
+                        e.bufferView(to + k, r[k], lb[k]);
+                    } else e.imageView(e.heap.cpuHandle(to + k), e.history[from].feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+                e.bufferView(to + 6, e.flags.Get(), {Bind::RwRaw});
+            };
+            copy(Impl::ChainBase + i * Impl::ChainSlots, 1);
+            if (i == KLayers - 1) copy(Impl::ChainBase + KLayers * Impl::ChainSlots, 0);
         }
     }
     for (unsigned i = 0; i < 2; ++i) {
@@ -924,6 +982,12 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     // The offsets that follow the shape were initialized once in recordInitialize.
     for (unsigned i = 0; i < KLayers; ++i) {
         put(e.model.layerParamOffset(i), &e.shape.layers[i], sizeof(LayerShape));
+        if (e.flags) {
+            if (i == 0 && ++e.epoch == 0) e.epoch = 1;      // never the flags' initial value
+            if (!e.model.chains(i)) continue;
+            const auto flow = e.flow(i);
+            put(e.model.layerParamOffset(i) + sizeof(KLayerParams), flow.data(), sizeof(flow));
+        }
     }
     list2->WriteBufferImmediate(UINT(values.size()), values.data(), nullptr);
     const bool readParamsAfterWrite = e.model.srvParamsHead && !e.exposureOn;
@@ -1026,12 +1090,19 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         for (unsigned i = 0; i < layers; ++i) {
             D3D12_RESOURCE_BARRIER ub[2]{};
             ub[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            ub[0].UAV.pResource = e.main[i % 2].Get();
+            ub[0].UAV.pResource = e.activation(i);
             if (i >= 6) {
                 ub[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 ub[1].UAV.pResource = e.skip[10 - i].Get();
             }
-            list->ResourceBarrier(i >= 6 ? 2u : 1u, ub);
+            if (e.flags) { if (!e.model.chained(i)) uavBarrier(list); }     // (all of them: a chain reads and writes skips, too)
+            else list->ResourceBarrier(i >= 6 ? 2u : 1u, ub);
+            if (e.model.chains(i)) {
+                const UINT table = Impl::ChainBase + (i == KLayers - 1 && e.model.dec0TokOut && e.previous ? KLayers : i) * Impl::ChainSlots;
+                e.dispatch(list, e.model.chain[i], table, groups[i][0], groups[i][1]);
+                mark(4 + i);
+                continue;
+            }
             if (e.model.split[i].active) {
                 if (scratchUsed) uavBarrier(list, e.splitScratch.Get());
                 scratchUsed = true;
