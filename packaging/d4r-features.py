@@ -6,10 +6,16 @@ Generation (the game's nvngx_dlssg.dll, 2x/3x/4x) on RDNA3 and RDNA4 through d4r
 CUDA kernels for this GPU (~/.cache/nvxrt on RDNA4, ~/.cache/nvxrt-gfx11 on RDNA3), routes OptiScaler's NGX path through the DLSS-G host and sets d4r.ini
 [FrameGeneration] Backend = dlssg (d4r_boot.dll then enables its Vulkan layer at launch; no launch options). It also
 sets HwSchMode=2 in the game's Proton prefix when it finds it (some games offer DLSS-G only with hardware GPU
-scheduling). --fg off undoes the routing."""
+scheduling). --fg off undoes the routing.
+--plugin --opti-dir DIR (install.sh, with --fg dlssg): for d4r.asi, a plugin of the user's own OptiScaler, whose DLLs are
+in DIR. d4r.asi hands OptiScaler the DLSS-G host itself, so there is no NGX route and no next core, and OptiScaler.ini is
+left to d4r_asi_install.py (plugin.settings). Streamline files that are already in DIR/streamline stay, unless d4r's
+installer put them there."""
 import argparse
 import configparser
 from datetime import datetime, timezone
+import filecmp
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -98,6 +104,12 @@ def ngx_route(ini, runtime, dlssg):
     """NvngxPath for d4r's shim, or for the DLSS-G host in front of it, relative to the INI's folder"""
     target = runtime / 'fg/dlssg' / DLSSG_HOST if dlssg else runtime / 'nvngx.dll'
     return os.path.relpath(target, ini.parent).replace('/', '\\')
+
+
+def is_v10(ini):
+    """as d4r_asi_install.py tells OptiScaler v10 (Plugin API) from 0.9: its INI has RRUpscaler"""
+    return ini.is_file() and any(line.split('=', 1)[0].strip().lower() == 'rrupscaler'
+                                 for line in ini.read_text(encoding='utf-8-sig', errors='replace').splitlines() if '=' in line)
 
 
 def configure(ini, runtime, fg, fg_input, latency, optifg=False):
@@ -220,16 +232,33 @@ def gpu_target():
     return target
 
 
+def search_roots(game):
+    """the executable's folder, then its parents up to the game's install root: the folder in Steam's common/. Elsewhere
+    (Heroic, Lutris) nothing marks the root, so only out of folders that are never one (bin/x64, Binaries/Win64), and never
+    into a folder with other games, the home folder or /"""
+    roots = [game]
+    if game.parent.name == 'common':
+        return roots
+    parents = list(game.parents)[:6]
+    for n, parent in enumerate(parents):
+        if parent.parent.name == 'common':
+            return roots + parents[:n + 1]
+    folder, unreal = game, False
+    while folder.name.lower() in ('bin', 'x64', 'binaries', 'win64', 'wingdk', 'win_x64', 'retail'):
+        unreal = unreal or folder.name.lower() == 'binaries'
+        folder = folder.parent
+        roots.append(folder)
+    if unreal:   # ROOT/Project/Binaries/Win64, with the engine's plugins in ROOT/Engine
+        if (folder.parent / 'Engine').is_dir():
+            roots.append(folder.parent)
+    home = Path.home().resolve()
+    return [game] + [root for root in roots[1:] if root != home and root not in home.parents]
+
+
 def find_dlssg(game):
     """the game's nvngx_dlssg.dll: in the executable's folder tree, else up to the game's install root
     (Unreal keeps it under Engine/Plugins/.../Streamline)"""
-    roots = [game]
-    if game.parent.name != 'common':  # below the install root (Binaries/Win64): search up to that root
-        for parent in game.parents:
-            roots.append(parent)
-            if parent.parent.name == 'common' or len(roots) > 5:
-                break
-    for root in roots:
+    for root in search_roots(game):
         hits = sorted((p for p in root.rglob('nvngx_dlssg.dll')
                        if 'd4r' not in p.relative_to(root).parts and 'backup' not in str(p).lower()),
                       key=lambda p: len(p.parts))
@@ -243,15 +272,10 @@ STREAMLINE_DLLS = ('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.re
 
 def game_streamline(game):
     """the game ships Streamline's DLSS-G plugin (sl.dlss_g.dll): it drives DLSS-G itself"""
-    roots = [game] + ([p for p in game.parents][:5] if game.parent.name != 'common' else [])
-    for root in roots:
-        if root.name == 'common':
-            break
+    for root in search_roots(game):
         if any('d4r' not in x.relative_to(root).parts and 'optiscaler' not in str(x).lower()
                for x in root.rglob('sl.dlss_g.dll')):
             return True
-        if root.parent.name == 'common':
-            break
     return False
 
 
@@ -268,6 +292,27 @@ def stage_streamline(ini, src):
             raise ValueError(f'missing {src / name}')
         shutil.copy2(src / name, folder / name)
     return folder
+
+
+def place_streamline(runtime, opti_dir, src):
+    """--plugin: only what is missing there, or what d4r's installer added (d4r/installed-files.sha256)"""
+    log = runtime / 'installed-files.sha256'
+    added = log.read_text(encoding='utf-8').split() if log.is_file() else []
+    folder = opti_dir / 'streamline'
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in STREAMLINE_DLLS + ('nvngx_dlssg.dll',):
+        if not (src / name).is_file():
+            raise ValueError(f'missing {src / name}')
+        target = folder / name
+        if target.is_file():
+            if filecmp.cmp(src / name, target, shallow=False):
+                continue
+            if hashlib.sha256(target.read_bytes()).hexdigest() not in added:
+                print(f'Kept your own {target}')
+                continue
+        staged = target.with_name(name + '.d4r-tmp')
+        shutil.copy2(src / name, staged)
+        os.replace(staged, target)
 
 
 def ini_value(path, section, key, fallback=None):
@@ -314,14 +359,14 @@ def set_hags(prefix):
     return backup
 
 
-def setup_dlssg(game, runtime, dll, exact, lite, force):
+def setup_dlssg(game, runtime, dll, exact, lite, force, plugin=False):
     """everything d4r/fg/dlssg needs before the game starts; the OptiScaler route is set by configure()"""
     fg = runtime / 'fg/dlssg'
     for name in (DLSSG_HOST, 'layer/libVkLayer_nvxrt.so', 'layer/nvxrt_layer.json', 'tools/dlssg-setup'):
         if not (fg / name).is_file():
             raise ValueError(f'missing {fg / name}; this d4r package has no DLSS frame generation')
-    if not (runtime / 'nvngx.dll').is_file() or not (runtime / 'nvcuda.dll').is_file():
-        raise ValueError(f'{runtime} is not a d4r folder of the drag-in package (DLSS-G needs nvngx.dll and nvcuda.dll)')
+    if not (runtime / 'nvngx.dll').is_file() or not any((runtime / n).is_file() for n in ('nvcuda.dll.so', 'nvcuda.dll')):
+        raise ValueError(f'{runtime} is not a d4r folder of the drag-in package (DLSS-G needs nvngx.dll and nvcuda.dll.so)')
     target = gpu_target() or ''
     arch = 'gfx12' if target.startswith('gfx12') else 'gfx11' if target.startswith('gfx11') else None
     if arch is None:
@@ -340,21 +385,27 @@ def setup_dlssg(game, runtime, dll, exact, lite, force):
         env['PATH'] = f'{kit}:{env.get("PATH", "")}'
     if subprocess.run(['bash', str(fg / 'tools/dlssg-setup'), str(dll)], env=env).returncode:
         raise ValueError('kernel translation failed; nothing changed (see the message above)')
-    # a DLL from outside the game (install.sh's NVIDIA download) is copied next to the host: the install stays whole
-    if game not in dll.parents:
+    # a DLL from outside the game (install.sh's NVIDIA download) is copied next to the host: the install stays whole.
+    # So is any DLL for the plugin, whose folder need not be near the game's
+    if plugin or game not in dll.parents:
         local = fg / 'nvngx_dlssg.dll'
         if not local.is_file() or local.read_bytes() != dll.read_bytes():
             shutil.copy2(dll, local)
         dll = local
-    relative = Path(os.path.relpath(dll, game))
-    fg_path = (str(relative).replace('/', '\\') if relative.parts.count('..') <= 4
-               else 'Z:' + str(dll).replace('/', '\\'))
+    if plugin:   # the host looks beside itself first
+        fg_path, next_core = dll.name, 'none'
+    else:
+        relative = Path(os.path.relpath(dll, game))
+        fg_path = (str(relative).replace('/', '\\') if relative.parts.count('..') <= 4
+                   else 'Z:' + str(dll).replace('/', '\\'))
+        next_core = 'd4r\\d4r_dlssg_next.dll'
     (fg / 'dlssg_host.ini').write_text(
         '; written by d4r-features.py --fg dlssg. Relative paths are taken from the game executable\'s folder.\n'
         '; ArchID 0x1b0 (Blackwell) enables multi-frame generation; Lite=1 is NVIDIA\'s FG Lite (DLSS-G >= 310.9.16).\n'
-        '[Host]\nNext=d4r\\d4r_dlssg_next.dll\nFG=%s\nArchID=0x1b0\nLite=%d\nLogLevel=1\nTiming=1\nLog=1\n'
-        % (fg_path, 1 if lite else 0))
-    shutil.copy2(runtime / 'nvngx.dll', runtime / 'd4r_dlssg_next.dll')  # d4r_boot.dll keeps it current
+        '[Host]\nNext=%s\nFG=%s\nArchID=0x1b0\nLite=%d\nLogLevel=1\nTiming=1\nLog=1\n'
+        % (next_core, fg_path, 1 if lite else 0))
+    if not plugin:
+        shutil.copy2(runtime / 'nvngx.dll', runtime / 'd4r_dlssg_next.dll')  # d4r_boot.dll keeps it current
     return dll, arch, cache
 
 
@@ -397,23 +448,37 @@ def main():
     parser.add_argument('--streamline', type=Path,
                         help='dlssg: folder with Streamline\'s DLLs and nvngx_dlssg.dll (install.sh\'s NVIDIA download): '
                              'games without DLSS-G of their own get it through OptiScaler\'s DLSS-G output')
+    parser.add_argument('--plugin', action='store_true', help='dlssg: d4r is a plugin of the user\'s OptiScaler (d4r.asi)')
+    parser.add_argument('--opti-dir', type=Path, help='--plugin: OptiScaler\'s folder of DLLs ([Libraries] OptiDllPath)')
     args = parser.parse_args()
+    if args.plugin and not (args.fg == 'dlssg' and args.runtime and args.opti_dir):
+        parser.error('--plugin needs --fg dlssg, --runtime and --opti-dir')
     runtime = args.runtime or args.game / 'd4r'
     ini = args.game / 'OptiScaler.ini'
     try:
         optifg = False
+        # d4r.asi of a plugin package: it has no NGX route to change (OptiScaler 0.9's route, with --fg off/xefg/fsrfg, has)
+        if not args.plugin and (runtime.resolve().parent / 'd4r.asi').is_file() and \
+                (args.fg == 'dlssg' or is_v10(ini)):
+            raise ValueError(f'{runtime} is d4r\'s OptiScaler plugin (d4r.asi), which this would route like the full '
+                             'release; nothing changed. install.sh in that folder sets up DLSS Frame Generation (OptiScaler '
+                             'nightlies, not 0.9); other frame generation is chosen in OptiScaler\'s menu.')
         if args.fg == 'dlssg':
-            optifg = args.streamline is not None and not game_streamline(args.game.resolve())
+            optifg = args.streamline is not None and not args.plugin and not game_streamline(args.game.resolve())
             dll, arch, cache = setup_dlssg(args.game.resolve(), runtime.resolve(), args.dll, args.exact, args.lite,
-                                           args.force)
-            if args.streamline is not None:   # OptiScaler looks for Streamline there (its DLSS-G output, its checks)
+                                           args.force, args.plugin)
+            if args.plugin:
+                if args.streamline is not None:
+                    place_streamline(runtime.resolve(), args.opti_dir.resolve(), args.streamline.resolve())
+            elif args.streamline is not None:   # OptiScaler looks for Streamline there (its DLSS-G output, its checks)
                 stage_streamline(ini, args.streamline.resolve())
-        backup = configure(ini, runtime, args.fg, args.input, args.latency, optifg)
+        backup = None if args.plugin else configure(ini, runtime, args.fg, args.input, args.latency, optifg)
         set_d4r_ini(runtime, 'dlssg' if args.fg == 'dlssg' else 'off', args.exact,
                     cache if args.fg == 'dlssg' else None, args.lite)
     except (OSError, ValueError, configparser.Error) as error:
         parser.exit(1, f'{error}\n')
-    print(f'Backup: {backup}' if backup else 'Already configured.')
+    if not args.plugin:
+        print(f'Backup: {backup}' if backup else 'Already configured.')
     if args.fg == 'dlssg':
         prefix = proton_prefix(args.game.resolve())
         hags = set_hags(prefix) if prefix else None
@@ -428,6 +493,8 @@ def main():
         print('The game has no DLSS-G of its own: OptiScaler generates the frames (DLSS in the game, FG in OptiScaler\'s '
               'menu).' if optifg else
               'Start the game and enable DLSS Frame Generation (2x/3x/4x) in its settings; no launch options needed.')
+        if args.plugin:
+            return
         print('Logs: d4r/d4r_boot.log, d4r/fg/dlssg/dlssg_host.log, d4r/fg/dlssg/nvxrt.log.')
         print('After a game update replaces nvngx_dlssg.dll, run this again to translate the new kernels.')
         return

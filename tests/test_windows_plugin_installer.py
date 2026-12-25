@@ -69,7 +69,8 @@ ShowFps=true
 """
 BASE_KEYS = {'LoadAsiPlugins=auto': 'LoadAsiPlugins=true', 'Dx12Upscaler=auto': 'Dx12Upscaler=d4r',
              'RRUpscaler=auto': 'RRUpscaler=d4r'}
-LINUX_KEYS = {**BASE_KEYS, 'HookOriginalNvngxOnly=auto': 'HookOriginalNvngxOnly=true'}
+LINUX_KEYS = {**BASE_KEYS, 'HookOriginalNvngxOnly=auto': 'HookOriginalNvngxOnly=true',
+              'UseFakenvapi=auto': 'UseFakenvapi=false'}
 FG_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r', 'FGInput=auto': 'FGInput=Upscaler',
            'FGOutput=auto': 'FGOutput=DLSSG', '\nEnabled=auto': '\nEnabled=true', 'SpoofHAGS=auto': 'SpoofHAGS=true',
            'ForceReflex=auto': 'ForceReflex=2', 'LowLatencyOutput=auto': 'LowLatencyOutput=4'}

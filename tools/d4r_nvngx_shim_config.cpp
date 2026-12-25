@@ -263,7 +263,11 @@ void load_portable_config()
         g_portable.notes.push_back("cannot map the d4r folder to a Linux path");
 
     // Files of the install; NGX looks for nvngx_dlss.dll next to this DLL.
-    portable_set(L"D4R_NVCUDA_BRIDGE", dir + L"\\nvcuda.dll");
+    // The Wine bridge is an ELF module: current Wine loads those only from a name ending in .so (error 126 otherwise);
+    // installs from before that have it as nvcuda.dll.
+    const std::wstring elfBridge = dir + L"\\nvcuda.dll.so";
+    portable_set(L"D4R_NVCUDA_BRIDGE",
+                 !g_portable.nativeWindows && file_exists(elfBridge) ? elfBridge : dir + L"\\nvcuda.dll");
     const std::string core = ini_value(ini, "paths", "NgxCore");
     portable_set(L"D4R_NGX_CORE", core.empty() ? dir + L"\\ngx\\_nvngx.dll" : portable_path(core));
     portable_set(L"D4R_NGX_FEATURE_DIR", dir);

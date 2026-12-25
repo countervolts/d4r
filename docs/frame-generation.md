@@ -1,7 +1,7 @@
 # Frame generation and latency reduction (Linux/Proton)
 
 d4r's full proxy package includes OptiScaler **10.0.0-pre1**, pinned to
-[nightly-20261224](https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261224).
+[nightly-20261225](https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261225).
 This is a prerelease. Its complete `OptiScaler/` dependency folder ships with the
 package, including XeFG, XeLL, AMD FSR frame generation and Nukem's
 `dlssg_to_fsr3_amd_is_better.dll`. Upstream license files are preserved in
@@ -23,7 +23,8 @@ python3 d4r/d4r-features.py . --fg xefg --input dlssg
 Use `--input fsrfg` for native FSR 3.1 FG, `fsrfg30` for FSR 3.0, or `upscaler`
 for OptiFG. To select FSR FG output, replace `--fg xefg` with `--fg fsrfg`.
 The helper checks dependencies before changing anything, preserves SR/RR choices,
-and creates an exact INI backup. It also supports older 0.9 ASI installations.
+and creates an exact INI backup. It also supports older 0.9 ASI installations. For d4r as a plugin of
+a v10 nightly, see [the ASI plugin](#the-asi-plugin) instead.
 
 XeFG needs borderless mode and SDR/HDR10 rather than scRGB/FP16 HDR. Treat D3D12
 under Proton as requiring per-game testing. d4r's native Vulkan route has not been
@@ -79,14 +80,24 @@ fall back if that output is unavailable. It does not remove OptiScaler's hooks.
 For exact rollback, restore the printed `OptiScaler.ini.d4r-features-backup-*` file
 while the game is closed.
 
-## Existing ASI installations
+## The ASI plugin
 
-ASI add-ons keep the existing OptiScaler version, dependencies and FG choices.
-Use **Save INI** normally. Later setup runs and runtime updates leave saved
-upscaler, FG, spoofing and overlay preferences untouched. Moving the plugin
-refreshes only paths that still point to its previous location.
-For v10, retain its complete dependency folder and `Libraries.OptiDllPath`; the
-helper uses that directory even if d4r itself is in a custom plugin folder.
+The `-asi` package adds d4r to your own OptiScaler nightly and keeps its version, dependencies and
+FG choices. On RDNA3 and RDNA4 its `install.sh` sets up NVIDIA's DLSS Frame Generation (`--no-fg`
+skips it): it translates the kernels, copies `nvngx_dlssg.dll` beside the DLSS-G host in
+`d4r/fg/dlssg`, adds the Streamline DLLs that are missing in `OptiScaler/streamline`, and sets
+`Backend = dlssg` in `d4r.ini`. `d4r.asi` registers the host with OptiScaler as the `d4r` DLSS-G
+provider, so `NvngxPath` stays as it is. If no frame generation was picked in OptiScaler.ini, it sets
+`FGNvngxReplacement=d4r`, `FGInput=Upscaler`, `FGOutput=DLSSG`, `Enabled=true` and `SpoofHAGS=true`.
+If one was, it stays: to switch, pick the FG output **DLSSG** and **d4r** as the FG Nvngx replacement
+in OptiScaler's menu, save the INI and restart the game. Do not run `d4r-features.py --fg` by hand
+there: without the installer's options it sets up the proxy release's route.
+
+Use **Save INI** normally. Later setup runs and updates leave saved upscaler, FG, spoofing and
+overlay choices untouched. Keep OptiScaler's complete dependency folder.
+
+### OptiScaler 0.9
+
 For OptiScaler 0.9, pass `--runtime /path/to/plugins/d4r` and place matching
 `fakenvapi.dll`, `libxell.dll`, `libxess_fg.dll` and (for FSR FG)
 `amd_fidelityfx_framegeneration_dx12.dll` in that runtime folder with their licenses.
@@ -106,4 +117,4 @@ Upstream references:
 
 - [OptiScaler v10 changes](https://github.com/optiscaler/OptiScaler/releases/tag/nightly)
 - [OptiScaler FG setup](https://github.com/optiscaler/OptiScaler/wiki/Frame-Generation-Options)
-- [Pinned source configuration](https://github.com/optiscaler/OptiScaler/blob/d2fd6af9882fe1207a6ebf215c3fc630a380b868/OptiScaler.ini)
+- [Pinned source configuration](https://github.com/optiscaler/OptiScaler/blob/586c83c89991d3a5fd9d5d35ebe88cf48052aceb/OptiScaler.ini)

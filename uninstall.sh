@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Removes d4r from a game: beside the proxy release's d4r/ or inside the ASI's d4r/ (like install.sh).
+# Removes d4r from a game: beside the proxy release's d4r/, inside the installed ASI plugin's d4r/, or from the extracted
+# ASI package, which finds the plugin in the game you pick (like install.sh).
 # Asks for one of two kinds of uninstall:
 #   partial  d4r in this game only. The shared cache stays (~/.cache/d4r: NVIDIA's DLLs, the engine models; and the
 #            DLSS-G kernel caches), so other games with d4r keep working and installing again is quick.
@@ -22,10 +23,11 @@ usage() {
     '  --full         also delete the shared cache (~/.cache/d4r, or D4R_CACHE_DIR: NVIDIA DLLs, engine models)' \
     '                 and the DLSS-G kernel caches (~/.cache/nvxrt, ~/.cache/nvxrt-gfx11)' \
     '  --purge-cache  same as --full' \
+    '  --game DIR     ASI package: the game'"'"'s folder, when it is not above this script' \
     '  --yes          do not ask (also the behaviour without a terminal)' \
     '  --dry-run      only list what would be removed'
 }
-YES=0 KIND=ask DRY=0
+YES=0 KIND=ask DRY=0 GAME_ARG=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -33,6 +35,8 @@ while [[ $# -gt 0 ]]; do
     --partial) KIND=partial; shift ;;
     --full|--purge-cache) KIND=full; shift ;;
     --dry-run) DRY=1; shift ;;
+    --game) [[ -n "${2:-}" ]] || { usage >&2; exit 2; }; GAME_ARG=$2; shift 2 ;;
+    --game=*) GAME_ARG=${1#*=}; shift ;;
     -*) usage >&2; exit 2 ;;
     *) break ;;
   esac
@@ -42,6 +46,46 @@ ROOT=$(cd -- "${1:-$(dirname -- "${BASH_SOURCE[0]}")}" && pwd)
 RUNTIME="$ROOT/d4r"
 [[ ! -f "$ROOT/d4r.ini" ]] || RUNTIME="$ROOT"
 [[ -f "$RUNTIME/nvngx.dll" && -f "$RUNTIME/d4r.ini" ]] || fail "no d4r runtime found in $ROOT"
+PACKAGES=() GAME=''   # ASI: extracted packages inside the game folder, removed too
+if [[ -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; then
+  # run from the installed plugin (it has the install record; for OptiScaler 0.9 the files install.sh added), or from an
+  # extracted package, which may be anywhere
+  INPLACE=0
+  if [[ -f "$RUNTIME/plugin-install.txt" || -f "$RUNTIME/installed-files.sha256" ]] ||
+     { [[ -f "$RUNTIME/ngx/_nvngx.dll" ]] && ! grep -q '  d4r/ngx/_nvngx\.dll$' "$RUNTIME/package-files.sha256" 2>/dev/null; }; then INPLACE=1; fi
+  if [[ -n "$GAME_ARG" || $INPLACE == 0 ]] && [[ -f "$RUNTIME/d4r_asi_install.py" ]] && command -v python3 >/dev/null; then
+    FOUND=$(mktemp)
+    if python3 "$RUNTIME/d4r_asi_install.py" --locate "$(dirname -- "$RUNTIME")" --result "$FOUND" ${GAME_ARG:+--game "$GAME_ARG"} \
+        $( (( YES == 0 )) || echo --yes); then
+      { IFS= read -r GAME; IFS= read -r plugins; } < "$FOUND"
+      rm -f -- "$FOUND"
+      base=$(dirname -- "$RUNTIME")
+      if [[ "$plugins" != "$base" ]]; then
+        [[ "$base/" != "$GAME"/* ]] || PACKAGES+=("$base")
+        ROOT=$plugins RUNTIME="$plugins/d4r"
+      fi
+    else
+      rm -f -- "$FOUND"
+      # a plugin folder from before the record, away from its game, still goes with this; a package is not one
+      [[ -z "$GAME_ARG" && ! -f "$RUNTIME/../install.sh" ]] || exit 1
+    fi
+  fi
+  if [[ -f "$RUNTIME/plugin-install.txt" ]]; then
+    while IFS=$'\t' read -r kind f rest; do
+      if [[ "$kind" == package && -f "$f/d4r/d4r_asi_install.py" ]]; then PACKAGES+=("$f"); fi
+      if [[ "$kind" == ini && -z "$GAME" && -f "$f" ]]; then GAME=$(dirname -- "$f"); fi
+    done < "$RUNTIME/plugin-install.txt"
+  fi
+  # a loaded DLL is mapped by the game's process
+  if (( DRY == 0 )); then
+    maps=$(grep -lsF -e " $(realpath -- "$RUNTIME")/" -e " $(realpath -- "$(dirname -- "$RUNTIME")")/d4r.asi" /proc/[0-9]*/maps | head -n 1 || true)
+    if [[ -n "$maps" ]]; then
+      fail "d4r is in use (process $(basename -- "$(dirname -- "$maps")")). Close the game, then run this again. Nothing was changed."
+    fi
+  fi
+elif [[ -n "$GAME_ARG" ]]; then
+  fail '--game is for the ASI package (d4r.asi)'
+fi
 CACHE="${D4R_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/d4r}"
 
 interactive() { (( YES == 0 )) && [[ -t 0 && -t 1 ]]; }
@@ -93,9 +137,10 @@ if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; t
   MODE=asi
   PLUGIN_DIR=$(dirname -- "$RUNTIME")
   remove "$PLUGIN_DIR/d4r.asi"
-  GAME=''
+  for p in "${PACKAGES[@]}"; do remove "$p/d4r.asi"; remove "$p/d4r"; done
   d=$PLUGIN_DIR
   for _ in 1 2 3 4 5; do
+    [[ -z "$GAME" || ! -f "$GAME/d4r12core.dll" ]] || break
     if [[ -f "$d/d4r12core.dll" ]]; then GAME=$d; break; fi
     [[ "$d" != / ]] || break
     d=$(dirname -- "$d")
@@ -157,6 +202,7 @@ if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; t
   for f in "${!seen[@]}"; do
     [[ "$f" != */compatdata/* ]] || continue
     for name in Dx11Upscaler Dx12Upscaler VulkanUpscaler RRUpscaler; do plan_undo "$f" Upscalers "$name" d4r auto; done
+    plan_undo "$f" FrameGen FGNvngxReplacement d4r auto
   done
   (( ${#INIS[@]} + ${#UNDO[@]} )) || note 'no OptiScaler.ini routes to this d4r.asi (if OptiScaler fails to find DLSS, set [Libraries] NvngxPath=auto)'
   remove "$RUNTIME"
@@ -198,12 +244,15 @@ fi
 # of different versions) is d4r's if it matches any of its hashes.
 declare -A SUMS=()
 LISTED=()
-for list in "$RUNTIME/package-files.sha256" "$RUNTIME/installed-files.sha256"; do
+LISTS=("$RUNTIME/package-files.sha256" "$RUNTIME/installed-files.sha256")
+for p in "${PACKAGES[@]}"; do LISTS+=("$p/d4r/package-files.sha256"); done
+for list in "${LISTS[@]}"; do
   [[ -f "$list" ]] || continue
+  from=$(dirname -- "$(dirname -- "$list")")
   while IFS= read -r line; do
     sum=${line%%  *} path=${line#*  }
     [[ "$sum" =~ ^[0-9a-f]{64}$ && -n "$path" && "$path" != "$line" ]] || continue
-    [[ "$path" == /* ]] || path="$(dirname -- "$RUNTIME")/$path"
+    [[ "$path" == /* ]] || path="$from/$path"
     case "$path" in "$RUNTIME"|"$RUNTIME"/*) continue ;; esac   # d4r/ goes as a whole
     case "$(basename -- "$path")" in *.d4r-backup*) continue ;; esac   # the game's originals: restored above
     [[ -n "${SUMS[$path]:-}" ]] || LISTED+=("$path")
@@ -229,7 +278,8 @@ BASE=$(dirname -- "$RUNTIME")
 DIRS=()
 for path in "${LISTED[@]}"; do
   d=$(dirname -- "$path")
-  while [[ "$d" != "$BASE" && "$d" != "$GAME" && "$d" != / && "$d" == "$BASE"/* ]]; do DIRS+=("$d"); d=$(dirname -- "$d"); done
+  while [[ "$d" != "$BASE" && "$d" != "$GAME" && "$d" != / ]] &&
+        [[ "$d" == "$BASE"/* || ( $MODE == asi && -n "$GAME" && "$d" == "$GAME"/* ) ]]; do DIRS+=("$d"); d=$(dirname -- "$d"); done
 done
 
 # --- the shared caches (full uninstall) --------------------------------------------------------------------------
@@ -266,6 +316,11 @@ echo
 (( ${#REMOVE[@]} )) && { echo 'Remove:'; printf '  %s\n' "${REMOVE[@]}"; }
 for i in "${!RESTORE_TO[@]}"; do printf 'Restore the game'"'"'s own %s\n  from %s\n' "${RESTORE_TO[$i]}" "${RESTORE_FROM[$i]}"; done
 (( ${#INIS[@]} )) && { echo 'Set [Libraries] NvngxPath=auto (a backup is kept beside it) in:'; printf '  %s\n' "${INIS[@]}"; }
+# false from before the install: OptiScaler loads no plugins then, as it was
+if [[ $MODE == asi && " ${UNDO[*]} " == *$'\tPlugins\tLoadAsiPlugins\ttrue\tfalse'* ]]; then
+  others=$(find "$PLUGIN_DIR" -maxdepth 1 -iname '*.asi' | while IFS= read -r f; do [[ -n "${PLANNED[$f]:-}" ]] || basename -- "$f"; done | paste -sd, -)
+  [[ -z "$others" ]] || note "[Plugins] LoadAsiPlugins goes back to false, as it was before d4r. Set it to true if you use $others"
+fi
 (( ${#UNDO[@]} )) && {
   echo 'Set back in OptiScaler.ini (a backup is kept beside it):'
   for u in "${UNDO[@]}"; do IFS=$'\t' read -r f section key ours before <<< "$u"; echo "  [$section] $key: $ours -> $before  ($f)"; done
@@ -275,12 +330,17 @@ for i in "${!RESTORE_TO[@]}"; do printf 'Restore the game'"'"'s own %s\n  from %
 if (( DRY )); then echo 'Dry run: nothing changed.'; exit 0; fi
 ask "Uninstall d4r now ($KIND)?" y || { echo 'Nothing changed.'; exit 0; }
 
+put_ini() {   # put_ini FILE: FILE.d4r-tmp, awk's output, becomes FILE; awk ends the last line even when FILE did not
+  [[ -z "$(tail -c 1 -- "$1" | tr -d '\n')" ]] || truncate -s -1 -- "$1.d4r-tmp"
+  chmod --reference="$1" -- "$1.d4r-tmp"
+  mv -f -- "$1.d4r-tmp" "$1"
+}
 ini_reset() {   # ini_reset FILE SECTION KEY: KEY=auto in [SECTION], keeping the file's line endings
   awk -v s="[$2]" -v k="$3" '
     { line = $0; cr = (sub(/\r$/, "", line) ? "\r" : "") }
     line ~ /^[[:space:]]*\[/ { t = line; gsub(/[[:space:]]/, "", t); in_s = (tolower(t) == tolower(s)) }
     in_s && tolower(line) ~ "^[[:space:]]*" tolower(k) "[[:space:]]*=" { print k "=auto" cr; next }
-    { print }' "$1" > "$1.d4r-tmp" && mv -f -- "$1.d4r-tmp" "$1"
+    { print }' "$1" > "$1.d4r-tmp" && put_ini "$1"
 }
 for f in "${INIS[@]}"; do
   cp -p -- "$f" "$f.d4r-uninstall-backup"
@@ -308,7 +368,7 @@ for u in "${UNDO[@]}"; do
       if (tolower(n) == tolower(k) && tolower(v) == tolower(ENVIRON["OURS"])) {
         if (ENVIRON["BEFORE"] != "<missing>") print k "=" ENVIRON["BEFORE"] cr
         next } }
-    { print }' "$f" > "$f.d4r-tmp" && mv -f -- "$f.d4r-tmp" "$f"
+    { print }' "$f" > "$f.d4r-tmp" && put_ini "$f"
   echo "Set back: [$section] $key ($f)"
 done
 for i in "${!RESTORE_TO[@]}"; do

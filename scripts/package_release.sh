@@ -8,7 +8,8 @@
 # Inputs (environment):
 #   D4R_OPTISCALER   OptiScaler v10 archive (.7z/.zip) or extracted folder;
 #                    default: checksum-pinned packaging/optiscaler-release.json
-#   D4R_INSTALL_MODE proxy (default), or asi: add-on for an existing OptiScaler install
+#   D4R_INSTALL_MODE proxy (default), or asi: d4r as a plugin (d4r.asi) for the OptiScaler nightly the user has;
+#                    packaging/ASI_README.txt describes it
 #   D4R_DLSS_DLLS    colon-separated nvngx_dlss.dll files whose kernel code the native kernels accept
 #                    (required; only hashes of their PTX go into the release)
 #   D4R_ZLUDA_DIR    ZLUDA build with patches/zluda applied (libnvcuda.so)   default ~/.cache/d4r-zluda-current
@@ -90,7 +91,7 @@ if [[ "${D4R_SKIP_BUILD:-0}" != 1 ]]; then
   "$ROOT/scripts/build_d4r_nvngx_shim.sh" >/dev/null
   "$ROOT/scripts/build_wine_nvcuda_bridge.sh" >/dev/null
   "$ROOT/scripts/build_d4r_boot.sh" >/dev/null
-  [[ ! -d "$ROOT/fg/dlssg" || "$INSTALL_MODE" != proxy ]] || "$ROOT/scripts/build_dlssg.sh" >/dev/null
+  [[ ! -d "$ROOT/fg/dlssg" ]] || "$ROOT/scripts/build_dlssg.sh" >/dev/null
 fi
 
 rm -rf "$STAGE"
@@ -118,6 +119,8 @@ OPTI_BUILD="${D4R_OPTISCALER_BUILD:-$("$ROOT/scripts/build_optiscaler_linux.sh")
 python3 "$ROOT/scripts/stage_optiscaler.py" --patched "$OPTI_BUILD" --boot "$ROOT/build/d4r_boot.dll" "$OPTI" "$STAGE"
 else
   cp "$ROOT/packaging/d4r_asi_install.py" "$ROOT/packaging/plugin.settings" "$STAGE/d4r/"
+  # The in-process NVIDIA identity: nothing imports it here, d4r.asi loads it when OptiScaler loads its plugins
+  cp "$ROOT/build/d4r_boot.dll" "$STAGE/d4r/d4r_boot.dll"
   # Same NGX exports and implementation, delivered through the ASI loader.
   # A custom plugin path requires placing this file in that existing folder.
   cp "$ROOT/build/d4r_nvngx.dll" "$STAGE/d4r.asi"
@@ -133,14 +136,15 @@ fi
 
 # d4r itself
 cp "$ROOT/build/d4r_nvngx.dll" "$STAGE/d4r/nvngx.dll"
-cp "$ROOT/build/wine-nvcuda/x86_64-unix/nvcuda.dll.so" "$STAGE/d4r/nvcuda.dll"
+# an ELF module: Wine 11 loads those by path only when the name ends in .so (it registers as nvcuda.dll either way)
+cp "$ROOT/build/wine-nvcuda/x86_64-unix/nvcuda.dll.so" "$STAGE/d4r/nvcuda.dll.so"
 cp "$ZLUDA/libnvcuda.so" "$STAGE/d4r/zluda/libcuda.so"
 cp -r "$ROCM_RUNTIME/lib" "$STAGE/d4r/rocm/lib"
 "$ROOT/scripts/check_glibc_compat.sh" "${D4R_MAX_GLIBC:-2.41}" \
-  "$STAGE/d4r/nvcuda.dll" "$STAGE/d4r/zluda/libcuda.so" "$STAGE/d4r/rocm/lib/"*
-# DLSS frame generation (fg/dlssg, GPL-3.0-only; set up per game with d4r-features.py --fg dlssg): the NGX host,
+  "$STAGE/d4r/nvcuda.dll.so" "$STAGE/d4r/zluda/libcuda.so" "$STAGE/d4r/rocm/lib/"*
+# DLSS frame generation (fg/dlssg, GPL-3.0-only; set up per game by install.sh with d4r-features.py --fg dlssg): the NGX host,
 # the nvxrt Vulkan layer and the kernel translator with its RDNA4 kernels. Its sources go along, as the GPL asks.
-if [[ -d "$ROOT/fg/dlssg" && "$INSTALL_MODE" == proxy ]]; then
+if [[ -d "$ROOT/fg/dlssg" ]]; then
   SRCFG="$ROOT/fg/dlssg"
   FG="$STAGE/d4r/fg/dlssg"
   mkdir -p "$FG/layer" "$FG/tools" "$FG/source/host" "$FG/source/nvxrt"
@@ -202,14 +206,11 @@ fi
 if [[ "$INSTALL_MODE" == asi ]]; then
   cp "$ROOT/install.sh" "$STAGE/install.sh"
   chmod +x "$STAGE/install.sh"
-  cp "$ROOT/install.ps1" "$ROOT/install.cmd" "$STAGE/"
 fi
 # every variant: uninstall.sh where install.sh goes (the game folder; ASI: beside d4r.asi)
 uninstaller_dir="$STAGE"
 cp "$ROOT/uninstall.sh" "$uninstaller_dir/uninstall.sh"
 chmod +x "$uninstaller_dir/uninstall.sh"
-# the ASI add-on also runs on native Windows (install.ps1 above): its uninstaller too
-[[ "$INSTALL_MODE" != asi ]] || cp "$ROOT/uninstall.ps1" "$ROOT/uninstall.cmd" "$uninstaller_dir/"
 if [[ -n "${D4R_BUNDLE_ENGINE:-}" ]]; then
   for f in input_k.spv output_k.spv exposure_k0.spv exposure_k1.spv; do
     [[ -f "$D4R_BUNDLE_ENGINE/$f" ]] || { echo "D4R_BUNDLE_ENGINE lacks $f (run engine/compile_k.py)" >&2; exit 2; }
@@ -272,7 +273,7 @@ sed -e "s/@VERSION@/$VERSION/g" "$ROOT/packaging/D4R_README.txt" | variant | sed
 if [[ "$INSTALL_MODE" == asi ]]; then
   rm "$STAGE/D4R_README.txt"
   cp "$ROOT/packaging/ASI_README.txt" "$STAGE/d4r/README.txt"
-  printf '\nASI delivery: drop d4r.asi, d4r/ and the installer into the existing plugin folder, then run install.sh or install.ps1.\nd4r.asi is d4r/nvngx.dll renamed; install.sh / install.ps1 (beside d4r.asi, with d4r/d4r_asi_install.py) install the D3D12 pair and configure the OptiScaler.ini route.\nThe dxgi.dll / OptiScaler.ini entries above apply only to proxy packages.\nIn ASI mode install.sh, d3d12.dll and the private d4r12core.dll are inside d4r/. The forwarder loader strings are retargeted by scripts/private_d3d12_core.py without changing code addresses.\n' >> "$STAGE/d4r/source/SOURCES.txt"
+  printf '\nASI delivery: extract this package anywhere and run install.sh, which copies d4r.asi and d4r/ into the plugin folder of the OptiScaler you pick.\nd4r.asi is d4r/nvngx.dll renamed; install.sh (with d4r/d4r_asi_install.py) also installs the D3D12 pair beside the game and sets the keys of d4r/plugin.settings in OptiScaler.ini.\nThe dxgi.dll / OptiScaler.ini entries above apply only to proxy packages. d4r_boot.dll is d4r/d4r_boot.dll here, and d4r.asi loads it.\nd3d12.dll and the private d4r12core.dll are inside d4r/. The forwarder loader strings are retargeted by scripts/private_d3d12_core.py without changing code addresses.\n' >> "$STAGE/d4r/source/SOURCES.txt"
 fi
 
 # Last line of defence for the published zip: only what this variant contains, never values read from DLSS.

@@ -151,6 +151,13 @@ class OptiScalerConfigTests(unittest.TestCase):
             subprocess.run(['x86_64-w64-mingw32-gcc', '-shared', '-x', 'c', '-o', str(inputs / 'opti/OptiScaler.dll'), '-'],
                            input='__declspec(dllexport) int opti(void) { return 0; }\n', text=True, check=True)
             fixture(repo / 'build/d4r_boot.dll')
+            # DLSS frame generation's built parts and the sources that go along
+            fixture(repo / 'fg/dlssg/nvxrt/build/libVkLayer_nvxrt.so', elf.read_bytes())
+            for name in ('LICENSE', 'NOTICE', 'README.md', 'host/dlssg_host.cpp', 'host/build.sh',
+                         'host/build/nvngx.dll_dlssg_host.dll', 'nvxrt/layer.cpp', 'nvxrt/layer.h', 'nvxrt/Makefile',
+                         'nvxrt/nvxrt_layer.json', 'nvxrt/build/nvxrt_layer.json', 'nvxrt/build/nvxrt-scan',
+                         'tools/dlssg-setup', 'translator/translate.py', 't1/kernel.hsaco'):
+                fixture(repo / 'fg/dlssg' / name)
             for name in ('OptiScaler/amd_fidelityfx_loader_dx12.dll', 'OptiScaler/amd_fidelityfx_upscaler_dx12.dll',
                          'Licenses/FidelityFX_v2_LICENSE.md', 'Licenses/XeSS_LICENSE.txt',
                          'OptiScaler/libxell.dll', 'OptiScaler/libxess_fg.dll', 'OptiScaler/libxess.dll',
@@ -252,19 +259,30 @@ class OptiScalerConfigTests(unittest.TestCase):
                         else:
                             self.assertNotIn('OptiScaler.ini', archive.namelist())
                             self.assertNotIn('dxgi.dll', archive.namelist())
+                            # nothing imports the boot helper here: d4r.asi loads it from d4r/
                             self.assertNotIn('d4r_boot.dll', archive.namelist())
+                            self.assertIn('d4r/d4r_boot.dll', archive.namelist())
+                            self.assertIn('d4r/plugin.settings', archive.namelist())
                             self.assertEqual(archive.read('d4r.asi'), archive.read('d4r/nvngx.dll'))
                             self.assertIn('d4r/d4r_asi_install.py', archive.namelist())
-                            for installer in ('install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh', 'uninstall.ps1', 'uninstall.cmd'):
-                                self.assertIn(installer, archive.namelist())
                             if bundled != 'installer':
                                 self.assertFalse(any(n.endswith('.py') and n not in ('d4r/d4r-features.py', 'd4r/d4r_asi_install.py')
-                                                     for n in archive.namelist()))
+                                                     and not n.startswith('d4r/fg/dlssg/') for n in archive.namelist()))
                             self.assertIn(b'ASI add-on', archive.read('d4r/README.txt'))
-                            self.assertEqual({n.split('/')[0] for n in archive.namelist()}, {'d4r.asi', 'd4r', 'install.sh', 'install.ps1', 'install.cmd', 'uninstall.sh', 'uninstall.ps1', 'uninstall.cmd'})
+                            self.assertEqual({n.split('/')[0] for n in archive.namelist()}, {'d4r.asi', 'd4r', 'install.sh', 'uninstall.sh'})   # Windows has its own
+                            # install.sh checks the package with this list, and an update removes what left it
+                            listed = dict(reversed(line.split('  ', 1)) for line in
+                                          archive.read('d4r/package-files.sha256').decode().splitlines())
+                            self.assertEqual(set(listed), set(archive.namelist()) - {'d4r/package-files.sha256'})
                             self.assertIn('d4r/d3d12.dll', archive.namelist())
                             self.assertIn('d4r/d4r12core.dll', archive.namelist())
                             self.assertNotIn('d4r/d3d12core.dll', archive.namelist())
+                        # the CUDA bridge is an ELF module, which current Wine loads only from a name ending in .so
+                        self.assertEqual(archive.read('d4r/nvcuda.dll.so'), elf.read_bytes())
+                        self.assertNotIn('d4r/nvcuda.dll', archive.namelist())
+                        for part in ('nvngx.dll_dlssg_host.dll', 'layer/libVkLayer_nvxrt.so', 'layer/nvxrt_layer.json',
+                                     'tools/dlssg-setup', 'translator/translate.py', 'source/host/dlssg_host.cpp'):
+                            self.assertIn('d4r/fg/dlssg/' + part, archive.namelist())
                         kit = 'd4r/tools/models/'
                         self.assertEqual('d4r/tools/build-engine-models.sh' in archive.namelist(), bundled == 'installer')
                         if bundled == 'installer':
@@ -278,7 +296,7 @@ class OptiScalerConfigTests(unittest.TestCase):
                             self.assertEqual(archive.read(kit + 'bin/glslangValidator'), validator.read_bytes())
                             self.assertEqual(archive.read('d4r/licenses/glslang-LICENSE.txt'), license_path.read_bytes())
                             self.assertIn(kit + 'bin/d3d12_dlss_harness.exe', archive.namelist())
-                            self.assertFalse(any(n.endswith('.py') and n not in ('d4r/d4r-features.py', 'd4r/d4r_asi_install.py') and not n.startswith(kit)
+                            self.assertFalse(any(n.endswith('.py') and n not in ('d4r/d4r-features.py', 'd4r/d4r_asi_install.py') and not n.startswith((kit, 'd4r/fg/dlssg/'))
                                                  for n in archive.namelist()))
                             self.assertNotIn(kit + 'engine/weights.bin', archive.namelist())
                             self.assertNotIn(kit + 'engine/test_unrelated.py', archive.namelist())
@@ -325,7 +343,7 @@ class InstallCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             game = Path(temporary) / 'game with spaces'
             for name in ('Game.exe', 'dxgi.dll', 'd3d12.dll', 'd3d12core.dll', 'd4r/nvngx.dll',
-                         'd4r/nvcuda.dll', 'd4r/zluda/libcuda.so', 'd4r/d4r.ini', 'd4r/nvngx_dlss.dll',
+                         'd4r/nvcuda.dll.so', 'd4r/zluda/libcuda.so', 'd4r/d4r.ini', 'd4r/nvngx_dlss.dll',
                          'd4r/ngx/_nvngx.dll', 'd4r/rocm/lib/libamdhip64.so.7'):
                 path = game / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -373,6 +391,62 @@ class InstallCheckTests(unittest.TestCase):
             self.assertIn('OptiScaler NGX routing: NvngxPath=', result.stdout)
             self.assertNotIn('checks passed', result.stdout)
             self.assertNotEqual(result.returncode, 0)
+
+    def test_the_bridge_name_of_older_releases_is_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            game = Path(temporary)
+            (game / 'd4r').mkdir()
+            (game / 'OptiScaler.ini').write_text('[Libraries]\nNvngxPath=d4r\\nvngx.dll\n')
+            def check():
+                return subprocess.run(['sh', str(ROOT / 'packaging/d4r-check.sh'), temporary],
+                                      capture_output=True, text=True).stdout
+            self.assertRegex(check(), r'MISSING  \S*nvcuda\.dll\.so')
+            (game / 'd4r/nvcuda.dll').touch()
+            output = check()
+            self.assertNotRegex(output, r'MISSING  \S*nvcuda')
+            self.assertIn('older release', output)
+            (game / 'd4r/nvcuda.dll.so').touch()
+            self.assertNotIn('older release', check())
+
+    @unittest.skipIf(WINDOWS, 'the Linux plugin')
+    def test_plugin_route(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            game = Path(temporary).resolve() / 'my game'
+            d4r = game / 'OptiScaler/plugins/d4r'
+            for name in ('Game.exe', 'dxgi.dll', 'd3d12.dll', 'd4r12core.dll', 'OptiScaler/plugins/d4r.asi'):
+                (game / name).parent.mkdir(parents=True, exist_ok=True)
+                (game / name).touch()
+            for name in ('nvngx.dll', 'nvcuda.dll.so', 'd4r_boot.dll', 'zluda/libcuda.so', 'd4r.ini', 'nvngx_dlss.dll',
+                         'ngx/_nvngx.dll'):
+                (d4r / name).parent.mkdir(parents=True, exist_ok=True)
+                (d4r / name).touch()
+            shutil.copy2(ROOT / 'packaging/d4r-check.sh', d4r / 'd4r-check.sh')
+            ini = ('[Plugins]\nLoadAsiPlugins=true\n[Hooks]\nHookOriginalNvngxOnly=true\n'
+                   '[Upscalers]\nDx12Upscaler=d4r\nRRUpscaler=auto\n[Libraries]\nNvngxPath=auto\n')
+            def check(*args, text=ini):   # without a folder it finds the game above itself, wherever it is run from
+                (game / 'OptiScaler.ini').write_text(text)
+                return subprocess.run(['sh', str(d4r / 'd4r-check.sh'), *map(str, args)], cwd=temporary,
+                                      capture_output=True, text=True).stdout
+            for args in ((), (game,)):
+                with self.subTest(args=len(args)):
+                    output = check(*args)
+                    self.assertIn(f'd4r install in {game}\n', output)
+                    self.assertIn(f'ok       ASI plugin: {game}/OptiScaler/plugins/d4r.asi', output)
+                    self.assertIn('ok       d4r_boot.dll', output)
+                    self.assertIn('ok       [Upscalers] dx12upscaler=d4r', output)
+                    self.assertIn('note     [Upscalers] rrupscaler=auto', output)
+                    self.assertIn('No Steam launch options are needed', output)
+                    self.assertNotIn('CONFIG', output)
+                    self.assertNotIn('NvngxPath', output)   # the plugin needs no NGX route
+            self.assertIn('CONFIG   Set [Plugins] LoadAsiPlugins=true', check(text=ini.replace('AsiPlugins=true', 'AsiPlugins=false')))
+            self.assertIn('CONFIG   Set [Hooks] HookOriginalNvngxOnly=true', check(text=ini.replace('NvngxOnly=true', 'NvngxOnly=auto')))
+            fg = ini + '[FrameGen]\nEnabled=true\nFGInput=Upscaler\nFGOutput=DLSSG\n'
+            self.assertRegex(check(text=fg), r'MISSING  \S.*fg/dlssg/nvngx_dlssg\.dll')
+            (d4r / 'fg/dlssg').mkdir(parents=True)
+            (d4r / 'fg/dlssg/nvngx_dlssg.dll').touch()
+            self.assertIn('ok       DLSS Frame Generation', check(text=fg))
+            (d4r / 'd4r_boot.dll').unlink()
+            self.assertRegex(check(), r'MISSING  \S.*d4r_boot\.dll')
 
 
 if __name__ == '__main__':

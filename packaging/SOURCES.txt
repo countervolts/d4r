@@ -5,7 +5,7 @@ d4r @VERSION@: where every file in this release comes from
 
 Built from source by d4r (GPL-3.0-only, d4r/licenses/d4r-LICENSE.txt):
   d4r/nvngx.dll          NGX shim            tools/d4r_nvngx_shim.cpp in the d4r repository
-  d4r/nvcuda.dll         Wine CUDA bridge    tools/wine_nvcuda_bridge.c
+  d4r/nvcuda.dll.so      Wine CUDA bridge    tools/wine_nvcuda_bridge.c
   d4r/d4r_nvapi64.dll    optional latency NVAPI router, tools/d4r_nvapi_router.cpp
   d4r/d4r-features.py    per-game opt-in setup and exact INI backups
   d4r/kernels/           native RDNA3/RDNA4 kernels for the DLSS 4 and 4.5 network layers, kernels/k and kernels/m
@@ -52,9 +52,9 @@ Third-party software, unmodified or patched by d4r:
                          sources are Ubuntu's elfutils 0.186-1ubuntu0.1 and numactl 2.0.14-3ubuntu2 source packages.
                          Licenses: d4r/licenses/ROCm-lib*-copyright.txt
   dxgi.dll               OptiScaler 10.0.0-pre1 (GNU GPL 3.0), unmodified OptiScaler.dll renamed.
-                         Pinned nightly-20261224. Exact source, archive digest and per-file hashes:
+                         Pinned nightly-20261225. Exact source, archive digest and per-file hashes:
                          d4r/source/optiscaler.json (custom build inputs are identified separately).
-                         https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261224
+                         https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261225
                          License: d4r/licenses/OptiScaler-LICENSE-GPL-3.0.txt
   OptiScaler.ini         Upstream v10 INI with packaging/optiscaler.settings applied.
                          NvngxPath selects d4r; OptiDllPath selects the OptiScaler/ dependency folder.

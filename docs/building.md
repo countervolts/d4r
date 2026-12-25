@@ -145,20 +145,20 @@ v10 archive or extracted folder. To name a nightly without changing the stable
 version file, set `D4R_VERSION=0.1.5-nightly.20261024`. The layout and installer
 are the same as the normal release; `ExperimentalVkHip` is true by default.
 
-Set `D4R_INSTALL_MODE=asi` to build `d4r-<version>-asi.zip` for an existing
-game-local OptiScaler installation. Its top-level entries are `d4r.asi`, `d4r/`,
-`install.sh`, `install.ps1`, `install.cmd`, `uninstall.sh`, `uninstall.ps1` and `uninstall.cmd`, ready to extract into the
-configured plugin folder. It omits OptiScaler's DLL/INI and does not require
-`D4R_OPTISCALER`. Running the installer once downloads NVIDIA's DLLs, builds the models,
-and calls `d4r/d4r_asi_install.py` (`packaging/d4r_asi_install.py`), which copies the
-D3D12 pair beside the game EXE and connects OptiScaler.ini with backups: the keys in
-`packaging/plugin.settings` for an OptiScaler with Plugin API v3, the NGX route for 0.9.4.
-`InitializeASI` only logs; nothing is set up at game launch.
+Set `D4R_INSTALL_MODE=asi` to build `d4r-<version>-asi.zip`: d4r as a plugin for a stock
+OptiScaler nightly (nightly-20261224 or newer) that the user already has. Its top-level entries
+are `d4r.asi`, `d4r/`, `install.sh` and `uninstall.sh`. It holds nothing of OptiScaler and does
+not need `D4R_OPTISCALER`. The zip can be extracted anywhere. `install.sh` calls
+`d4r/d4r_asi_install.py` (`packaging/d4r_asi_install.py`), which finds the game's OptiScaler,
+checks it, copies `d4r.asi` and `d4r/` into its plugin folder, puts the D3D12 pair beside the
+game's EXE and sets the keys in `packaging/plugin.settings`, with backups. For OptiScaler 0.9.4,
+which has no Plugin API, it sets the NGX route instead. `install.sh` also downloads NVIDIA's DLLs,
+builds the models and sets up DLSS Frame Generation. At game launch `InitializeASI` loads
+`d4r\d4r_boot.dll`, so the plugin needs no Steam launch options.
 
 On Windows, `D4R_INSTALL_MODE=asi scripts/package_release_windows.sh` builds
-`d4r-<version>-windows-asi.zip`: d4r as a plugin for a stock OptiScaler nightly
-(nightly-20261224 or newer) that the user already has. It holds nothing of OptiScaler and needs
-none of the `D4R_OPTISCALER*` inputs. `install.cmd` finds the game's OptiScaler, copies `d4r.asi`
+`d4r-<version>-windows-asi.zip`, the same plugin for Windows. It needs
+none of the `D4R_OPTISCALER*` inputs either. `install.cmd` finds the game's OptiScaler, copies `d4r.asi`
 and `d4r/` into its plugin folder and sets the keys in `packaging/plugin.settings`
 (`packaging/windows/optiscaler_plugin.ps1`). `tests/test_windows_plugin_installer.py` covers the
 installer, and `tests/windows/test_asi_plugin.py` covers what `d4r.asi` registers.
@@ -229,7 +229,7 @@ Run `bash scripts/build_release_glibc241.sh` inside the container. The script ch
 Full proxy packages also require `fakenvapi.dll`, `libxell.dll`, `libxess_fg.dll`,
 `amd_fidelityfx_framegeneration_dx12.dll` and `Licenses/XeSS_LICENSE.txt` from the
 same OptiScaler release. These are staged in `d4r/`; the NVAPI router is built
-alongside the shim. ASI packages retain the existing OptiScaler dependencies.
+alongside the shim. ASI packages use the dependencies of the OptiScaler they are added to.
 See [opt-in FG and latency setup](frame-generation.md) for configuration and rollback.
 For the offscreen OptiScaler SR harness, `D4R_OPTISCALER_FEATURE_RUNTIME=/path/to/d4r`
 enables the latency router against the supplied real dependencies while leaving FG off.

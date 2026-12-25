@@ -51,9 +51,9 @@ What you need
 
 Install
 -------
-For an existing game-local OptiScaler installation, the separate -asi.zip add-on
-uses its ASI loader and keeps its proxy DLL and unrelated INI settings. Follow
-that archive's d4r/README.txt: setup runs automatically when the ASI loads.
+If you already use OptiScaler, take the separate -asi.zip instead: it adds d4r to your
+OptiScaler nightly as a plugin and keeps your OptiScaler and its other settings. Extract it
+anywhere, run bash install.sh and pick the game; its d4r/README.txt has the details.
 
 1. Extract everything in this zip into the folder that holds the game's main .exe. For Unreal
    Engine games that is <game>/<Project>/Binaries/Win64/, next to <Project>-Win64-Shipping.exe.
@@ -203,7 +203,8 @@ OptiScaler only enables DLSS on NVIDIA hardware, and DLSS picks its network weig
 architecture. d4r_boot.dll, which this release's dxgi.dll (OptiScaler) loads before anything else,
 handles both inside the game: it lets Proton's NVAPI run on the AMD GPU, reports an RTX 40 series
 (Ada, AD100) GPU, and shows the AMD GPU as NVIDIA's to the game, DXGI and Vulkan the way Proton's
-WINE_HIDE_AMD_GPU does. Older releases needed the launch options
+WINE_HIDE_AMD_GPU does. GE-Proton 11-17 and newer remove NVAPI (nvapi64.dll) from the game's prefix on
+AMD GPUs; d4r_boot.dll puts that Proton's own copy back. Older releases needed the launch options
   PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 %command%
 for this; they still work and can be removed. d4r/d4r.ini [Identity] SpoofGpu = false turns d4r's
 own identity off (then the launch options are needed again). Each launch writes d4r/d4r_boot.log.
@@ -282,7 +283,7 @@ d3d12.dll that is not d4r's is kept. Clear any launch options from older release
 Licenses
 --------
 d4r is GNU General Public License, version 3 only (GPL-3.0-only). The release also contains ZLUDA (Apache 2.0 or MIT), vkd3d-proton
-(LGPL 2.1, patched) and OptiScaler 10.0.0-pre1 (GPL 3.0, unmodified; pinned nightly-20261224 prerelease). d4r/source/SOURCES.txt says where
+(LGPL 2.1, patched) and OptiScaler 10.0.0-pre1 (GPL 3.0, unmodified; pinned nightly-20261225 prerelease). d4r/source/SOURCES.txt says where
 each file comes from, and d4r/licenses has the license texts. d4r is not affiliated with NVIDIA,
 AMD or the OptiScaler project, and is provided "as is", without warranty of any kind (GPL-3.0,
 sections 15 and 16).

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Runs build/rr_backend_check.exe through a Proton build in its own prefix, against a portable d4r
-# folder (d4r.ini, d4r_nvngx.dll, nvcuda.dll, ngx/, zluda/, engine models, and
+# folder (d4r.ini, d4r_nvngx.dll, nvcuda.dll.so, ngx/, zluda/, engine models, and
 # amd_fidelityfx_denoiser_dx12.dll or nvngx_dlssd.dll for the backend under test), with the d4r
 # vkd3d-proton next to the exe.
 # The GPU is reported as NVIDIA (PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100), as d4r's games run.

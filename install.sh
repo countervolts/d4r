@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# NVIDIA installer: beside the proxy release's d4r/ or inside the ASI's d4r/.
+# NVIDIA installer: beside the proxy release's d4r/, or beside the ASI package's d4r.asi (and, once that is installed, in
+# the plugin's d4r/). For the ASI it first puts d4r into the OptiScaler of the game you pick (d4r_asi_install.py).
 # Installs NVIDIA's DLLs and then builds the native engine's models from them on this machine. Both are kept in
 # ~/.cache/d4r, so the next game's install copies them instead of downloading or building again.
 set -euo pipefail
@@ -38,7 +39,9 @@ fail() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 usage() {
   printf '%s\n' 'Usage: bash install.sh [options] [extracted-release-directory]' \
     'Default directory: the one containing this script, regardless of your working directory.' \
+    'The ASI package (d4r.asi) can be anywhere: it finds the games that have OptiScaler and asks which one.' \
     'Run it from a terminal and it asks what to do. The options answer those questions in advance:' \
+    '  --game DIR        ASI package: the game'"'"'s folder (the one with OptiScaler.ini, or one above it)' \
     '  --yes             accept every default (also the behaviour without a terminal)' \
     '  --no-engine       only the NVIDIA DLLs, no engine models (they are built by default)' \
     '  --engine-only     only the engine models (the DLLs are already installed)' \
@@ -57,11 +60,13 @@ usage() {
     'Requires Bash, curl, sha256sum, 7zz/7z/7za, python3 with numpy, and a Proton in Steam (or' \
     'D4R_PROTON=/path/to/proton-folder). No sudo needed. NVIDIA license terms apply. D4R_CACHE_DIR moves the cache.'
 }
-DO_DLLS=1 DO_ENGINE=1 EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1 DO_OPTIPATCHER=1
+DO_DLLS=1 DO_ENGINE=1 EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1 DO_OPTIPATCHER=1 GAME_ARG=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     -y|--yes) YES=1; shift ;;
+    --game) [[ -n "${2:-}" ]] || { usage >&2; exit 2; }; GAME_ARG=$2; shift 2 ;;
+    --game=*) GAME_ARG=${1#*=}; shift ;;
     --no-engine) DO_ENGINE=0; shift ;;
     --engine-only) DO_DLLS=0; DO_ENGINE=1; shift ;;
     --exact) EXACT=1; shift ;;
@@ -79,11 +84,31 @@ RUNTIME="$ROOT/d4r"
 [[ ! -f "$ROOT/d4r.ini" ]] || RUNTIME="$ROOT"
 [[ -f "$RUNTIME/nvngx.dll" && -f "$RUNTIME/d4r.ini" ]] || fail "Extract the release ZIP first; no d4r runtime found in $ROOT"
 GAME=$(dirname -- "$RUNTIME")
-if [[ -f "$ROOT/d4r.asi" ]]; then   # ASI package: the game folder is the one with OptiScaler.ini, above the plugin folder
+[[ "$RUNTIME" != "$ROOT" || ! -f "$GAME/d4r.asi" ]] || ROOT=$GAME   # run from the installed plugin's d4r/
+# ASI package: from here on ROOT is OptiScaler's plugin folder, RUNTIME the plugin's d4r/ in it, GAME the folder with
+# OptiScaler.ini and OPTI the one with OptiScaler's DLLs. With D4R_OPTISCALER_INI (an INI that is not above the plugin
+# folder) d4r.asi already is where it belongs.
+PLUGIN=0 OPTI=''
+if [[ -f "$ROOT/d4r.asi" && -z "${D4R_OPTISCALER_INI:-}" ]]; then
+  command -v python3 >/dev/null || fail 'python3 is required to set up d4r.asi.'
+  PLACED=$(mktemp)
+  python3 "$RUNTIME/d4r_asi_install.py" --place "$ROOT" --result "$PLACED" ${GAME_ARG:+--game "$GAME_ARG"} \
+    $( (( YES == 0 )) || echo --yes) || { rm -f -- "$PLACED"; exit 1; }
+  { IFS= read -r GAME; IFS= read -r ROOT; IFS= read -r OPTI; } < "$PLACED"
+  rm -f -- "$PLACED"
+  RUNTIME="$ROOT/d4r" PLUGIN=1
+elif [[ -n "$GAME_ARG" && -f "$ROOT/d4r.asi" ]]; then
+  fail "--game and D4R_OPTISCALER_INI ($D4R_OPTISCALER_INI) both say where OptiScaler is. Use one: unset D4R_OPTISCALER_INI, or leave out --game."
+elif [[ -n "$GAME_ARG" ]]; then
+  fail '--game is for the ASI package (d4r.asi). Extract this release into the game folder and run install.sh there.'
+elif [[ -f "$ROOT/d4r.asi" ]]; then
   GAME=$ROOT
   while [[ "$GAME" != / && ! -f "$GAME/OptiScaler.ini" ]]; do GAME=$(dirname -- "$GAME"); done
   [[ -f "$GAME/OptiScaler.ini" ]] || GAME=$ROOT
 fi
+# OptiScaler 0.9 has no Plugin API (nor RRUpscaler in its INI): d4r.asi runs through NvngxPath there
+ASI_LEGACY=0
+if [[ -f "$ROOT/d4r.asi" ]] && ! grep -qi '^[[:space:]]*RRUpscaler[[:space:]]*=' "${D4R_OPTISCALER_INI:-$GAME/OptiScaler.ini}" 2>/dev/null; then ASI_LEGACY=1; fi
 command -v sha256sum >/dev/null || fail 'Missing sha256sum (install coreutils).'
 valid() { [[ -f "$1" ]] && [[ $(sha256sum -- "$1" | cut -d' ' -f1) == "$2" ]]; }
 CACHE="${D4R_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/d4r}"
@@ -111,8 +136,9 @@ STAGED=''
 # the ASI's D3D12 pair, INI backups) are logged with their SHA-256 in d4r/installed-files.sha256, as the release's own
 # files are in d4r/package-files.sha256. uninstall.sh removes a logged file only while it still has that content.
 INSTALLED_LOG="$RUNTIME/installed-files.sha256"
-list_game_files() {
-  find "$GAME" -xdev -path "$RUNTIME" -prune -o \( -type f -o -type l \) -print 2>/dev/null | LC_ALL=C sort
+list_game_files() {   # and the plugin folder, when [Plugins] Path has it outside the game
+  { find "$GAME" -xdev -path "$RUNTIME" -prune -o \( -type f -o -type l \) -print 2>/dev/null
+    [[ "$PLUGIN" == 0 || "$ROOT/" == "$GAME"/* ]] || find "$ROOT" -maxdepth 1 -type f 2>/dev/null; } | LC_ALL=C sort
 }
 record() {   # record FILE...: its SHA-256 and its path (relative to the release folder, the one holding d4r/, when inside it)
   local f base
@@ -124,8 +150,19 @@ record() {   # record FILE...: its SHA-256 and its path (relative to the release
   done
 }
 list_game_files > "$TMP/files-before"
+# An update replaces files an earlier run logged (Streamline, the D3D12 pair): those are logged again with their new content
+declare -A LOGGED_BEFORE=()
+if [[ -f "$INSTALLED_LOG" ]]; then
+  while IFS= read -r line; do
+    f=${line#*  }; [[ "$f" == /* ]] || f="$(dirname -- "$RUNTIME")/$f"
+    [[ ! -f "$f" ]] || LOGGED_BEFORE[$f]=$(sha256sum < "$f")
+  done < "$INSTALLED_LOG"
+fi
 record_new_files() {
   local f
+  for f in "${!LOGGED_BEFORE[@]}"; do
+    [[ ! -f "$f" || "$(sha256sum < "$f")" == "${LOGGED_BEFORE[$f]}" ]] || record "$f"
+  done
   while IFS= read -r f; do record "$f"; done < <(list_game_files | LC_ALL=C comm -13 "$TMP/files-before" -)
 }
 trap 'record_new_files || true; [[ -z "$STAGED" ]] || rm -f -- "$STAGED"; rm -rf -- "$TMP"' EXIT
@@ -271,6 +308,15 @@ setup_fg() {
   (( DO_FG )) || return 0
   local game feat="$RUNTIME/d4r-features.py" out was_off=0 sl='' extra=()
   game=$GAME
+  if (( ASI_LEGACY )); then
+    echo 'DLSS Frame Generation: not set up. d4r.asi can only provide it to an OptiScaler with the Plugin API (the current'
+    echo '  nightlies); this one is OptiScaler 0.9.'
+    return 0
+  fi
+  if [[ -f "$ROOT/d4r.asi" ]] && (( PLUGIN == 0 )); then
+    echo 'DLSS Frame Generation: not set up, because D4R_OPTISCALER_INI is set. Run install.sh without it (--game DIR) for that.'
+    return 0
+  fi
   [[ -f "$feat" && -f "$RUNTIME/fg/dlssg/nvngx.dll_dlssg_host.dll" && -f "$game/OptiScaler.ini" ]] || return 0
   command -v python3 >/dev/null || { echo 'DLSS Frame Generation: not set up (python3 is missing).'; return 0; }
   fg_gpu "$feat" || { echo 'DLSS Frame Generation: not set up (it runs on RDNA3 and RDNA4 GPUs).'; return 0; }
@@ -282,7 +328,10 @@ setup_fg() {
     echo 'DLSS Frame Generation: no NVIDIA download; using the game'"'"'s own nvngx_dlssg.dll if it has one.'
   fi
   echo 'DLSS Frame Generation: translating its kernels for this GPU (a minute or two, once per DLL)...'
+  (( PLUGIN == 0 )) || extra+=(--plugin --runtime "$RUNTIME" --opti-dir "$OPTI")
   if out=$(python3 "$feat" "$game" --fg dlssg "${extra[@]}" 2>&1); then
+    (( PLUGIN == 0 )) || python3 "$RUNTIME/d4r_asi_install.py" --fg "$ROOT" --game "$GAME" ||
+      echo 'DLSS Frame Generation: OptiScaler.ini was not updated (see above).'
     if (( was_off )); then
       # Backend only (the NGX route stays on the DLSS-G host, which passes everything through while it is off)
       python3 -c 'import importlib.util, sys
@@ -290,6 +339,11 @@ from pathlib import Path
 s = importlib.util.spec_from_file_location("f", sys.argv[1]); f = importlib.util.module_from_spec(s); s.loader.exec_module(f)
 f.set_d4r_ini(Path(sys.argv[2]), "off")' "$feat" "$RUNTIME" || true
       echo 'DLSS Frame Generation: kernels up to date; left off as d4r/d4r.ini says (Backend = dlssg turns it on).'
+    elif (( PLUGIN )); then
+      echo 'DLSS Frame Generation: ready. Select DLSS in the game, then turn on frame generation in OptiScaler'"'"'s menu (Insert).'
+      ! grep '^Kept your own' <<<"$out" || true
+      ! grep '^Proton prefix not found' <<<"$out" || true
+      echo "  $RUNTIME/d4r.ini [FrameGeneration]: Model = auto (Lite on RDNA3, full on RDNA4) / full / lite, Backend = off."
     else
       if grep -q 'OptiScaler generates the frames' <<<"$out"; then
         echo 'DLSS Frame Generation: ready. The game has none of its own: select DLSS in the game, then turn on frame'
@@ -358,7 +412,12 @@ setup_optipatcher() {
   cache="$CACHE/optipatcher/OptiPatcher_v$OPTIPATCHER_VERSION.asi"
   [[ -f "$ini" && -f "$RUNTIME/d4r-features.py" ]] || return 0
   command -v python3 >/dev/null || { echo 'OptiPatcher: not installed (python3 is missing).'; return 0; }
-  if ! out=$(optipatcher_ini "$ini" dir 2>&1); then
+  # the plugin leaves an OptiPatcher that is there
+  if (( PLUGIN )) && [[ -n "$(find "$ROOT" -maxdepth 1 -type f -iname 'OptiPatcher*.asi' -print -quit)" ]]; then
+    echo 'OptiPatcher is already installed.'; return 0
+  fi
+  if (( PLUGIN )); then out=$ROOT
+  elif ! out=$(optipatcher_ini "$ini" dir 2>&1); then
     echo "OptiPatcher: not installed ($(printf '%s\n' "$out" | tail -1))."; return 0
   fi
   plugins=$out
@@ -394,14 +453,26 @@ print(f.ini_value(Path(sys.argv[2]), "Plugins", "LoadAsiPlugins", "").strip().lo
 setup_asi() {
   [[ -f "$ROOT/d4r.asi" ]] || return 0
   command -v python3 >/dev/null || fail 'python3 is required to set up d4r.asi.'
-  python3 "$RUNTIME/d4r_asi_install.py" "$ROOT" ${D4R_OPTISCALER_INI:+--ini "$D4R_OPTISCALER_INI"} || fail 'could not set up d4r.asi (see above).'
+  local where=()
+  if (( PLUGIN )); then where=(--game "$GAME"); else where=(--ini "$D4R_OPTISCALER_INI"); fi
+  python3 "$RUNTIME/d4r_asi_install.py" "$ROOT" "${where[@]}" || fail 'could not set up d4r.asi (see above).'
 }
 done_msg() {
   setup_asi
   setup_fsr_rr
   setup_optipatcher
   setup_fg
-  if [[ -f "$ROOT/d4r.asi" ]]; then
+  if (( ASI_LEGACY )); then
+    echo 'Done. Start the game and select DLSS. This is OptiScaler 0.9: if the game does not offer DLSS, set the Steam launch'
+    echo '  options that d4r/d4r-check.sh prints. An OptiScaler nightly needs none.'
+  elif (( PLUGIN )); then
+    # OptiScaler makes games offer DLSS on AMD only while it finds an nvngx_dlss.dll below its folder
+    [[ -f "$RUNTIME/nvngx_dlss.dll" ]] ||
+      echo "Warning: $RUNTIME/nvngx_dlss.dll is missing. Without it games do not offer DLSS. Run install.sh again without --engine-only."
+    echo 'Done. Start the game and choose DLSS in its settings; d4r needs no Steam launch options. OptiScaler'"'"'s menu (Insert)'
+    echo '  shows d4r as the upscaler.'
+    echo "d4r's settings: $RUNTIME/d4r.ini. To remove d4r: bash \"$RUNTIME/uninstall.sh\""
+  elif [[ -f "$ROOT/d4r.asi" ]]; then
     echo 'Done. Start the game and select DLSS; no launch options are needed.'
   elif [[ -f "$(dirname -- "$RUNTIME")/d4r_boot.dll" ]]; then
     echo 'Done. No Steam launch options are needed; select DLSS in the game (see the included README).'

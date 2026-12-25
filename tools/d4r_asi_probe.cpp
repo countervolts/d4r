@@ -36,9 +36,12 @@ int wmain(int argc, wchar_t** argv)
     auto initialize = reinterpret_cast<void (*)()>(GetProcAddress(plugin, "InitializeASI"));
     initialize();
     initialize(); // ASI initialization is idempotent.
+    // The Wine bridge is an ELF module with a .so name, the native Windows one a DLL
+    const std::wstring elf = std::wstring(argv[2]) + L"\\nvcuda.dll.so";
+    const wchar_t* bridge = GetFileAttributesW(elf.c_str()) == INVALID_FILE_ATTRIBUTES ? L"\\nvcuda.dll" : L"\\nvcuda.dll.so";
     struct Expected { const wchar_t* name; const wchar_t* suffix; };
     for (const auto& expected : {Expected{L"D4R_NGX_FEATURE_DIR", L""},
-                                Expected{L"D4R_NVCUDA_BRIDGE", L"\\nvcuda.dll"},
+                                Expected{L"D4R_NVCUDA_BRIDGE", bridge},
                                 Expected{L"D4R_NGX_CORE", L"\\ngx\\_nvngx.dll"},
                                 Expected{L"D4R_SHIM_LOG", L"\\d4r_nvngx.log"}})
     {

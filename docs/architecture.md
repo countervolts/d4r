@@ -13,7 +13,7 @@ host staging and command-buffer event synchronization; it does not use vkd3d-pro
 | OptiScaler (in GE-Proton) | external | Hooks the game's upscaler call and forwards DLSS requests to an NGX DLL (`NvngxPath`) |
 | NGX shim `d4r_nvngx.dll` | `tools/d4r_nvngx_shim.cpp` and its units (`tools/d4r_nvngx_shim_*.cpp`, sharing `tools/d4r_nvngx_shim_internal.h`) | Implements the NGX D3D12 API. Moves inputs and output between the game's D3D12 resources and CUDA, and drives the official NGX core through its CUDA API |
 | NGX core + `nvngx_dlss.dll` and optional `nvngx_dlssd.dll` | NVIDIA, supplied by you | The real DLSS: parameter handling, Super Resolution or Ray Reconstruction network selection, and CUDA kernels |
-| CUDA bridge `nvcuda.dll` | `tools/wine_nvcuda_bridge.c` | A Wine builtin whose Windows exports forward to ZLUDA's Linux `libcuda.so`, plus d4r helpers (Vulkan memory import, asynchronous 2D copies, GPU-side waits, output redirect, linear textures) |
+| CUDA bridge `nvcuda.dll.so` | `tools/wine_nvcuda_bridge.c` | A Wine builtin (an ELF module, registered as `nvcuda.dll`; Wine 11 loads one by path only when the file name ends in `.so`) whose Windows exports forward to ZLUDA's Linux `libcuda.so`, plus d4r helpers (Vulkan memory import, asynchronous 2D copies, GPU-side waits, output redirect, linear textures) |
 | ZLUDA | `patches/zluda` | CUDA driver API on HIP; compiles NVIDIA's PTX to AMDGPU code; serves native kernels in place of PTX kernels |
 | Native kernels | `kernels/` | RDNA3 implementations of the DLSS network layers and parts of texture kernels |
 | vkd3d-proton patch | `patches/vkd3d-proton` | Splits a D3D12 command list around DLSS, retains external resources through command allocator completion, and enables VK_EXT_pipeline_robustness so the engine's pipelines can opt out of buffer robustness |
@@ -85,7 +85,7 @@ The release zip (`scripts/package_release.sh`) is unpacked into the folder that 
 |---|---|
 | `dxgi.dll`, `OptiScaler.ini` | OptiScaler 0.9.4. Its INI sets DLSS as the DX12 upscaler, `NvngxPath=d4r\nvngx.dll` to select the shim explicitly, and `OptiDllPath=d4r` for the other libraries. |
 | `d3d12.dll`, `d3d12core.dll` | the d4r-patched vkd3d-proton. Proton loads DLLs from the game folder before `system32`. |
-| `d4r\nvngx.dll`, `d4r\nvcuda.dll` | the shim and the CUDA bridge |
+| `d4r\nvngx.dll`, `d4r\nvcuda.dll.so` | the shim and the CUDA bridge |
 | `d4r\zluda\libcuda.so` | ZLUDA |
 | `d4r\kernels\<gfx target>\` | native kernels and their manifest `d4r-kernels.txt` |
 | `d4r\d4r.ini` | this game's settings |
@@ -113,7 +113,11 @@ OptiScaler 0.9.4 checks a relative `NvngxPath` against the process working direc
 - `DXVK_NVAPI_ALLOW_OTHER_DRIVERS=1`, `DXVK_NVAPI_DRIVER_VERSION=99999` and `DXVK_NVAPI_GPU_ARCH=AD100` (`[Identity] GpuArch`) in the Windows environment (and msvcrt's copy), which dxvk-nvapi reads at `NvAPI_Initialize`. NGX picks its weights by GPU architecture.
 - `WINE_HIDE_AMD_GPU`: Proton's win32u reports AMD GPUs as PCI `10de:2487` in `EnumDisplayDevices` and `vkGetPhysicalDeviceProperties(2)` (driver ID and name stay RADV's). win32u reads the variable from the Unix environment at startup, which a running process cannot change (a Windows-side value does not reach it), so the boot DLL applies the same rewrite: the export tables of `user32`, `winevulkan` and `vulkan-1` (whose Vulkan exports forward to `winevulkan` on Proton 11) are pointed at jump stubs allocated above each module, already-bound import slots (OptiScaler's) are redirected, and `vkGetInstanceProcAddr` hands out wrapped property queries, so DXVK's DXGI, vkd3d-proton and dxvk-nvapi see the same IDs as under the launch option. No code of Wine's modules is changed. `WINE_HIDE_AMD_GPU=1` also goes into the Windows environment, so processes the game starts get Proton's own rewrite.
 
-Nothing changes when an NVIDIA GPU is already visible (a real one, or old launch options). `[Identity] SpoofGpu = false` (`D4R_SPOOF_GPU=0`) disables it; `d4r\d4r_boot.log` records what happened. Without the boot DLL OptiScaler's check fails and d4r is never loaded (Ghost of Tsushima, 2026-11-01: no `d4r_nvngx.log`; with it, K at Quality ran as with the launch options). The developer launcher keeps its NVAPI identity bridge. The ASI add-on uses the user's own OptiScaler and still needs the launch options.
+- `nvapi64.dll` itself. Without an NVIDIA kernel driver, GE-Proton 11-17 and newer delete it from the prefix at every launch, for every game (older ones only for a short list of games), and then NGX fails with `0xbad00002`. When it is missing, the boot DLL copies the running Proton's own dxvk-nvapi (from Wine's `WINEDLLDIR0`, `1`, ...) into `system32`, where Proton would have put it. `PROTON_DISABLE_NVAPI=1` is respected, and without d4r Proton removes the file again at the next launch.
+
+Nothing changes when an NVIDIA GPU is already visible (a real one, or old launch options). `[Identity] SpoofGpu = false` (`D4R_SPOOF_GPU=0`) disables it; `d4r\d4r_boot.log` records what happened. Without the boot DLL OptiScaler's check fails and d4r is never loaded (Ghost of Tsushima, 2026-11-01: no `d4r_nvngx.log`; with it, K at Quality ran as with the launch options). The developer launcher keeps its NVAPI identity bridge.
+
+**The ASI plugin** uses the user's own, unpatched OptiScaler, so nothing imports `d4r_boot.dll`. OptiScaler loads its plugins from its own `DllMain` and calls their `InitializeASI`; under Wine, `d4r.asi`'s loads `d4r\d4r_boot.dll` there, still before the game creates a device, so the plugin needs no launch options either. The differences from the release: OptiScaler's hooks are already in place, so the boot DLL asks `win32u` for the adapters instead of `user32`, and the DLSS-G host has no next core (`d4r.asi` serves the other features itself). `d4r.asi` registers the `d4r` providers for DLSS, Ray Reconstruction and DLSS-G through OptiScaler's Plugin API v3, so `NvngxPath` is not used. OptiScaler 0.9.4 has no such API and keeps the `NvngxPath` route.
 
 ## Logs
 

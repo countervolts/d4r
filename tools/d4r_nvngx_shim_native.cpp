@@ -1408,7 +1408,8 @@ static bool game_ships_denoiser()
     };
     BY_HANDLE_FILE_INFORMATION own = {};
     const std::wstring self = directory_of(g_selfModule);
-    const bool haveOwn = !self.empty() && identify(self + L"\\nvngx_dlssd.dll", own);
+    const bool haveOwn = (!self.empty() && identify(self + L"\\nvngx_dlssd.dll", own)) ||
+                         (!g_portable.dir.empty() && identify(g_portable.dir + L"\\nvngx_dlssd.dll", own));
     std::vector<std::wstring> folders = g.paths;
     folders.push_back(directory_of(nullptr));
     for (std::wstring folder : folders)

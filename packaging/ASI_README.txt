@@ -12,8 +12,10 @@ Linux (Proton). Use the one for your system; their d4r folders are not the same.
 What has been tested
 --------------------
 New: one tester has played it so far, Marvel's Spider-Man 2 on an RX 9060 XT with a stock
-OptiScaler nightly: Super Resolution K and Ray Reconstruction F ran. DLSS Frame Generation
-through the plugin, DirectX 11 games and Vulkan games are untested. Please report how it runs. Do not use it in games with anti-cheat: it can get an account banned.
+OptiScaler nightly on Windows: Super Resolution K and Ray Reconstruction F ran. On Linux the plugin
+has not been tested in a game yet. DLSS Frame Generation through the plugin, DirectX 11 games and
+Vulkan games are untested. Please report how it runs. Do not use it in games with anti-cheat: it can
+get an account banned.
 
 
 Windows
@@ -70,31 +72,90 @@ games with d4r share.
 
 Linux / Proton
 --------------
-You need Bash, Python 3, curl, sha256sum and 7zz, 7z or 7za, and an OptiScaler that is already set
-up in the game (dxgi.dll, winmm.dll and so on, or GE-Proton's built-in one): a current v10 nightly,
-or 0.9.4.
+You need:
+- an AMD Radeon GPU, RDNA3 or RDNA4 recommended;
+- Bash, curl, sha256sum, 7zz, 7z or 7za, Python 3 with numpy, and a Proton in Steam. ROCm is in the
+  package, and nothing needs sudo;
+- a current OptiScaler v10 nightly in the game, unchanged, set up with its setup_linux.sh:
+  https://github.com/optiscaler/OptiScaler-nightly/releases
+  The installer stops at one that cannot load d4r as a plugin. For 0.9.4 see below.
 
-1. Put d4r.asi, the d4r folder and install.sh together in OptiScaler's plugin folder, for example
-   <game>/OptiScaler/plugins/ (v10) or <game>/plugins/ (0.9.4).
-2. Close the game and run there: bash install.sh
-   It downloads and checks NVIDIA's DLLs, builds the models, copies the bundled D3D12 files
-   (d3d12.dll and d4r12core.dll) beside the game's .exe and connects OptiScaler.ini, with backups
-   (*.d4r-backup.*). For an INI that is not above the plugin folder (GE-Proton's
-   windows/system32/umu/OptiScaler.ini): D4R_OPTISCALER_INI=/path/OptiScaler.ini bash install.sh
-3. Steam launch options (tested with GE-Proton11-3):
-     PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 %command%
+Install:
+1. Close the game. Extract the whole zip anywhere, for example into the game folder.
+2. Run in the extracted folder: bash install.sh
+   Outside a game folder it lists the Steam, Heroic, Legendary and Lutris games that have
+   OptiScaler: type the game's number, or the folder that holds OptiScaler.ini. One extracted zip
+   does for all your games: run it again for the next one.
+   Without questions: bash install.sh --yes --game "/path/to/My Game"
+3. Start the game and choose DLSS in its settings. OptiScaler's menu (Insert) has a d4r tab.
+   d4r needs no Steam launch options. Old PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 ones do
+   no harm and can go.
 
-With v10 it sets the four keys above and [Plugins] Path. With 0.9.4 it points [Libraries] NvngxPath
-at d4r.asi instead.
+What install.sh does:
+- copies d4r.asi and the d4r folder into OptiScaler's plugin folder (OptiScaler/plugins, or the
+  one [Plugins] Path in OptiScaler.ini names);
+- downloads NVIDIA's DLSS files (about 1 GB, once for all games) and builds d4r's models from
+  them on your PC (once for all games);
+- copies d4r's d3d12.dll and d4r12core.dll beside the game's .exe. A file of the game's or yours
+  that they replace is kept as <name>.d4r-backup.<time>;
+- sets these keys in OptiScaler.ini, after saving a copy as OptiScaler.ini.d4r-backup.<time>:
+    [Plugins]   LoadAsiPlugins=true          (OptiScaler loads no plugins without it)
+    [Upscalers] Dx12Upscaler=d4r             (only if it was auto)
+    [Upscalers] RRUpscaler=d4r               (only if it was auto)
+    [Hooks]     HookOriginalNvngxOnly=true   (only if it was auto)
+    [fakenvapi] UseFakenvapi=false           (only if it was auto)
+- on RDNA3 and RDNA4, sets up DLSS Frame Generation. It asks before it downloads NVIDIA's files for
+  it (about 263 MB, once). If you have not picked another frame generation, it also sets [FrameGen]
+  FGNvngxReplacement=d4r, FGInput=Upscaler, FGOutput=DLSSG and Enabled=true, and [Spoofing]
+  SpoofHAGS=true, and adds NVIDIA's Streamline DLLs to OptiScaler/streamline. Streamline files of
+  your own stay;
+- on RDNA3 and RDNA4, offers AMD's FSR Ray Regeneration, a second denoiser for Ray Reconstruction;
+- offers OptiPatcher, another OptiScaler plugin, which helps some games offer DLSS.
 
-- OptiScaler must not be installed as d3d12.dll: d4r brings its own. OptiScaler's nvngx.dll mode
-  loads no plugins.
-- PROTON_OPTISCALER_CONFIG values are applied again at every start: keep them in line with the keys.
+Values you chose yourself stay. If you picked another upscaler, choose "d4r" in OptiScaler's menu.
+Options: --yes (no questions), --no-fg, --no-optipatcher, --no-fsr-rr, --no-engine (no models).
+bash install.sh --help lists the rest.
+
+- OptiScaler must not be installed as d3d12.dll: d4r brings its own. dxgi.dll and winmm.dll are fine.
+- If the installer says "Proton prefix not found" and the game hides frame generation: start the
+  game once, close it and run install.sh again.
 - If you move the game, run install.sh again.
-- OptiScaler 0.9.4 only: d4r/d4r-features.py sets up its frame generation and latency options
-  (python3 d4r-features.py --help).
-- Uninstall: bash uninstall.sh (--dry-run lists the changes first). It also restores the game's own
-  d3d12.dll from its backup.
+
+Update: extract the new zip and run its install.sh. It keeps the settings you changed in d4r.ini.
+From d4r's full release: run that release's uninstall.sh first, then put the OptiScaler nightly in
+the game, then install the plugin.
+
+Settings: the d4r tab in OptiScaler's menu, or all of them in OptiScaler/plugins/d4r/d4r.ini. What
+you save in the menu wins over d4r.ini.
+
+If something does not work: sh OptiScaler/plugins/d4r/d4r-check.sh
+It lists what is missing or set wrong and changes nothing. If the plugin folder is not inside the
+game folder, give it the game's folder. The logs are in OptiScaler/plugins/d4r:
+- d4r_boot.log, written at every start: how the game was shown an NVIDIA GPU, and the frame
+  generation layer. If it is missing after a start, OptiScaler did not load d4r.
+- d4r_nvngx.log: DLSS itself.
+
+Uninstall: close the game and run bash OptiScaler/plugins/d4r/uninstall.sh (add --dry-run to only
+see what it would do). The uninstall.sh in the extracted zip works too and asks for the game. It
+removes d4r's files, puts back a d3d12.dll that d4r replaced and sets the keys above back to what
+they were, where they still have d4r's value. OptiScaler, its other settings and your other plugins
+stay, and so do the OptiScaler.ini backups. It asks whether to also delete the downloads and models
+that other games with d4r share.
+
+OptiScaler 0.9.4, which has no plugin interface:
+1. Put d4r.asi, the d4r folder and install.sh together in a plugin folder inside the game folder, for
+   example <game>/plugins/, and run bash install.sh there. It points [Libraries] NvngxPath at
+   d4r.asi and sets [Plugins] Path to that folder.
+2. Steam launch options (tested with GE-Proton11-3):
+     PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 %command%
+3. python3 d4r/d4r-features.py --help shows how to set up its frame generation and latency options.
+OptiScaler's nvngx.dll mode loads no plugins.
+
+An OptiScaler.ini that is not above the plugin folder, such as GE-Proton's own
+windows/system32/umu/OptiScaler.ini: put d4r.asi, the d4r folder and install.sh in a folder that can
+stay there and run D4R_OPTISCALER_INI=/path/OptiScaler.ini bash install.sh. It then puts d3d12.dll and
+d4r12core.dll beside that OptiScaler.ini: copy both from the d4r folder to the game's .exe yourself.
+PROTON_OPTISCALER_CONFIG values are applied again at every start: keep them in line with the keys.
 
 
 Licenses

@@ -1,11 +1,21 @@
 #!/bin/sh
 # Checks an d4r install: run it from the game folder (the one holding the game's .exe and d4r/),
 # or give that folder as the argument. It only reads files and prints what it finds.
-# usage: sh plugins/d4r/d4r-check.sh GAME_FOLDER [ROCM_DIR] (or sh d4r/d4r-check.sh for proxy installs)
+# usage: sh plugins/d4r/d4r-check.sh [GAME_FOLDER [ROCM_DIR]] (or sh d4r/d4r-check.sh for proxy installs)
+script_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)
 GAME="${1:-.}"
+# the installed plugin knows its game: the folder with OptiScaler.ini above it
+plugin=no
+if [ -f "$script_dir/../d4r.asi" ] && [ -f "$script_dir/d4r.ini" ]; then
+  plugin=yes
+  if [ $# = 0 ]; then
+    dir=$script_dir
+    while [ "$dir" != / ] && [ ! -f "$dir/OptiScaler.ini" ]; do dir=$(dirname "$dir"); done
+    [ "$dir" = / ] || GAME=$dir
+  fi
+fi
 D4R="$GAME/d4r"
 INI="${D4R_OPTISCALER_INI:-$GAME/OptiScaler.ini}"
-script_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)
 if [ -z "${D4R_OPTISCALER_INI:-}" ] && [ ! -f "$INI" ] && [ "${script_dir##*/}" = d4r ]; then
   loader_dir=$(cd "$script_dir/../.." 2>/dev/null && pwd -P)
   [ ! -f "$loader_dir/OptiScaler.ini" ] || INI="$loader_dir/OptiScaler.ini"
@@ -48,6 +58,11 @@ case "$normalized_path" in */d4r.asi) asi_backend=yes ;; esac
 if [ "$asi_backend" = yes ]; then
   asi_file=$(wine_file "$nvngx_path") || asi_file=
   D4R="$(dirname "$asi_file")/d4r"
+  plugin=no   # OptiScaler 0.9: d4r.asi through NvngxPath, not the Plugin API
+elif [ "$plugin" = yes ]; then
+  asi_backend=yes
+  D4R=$script_dir
+  asi_file=$(dirname "$script_dir")/d4r.asi
 fi
 # ROCm: the argument, else d4r.ini's RocmDir, else the bundled d4r/rocm, else D4R_ROCM_DIR, else /opt/rocm
 ini_rocm=$(sed -n 's/^[[:space:]]*RocmDir[[:space:]]*=[[:space:]]*\([^;#]*\).*/\1/p' "$D4R/d4r.ini" 2>/dev/null | tail -1 | sed 's/[[:space:]]*$//')
@@ -98,7 +113,12 @@ for f in d3d12.dll "$core_name"; do
   elif [ "$matches" -gt 1 ]; then bad "$f exists in several letter cases; keep only d4r's copy"
   else bad "$f (re-extract the d4r zip)"; fi
 done
-for f in nvcuda.dll zluda/libcuda.so d4r.ini; do
+bridge=nvcuda.dll.so
+if [ ! -f "$D4R/$bridge" ] && [ -f "$D4R/nvcuda.dll" ]; then
+  bridge=nvcuda.dll
+  note 'nvcuda.dll is from an older release: Proton 11 only loads it as nvcuda.dll.so (update d4r)'
+fi
+for f in "$bridge" zluda/libcuda.so d4r.ini; do
   [ -f "$D4R/$f" ] && ok "$D4R/$f" || bad "$D4R/$f (re-extract the d4r zip)"
 done
 [ "$asi_backend" = yes ] || { [ -f "$GAME/d4r/nvngx.dll" ] && ok d4r/nvngx.dll || bad 'd4r/nvngx.dll (re-extract the d4r zip)'; }
@@ -109,7 +129,20 @@ if [ -f "$INI" ]; then
   # by developer launches); do not accept an arbitrary nvngx.dll elsewhere.
   game_path=$(cd "$GAME" 2>/dev/null && pwd -P)
   absolute_path=$(printf 'z:%s/d4r/nvngx.dll' "$game_path" | tr '[:upper:]' '[:lower:]')
-  if [ "$asi_backend" = yes ]; then
+  if [ "$plugin" = yes ]; then
+    ok "ASI plugin: $asi_file"
+    [ -f "$D4R/d4r_boot.dll" ] && ok 'd4r_boot.dll (NVIDIA identity; no Steam launch options needed)' || bad "$D4R/d4r_boot.dll (run install.sh again)"
+    [ ! -f "$D4R/d4r_boot.log" ] || note "last launch: $(tail -n 1 "$D4R/d4r_boot.log" | tr -d '\r')"
+    boot=yes
+    load_asi=$(ini_value plugins loadasiplugins 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    [ "$load_asi" = true ] || misconfigured 'Set [Plugins] LoadAsiPlugins=true'
+    original_hook=$(ini_value hooks hookoriginalnvngxonly 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    [ "$original_hook" = true ] || misconfigured 'Set [Hooks] HookOriginalNvngxOnly=true'
+    for key in dx12upscaler rrupscaler; do
+      choice=$(ini_value upscalers $key 2>/dev/null)
+      [ "$choice" = d4r ] && ok "[Upscalers] $key=d4r" || note "[Upscalers] $key=${choice:-auto}: pick d4r in OptiScaler's menu to use it"
+    done
+  elif [ "$asi_backend" = yes ]; then
     plugins_path=$(ini_value plugins path 2>/dev/null) || plugins_path=auto
     case "$plugins_path" in auto|'') plugins_path=plugins ;; esac
     plugin_route=$(printf '%s/d4r.asi' "$plugins_path" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')
@@ -176,6 +209,8 @@ if [ "$fg_enabled" = true ]; then
           note 'XeFG requires borderless SDR/HDR10, Reflex markers and FG activation after restart' ;;
     fsrfg) feature_file ffxdx12fgpath amd_fidelityfx_framegeneration_dx12.dll
            if [ -n "$use_fake" ]; then feature_file ffxdx12path amd_fidelityfx_loader_dx12.dll; fi ;;
+    dlssg) [ "$plugin" = no ] || { [ -f "$D4R/fg/dlssg/nvngx_dlssg.dll" ] && ok 'DLSS Frame Generation (d4r/fg/dlssg)' ||
+             bad "$D4R/fg/dlssg/nvngx_dlssg.dll (run install.sh again)"; } ;;
     ''|auto|nofg) misconfigured 'FG is enabled but no FGOutput is selected' ;;
     *) note "custom FG output: $fg_output (not checked)" ;;
   esac

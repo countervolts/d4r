@@ -522,9 +522,9 @@ static bool load_denoiser_library()
     g.denoiserAttempted = true;
     ensure_portable_config();
 
-    // The core finds nvngx_dlssd.dll beside the DLL that called into it and ignores the
-    // feature search paths, so the only place worth looking is here: offering a path that
-    // could not redirect the core's own load would be claiming a selection it does not have.
+    // The core finds nvngx_dlssd.dll beside the DLL that called into it, so that is the place to
+    // look. The plugin's d4r.asi is one folder above its files: the core loads the denoiser from
+    // d4r\\ there (a feature search path, "app ... feature dlssd snippet" in the log).
     wchar_t self[MAX_PATH] = {};
     const DWORD selfLength = GetModuleFileNameW(g_selfModule, self, MAX_PATH);
     if (selfLength == 0 || selfLength >= MAX_PATH)
@@ -534,6 +534,8 @@ static bool load_denoiser_library()
     }
     std::wstring directory(self, selfLength);
     directory.resize(directory.find_last_of(L"\\/"));
+    if (!file_exists(directory + L"\\nvngx_dlssd.dll") && !g_portable.dir.empty())
+        directory = g_portable.dir;
     g.denoiserPath = directory + L"\\nvngx_dlssd.dll";
     if (!file_exists(g.denoiserPath))
     {
@@ -3277,9 +3279,21 @@ D4R_EXPORT unsigned int NVSDK_NGX_GetSnippetVersion()
 #include "d4r_vulkan_frontend.inl"
 #include "d4r_d3d11_native.inl"
 
-// OptiScaler calls this after LoadLibrary returns, outside our DllMain. Nothing runs here but a log line: the
-// installer (install.sh / install.ps1) has already set up the D3D12 pair and OptiScaler.ini. GPU and CUDA/NGX work
-// stays lazy until NGX Init. NvngxPath must name this ASI, so backend calls reuse this module's state.
+static std::wstring asi_directory()
+{
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleFileNameW(g_selfModule, path, MAX_PATH))
+        return {};
+    std::wstring directory(path);
+    directory.resize(directory.find_last_of(L"\\/"));
+    return directory;
+}
+
+// OptiScaler calls this after LoadLibrary returns, outside our DllMain but still inside its own, before the game creates
+// a device. Under Wine that is when d4r\d4r_boot.dll sets up what the full release's OptiScaler imports it for: the
+// NVIDIA identity (instead of Steam launch options) and DLSS-G's Vulkan layer. Its DllMain does the work and is made for
+// the loader lock. The installer (install.sh / install.ps1) has already set up the D3D12 pair and OptiScaler.ini. GPU
+// and CUDA/NGX work stays lazy until NGX Init.
 
 D4R_EXPORT void InitializeASI()
 {
@@ -3288,6 +3302,14 @@ D4R_EXPORT void InitializeASI()
         wchar_t exe[MAX_PATH] = {};
         if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
         if (!d4r_asi_game_process(exe)) return;
+        if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr)
+        {
+            const std::wstring boot = asi_directory() + L"\\d4r\\d4r_boot.dll";
+            if (GetFileAttributesW(boot.c_str()) == INVALID_FILE_ATTRIBUTES)
+                logf("InitializeASI: no d4r\\d4r_boot.dll; the NVIDIA identity is left to the launch options");
+            else if (LoadLibraryW(boot.c_str()) == nullptr)
+                logf("InitializeASI: %ls did not load (%lu)", boot.c_str(), GetLastError());
+        }
         logf("InitializeASI: d4r ASI backend ready (GPU initialization deferred)");
     });
 }
@@ -3304,16 +3326,6 @@ namespace
 const OptiPluginApi* g_opti = nullptr;
 OptiPlugin* g_optiPlugin = nullptr;
 std::atomic<bool> g_rrFellBack {false};   // FSR RR was picked but did not start; d4r went back to DLSS RR
-
-std::wstring asi_directory()
-{
-    wchar_t path[MAX_PATH] = {};
-    if (!GetModuleFileNameW(g_selfModule, path, MAX_PATH))
-        return {};
-    std::wstring directory(path);
-    directory.resize(directory.find_last_of(L"\\/"));
-    return directory;
-}
 
 std::wstring dlssg_host_path() { return asi_directory() + L"\\d4r\\fg\\dlssg\\nvngx.dll_dlssg_host.dll"; }
 

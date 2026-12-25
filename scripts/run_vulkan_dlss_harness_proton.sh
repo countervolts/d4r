@@ -11,7 +11,9 @@ PROTON_DIR="$(realpath "$1")"
 RUNTIME="$(realpath "$2")"
 OUTPUT="$(realpath -m "$3")"
 shift 3
-for file in ngx/_nvngx.dll nvngx_dlss.dll nvcuda.dll zluda/libcuda.so; do
+BRIDGE=nvcuda.dll.so   # nvcuda.dll in installs from before it was renamed
+[[ -f "$RUNTIME/$BRIDGE" ]] || BRIDGE=nvcuda.dll
+for file in ngx/_nvngx.dll nvngx_dlss.dll "$BRIDGE" zluda/libcuda.so; do
   [[ -f "$RUNTIME/$file" ]] || { printf 'Missing runtime file: %s\n' "$RUNTIME/$file" >&2; exit 2; }
 done
 "$ROOT/scripts/build_vulkan_dlss_harness.sh"
@@ -24,7 +26,7 @@ export STEAM_COMPAT_DATA_PATH="${D4R_PROTON_COMPAT_DATA:-${TMPDIR:-/tmp}/d4r-vul
 mkdir -p "$STEAM_COMPAT_DATA_PATH" "$(dirname "$OUTPUT")"
 export D4R_NGX_CORE="$(winpath "$RUNTIME/ngx/_nvngx.dll")"
 export D4R_NGX_FEATURE_DIR="$(winpath "$RUNTIME")"
-export D4R_NVCUDA_BRIDGE="$(winpath "$RUNTIME/nvcuda.dll")"
+export D4R_NVCUDA_BRIDGE="$(winpath "$RUNTIME/$BRIDGE")"
 export D4R_ZLUDA_LIBCUDA="$RUNTIME/zluda/libcuda.so"
 export D4R_ZLUDA_NATIVE_DIR="${D4R_ZLUDA_NATIVE_DIR:-$RUNTIME/kernels}"
 export D4R_ROCM_DIR="${D4R_ROCM_DIR:-$RUNTIME/rocm}"

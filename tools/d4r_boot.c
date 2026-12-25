@@ -17,6 +17,7 @@
  *   way. vkGetInstanceProcAddr is wrapped so DXVK, vkd3d-proton and dxvk-nvapi receive the wrapped property
  *   queries. No code of Wine's modules is modified. WINE_HIDE_AMD_GPU=1 is also put into the Windows environment,
  *   so processes the game starts get Proton's own rewrite.
+ * - nvapi64.dll in the prefix, which GE-Proton 11-17 and newer leave out without an NVIDIA driver: see ensure_nvapi.
  *
  * Nothing is done when an NVIDIA GPU is already visible (a real one, or the launch options are still set), apart
  * from defaulting DXVK_NVAPI_GPU_ARCH when WINE_HIDE_AMD_GPU says the visible one is a hidden AMD GPU.
@@ -28,6 +29,11 @@
  * Unix-side code in the folder), which a launch wrapper did before. The host loads d4r's shim as
  * d4r\d4r_dlssg_next.dll (OptiScaler answers loads of names ending in nvngx.dll itself); that copy is refreshed
  * here from d4r\nvngx.dll, before OptiScaler's file hooks exist.
+ *
+ * As a plugin of the user's own OptiScaler (d4r.asi) nothing imports this DLL: d4r.asi loads it as d4r\d4r_boot.dll
+ * from InitializeASI. OptiScaler loads its plugins from its DllMain, so this still runs before the game creates
+ * anything; but OptiScaler's hooks are in place by then, so the adapters are asked below them (win32u), and there is
+ * no next core for the DLSS-G host (d4r.asi serves the rest itself).
  * The outcome is written to d4r\d4r_boot.log. */
 #include <windows.h>
 #include <stdarg.h>
@@ -41,7 +47,8 @@
 #define NV_VENDOR 0x10deu
 #define NV_DEVICE 0x2487u /* what Proton's WINE_HIDE_AMD_GPU reports */
 
-static wchar_t g_dir[MAX_PATH]; /* folder of this DLL (the game executable's folder) */
+static wchar_t g_dir[MAX_PATH]; /* the folder holding d4r\ (the game executable's; as a plugin, OptiScaler's plugins) */
+static int g_plugin;            /* loaded by d4r.asi, as d4r\d4r_boot.dll */
 static FILE *g_log;
 
 static void logf_(const char *fmt, ...)
@@ -367,10 +374,41 @@ static int hook_vulkan(int n, const wchar_t *dll, void *gipa_w, void *props_w, v
 
 /* ---------------------------------------------------------------- setup */
 
+/* The adapters as win32u reports them, below OptiScaler's [Spoofing] hook of user32, which would show an NVIDIA GPU
+ * already. Returns 0 when win32u has no such call. */
+static int win32u_vendor(int *amd, int *nvidia)
+{
+    /* the name ends the list, not the result: it has been a BOOL and an NTSTATUS in different Wine versions */
+    typedef LONG(WINAPI * enum_fn)(void *, DWORD, DISPLAY_DEVICEW *, DWORD);
+    HMODULE win32u = GetModuleHandleW(L"win32u.dll");
+    enum_fn enumerate = win32u ? (enum_fn)(void *)GetProcAddress(win32u, "NtUserEnumDisplayDevices") : NULL;
+    if (!enumerate)
+        return 0;
+    DISPLAY_DEVICEW dd;
+    int found = 0;
+    for (DWORD i = 0; i < 64; i++) {
+        memset(&dd, 0, sizeof(dd));
+        dd.cb = sizeof(dd);
+        enumerate(NULL, i, &dd, 0);
+        if (!dd.DeviceName[0])
+            break;
+        found = 1;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE))
+            continue;
+        if (wcsstr(dd.DeviceID, L"VEN_1002"))
+            *amd = 1;
+        if (wcsstr(dd.DeviceID, L"VEN_10DE"))
+            *nvidia = 1;
+    }
+    return found;
+}
+
 static int visible_vendor(int *amd, int *nvidia)
 {
     DISPLAY_DEVICEA dd;
     *amd = *nvidia = 0;
+    if (g_plugin && win32u_vendor(amd, nvidia))
+        return *amd || *nvidia;
     for (DWORD i = 0;; i++) {
         memset(&dd, 0, sizeof(dd));
         dd.cb = sizeof(dd);
@@ -384,6 +422,51 @@ static int visible_vendor(int *amd, int *nvidia)
             *nvidia = 1;
     }
     return *amd || *nvidia;
+}
+
+/* PROTON_FORCE_NVAPI=1 also puts dxvk-nvapi into the prefix. GE-Proton 11-17 and newer delete it from there at every
+ * launch without an NVIDIA driver, and then NGX does not start and games see no DLSS. Take it from the running Proton
+ * (Wine gives its DLL folders as WINEDLLDIR0, 1, ...), so the version always is that Proton's own. Without d4r the next
+ * launch deletes it again. */
+static void ensure_nvapi(void)
+{
+    wchar_t target[MAX_PATH + 32], staged[MAX_PATH + 64], value[8];
+    UINT length = GetSystemDirectoryW(target, MAX_PATH);
+    if (!length || length >= MAX_PATH)
+        return;
+    wcscat(target, L"\\nvapi64.dll");
+    if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES)
+        return;
+    if (GetEnvironmentVariableW(L"PROTON_DISABLE_NVAPI", value, 8) && ini_bool(value) == 1) {
+        logf_("no nvapi64.dll: PROTON_DISABLE_NVAPI is set (remove it, DLSS needs NVAPI)");
+        return;
+    }
+    static const wchar_t *const layouts[] = {L"nvapi\\x86_64-windows", L"nvapi"};
+    for (int n = 0; n < 8; n++) {
+        wchar_t name[16], dir[1024], source[1100];
+        _snwprintf(name, 16, L"WINEDLLDIR%d", n);
+        DWORD got = GetEnvironmentVariableW(name, dir, 1024);
+        if (!got || got >= 1024)
+            continue;
+        if (!wcsncmp(dir, L"\\??\\", 4))
+            dir[1] = L'\\';
+        for (int i = 0; i < 2; i++) {
+            _snwprintf(source, 1100, L"%ls\\%ls\\nvapi64.dll", dir, layouts[i]);
+            source[1099] = 0;
+            if (GetFileAttributesW(source) == INVALID_FILE_ATTRIBUTES)
+                continue;
+            /* another process of the game may be here too: only a complete file gets the name */
+            _snwprintf(staged, MAX_PATH + 64, L"%ls.d4r-%lu", target, (unsigned long)GetCurrentProcessId());
+            if (CopyFileW(source, staged, FALSE) && MoveFileExW(staged, target, MOVEFILE_REPLACE_EXISTING)) {
+                logf_("this Proton left nvapi64.dll out: added its own (%ls)", source);
+                return;
+            }
+            logf_("cannot add nvapi64.dll from %ls: error %lu (use PROTON_FORCE_NVAPI=1)", source, GetLastError());
+            DeleteFileW(staged);
+            return;
+        }
+    }
+    logf_("no nvapi64.dll in the prefix and none in this Proton: DLSS cannot start (use PROTON_FORCE_NVAPI=1)");
 }
 
 static void setup(void)
@@ -411,6 +494,7 @@ static void setup(void)
         if (env_set(L"WINE_HIDE_AMD_GPU")) {
             /* the launch options still hide the AMD GPU; only the architecture may be missing */
             env_default(L"DXVK_NVAPI_GPU_ARCH", arch);
+            ensure_nvapi();
             logf_("an NVIDIA identity is already visible (WINE_HIDE_AMD_GPU)");
         } else
             logf_("an NVIDIA GPU is visible: nothing to do");
@@ -426,6 +510,7 @@ static void setup(void)
     env_default(L"DXVK_NVAPI_DRIVER_VERSION", L"99999");
     env_default(L"DXVK_NVAPI_GPU_ARCH", arch);
     env_default(L"WINE_HIDE_AMD_GPU", L"1");
+    ensure_nvapi();
 
     HMODULE user32 = LoadLibraryW(L"user32.dll");
     real_EnumDisplayDevicesA = (EnumDisplayDevicesA_fn)patch_export(user32, "EnumDisplayDevicesA",
@@ -488,6 +573,18 @@ static int same_file_contents(const wchar_t *a, const wchar_t *b)
            CompareFileTime(&x.ftLastWriteTime, &y.ftLastWriteTime) == 0;
 }
 
+/* The Wine CUDA bridge, an ELF module: current Wine loads those only from a name ending in .so (error 126 otherwise).
+ * Installs from before that have it as nvcuda.dll. */
+static void bridge_path(wchar_t *out, size_t size)
+{
+    _snwprintf(out, size, L"%ls\\d4r\\nvcuda.dll.so", g_dir);
+    out[size - 1] = 0;
+    if (GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES) {
+        _snwprintf(out, size, L"%ls\\d4r\\nvcuda.dll", g_dir);
+        out[size - 1] = 0;
+    }
+}
+
 typedef int(WINAPI *d4rSetEnv_fn)(const char *, const char *, int);
 typedef char *(CDECL *wine_get_unix_file_name_fn)(const wchar_t *);
 
@@ -505,12 +602,12 @@ static void setup_dlssg(void)
     _snwprintf(layer, MAX_PATH + 64, L"%ls\\d4r\\fg\\dlssg\\layer\\nvxrt_layer.json", g_dir);
     _snwprintf(shim, MAX_PATH + 32, L"%ls\\d4r\\nvngx.dll", g_dir);
     _snwprintf(next, MAX_PATH + 32, L"%ls\\d4r\\d4r_dlssg_next.dll", g_dir);
-    _snwprintf(bridge, MAX_PATH + 32, L"%ls\\d4r\\nvcuda.dll", g_dir);
+    bridge_path(bridge, MAX_PATH + 32);
     if (GetFileAttributesW(layer) == INVALID_FILE_ATTRIBUTES) {
         logf_("frame generation: %ls missing (re-extract the d4r zip)", layer);
         return;
     }
-    if (!same_file_contents(shim, next)) {
+    if (!g_plugin && !same_file_contents(shim, next)) {
         BOOL ok = CopyFileW(shim, next, FALSE);
         logf_("frame generation: d4r\\d4r_dlssg_next.dll %s from d4r\\nvngx.dll", ok ? "refreshed" : "NOT refreshed");
     }
@@ -727,14 +824,20 @@ static void setup_steam_overlay(void)
     if (!_wcsicmp(mode, L"on"))
         return;
     if (_wcsicmp(mode, L"off")) {
-        wchar_t pak[MAX_PATH + 32];
-        _snwprintf(pak, MAX_PATH + 32, L"%ls\\re_chunk_000.pak", g_dir);
+        wchar_t pak[MAX_PATH + 32], game[MAX_PATH];
+        wcscpy(game, g_dir);
+        if (g_plugin && GetModuleFileNameW(NULL, game, MAX_PATH)) {
+            wchar_t *slash = wcsrchr(game, L'\\');
+            if (slash)
+                *slash = 0;
+        }
+        _snwprintf(pak, MAX_PATH + 32, L"%ls\\re_chunk_000.pak", game);
         pak[MAX_PATH + 31] = 0;
         if (GetFileAttributesW(pak) == INVALID_FILE_ATTRIBUTES)
             return;
     }
     wchar_t bridge[MAX_PATH + 32];
-    _snwprintf(bridge, MAX_PATH + 32, L"%ls\\d4r\\nvcuda.dll", g_dir);
+    bridge_path(bridge, MAX_PATH + 32);
     HMODULE module = LoadLibraryW(bridge);
     d4rSetEnv_fn set_env = module ? (d4rSetEnv_fn)(void *)GetProcAddress(module, "d4rSetEnv") : NULL;
     if (!set_env) {
@@ -814,14 +917,22 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         wchar_t *slash = wcsrchr(g_dir, L'\\');
         if (slash)
             *slash = 0;
-        /* next to d4r_nvngx.log, when the d4r folder is there */
         wchar_t path[MAX_PATH + 32];
+        /* the plugin's copy is inside d4r\ itself */
+        slash = wcsrchr(g_dir, L'\\');
+        _snwprintf(path, MAX_PATH + 32, L"%ls\\d4r.ini", g_dir);
+        path[MAX_PATH + 31] = 0;
+        if (slash && !_wcsicmp(slash + 1, L"d4r") && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+            g_plugin = 1;
+            *slash = 0;
+        }
+        /* next to d4r_nvngx.log, when the d4r folder is there */
         _snwprintf(path, MAX_PATH + 32, L"%ls\\d4r", g_dir);
         path[MAX_PATH + 31] = 0;
         DWORD attributes = GetFileAttributesW(path);
         /* GE-Proton's umu loader: OptiScaler is system32\umu\dxgi.dll, and its imports are searched in system32,
          * so this DLL sits there; d4r is next to the loaded dxgi.dll */
-        HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+        HMODULE dxgi = g_plugin ? NULL : GetModuleHandleW(L"dxgi.dll");
         if ((attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) && dxgi) {
             wchar_t other[MAX_PATH];
             DWORD m = GetModuleFileNameW(dxgi, other, MAX_PATH);
