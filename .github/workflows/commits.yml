@@ -1,0 +1,16 @@
+name: Commits
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  no-agent-credit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: sh scripts/check_commits.sh "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
