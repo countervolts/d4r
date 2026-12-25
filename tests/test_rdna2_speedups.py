@@ -13,6 +13,8 @@ from unittest import mock
 
 import numpy as np
 
+from platform_support import bash
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'engine'), str(ROOT / 'engine/rr')]
 
@@ -31,7 +33,7 @@ class BuilderTests(unittest.TestCase):
         for arch, exact, expected in (('gfx1032', 0, '--rdna2'), ('gfx1033', 0, '--rdna2'), ('gfx1032', 1, ''), ('gfx1101', 0, ''),
                                       ('gfx1201', 0, ''), ('', 0, '')):
             with self.subTest(arch=arch, exact=exact):
-                out = subprocess.run(['bash', '-euc', f'arch="{arch}"; RR_EXACT={exact}\n{rule}printf %s "${{rdna2[*]}}"'],
+                out = subprocess.run(bash('-euc', f'arch="{arch}"; RR_EXACT={exact}\n{rule}printf %s "${{rdna2[*]}}"'),
                                      capture_output=True, text=True, check=True).stdout
                 self.assertEqual(out, expected)
         for compiler in ('compile_k.py', 'compile_m.py'):

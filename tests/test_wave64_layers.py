@@ -13,6 +13,8 @@ import unittest.mock
 
 import numpy as np
 
+from platform_support import bash
+
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / 'engine'
 sys.path[:0] = [str(ENGINE), str(ENGINE / 'rr')]
@@ -62,7 +64,7 @@ class PackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / 'rr.txt').write_text('D4RR0002\nwave64 enc1 enc1_w64.spv\nwave64 enc0 enc0_w64.spv enc0_a64.spv\n'
                                               'stage enc1 enc1_m.spv 32 weights-enc1m.bin enc1.args - - - 8:0\n')
-            files = subprocess.run(['bash', '-c', function + '\nmodel_files "$1"', '-', tmp], capture_output=True,
+            files = subprocess.run(bash('-c', function + '\nmodel_files "$1"', '-', tmp), capture_output=True,
                                    text=True, check=True).stdout.split()
         self.assertEqual(sorted(files), ['enc0_a64.spv', 'enc0_w64.spv', 'enc1.args', 'enc1_m.spv', 'enc1_w64.spv', 'rr.txt',
                                          'weights-enc1m.bin'])

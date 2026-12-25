@@ -223,6 +223,7 @@ Run `bash scripts/build_release_glibc241.sh` inside the container. The script ch
 
 ## Checks
 
+- `python3 -m pytest tests -n auto` (pytest, pytest-xdist, numpy) runs every test. GitHub runs the ones that need no GPU on Linux and Windows for each pull request (`.github/workflows/tests.yml`), and on a fork for branches named `ci/...`. GPU tests, image comparisons and timings stay manual: a green check says nothing about picture quality or speed.
 - `python3 -m unittest discover -s tests -v` includes OptiScaler INI generation, full/clean package staging and NGX-routing checker regressions. Package tests use fixture binaries and GPU-build stand-ins; real DLL loading still needs the OptiScaler/Proton harness.
 
 Full proxy packages also require `fakenvapi.dll`, `libxell.dll`, `libxess_fg.dll`,

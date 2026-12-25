@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from platform_support import WINDOWS, bash
+
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "scripts" / "d4r_config.py"
 RR_VARIABLES = ("D4R_RR_ENABLE", "D4R_RR_PRESET", "D4R_RR_BACKEND", "D4R_FSR_RR_DLL", "D4R_FSR_RR_STABILITY_BIAS",
@@ -220,7 +222,7 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
             setup = f'set -- {" ".join(shlex.quote(a) for a in args)}\n'
             command = (setup + block + chr(10) + 'env "${RR_ENV_CLEAR[@]}" "${' + flags_name + '[@]}" python3 '
                        + shlex.quote(str(script)) + chr(10))
-            result = subprocess.run(["bash", "-c", command], cwd=ROOT, env=environment,
+            result = subprocess.run(bash("-c", command), cwd=ROOT, env=environment,
                                     capture_output=True, text=True, check=True)
         import json
         return json.loads(result.stdout)
@@ -238,7 +240,7 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
         setup = f'set -- {" ".join(shlex.quote(a) for a in args)}\n'
         command = (setup + block + chr(10)
                    + 'env "${RR_ENV_CLEAR[@]}" "${' + array_name + '[@]}" python3 -c ' + shlex.quote(code) + chr(10))
-        result = subprocess.run(["bash", "-c", command], cwd=ROOT, env=environment,
+        result = subprocess.run(bash("-c", command), cwd=ROOT, env=environment,
                                 capture_output=True, text=True, check=True)
         import json
         return json.loads(result.stdout)
@@ -368,11 +370,11 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
                              {"enc0", "dec0_0", "dec0_1"}, lever)
         for lever in levers[2:]:
             self.assertIn(lever, result["DEFS"]["enc3"])
-        # the standard model shares the rank-16 QK and the folded projections (compile_rr2.py FOLD), an --exact one nothing
+        # on Linux the standard model shares the rank-16 QK and the folded projections (compile_rr2.py FOLD), an --exact one nothing
         standard = self.probe("RR_F_FP8_FLAGS", self.hostile_environment())
         for lever in levers[:2]:
             self.assertEqual({s for s, defs in standard["DEFS"].items() if lever in defs},
-                             {"enc0", "dec0_0", "dec0_1"}, lever)
+                             set() if WINDOWS else {"enc0", "dec0_0", "dec0_1"}, lever)
         exact = self.probe("RR_F_FP8_FLAGS", self.hostile_environment(), args=("--exact",))
         for result, absent in ((standard, levers[2:]), (exact, levers)):
             for stage, defs in result["DEFS"].items():

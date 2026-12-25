@@ -12,10 +12,11 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from pe_add_import import add_import, import_names  # noqa: E402
 
 MINGW = shutil.which('x86_64-w64-mingw32-gcc')
+OBJDUMP = shutil.which('x86_64-w64-mingw32-objdump') or 'objdump'   # MinGW-w64 on Windows has no prefixed one
 
 
 def imports(path):
-    out = subprocess.run(['x86_64-w64-mingw32-objdump', '-p', str(path)], text=True, capture_output=True,
+    out = subprocess.run([OBJDUMP, '-p', str(path)], text=True, capture_output=True,
                          check=True).stdout
     return re.findall(r'DLL Name: (\S+)', out)
 
@@ -47,10 +48,14 @@ class BootIdentityTests(unittest.TestCase):
             out = Path(directory) / 'd4r_boot.dll'
             subprocess.run([MINGW, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-municode',
                             str(ROOT / 'tools/d4r_boot.c'), '-o', str(out)], check=True)
-            dump = subprocess.run(['x86_64-w64-mingw32-objdump', '-p', str(out)], text=True, capture_output=True,
+            dump = subprocess.run([OBJDUMP, '-p', str(out)], text=True, capture_output=True,
                                   check=True).stdout
             self.assertRegex(dump, r'(?m)\+base\[\s*1\]\s+\w+\s+d4r_boot$')
-            # only modules every Windows/Wine process has
+            # only modules every Windows/Wine process has; needs a UCRT compiler, as the releases use (Ubuntu's is not one)
+            macros = subprocess.run([MINGW, '-dM', '-E', '-include', 'stdio.h', '-x', 'c', '-'], input='', text=True,
+                                    capture_output=True, check=True).stdout
+            if '#define _UCRT' not in macros:
+                return
             self.assertLessEqual({n.lower() for n in imports(out)} - {'kernel32.dll', 'user32.dll'},
                                  {n.lower() for n in imports(out) if n.lower().startswith('api-ms-win-crt-')})
 

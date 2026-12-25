@@ -47,7 +47,7 @@ class DlssgFeatureTests(unittest.TestCase):
             cfg.read(runtime / 'd4r.ini')
             self.assertEqual(cfg['FrameGeneration']['Backend'], 'dlssg')
             self.assertEqual(cfg['FrameGeneration']['Exact'], 'false')
-            self.assertEqual(cfg['FrameGeneration']['KernelCache'], '/home/u/.cache/nvxrt-gfx11')
+            self.assertEqual(cfg['FrameGeneration']['KernelCache'], str(Path('/home/u/.cache/nvxrt-gfx11')))
             self.assertEqual(cfg['FrameGeneration']['Model'], 'auto')
             features.set_d4r_ini(runtime, 'dlssg', False, Path('/c'), lite=True)
             cfg.read(runtime / 'd4r.ini')

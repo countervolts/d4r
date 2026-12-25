@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 import unittest
 
+from platform_support import WINDOWS
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -84,6 +86,7 @@ int main() {
 }
 ''', cpp=True)
 
+    @unittest.skipIf(WINDOWS, 'the Wine bridge is Linux code (condition variables on CLOCK_MONOTONIC)')
     def test_actual_native_callback_cancellation_monotonicity_and_detached_cleanup(self):
         bridge = (ROOT / 'tools/wine_nvcuda_bridge.c').read_text()
         start = bridge.index('typedef struct', bridge.index("/* NGX's null-stream completion"))

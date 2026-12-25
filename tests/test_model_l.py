@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
+from platform_support import bash
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -70,7 +72,7 @@ class ModelLTests(unittest.TestCase):
     def test_gfx11_native_build_rejects_accuracy_and_other_architectures(self):
         for arch, accuracy in [('gfx1201','0'), ('gfx1101','1')]:
             with self.subTest(arch=arch, accuracy=accuracy), tempfile.TemporaryDirectory() as directory:
-                p=subprocess.run(['bash', str(ROOT/'kernels/build.sh'), 'm', directory],
+                p=subprocess.run(bash(str(ROOT/'kernels/build.sh'), 'm', directory),
                     env=dict(os.environ,D4R_L_GFX11='1',D4R_GPU_ARCH=arch,D4R_PREFER_ACCURACY=accuracy),
                     capture_output=True,text=True)
                 self.assertNotEqual(p.returncode,0)

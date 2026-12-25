@@ -1,0 +1,52 @@
+name: Regression tests
+
+# The tests in tests/ that need neither a GPU nor NVIDIA's files. GPU tests (D4R_RUN_GPU_TESTS), image comparisons and
+# timings need an AMD card and stay a manual step.
+on:
+  pull_request:
+  push:
+    branches: [main, 'ci/**']   # ci/...: try a change in a fork before opening a pull request
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install compilers and shader tools
+        timeout-minutes: 8
+        run: |
+          # a slow mirror: give up on a stalled download and try again
+          printf 'Acquire::Retries "3";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' | sudo tee /etc/apt/apt.conf.d/99-ci
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            glslang-tools spirv-tools libvulkan-dev
+      - run: python -m pip install -q pytest pytest-xdist numpy
+      - run: python -m pytest tests -n auto -q -rfEs --durations=5
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Vulkan headers
+        shell: bash
+        run: |
+          git clone -q --depth 1 --branch vulkan-sdk-1.4.313.0 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan"
+          echo "CPATH=$(cygpath -m "$RUNNER_TEMP/vulkan/include")" >> "$GITHUB_ENV"
+      - run: python -m pip install -q pytest pytest-xdist numpy
+      - run: python -m pytest tests -n auto -q -rfEs --durations=5

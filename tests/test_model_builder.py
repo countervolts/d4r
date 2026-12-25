@@ -66,8 +66,8 @@ class ModelBuildTests(unittest.TestCase):
             (source / 'hipnet.bin').write_bytes(b'local weight fixture')
             (source / 'hip/layer.hsaco').write_bytes(b'native code fixture')
             prefix = 'set -euo pipefail\nRUNTIME=$1/runtime; WORK=$1/work; MODEL_TOOLS=$2\n'
-            subprocess.run(['bash', '-c', prefix + function + '\nplace k "$1/built" model.json hipnet.bin hip\n',
-                            '_', temporary, str(ROOT / 'packaging/model_tools.py')], check=True,
+            subprocess.run(bash('-c', prefix + function + '\nplace k "$1/built" model.json hipnet.bin hip\n',
+                                '_', temporary, str(ROOT / 'packaging/model_tools.py')), check=True,
                            capture_output=True, text=True)
             installed = root / 'runtime/engine/k'
             self.assertEqual((installed / 'hip/layer.hsaco').read_bytes(), b'native code fixture')
@@ -123,6 +123,7 @@ class ModelBuildTests(unittest.TestCase):
             def args(arch, body, out):
                 return subprocess.check_output(bash('-c', f'gpu_arch() {{ echo {arch}; }}; arch={arch}; RUNTIME=$1; WORK=w; m=m\n'
                                                     f'{body}\necho "${{{out}[*]}}"', '_', t), text=True).strip()
+            t = Path(t).as_posix()   # as the shell sees it
             for arch in ('gfx1101', 'gfx1201'):
                 self.assertEqual(args(arch, k, 'hip_args'), f'--hip {t}/kernels/{arch}-pwin-hip --capture w/k '
                                  f'--hip-accuracy {t}/kernels/accuracy/{arch}-pwin-hip')

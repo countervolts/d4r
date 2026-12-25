@@ -17,7 +17,7 @@ class ExposureFormatTests(unittest.TestCase):
         compiler = shutil.which('c++') or str(
             ROOT / '.tools/llvm-mingw-20261020-ucrt-x86_64/bin/clang++.exe')
         source = shim_source(ROOT)
-        conversions = source[source.index('static uint16_t float_to_half('):
+        conversions = source[source.index('inline uint16_t float_to_half('):
                              source.index('// Formats whose texels')]
         program = r'''
 #include <windows.h>

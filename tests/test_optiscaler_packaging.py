@@ -15,7 +15,7 @@ import tempfile
 import unittest
 import zipfile
 
-from platform_support import bash, build_elf_library
+from platform_support import WINDOWS, bash, build_elf_library
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ROOT / 'packaging/optiscaler.settings'
@@ -88,6 +88,7 @@ class OptiScalerConfigTests(unittest.TestCase):
                 self.assertIn('exactly one [Libraries]', result.stderr)
                 self.assertFalse(output.exists())
 
+    @unittest.skipIf(WINDOWS, 'the Linux package (package_release.sh)')
     def test_full_and_clean_release_archives(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary) / 'repo'
@@ -330,7 +331,7 @@ class InstallCheckTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
             for value, good in ((r'd4r\nvngx.dll', True), ('./d4r/nvngx.dll', True),
-                                ('Z:' + str(game / 'd4r/nvngx.dll').replace('/', '\\'), True),
+                                *(() if WINDOWS else (('Z:' + str(game / 'd4r/nvngx.dll').replace('/', '\\'), True),)),
                                 ('auto', False), ('d4r', False), (r'd4r\ngx\_nvngx.dll', False),
                                 (r'C:\windows\system32\_nvngx.dll', False), ('', False)):
                 with self.subTest(value=value):
