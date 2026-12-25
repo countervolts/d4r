@@ -113,7 +113,7 @@ class KWeightTests(unittest.TestCase):
         spans = lambda e: ([(o, 1024) for key in ('qkv', 'wo', 'w1', 'w2') for o in e[key]] +
                            ([(e['head_w'], 1536), (e['head_b'], 48)] if 'head_w' in e else []))
         with unittest.mock.patch.object(compile_k, 'tensor_spans', spans):
-            packed = np.frombuffer(compile_k.wave64_weights(index, source.tobytes()), '<f2')
+            packed = np.frombuffer(compile_k.fold_ends(index, source.tobytes()), '<f2')
         self.assertEqual(packed.size, source.size)
         plain = lambda o, k, n: packed[o:o + k * n].reshape(k // 16, 16, n // 16, 16).transpose(0, 3, 2, 1).reshape(k, n)
         for name, e in kept.items():
