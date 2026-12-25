@@ -3,8 +3,7 @@
 // Against the Vulkan shader:
 //   - POST_WIDE 1 (post_1x.dxil) holds 16 x 28 input texels for a group's 16 x 32 pixels instead of 12 x 21: rendering
 //     above 3/4 of the output's size, up to DLAA's step of 2/3 texel;
-//   - AMD's D3D12 driver truncates f32 to binary16. The colours get half a place first, and a Gaussian is truncated before it
-//     is added to the weights' sum, so that sum and colours have the same weights.
+//   - AMD's D3D12 driver truncates f32 to binary16. The colours get half a place first. The sums over the texels are f32.
 #ifndef POST_WIDE
 #define POST_WIDE 0
 #endif
@@ -54,7 +53,6 @@ groupshared float XY[TEXELS];
 float2 up(float2 v) { return asfloat(asuint(v) + 0x1000u); }   // half a binary16 place
 float3 up(float3 v) { return asfloat(asuint(v) + 0x1000u); }
 uint pack2(float2 v) { v = up(v); return f32tof16(v.x) | (f32tof16(v.y) << 16); }
-float16_t2 packed2(uint w) { return asfloat16(uint16_t2(uint16_t(w), uint16_t(w >> 16))); }
 float2 unhalf(uint w) { return float2(f16tof32(w), f16tof32(w >> 16)); }
 float3 curve3(float3 l) { return log2(max(1.0 + l, LOW)) * CURVE; }
 float3 uncurve3(float3 y, float n)   // y * n, limited to [LOW, HIGH] -> L
@@ -139,12 +137,12 @@ void blend(int2 px, float2 src, float2 invIn, float ws, float3 col, float3 feat,
     out2 = curve3(mad(d, m.y, old));
 }
 
-struct Sum { float16_t2 a, b, c; float ws; };   // colour r g, colour b and feature 0, features 1 and 2; the weights
+struct Sum { float2 a, b, c; float ws; };   // colour r g, colour b and feature 0, features 1 and 2; the weights
 void texel(inout Sum s, uint4 v, float k, float u, float q, float dy)
 {
-    const float16_t h = float16_t(exp2(mad(dy, mad(dy, k, u), q)));
-    s.ws += float(h);
-    s.a = mad(packed2(v.x), h, s.a); s.b = mad(packed2(v.y), h, s.b); s.c = mad(packed2(v.z), h, s.c);
+    const float h = exp2(mad(dy, mad(dy, k, u), q));
+    s.ws += h;
+    s.a = mad(unhalf(v.x), h, s.a); s.b = mad(unhalf(v.y), h, s.b); s.c = mad(unhalf(v.z), h, s.c);
 }
 
 [WaveSize(64)]
