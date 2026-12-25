@@ -41,7 +41,9 @@ void gather64(int2 raw, out uint o[5])
         const bool flag = p.depthFlag != 0u;
         mvA = GMV(flag ? qf : qn); mvB = GMV(flag ? qn : qf); mvC = GMV(m);
     }
-    mvAOut[m] = float4(mvA, 0.0, 0.0); mvBOut[m] = float4(mvB, 0.0, 0.0); mvCOut[m] = float4(mvC, 0.0, 0.0);
+    // rounded to binary16 first, as NVIDIA's are: the store cuts the rest off
+    const uint2 ab16 = h4(float4(mvA, mvB)), c16 = h4(float4(mvC, 0.0, 0.0));
+    mvAOut[m] = float4(unhalf(ab16.x), 0.0, 0.0); mvBOut[m] = float4(unhalf(ab16.y), 0.0, 0.0); mvCOut[m] = float4(unhalf(c16.x), 0.0, 0.0);
     // how much the motion changed since the previous frame
     const float2 at = clamp(mad(mvA, p.hi2rnd, f + p.prevJitter) * renderInv, 0.5 * renderInv, (size - 0.5) * renderInv);
     const float2 dm = (mvA - prevMvTex.SampleLevel(prevMvSampler, at, 0.0).xy) * (p.hi2rnd * (p.changeScale * 540.0 / size.y));
