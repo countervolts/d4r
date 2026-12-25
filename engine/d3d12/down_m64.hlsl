@@ -48,7 +48,7 @@ float4 finalOutputValue(float4 value) { return value; }
 // the five taps of an even output coordinate; an odd one takes them mirrored
 float3 taps(float3 a, float3 b, float3 c, float3 d, float3 e)
 {
-    return mad(e, -0.038284853, mad(d, 0.37212864, mad(c, 0.6202144, mad(b, 0.087289415, a * -0.041347627))));
+    return mad(e, -0.038299560546875, mad(d, 0.3720703125, mad(c, 0.6201171875, mad(b, 0.0872802734375, a * -0.041351318359375))));
 }
 float3 unpack(uint w) { return float3(float(w & 2047u), float((w >> 11) & 2047u), float(w >> 22)); }
 
