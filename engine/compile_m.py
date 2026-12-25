@@ -281,6 +281,8 @@ def fast_dxil_stages(ldr):
         stages.append(('post_m' + tier, 'post_m64.hlsl', [f'-DTILE_W={tile}', f'-DTILE_H={tile}'] + ldr))
     for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1']), ('_e5', ['-DOUTPUT_E5B9G9R9=1'])):
         stages.append(('down_m' + store, 'down_m64.hlsl', flags + ldr))
+    # the reconstruction and the downsample in turns (rows64.hlsli)
+    stages += [(stem + '_w64_turns', source, flags + ['-DROWS_FLOW=1']) for stem, source, flags in stages if stem.startswith(('post_m', 'down_m'))]
     return stages
 
 

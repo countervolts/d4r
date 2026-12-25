@@ -156,7 +156,8 @@ struct Pipeline
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> state;
     const std::vector<Binding> *bindings = nullptr;
-    void create(ID3D12Device *device, const std::string &path, const std::vector<Binding> &table)
+    // word: a third root parameter, one 32-bit constant at b0 (rows64.hlsli)
+    void create(ID3D12Device *device, const std::string &path, const std::vector<Binding> &table, bool word = false)
     {
         bindings = &table;
         const auto dxil = slurp(path);
@@ -181,14 +182,17 @@ struct Pipeline
                 samplers.push_back(s);
             }
         }
-        D3D12_ROOT_PARAMETER p[2]{};
+        D3D12_ROOT_PARAMETER p[3]{};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         p[0].DescriptorTable = {UINT(ranges.size()), ranges.data()};
         p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; // the AGS intrinsic UAV (unused by the plain stages)
         p[1].Descriptor = {0, AgsSpace};
         p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_ROOT_SIGNATURE_DESC desc{2, p, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[2].Constants = {0, 0, 1};
+        p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC desc{word ? 3u : 2u, p, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
             throw std::runtime_error(std::string("root signature: ") +

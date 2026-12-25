@@ -42,7 +42,14 @@ SamplerState histSampler : register(s5);
 SamplerState mvCSampler : register(s8);
 RWTexture2D<float4> histOut : register(u9);     // rgba16f
 RWTexture2D<float4> halfOut : register(u10);    // rgb10_a2
+#if ROWS_FLOW       // in turns with the downsample, without a barrier
+globallycoherent
+#endif
 RWByteAddressBuffer packedOut : register(u11);
+#if ROWS_FLOW
+#define ROWS_DONE u13
+#include "rows64.hlsli"
+#endif
 static PostParams p;
 #include "head_m64.hlsli"
 
@@ -87,6 +94,9 @@ float3 history(float2 q, float2 inv)
 [WaveSize(64)] [numthreads(128, 1, 1)]
 void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
 {
+#if ROWS_FLOW
+    group.y += TURN_ROW;
+#endif
     p = params.Load<PostParams>(0u);
     const int2 lid = int2(li & 15u, li >> 4), gid = int2(group.xy) * int2(16, 8) + lid;
     const int2 origin = int2(p.hi2rnd * float2(16 * int2(group.xy))) - 2, last = p.rndSize - 1;
@@ -224,4 +234,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         const float n = (y0 + 1 < p.hiSize.y ? 2.0 : 1.0) * (gid.x + 1 < p.hiSize.x ? 2.0 : 1.0);
         halfOut[int2(gid.x, y0) >> 1] = float4(pack(both * (1.0 / n)) * PACK, 0.0);
     }
+#if ROWS_FLOW
+    rowSignal(group.y, li);
+#endif
 }

@@ -18,7 +18,13 @@ RWTexture2D<uint> outImg : register(u2);        // copied raw into the R9G9B9E5 
 #else
 RWTexture2D<float4> outImg : register(u2);
 #endif
+#if ROWS_FLOW       // in turns with the reconstruction, without a barrier
+globallycoherent RWByteAddressBuffer src : register(u3);
+#define ROWS_DONE u4
+#include "rows64.hlsli"
+#else
 ByteAddressBuffer src : register(t3);
+#endif
 groupshared float rows[TILE_H * BLOCK_X * 3];
 
 #if OUTPUT_E5B9G9R9
@@ -49,9 +55,15 @@ float3 unpack(uint w) { return float3(float(w & 2047u), float((w >> 11) & 2047u)
 void main(uint3 group : SV_GroupID, uint id : SV_GroupIndex)
 {
     const DownParams p = params.Load<DownParams>(0u);
+#if ROWS_FLOW
+    group.y += TURN_ROW;
+#endif
     const int item = int(id);
     const int2 lid = int2(id & 63u, id >> 6);
     const int2 base = int2(3 * BLOCK_X / 2, 3 * BLOCK_Y / 2) * int2(group.xy) - 2;
+#if ROWS_FLOW       // the reconstruction's rows of 16x16 pixels under the block's taps
+    rowWait(max(base.y, 0) / 16, min(base.y + TILE_H - 1, p.srcSize.y - 1) / 16, uint(p.srcSize.x + 15) / 16u, id);
+#endif
     // (16 rows of 16 segments: every invocation has one)
     {
         const int seg = item & (BLOCK_X / 4 - 1), x0 = base.x + 6 * seg, row = clamp(base.y + item / (BLOCK_X / 4), 0, p.srcSize.y - 1) * p.srcSize.x;

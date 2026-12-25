@@ -61,6 +61,9 @@ const std::vector<Binding> DownB{R, T, UT, T};
 // the fast set's (post_m64.hlsl, down_m64.hlsl): the packed picture in a buffer
 const std::vector<Binding> Post64B{R, T, T, T, T, TL, T, T, TL, UT, UT, UR, T};
 const std::vector<Binding> Down64B{R, T, UT, R};
+// the two in turns (rows64.hlsli): the packed picture and the rows' counters as coherent UAVs
+const std::vector<Binding> PostTurnB{R, T, T, T, T, TL, T, T, TL, UT, UT, UR, T, UR};
+const std::vector<Binding> DownTurnB{R, T, UT, UR, UR};
 bool set(const char* name) { const char* v = std::getenv(name); return v && *v && std::strcmp(v, "0"); }
 
 } // namespace
@@ -83,6 +86,8 @@ struct MModel::Impl {
     Pipeline tubeW2;
     uint32_t tubeW2Groups = MTubeW2Groups;
     Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, downE5, exp0, exp1, exp2;
+    // the fast set's reconstruction and downsample take turns, without a barrier (rows64.hlsli)
+    bool turns = false;
     // the input and expansion stages with the token buffers in NGX's plane layout, for an external (HIP) network; L's are
     // its input stage's block and its expansion (layer_m.hlsl PLANES, KIND 3 and 4), after the same feature slots
     Pipeline enc0Planes, dec0Planes;
@@ -215,12 +220,17 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     }
     if (m.presetL) m.enc0L.create(device, path("enc0_l"), LayerB);
     if (m.presetL && std::filesystem::exists(path("enc0_lx"))) m.enc0LX.create(device, path("enc0_lx"), Enc0LXB);
-    const auto& postB = m.fast ? Post64B : PostB; const auto& downB = m.fast ? Down64B : DownB;
-    m.post.create(device, path(po + w), postB); m.postQ.create(device, path(po + "_q" + w), postB);
-    m.postC.create(device, path(po + "_c" + w), postB);
-    m.down.create(device, path("down_m" + w), downB);
-    if (std::filesystem::exists(path("down_m_rgb10" + w))) m.downRgb10.create(device, path("down_m_rgb10" + w), downB);
-    if (std::filesystem::exists(path("down_m_e5" + w))) m.downE5.create(device, path("down_m_e5" + w), downB);
+    const char* turnsEnv = std::getenv("D4R_ENGINE_M_TURNS");       // 0: one after the other
+    m.turns = m.fast && !(turnsEnv && !std::strcmp(turnsEnv, "0"));
+    for (const char* stage : {"post_m", "post_m_q", "post_m_c", "down_m", "down_m_rgb10", "down_m_e5"})
+        m.turns = m.turns && std::filesystem::exists(path(stage + w + "_turns"));
+    const auto& postB = m.turns ? PostTurnB : m.fast ? Post64B : PostB; const auto& downB = m.turns ? DownTurnB : m.fast ? Down64B : DownB;
+    const std::string wt = m.turns ? w + "_turns" : w;
+    m.post.create(device, path(po + wt), postB, m.turns); m.postQ.create(device, path(po + "_q" + wt), postB, m.turns);
+    m.postC.create(device, path(po + "_c" + wt), postB, m.turns);
+    m.down.create(device, path("down_m" + wt), downB, m.turns);
+    if (std::filesystem::exists(path("down_m_rgb10" + wt))) m.downRgb10.create(device, path("down_m_rgb10" + wt), downB, m.turns);
+    if (std::filesystem::exists(path("down_m_e5" + wt))) m.downE5.create(device, path("down_m_e5" + wt), downB, m.turns);
     m.exp0.create(device, path("exposure_m0"), Exp0B); m.exp1.create(device, path("exposure_m1"), Exp1B);
     const char* exp2Env = std::getenv("D4R_EXPOSURE_M2");
     if ((!exp2Env || std::strcmp(exp2Env, "0") != 0) && std::filesystem::exists(path("exposure_m2")))
@@ -268,7 +278,7 @@ struct MEngine::Impl {
     ID3D12Device* device;
     uint32_t maxRw, maxRh, ow, oh, hw, hh, rw = 0, rh = 0, gw = 0, gh = 0;
     ParameterWriter values;
-    ComPtr<ID3D12Resource> enc0P, dec0P, postP, downP, expP, layerP, expSums, expState, dummyIn, dummyOut, ags, packed;
+    ComPtr<ID3D12Resource> enc0P, dec0P, postP, downP, expP, layerP, expSums, expState, dummyIn, dummyOut, ags, packed, rowsDone;
     ComPtr<ID3D12Resource> tokens, skip1, merged1, skip2, merged2, tubeA, tubeB, dec2Out, dec1Out;
     std::array<ComPtr<ID3D12Resource>, 4> tubeMore;    // chained: a buffer for every tube block, as nothing says when one is read
     ComPtr<ID3D12Resource> flags;
@@ -290,7 +300,7 @@ struct MEngine::Impl {
     // and the downsample
     static constexpr UINT LayerBase = 0, Enc0LBase = LayerBase + MLayers * 7, Dec0Base = Enc0LBase + 7, Dec0Slots = 12;
     static constexpr UINT Exp1Base = Dec0Base + 2 * Dec0Slots, BlockBase = Exp1Base + 6;
-    static constexpr UINT Enc0Slot = 0, PostSlot = 28, Exp0Slot = 54, DownSlot = 57, Enc0LXSlot = 64, Exp2Slot = 106, BlockSlots = 113, Blocks = 16;
+    static constexpr UINT Enc0Slot = 0, PostSlot = 28, PostSlots = 14, Exp0Slot = 56, DownSlot = 59, Enc0LXSlot = 64, Exp2Slot = 106, BlockSlots = 113, Blocks = 16;
     static constexpr UINT ChainBase = BlockBase + Blocks * BlockSlots;     // the chained layers' tables
     struct Bindings {
         FrameTextures textures{};
@@ -441,10 +451,41 @@ struct MEngine::Impl {
     bool e5Output(const FrameOutput& o) const {
         return model.downE5 && viewFormat(FrameTexture{o.resource, o.format}) == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     }
+    // The two last stages in turns. A band is 6 rows of 16 reconstruction pixels, then the 8 rows of 8 output pixels of the band
+    // before: with less between them the downsample's groups wait for rows still being written (../runtime_m.inc)
+    void takeTurns(ID3D12GraphicsCommandList* list, const Pipeline& post, UINT postTable, const Pipeline& down, UINT downTable) {
+        for (const auto& [p, first] : {std::pair{&post, postTable}, std::pair{&down, downTable}}) {
+            const auto& slots = tables[tableAt.at(first)];
+            for (UINT i = 0; i < slots.size(); ++i) {
+                const Kind k = (*p->bindings)[i].kind;
+                if (!slots[i].game && slots[i].resource)
+                    use(slots[i].resource, k == Kind::Tex || k == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+        }
+        flush(list);
+        const auto rows = [&](const Pipeline& p, UINT table, UINT x, UINT from, UINT count, UINT total) {
+            if (from >= total) return;
+            list->SetComputeRootSignature(p.root.Get());
+            list->SetPipelineState(p.state.Get());
+            list->SetComputeRootDescriptorTable(0, gpu(table));
+            list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
+            list->SetComputeRoot32BitConstant(2, from, 0);
+            list->Dispatch(x, std::min(count, total - from), 1);
+        };
+        const UINT postRows = (hh + 15) / 16, downRows = (oh + 7) / 8;
+        for (UINT band = 0; 6 * band < postRows + 6; ++band) {
+            rows(post, postTable, (hw + 15) / 16, 6 * band, 6, postRows);
+            if (band) rows(down, downTable, (ow + 63) / 64, 8 * (band - 1), 8, downRows);
+        }
+        D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barriers.push_back(uav);
+    }
     // the final stage; an R9G9B9E5 output (in UNORDERED_ACCESS, left so) gets the encoded image's bits by a raw copy
-    void storeDown(ID3D12GraphicsCommandList* list, UINT base, ID3D12Resource* output) {
+    void storeDown(ID3D12GraphicsCommandList* list, UINT base, ID3D12Resource* output, const Pipeline& post, UINT postTable) {
         auto& m = model;
-        dispatch(list, e5 ? m.downE5 : rgb10 ? m.downRgb10 : m.down, base + DownSlot, m.fast ? (ow + 63) / 64 : (ow + 7) / 8,
+        const Pipeline& stage = e5 ? m.downE5 : rgb10 ? m.downRgb10 : m.down;
+        if (m.turns) takeTurns(list, post, postTable, stage, base + DownSlot);
+        else dispatch(list, stage, base + DownSlot, m.fast ? (ow + 63) / 64 : (ow + 7) / 8,
                  m.fast ? (oh + 7) / 8 : (oh + 63) / 64);
         if (!e5) return;
         use(e5Out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -487,13 +528,16 @@ void MEngine::Impl::writeBindings(Bindings& b) {
                                                      s(mvA[i]), s(mvB), s(mvC), s(m.w8), s(m.w16), s(m.w16, m.dither16), s(featsL),
                                                      s(layerP, 512 * MLayers), s(m.w8, m.lEnc0[0]), s(m.w16, m.lEnc0[1]), s(featsL),
                                                      s(dummyIn), s(skipL), tokenSlot()});
-        put(base + PostSlot + 13 * i, m.fast ? Post64B : PostB, {s(postP), color, s(mix), s(gates), s(cov), s(hist[prev]), s(mvA[i]), s(mvB), s(mvC),
-                                             s(hist[i]), s(half[i]), s(packed), motion});
+        std::vector<Slot> reconstruction{s(postP), color, s(mix), s(gates), s(cov), s(hist[prev]), s(mvA[i]), s(mvB), s(mvC), s(hist[i]), s(half[i]), s(packed), motion};
+        if (m.turns) reconstruction.push_back(s(rowsDone));
+        put(base + PostSlot + PostSlots * i, *m.post.bindings, std::move(reconstruction));
     }
     put(base + Exp0Slot, Exp0B, {s(expP), color, s(expSums)});
     if (m.exp2)
         put(base + Exp2Slot, Exp2B, {s(expP), color, s(expSums), s(expState), s(enc0P), s(postP), s(downP)});
-    put(base + DownSlot, m.fast ? Down64B : DownB, {s(downP), color, out, s(packed)});
+    std::vector<Slot> downsample{s(downP), color, out, s(packed)};
+    if (m.turns) downsample.push_back(s(rowsDone));
+    put(base + DownSlot, *m.down.bindings, std::move(downsample));
 }
 
 uint64_t MEngine::networkBufferBytes(uint32_t renderWidth, uint32_t renderHeight) {
@@ -524,6 +568,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.downP = e.buf(sizeof(MDownParams)); e.expP = e.buf(sizeof(MExposureParams)); e.layerP = e.buf(512 * (MLayers + 2));
     e.expSums = e.buf(UINT64((std::max(outputWidth / 2, 256u) + 31) / 32) * ((std::max(outputHeight / 2, 256u) + 31) / 32) * 4 + 4);
     e.expState = e.buf(8); e.dummyIn = e.buf(256); e.dummyOut = e.buf(256); e.ags = e.buf(256);
+    if (m.turns) e.rowsDone = e.buf((e.hh + 15) / 16 * 4);
     e.packed = m.fast ? e.buf(UINT64(e.hw) * e.hh * 4) : e.tex(e.hw, e.hh, DXGI_FORMAT_R32_UINT);
     auto tok = [&](unsigned scale, unsigned channels) { return e.buf(UINT64(tw / scale) * (th / scale) * channels + 64); };
     if (!e.external) {
@@ -714,6 +759,10 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     put(e.enc0P.Get(), 0, &e.enc0, sizeof(e.enc0)); put(e.dec0P.Get(), 0, &e.dec0, sizeof(e.dec0));
     put(e.postP.Get(), 0, &e.post, sizeof(e.post)); put(e.downP.Get(), 0, &e.down, sizeof(e.down));
     put(e.expP.Get(), 0, &e.exposure, sizeof(e.exposure));
+    if (m.turns) {
+        const std::vector<UINT32> none((e.hh + 15) / 16);
+        put(e.rowsDone.Get(), 0, none.data(), none.size() * 4);
+    }
     for (unsigned l = 0; l < MLayers; ++l) {
         const int32_t grid[4] = {int32_t(e.gw / 2 / MScale[l]), int32_t(e.gh / 2 / MScale[l]), MShift[l] ^ int32_t((e.frame & 1u) * 2u), MShift[l]};
         put(e.layerP.Get(), 512 * l, grid, sizeof(grid));
@@ -775,9 +824,11 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     else e.dispatch(list, m.dec0, Impl::Dec0Base + Impl::Dec0Slots * i, e.gw / 8, e.gh / 8);
     mark(5);
     const bool compact = e.compact && e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f && e.post.rndOffs[1] >= -0.5f && e.post.rndOffs[1] <= 0.5f;
-    e.dispatch(list, compact ? m.postC : e.quality ? m.postQ : m.post, base + Impl::PostSlot + 13 * i, (e.hw + 15) / 16, (e.hh + 15) / 16);
+    const Pipeline& post = compact ? m.postC : e.quality ? m.postQ : m.post;
+    const UINT postTable = base + Impl::PostSlot + Impl::PostSlots * i;
+    if (!m.turns) e.dispatch(list, post, postTable, (e.hw + 15) / 16, (e.hh + 15) / 16);
     mark(6);
-    e.storeDown(list, base, b.output.resource);
+    e.storeDown(list, base, b.output.resource, post, postTable);
     // every engine resource back to its resting state
     for (auto& [r, state] : e.now)
         if (state != e.rest.at(r)) e.barriers.push_back(transition(r, state, e.rest.at(r)));
@@ -813,6 +864,10 @@ void MEngine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     put(e.enc0P.Get(), 0, &e.enc0, sizeof(e.enc0)); put(e.dec0P.Get(), 0, &e.dec0, sizeof(e.dec0));
     put(e.postP.Get(), 0, &e.post, sizeof(e.post)); put(e.downP.Get(), 0, &e.down, sizeof(e.down));
     put(e.expP.Get(), 0, &e.exposure, sizeof(e.exposure));
+    if (m.turns) {
+        const std::vector<UINT32> none((e.hh + 15) / 16);
+        put(e.rowsDone.Get(), 0, none.data(), none.size() * 4);
+    }
     if (m.presetL) {
         // L's input stage block and expansion grids (as recordFrame); the network's own layers are external
         const int32_t lin[4] = {int32_t(e.gw), int32_t(e.gh), 2 ^ int32_t((e.frame & 1u) * 2u), 2};
@@ -869,9 +924,11 @@ void MEngine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     else e.dispatch(list, m.dec0Planes, Impl::Dec0Base + Impl::Dec0Slots * i, e.gw / 8, e.gh / 8);
     mark(1);
     const bool compact = e.compact && e.post.rndOffs[0] >= -0.5f && e.post.rndOffs[0] <= 0.5f && e.post.rndOffs[1] >= -0.5f && e.post.rndOffs[1] <= 0.5f;
-    e.dispatch(list, compact ? m.postC : e.quality ? m.postQ : m.post, base + Impl::PostSlot + 13 * i, (e.hw + 15) / 16, (e.hh + 15) / 16);
+    const Pipeline& post = compact ? m.postC : e.quality ? m.postQ : m.post;
+    const UINT postTable = base + Impl::PostSlot + Impl::PostSlots * i;
+    if (!m.turns) e.dispatch(list, post, postTable, (e.hw + 15) / 16, (e.hh + 15) / 16);
     mark(2);
-    e.storeDown(list, base, b.output.resource);
+    e.storeDown(list, base, b.output.resource, post, postTable);
     for (auto& [r, state] : e.now)
         if (state != e.rest.at(r)) e.barriers.push_back(transition(r, state, e.rest.at(r)));
     e.flush(list);
