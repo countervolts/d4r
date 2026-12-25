@@ -96,12 +96,14 @@ void rr2_gather(int2 origin)
             }
         }
     }
-    S368[mp] = float4(mA, mS); S376[mp] = float4(mB, 0.0, 0.0); S384[mp] = float4(mC, 0.0, 0.0);
+    // rounded to binary16 as NVIDIA's are: the store cuts the rest off
+    const uint2 mAS = h4(float4(mA, mS)), mBC = h4(float4(mB, mC));
+    S368[mp] = float4(unhalf(mAS.x), unhalf(mAS.y)); S376[mp] = float4(unhalf(mBC.x), 0.0, 0.0); S384[mp] = float4(unhalf(mBC.y), 0.0, 0.0);
 
     float occ = 1.0;
     [branch] if (GP8(571u) != 0u) occ += GTEX(T336, GORG(344u) + pl).x;
     float2 jp = GP2F(400u), jq = GP2F(392u);
-    [branch] if (GP8(1036u) == 0u) { jp = GTEX(T1040, p).xy; jq = GTEX(T1056, p).xy; S1064[p] = float4(jp, 0.0, 0.0); }
+    [branch] if (GP8(1036u) == 0u) { jp = GTEX(T1040, p).xy; jq = GTEX(T1056, p).xy; S1064[p] = float4(unhalf(h4(float4(jp, 0.0, 0.0)).x), 0.0, 0.0); }
     // how far this frame's motion is from the previous one's, both hypotheses
     const float2 dim = GP2F(408u), idim = GP2F(424u), md = dim * (GPF(1072u) * GPF(572u)), at = (pc - jp + jq) * idim, st = dim * idim;
     const float2 ta = (mA - T264.SampleLevel(S264_, mad(mA, st, at), 0.0).xy) * md, tb = (mS - T264.SampleLevel(S264_, mad(mS, st, at), 0.0).zw) * md;

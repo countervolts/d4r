@@ -16,7 +16,7 @@ void rr2_tail(int2 origin)
     const float mx = max(max(c56.x, c56.y), max(c56.z, c56.w));
     float4 w = exp2((c56 - mx) * asfloat(0x3FB8AA3Bu));
     w *= 1.0 / ((w.x + w.y) + (w.z + w.w));
-    const float2 ab = TPF(208u) * TSIG(clamp(float2(c3.y, c4.x), -20.0, 20.0));
+    const float2 ab = unhalf(h4(float4(TPF(208u) * TSIG(clamp(float2(c3.y, c4.x), -20.0, 20.0)), 0.0, 0.0)).x);
     const float t = 2.0 / (exp2(c4.y * (TPF(212u) * 2.0 * asfloat(0xBFB8AA3Bu))) + 1.0) - 1.0;
     // the guide: the pixel's own (encoder 0's), and the half-resolution one sampled bilinearly and tinted
     const float2 tz = TSIG(c1);
@@ -28,13 +28,14 @@ void rr2_tail(int2 origin)
                           lerp(t_guide(r1 + 8u * uint(i0.x)), t_guide(r1 + 8u * uint(i1.x)), f.x), f.y);
     const uint px = 8u * uint(W.x * p.y + p.x);
     uint2 y = h4(float4(min(lerp(t_guide(PRM(14u) + px), g * tint, tz.y), 65504.0), 0.0));
-    [branch] if (!win_whole) { y.x = pinned(y.x); y.y = pinned(y.y); }
+    uint2 cov = h4(float4(ab * ab, t * (ab.x * ab.y), 0.0));   // NVIDIA rounds this image itself; the store cuts the others
+    [branch] if (!win_whole) { y.x = pinned(y.x); y.y = pinned(y.y); cov.x = pinned(cov.x); cov.y = pinned(cov.y); }
     if (win_whole || all(uint2(p) < uint2(W)))
     {
         S184[p] = float4(TSIG(float3(c2, c3.x)), 0.0);
         S192[p] = w;
         S176[p] = 2.0 / (exp2(c78 * (2.0 * asfloat(0xBFB8AA3Bu))) + 1.0) - 1.0;
-        S200[p] = float4(ab * ab, t * ab.x * ab.y, 0.0);
+        S200[p] = float4(unhalf(cov.x), unhalf(cov.y));
         arena.Store2(PRM(16u) + px, y);
     }
 }
