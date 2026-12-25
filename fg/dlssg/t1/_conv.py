@@ -708,7 +708,7 @@ def bot1(CB, TH, warps, variant, persistent=None):
     int Ho = int(nvx_p32(84u + 24u * z)), Wo = int(nvx_p32(88u + 24u * z));
     uint cnt = nvx_p32(92u + 24u * z);
     uint base = z == 0u ? 0u : (z == 1u ? nvx_p32(92u) : nvx_p32(92u) + nvx_p32(116u));
-    uint64_t op = nvx_p64(72u + 24u * z);'''
+    uint64_t op = nvx_p64(72u + 24u * z);     // pointer parameters: 0 8 32 40 48 72 96 120'''
         store = r'''
             uint16_t d = uint16_t((c & 1u) != 0u ? (v >> 16) : (v & 0xffffu));
             uint16_t o;
@@ -722,7 +722,7 @@ def bot1(CB, TH, warps, variant, persistent=None):
             NvxU16(op + uint64_t((uint(gy * Wo + gx) * cnt + (c - base)) * 2u)).v = o;'''
     else:
         params = r'''
-    uint64_t wp = nvx_p64(0u), bp = nvx_p64(8u), ip = nvx_p64(32u + 8u * z), rp = nvx_p64(56u + 8u * z);
+    uint64_t wp = nvx_p64(0u), bp = nvx_p64(8u), ip = nvx_p64(32u + 8u * z), rp = nvx_p64(56u + 8u * z);     // pointer parameters: 0 8 32 40 48 56 64 72 96
     uint Hi = nvx_p32(84u), Wi = nvx_p32(88u), cpi = nvx_p32(92u) >> 1;
     int Ho = int(nvx_p32(108u + 16u * z)), Wo = int(nvx_p32(112u + 16u * z));
     uint cnt = nvx_p32(116u + 16u * z);

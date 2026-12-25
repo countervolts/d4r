@@ -1,4 +1,5 @@
 """RDNA 4 transforms of the DXIL route's DLSS-G Lite kernels (fg/dlssg/translator/rdna4_opt.py, issue #88)."""
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -59,6 +60,29 @@ class Rdna4OptTest(unittest.TestCase):
             out, missed = rdna4_opt.apply('a1000fe8_k_pooling', bound)
             self.assertEqual(out, bound)
             self.assertIn('wave64', missed)
+
+    def test_bias_loads_as_32_bit_words(self):
+        """the same source value in the same place of shared memory as the 16-bit stores (issue #109)"""
+        loop = ('    for (uint e = lid; e < %du; e += nthr) {\n'
+                '        uint col = e & 15u, t = e >> 8, gg = (zt + t) * 2u + (col >> 3);\n'
+                '        nvx_smh_st(%du + e, uint16BitsToFloat16(nvx_ld_NvxU16(wp + uint64_t((%du + 128u * gg + (col & 7u)) * 2u))));\n'
+                '    }\n')
+        for count, at, bias in ((512, 3136, 4096), (256, 5040, 294912), (512, 11664, 147456)):
+            out = rdna4_opt.conv_bias32(loop % (count, at, bias), 'k')
+            self.assertNotIn('nvx_smh_st', out)
+            m = re.search(r'e2 < (\d+)u.*smem\[\((\d+)u >> 1\) \+ e2\].*\(\((\d+)u \+ 128u \* gg \+ \(col2 & 3u\) \* 2u\) \* 2u\)', out, re.S)
+            words, at2, bias2 = map(int, m.groups())
+            for zt in range(4):
+                old = {at + e: bias + 128 * ((zt + (e >> 8)) * 2 + ((e & 15) >> 3)) + (e & 7) for e in range(count)}
+                new = {}
+                for e in range(words):
+                    source = bias2 + 128 * ((zt + (e >> 7)) * 2 + ((e & 7) >> 2)) + (e & 3) * 2
+                    for half in (0, 1):
+                        new[((at2 >> 1) + e) * 2 + half] = source + half
+                self.assertEqual(new, old)
+        for odd in (loop % (512, 3137, 4096), loop % (512, 3136, 4097), 'no loop'):
+            with self.assertRaises(rdna4_opt.Miss):
+                rdna4_opt.conv_bias32(odd, 'k')
 
     def test_copy_format_is_opt_in(self):
         host = (ROOT / 'fg/dlssg/host/dlssg_host.cpp').read_text(encoding='utf-8')

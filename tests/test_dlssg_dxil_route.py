@@ -1,6 +1,7 @@
 """fg/dlssg on native Windows: glsl2hlsl.py's forms for T1 and DXIL-route kernels.
 
 No NVIDIA code: the snippets are written here."""
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +9,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FG = ROOT / 'fg/dlssg'
 sys.path.insert(0, str(FG / 'translator'))
+sys.path.insert(0, str(FG / 't1'))
+import _conv  # noqa: E402
 import glsl2hlsl  # noqa: E402
 
 
@@ -30,6 +33,16 @@ class Forms(unittest.TestCase):
     def test_unconverted_glsl_is_an_error(self):
         with self.assertRaises(glsl2hlsl.Err):
             glsl2hlsl.convert_body('void main() {\n    x = subgroupShuffleXor(x, 1u);\n}\n')
+
+    def test_kernels_that_compute_pointer_offsets_list_them(self):
+        """cubin_d3d12.cpp checks only the listed parameters: a pair of integers read as a pointer sends the kernel to the
+        Vulkan route when a game's buffer is at that address (issue #109)"""
+        for variant, cb in (('b0', 2), ('b1', 1)):
+            glsl, _ = _conv.bot1(CB=cb, TH=8, warps=8, variant=variant)
+            listed = re.findall(r'// pointer parameters:([ \d]+)\n', glsl)
+            self.assertEqual(len(listed), 1, variant)
+            used = {eval(e.replace('u', ''), {'z': z}) for e in re.findall(r'nvx_p64\((\d[^()]*)\)', glsl) for z in range(3)}
+            self.assertEqual(sorted(used), [int(v) for v in listed[0].split()], variant)
 
     def test_wave_size_is_the_hosts(self):
         self.assertIn('[WaveSize(NVX_WAVE)]', glsl2hlsl.ENTRY)

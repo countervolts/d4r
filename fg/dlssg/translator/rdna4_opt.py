@@ -18,7 +18,8 @@ Measured with [Host] AccFast=1 TexHw=1 (the defaults), so they apply to the .fa 
 - 7947c805 DownsampleRGBAndEstimateUIFused: surface stores as direct UAV writes + wave64 with 32-lane shuffles
   (0.224 -> 0.180 ms)
 - 7185c71d Prev2CurrUnpackPull: direct UAV writes
-- k_conv_fp16_nhwc.fa: 128-bit weight loads (wv4), 128-bit output stores (stvec4), 32-bit bias loads (fcda7303)
+- k_conv_fp16_nhwc.fa: 128-bit weight loads (wv4), 128-bit output stores (stvec4), 32-bit bias loads (all of
+  them since issue #109, which measured 3-21% less time for most of these kernels)
 - 2b9970f9 EstimateIntermMvecsScatter: replaced by overrides/2b9970f9_fast2_unroll.hlsl (0.134 -> 0.101 ms)
 
 Full 310.7.0 (its kernels are all called main_kernel; 1440p 2x, ms per generated frame, all exact: byte-identical frames).
@@ -187,21 +188,25 @@ def patch_conv_stvec4(s, label):
     return s[:m.start()] + new + s[m.end():]
 
 
-BIAS = re.compile(r"""    for \(uint e = lid; e < 512u; e \+= nthr\) \{
+BIAS = re.compile(r"""    for \(uint e = lid; e < (256|512)u; e \+= nthr\) \{
         uint col = e & 15u, t = e >> 8, gg = \(zt \+ t\) \* 2u \+ \(col >> 3\);
-        nvx_smh_st\((\d+)u \+ e, uint16BitsToFloat16\(nvx_ld_NvxU16\(wp \+ uint64_t\(\(27648u \+ 128u \* gg \+ \(col & 7u\)\) \* 2u\)\)\)\);
+        nvx_smh_st\((\d+)u \+ e, uint16BitsToFloat16\(nvx_ld_NvxU16\(wp \+ uint64_t\(\((\d+)u \+ 128u \* gg \+ \(col & 7u\)\) \* 2u\)\)\)\);
     \}""")
 
 
-def fcda_bias32(s, label):
-    s, n = BIAS.subn(r"""    {
-        uint e2 = lid;
+def conv_bias32(s, label):
+    """the bias rows two values at a time: a 16-bit store into shared memory is two atomics (rt_smem.hlsli)"""
+    m = BIAS.search(s)
+    if not m or len(BIAS.findall(s)) != 1:
+        raise Miss(label + ' bias32: no bias loop')
+    count, at, bias = map(int, m.groups())
+    if at % 2 or bias % 2:
+        raise Miss(label + ' bias32: not 32-bit aligned')
+    new = f"""    for (uint e2 = lid; e2 < {count // 2}u; e2 += nthr) {{
         uint col2 = e2 & 7u, t = e2 >> 7, gg = (zt + t) * 2u + (col2 >> 2);
-        smem[(\1u >> 1) + e2] = nvx_ld_NvxU32(wp + uint64_t((27648u + 128u * gg + (col2 & 3u) * 2u) * 2u));
-    }""", s)
-    if n != 1:
-        raise Miss('%s bias32: expected 1 match, found %d' % (label, n))
-    return s
+        smem[({at}u >> 1) + e2] = nvx_ld_NvxU32(wp + uint64_t(({bias}u + 128u * gg + (col2 & 3u) * 2u) * 2u));
+    }}"""
+    return s[:m.start()] + new + s[m.end():]
 
 
 def conv_8e06_ckxky(s, label):
@@ -246,11 +251,10 @@ def _7185(s, fast):
     return sub_sust_img(s, 2, '7185c71d')
 
 
-def _conv(nthr, nt, C, bias=False, ckxky=False):
+def _conv(nthr, nt, C, ckxky=False):
     def f(s, fast):
         label = 'k_conv %d/%d/%d' % (nthr, nt, C)
-        if bias:
-            s = fcda_bias32(s, label)
+        s = conv_bias32(s, label)
         if ckxky and fast:
             s = conv_8e06_ckxky(s, label)
         s = patch_conv_wv4(s, nthr, nt, C, label)
@@ -258,8 +262,12 @@ def _conv(nthr, nt, C, bias=False, ckxky=False):
     return f
 
 
-def _stvec4(s, fast):
-    return patch_conv_stvec4(s, 'k_conv')
+def _bias32(s, fast):
+    return conv_bias32(s, 'k_conv')
+
+
+def _bias32_stvec4(s, fast):
+    return patch_conv_stvec4(conv_bias32(s, 'k_conv'), 'k_conv')
 
 
 def _override(file):
@@ -354,24 +362,25 @@ TRANSFORMS = {
     '7947c805_Kernel_DownsampleRGBAndEstimateUIFused': _fast_only(_7947),
     '7185c71d_Kernel_Prev2CurrUnpackPull': _fast_only(_7185),
     '2b9970f9_Kernel_EstimateIntermMvecsScatter': _2b99,
-    'fcda7303_k_conv_fp16_nhwc.fa': _conv(256, 2, 3, bias=True),
+    'fcda7303_k_conv_fp16_nhwc.fa': _conv(256, 2, 3),
     '6f0f48f8_k_conv_fp16_nhwc.fa': _conv(256, 2, 4),
     '43c9ce68_k_conv_fp16_nhwc.fa': _conv(128, 1, 8),
     '8e067766_k_conv_fp16_nhwc.fa': _conv(128, 1, 8, ckxky=True),
+    '07993acc_k_conv_fp16_nhwc.fa': _bias32,    # no leaky ReLU: its output store has another form
     '90fdbb7d_main_kernel': _90fd,
     '6d656fea_Kernel_OutputPull': _90fd,
     '99eae6a2_main_kernel': _99ea,
     **{name: _wave64 for name in WAVE64},
 }
-# the other k_conv_fp16_nhwc.fa kernels: the 128-bit output store only (when they have its pattern)
-STVEC4_SUFFIX = '_k_conv_fp16_nhwc.fa'
+# the other k_conv_fp16_nhwc.fa kernels: the 32-bit bias loads and the 128-bit output store
+CONV_SUFFIX = '_k_conv_fp16_nhwc.fa'
 
 
 def apply(name, text, fast=False):
     """(new text, None) when a transform applied, (text, reason) when it did not, (text, None) for other kernels."""
     f = TRANSFORMS.get(name)
-    if f is None and name.endswith(STVEC4_SUFFIX):
-        f = _stvec4
+    if f is None and name.endswith(CONV_SUFFIX):
+        f = _bias32_stvec4
     if f is None:
         return text, None
     try:
