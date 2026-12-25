@@ -2,7 +2,14 @@
 // A workgroup is 16 x 16 output pixels: 128 invocations filter four outputs of one of the 28 source rows each, then two rows
 // of an output column.
 ByteAddressBuffer params : register(t0);
+#if ROWS_FLOW       // in turns with the output filter, without a barrier
+globallycoherent
+#endif
 RWByteAddressBuffer arena : register(u2);
+#if ROWS_FLOW
+#define ROWS_BUFFER arena
+#include "rows64.hlsli"
+#endif
 RWTexture2D<float4> S40 : register(u3);   // rgba16f
 RWByteAddressBuffer values : register(u5);
 #define PI2(o) int2(params.Load2(o))
@@ -21,11 +28,17 @@ float3 taps(float3 a, float3 b, float3 c, float3 d, float3 e)
 void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, uint item : SV_GroupIndex)
 {
     const int2 lid = int2(threadId.xy);
+#if ROWS_FLOW
+    groupId.y += turn.row;
+#endif
     const int2 dst0 = PI2(128), dst1 = min(PI2(136), PI2(8));
     // the tile's source rectangle holds every tap of its outputs
     const int2 src0 = PI2(152), last = min(PI2(0), PI2(160)) - 1;
     const int stride = int(PU(144));
     const int2 block = dst0 + 16 * int2(groupId.xy), base = 3 * block / 2 - 2;
+#if ROWS_FLOW       // the filter's rows of 32 pixels under the block's taps
+    rowWait((max(base.y, src0.y) - src0.y) >> 5, (min(base.y + 27, last.y) - src0.y) >> 5, uint(stride + 15) >> 4, item);
+#endif
     [branch] if (item < 112u)
     {
         const int x0 = base.x + 6 * int(item & 3u), row = stride * (clamp(base.y + int(item >> 2), src0.y, last.y) - src0.y) - src0.x;

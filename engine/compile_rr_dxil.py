@@ -62,7 +62,7 @@ _F_O3_STAGES = frozenset((
 # compile_rr2.py leaves in native-work/<stage>/w64, and the output passes. D4R_RR2_D3D12_WAVE64=0: all stages translated
 WAVE64_STAGES = {**{s: 'rr2_x.hlsl' for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1')},
                  **{s: 'rr2_w.hlsl' for s in ('enc0', 'dec0_0', 'dec0_1')}}
-WAVE64_HEADERS = ('w64.hlsli', 'rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli')
+WAVE64_HEADERS = ('w64.hlsli', 'rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli', 'rows64.hlsli')
 
 
 def compile_wave64(source, output, compiler, name, defs=(), include=None):
@@ -443,6 +443,8 @@ def build_f(model, output, lines, compiler):
             continue
         if name in native_output:
             compile_wave64(f'rr2_{name}64.hlsl',output,compiler,Path(shader).stem)
+            if native_output=={'post','down'} and os.environ.get('D4R_RR2_CHAIN','1')!='0':   # the two in turns (rows64.hlsli)
+                compile_wave64(f'rr2_{name}64.hlsl',output,compiler,f'{name}_turns',['-DROWS_FLOW=1'])
             if name=='post':   # below 4/3 scaling (DLAA and near-native), and for D4R_RR2_POST_SCALE with down_1x
                 compile_wave64('rr2_post64.hlsl',output,compiler,'post_1x',['-DPOST_WIDE=1'])
             else:compile_dxil(HERE/'d3d12'/'down_1x.hlsl',output,compiler,wave,name='down_1x')

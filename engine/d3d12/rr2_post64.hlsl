@@ -16,7 +16,14 @@
 #define TEXELS 252u
 #endif
 ByteAddressBuffer params : register(t0);
+#if ROWS_FLOW       // in turns with the downsampler, without a barrier
+globallycoherent
+#endif
 RWByteAddressBuffer arena : register(u2);
+#if ROWS_FLOW
+#define ROWS_BUFFER arena
+#include "rows64.hlsli"
+#endif
 Texture2D<float4> FEAT : register(t3);      // the network's three features
 Texture2D<float4> MVW : register(t4);       // the four motion vectors' weights
 Texture2D<float4> KERNEL : register(t5);    // the texels' Gaussians
@@ -144,6 +151,9 @@ void texel(inout Sum s, uint4 v, float k, float u, float q, float dy)
 [numthreads(256, 1, 1)]
 void d4r_entry(uint3 groupId : SV_GroupID, uint id : SV_GroupIndex)
 {
+#if ROWS_FLOW
+    groupId.y += turn.row;
+#endif
     const int2 org = PI2(176), group = int2(groupId.xy) * int2(16, 32), inSize = PI2(168);
     const float2 step_ = PF2(132), jit = PF2(140), invIn = PF2(200);
     const int2 first = int2(step_ * float2(org + group));   // the window's texel (2, 2)
@@ -224,4 +234,7 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint id : SV_GroupIndex)
     sum += QuadReadAcrossX(sum); cnt += QuadReadAcrossX(cnt);
     [branch] if ((px0.x & 1) == 0 && cnt > 0.0 && all((px0 >> 1) < ((size + 1) >> 1)))
         HALF_OUT[px0 >> 1] = float4(curve3(sum / cnt) * 0.40816324949264526, 1.0);
+#if ROWS_FLOW
+    rowSignal(groupId.y, id);
+#endif
 }

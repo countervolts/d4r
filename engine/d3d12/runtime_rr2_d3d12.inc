@@ -162,6 +162,7 @@ struct R2Model
     std::vector<Binding> exp2B{R, T, UR, UR, T, UT};
     Pipeline exposureOne;
     Pipeline post1x, down1x;
+    Pipeline postTurns, downTurns;   // the two output passes in turns, without a barrier (rows64.hlsli)
     bool particles = false, gather = false;
     // RDNA 3: encoder 0's gather for the HIP network's encoder 0 (hip/enc0g.dxil), whose window records are shorter than
     // the DXIL one's. They fit where the longer ones go, so the arena is laid out for those and either encoder 0 can run
@@ -416,6 +417,11 @@ struct R2Model
             post1x.create(device, directory + "/post_1x.dxil", stages[R2Post].layout);
         if (std::filesystem::exists(directory + "/down_1x.dxil"))
             down1x.create(device, directory + "/down_1x.dxil", stages[R2Down].layout);
+        if (std::filesystem::exists(directory + "/post_turns.dxil") && std::filesystem::exists(directory + "/down_turns.dxil"))
+        {
+            postTurns.create(device, directory + "/post_turns.dxil", stages[R2Post].layout, 2);
+            downTurns.create(device, directory + "/down_turns.dxil", stages[R2Down].layout, 2);
+        }
     }
 };
 
@@ -440,6 +446,10 @@ struct R2Engine
     uint64_t unit, tileB, tileBytes = 0;
     std::vector<uint64_t> slotAt;
     uint32_t tileGroup = 1;
+    // the output filter and the downsampler in turns, some rows of the whole picture each (rows64.hlsli): one tile, and the
+    // filter's counters, one per row of workgroups, at a byte address of the arena
+    bool turns = false;
+    uint64_t rowsAt = 0;
     std::array<uint32_t, 5> gatherWords{};
     std::array<bool, R2Network> split{};
     // the stages whose phases' records exist in the arena (argument 104): the split ones and, with an external network
@@ -593,7 +603,7 @@ struct R2Engine
     ComPtr<ID3D12Resource> arena, values, sums, dummy, ags;
     std::array<uint64_t, R2Network> paramAt{};
     std::vector<uint64_t> postAt, downAt;
-    uint64_t pooledAt = 0, expAt = 0, paramBytes = 0;
+    uint64_t pooledAt = 0, expAt = 0, zerosAt = 0, paramBytes = 0;
     std::array<std::vector<uint8_t>, R2Network> blocks;
     std::vector<std::vector<uint8_t>> postBlocks, downBlocks;
     std::vector<uint8_t> pooledBlock;
@@ -736,7 +746,8 @@ struct R2Engine
         b.UAV.pResource = resource;
         barriers.push_back(b);
     }
-    void dispatch(ID3D12GraphicsCommandList *list, const Pipeline &p, UINT first, UINT x, UINT y, bool barrier = true)
+    // turn: only the rows of workgroups from the first of them on (rows64.hlsli)
+    void dispatch(ID3D12GraphicsCommandList *list, const Pipeline &p, UINT first, UINT x, UINT y, bool barrier = true, const UINT *turn = nullptr)
     {
         auto &slots = tables.at(first);
         const auto &kinds = *p.bindings;
@@ -750,6 +761,8 @@ struct R2Engine
         list->SetPipelineState(p.state.Get());
         list->SetComputeRootDescriptorTable(0, gpu(first));
         list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
+        if (turn)
+            list->SetComputeRoot32BitConstants(2, 2, turn, 0);
         list->Dispatch(x, y, 1);
         if (barrier)
         {
@@ -1003,14 +1016,30 @@ struct R2Engine
         const uint32_t tileMaxH = (thEnv && *thEnv) ? std::max(64u, uint32_t(std::strtoul(thEnv, nullptr, 10))) : strips ? 1080u : 2160u;
         nx = (iw + tileMaxW - 1u) / tileMaxW;
         ny = (ih + tileMaxH - 1u) / tileMaxH;
-        for (uint32_t ty = 0; ty < ny; ++ty)
-            for (uint32_t tx = 0; tx < nx; ++tx)
-            {
-                const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx;
-                const uint32_t y0 = ty * ih / ny, y1 = (ty + 1) * ih / ny;
-                src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? y0 - 4 : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
-                dst.push_back({tx * ow / nx, ty * oh / ny, (tx + 1) * ow / nx, (ty + 1) * oh / ny});
-            }
+        const auto cut = [&] {
+            for (uint32_t ty = 0; ty < ny; ++ty)
+                for (uint32_t tx = 0; tx < nx; ++tx)
+                {
+                    const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx;
+                    const uint32_t y0 = ty * ih / ny, y1 = (ty + 1) * ih / ny;
+                    src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? y0 - 4 : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
+                    dst.push_back({tx * ow / nx, ty * oh / ny, (tx + 1) * ow / nx, (ty + 1) * oh / ny});
+                }
+        };
+        cut();
+        // The filter does its pixels in twos from the tile's corner on, so a tile that starts at an odd pixel pairs them
+        // differently from one tile for everything: such sizes keep the tiles
+        const char *chainMask = std::getenv("D4R_ENGINE_RR_CHAIN");
+        turns = model.postTurns && !postWide && !shareArena &&
+                !(chainMask && *chainMask && !(std::strtoul(chainMask, nullptr, 16) >> R2Post & 1u)) &&
+                std::all_of(src.begin(), src.end(), [](const Rect &r) { return r.x0 % 2 == 0 && r.y0 % 2 == 0; });
+        if (turns)
+        {
+            nx = ny = 1;
+            src.clear();
+            dst.clear();
+            cut();
+        }
         maxW = maxH = 0;
         for (const auto &r : src)
         {
@@ -1025,7 +1054,7 @@ struct R2Engine
         if (tgEnv && *tgEnv)
             tileGroup = std::clamp(uint32_t(std::strtoul(tgEnv, nullptr, 10)), 1u, std::max(1u, tileCount));
         else
-            tileGroup = strips ? 1 : tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
+            tileGroup = strips && !turns ? 1 : tileCount <= R2TileSlots ? tileCount : R2TileSlots / 2;
         const uint32_t slots = std::min(tileCount, 2u * tileGroup);
         const char *splitEnv = std::getenv("D4R_RR2_SPLIT_WINDOWS");
         // RDNA 3 (gfx11 models): the deep stages' single shaders spill where their phases do not, so every stage with
@@ -1126,6 +1155,11 @@ struct R2Engine
                 flagsAt[stage] = uint32_t(arenaTotal / 4);
                 arenaTotal += uint64_t(stageWindows(stage)) * 4;
             }
+        if (turns)
+        {
+            rowsAt = (arenaTotal + 255) & ~uint64_t(255);
+            arenaTotal = rowsAt + (maxH + 31) / 32 * 4;
+        }
         if (arenaTotal > 0xffffffffull)
             throw std::runtime_error("Ray Reconstruction: the render size is too large for the arena");
         // the arena is the external network's too (d3dhip): then it must be shareable, so it starts and rests in COMMON
@@ -1170,6 +1204,8 @@ struct R2Engine
         pooledBlock = model.stages[R2Pooled].args;
         pooledAt = place(pooledBlock.size());
         expAt = place(sizeof(R2ExposureParams));
+        if (turns)
+            zerosAt = place((maxH + 31) / 32 * 4);
         // a few parameter upload buffers up front: one per frame that may still be in flight
         for (int i = 0; i < 4; ++i)
         {
@@ -1607,8 +1643,15 @@ struct R2Engine
         std::memcpy(out + pooledAt, pooledBlock.data(), pooledBlock.size());
         std::memcpy(out + expAt, &exposure, sizeof(exposure));
         use(b.paramAll.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        if (turns)
+        {
+            std::memset(out + zerosAt, 0, (maxH + 31) / 32 * 4);
+            use(arena.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         flush(list);
         list->CopyBufferRegion(b.paramAll.Get(), 0, copy.staging.Get(), 0, paramBytes);
+        if (turns)
+            list->CopyBufferRegion(arena.Get(), rowsAt, copy.staging.Get(), zerosAt, (maxH + 31) / 32 * 4);
         const uint32_t cur = frame & 1u;
         if (model.exposureOne)
             dispatch(list, model.exposureOne, b.expOne[cur], exposure.blocksX, exposure.blocks / exposure.blocksX);
@@ -1693,7 +1736,27 @@ struct R2Engine
         // Adjacent output groups use alternating tile slots: a previous down pass can run beside the next post pass.
         // On g == groups, dispatch R2Pooled first so half's UAV->SRV transition merges with the final uav(arena) barrier
         // and overlaps R2Pooled cleanly with the final R2Down/R2DownP tiles.
-        for (size_t g = 0; g <= groups; ++g)
+        if (turns && !particles)
+        {
+            // a band: 6 rows of 32 filtered pixels, then the 8 rows of 16 output pixels of the band before. The last ones run
+            // beside the pooling pass, after a barrier, which that needs
+            const UINT postRows = (maxH + 31) / 32, downRows = (oh + 15) / 16, bands = (postRows + 5) / 6;
+            const auto rows = [&](const Pipeline &p, UINT table, UINT x, UINT from, UINT count, UINT total) {
+                const UINT turn[] = {from, UINT(rowsAt)};
+                if (from < total)
+                    dispatch(list, p, table, x, std::min(count, total - from), false, turn);
+            };
+            for (UINT band = 0; band < bands; ++band)
+            {
+                rows(model.postTurns, b.post[0][cur], (maxW + 15) / 16, 6 * band, 6, postRows);
+                if (band)
+                    rows(model.downTurns, b.down[0], (ow + 15) / 16, 8 * (band - 1), 8, downRows);
+            }
+            uav(arena.Get());
+            dispatch(list, model.stages[R2Pooled].pipeline, b.pooled, (qw + 15) / 16, (qh + 15) / 16, false);
+            rows(model.downTurns, b.down[0], (ow + 15) / 16, 8 * (bands - 1), downRows, downRows);
+        }
+        else for (size_t g = 0; g <= groups; ++g)
         {
             if (g == groups)
                 dispatch(list, model.stages[R2Pooled].pipeline, b.pooled, (qw + 15) / 16, (qh + 15) / 16, false);
