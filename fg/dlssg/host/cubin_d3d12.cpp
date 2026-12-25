@@ -33,6 +33,7 @@
 #include "copy_res_spv.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
@@ -277,6 +278,7 @@ struct CuFunction {
     int dxUsesGlobal = -1; // -1 unchecked, 0 pure texture/surface kernel (no nvx_mem), 1 uses global pointers
     bool dxHasExactP64 = false;
     std::vector<uint32_t> dxP64Offsets; // sorted unique 8-byte-aligned param offsets read by nvx_p64()
+    KernelMeta dxMeta;                  // meta, with the dispatch lines of the kernel's HLSL (dxReadSource)
 };
 
 // an NvAPI_D3D12_CreateCubinComputeShader* object: a function with its block shape
@@ -543,6 +545,28 @@ VkSampler nearestCompanion(VkSamplerAddressMode u, VkSamplerAddressMode v)
 }
 
 // ------------------------------------------------------------------------------------------------ kernel loading
+// a line of a .meta file
+void metaLine(KernelMeta& m, const std::string& line)
+{
+    char key[64] = {};
+    if (sscanf(line.c_str(), "%63s", key) != 1) return;
+    const char* rest = line.c_str() + strlen(key);
+    unsigned a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+    if (!strcmp(key, "param_size") && sscanf(rest, "%u", &a) == 1) m.param_size = a;
+    else if (!strcmp(key, "param") && sscanf(rest, "%u %u", &a, &b) == 2) m.params.push_back({a, b});
+    else if (!strcmp(key, "t1_block") && sscanf(rest, "%u %u %u", &a, &b, &c) == 3) {
+        m.t1_block[0] = a, m.t1_block[1] = b, m.t1_block[2] = c;
+        m.t1_dispatch = a && b && c;
+    } else if (!strcmp(key, "big_params")) m.big_params = true;
+    else if (!strcmp(key, "t1_wave") && sscanf(rest, "%u", &a) == 1) m.t1_wave64 = a == 64;
+    else if (!strcmp(key, "t1_fixed") && sscanf(rest, "%u %u %u", &a, &b, &c) == 3)
+        m.t1_fixed[0] = a, m.t1_fixed[1] = b, m.t1_fixed[2] = c;
+    else if (!strcmp(key, "t1_grid") && sscanf(rest, "%u %u %u %u %u %u", &a, &b, &c, &d, &e, &f) == 6) {
+        m.t1_num[0] = a, m.t1_den[0] = b ? b : 1, m.t1_num[1] = c, m.t1_den[1] = d ? d : 1;
+        m.t1_num[2] = e, m.t1_den[2] = f ? f : 1;
+    }
+}
+
 bool loadKernel(CuFunction& fn)
 {
     KernelMeta& m = fn.meta;
@@ -564,23 +588,7 @@ bool loadKernel(CuFunction& fn)
     std::string line;
     while (std::getline(lines, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        char key[64] = {};
-        if (sscanf(line.c_str(), "%63s", key) != 1) continue;
-        const char* rest = line.c_str() + strlen(key);
-        unsigned a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
-        if (!strcmp(key, "param_size") && sscanf(rest, "%u", &a) == 1) m.param_size = a;
-        else if (!strcmp(key, "param") && sscanf(rest, "%u %u", &a, &b) == 2) m.params.push_back({a, b});
-        else if (!strcmp(key, "t1_block") && sscanf(rest, "%u %u %u", &a, &b, &c) == 3) {
-            m.t1_block[0] = a, m.t1_block[1] = b, m.t1_block[2] = c;
-            m.t1_dispatch = a && b && c;
-        } else if (!strcmp(key, "big_params")) m.big_params = true;
-        else if (!strcmp(key, "t1_wave") && sscanf(rest, "%u", &a) == 1) m.t1_wave64 = a == 64;
-        else if (!strcmp(key, "t1_fixed") && sscanf(rest, "%u %u %u", &a, &b, &c) == 3)
-            m.t1_fixed[0] = a, m.t1_fixed[1] = b, m.t1_fixed[2] = c;
-        else if (!strcmp(key, "t1_grid") && sscanf(rest, "%u %u %u %u %u %u", &a, &b, &c, &d, &e, &f) == 6) {
-            m.t1_num[0] = a, m.t1_den[0] = b ? b : 1, m.t1_num[1] = c, m.t1_den[1] = d ? d : 1;
-            m.t1_num[2] = e, m.t1_den[2] = f ? f : 1;
-        }
+        metaLine(m, line);
     }
     VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     sci.codeSize = spv.size() & ~(size_t)3;
@@ -2811,6 +2819,13 @@ bool dxInit()
     return true;
 }
 
+// the variants of a kernel in the order the Vulkan route's loadKernel picks them: fp32 accumulation + texture-unit
+// filtering, fa, hw, base (null: not with this configuration)
+std::array<const char*, 4> dxVariants()
+{
+    return {g_cfg.accFast && g_cfg.texHw ? ".fa.hw" : nullptr, g_cfg.accFast ? ".fa" : nullptr, g_cfg.texHw ? ".hw" : nullptr, ""};
+}
+
 ID3D12PipelineState* dxPso(CuFunction& fn, const uint32_t block[3])
 {
     char key[64];
@@ -2821,10 +2836,8 @@ ID3D12PipelineState* dxPso(CuFunction& fn, const uint32_t block[3])
     if (e.tried) return e.pso;
     e.tried = true;
     std::vector<uint8_t> blob;
-    // the variant loadKernel picks for the Vulkan route: fp32 accumulation + texture-unit filtering, fa, hw, base
     std::string base = std::string(g_dxDir) + "/" + fn.module->hash.substr(0, 8) + "_" + fn.name, path;
-    const char* variants[] = {g_cfg.accFast && g_cfg.texHw ? ".fa.hw" : nullptr, g_cfg.accFast ? ".fa" : nullptr,
-                              g_cfg.texHw ? ".hw" : nullptr, ""};
+    const auto variants = dxVariants();
     bool found = false;
     // a compiled kernel older than its source (build_hlsl.py rewrote the HLSL) is compiled again
     auto stale = [](const std::string& dxil, const std::string& hlsl) {
@@ -3195,17 +3208,26 @@ static void dxCollectExactP64Offsets(CuFunction& fn, std::string_view sv)
     }
 }
 
-bool dxFunctionUsesGlobal(CuFunction& fn)
+// what the kernel's HLSL says about it, read once: whether it uses the pointer heap (the result) and through which
+// parameters, and the shape it is written for, when that is another than the cached Vulkan kernel's: the .meta lines
+// t1_block, t1_grid, t1_fixed as comments right below its first line (rdna4_opt.py)
+bool dxReadSource(CuFunction& fn)
 {
     if (fn.dxUsesGlobal >= 0) return fn.dxUsesGlobal != 0;
     fn.dxUsesGlobal = 1; // conservative fallback if HLSL cannot be read
+    fn.dxMeta = fn.meta;
     if (g_hlslDir.empty() || !fn.module) return true;
     std::string base = g_hlslDir + "/" + fn.module->hash.substr(0, 8) + "_" + fn.name;
-    static const char* const kVariants[] = {".fa.hw", ".hw", ".fa", ""};
-    for (const char* v : kVariants) {
+    for (const char* v : dxVariants()) {
         std::vector<uint8_t> text;
-        if (!readFile(base + v + ".hlsl", text)) continue;
+        if (!v || !readFile(base + v + ".hlsl", text)) continue;
         std::string_view sv(reinterpret_cast<const char*>(text.data()), text.size());
+        for (size_t at = sv.find('\n'); at != sv.npos && sv.compare(at + 1, 6, "// t1_") == 0; at = sv.find('\n', at + 1)) {
+            const std::string line(sv.substr(at + 4, sv.find('\n', at + 1) - at - 4));
+            if (line.rfind("t1_block", 0) == 0)   // a shape of its own: nothing of the Vulkan kernel's grid
+                for (int d = 0; d < 3; d++) fn.dxMeta.t1_num[d] = fn.dxMeta.t1_den[d] = 1, fn.dxMeta.t1_fixed[d] = 0;
+            metaLine(fn.dxMeta, line);
+        }
         const bool uses = sv.find("nvx_ld_Nvx") != std::string_view::npos ||
                           sv.find("nvx_st_Nvx") != std::string_view::npos ||
                           sv.find("nvx_atom") != std::string_view::npos ||
@@ -3225,7 +3247,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     if (!dxWanted(fn) || psize > 4096 || !dxInit()) return false;
     // on RDNA3 the two hand-offs around a group cost far more than the group saves (~0.25 ms, four times a frame)
     if (g_cfg.groupsFirst && !g.groups.empty() && g.groupFirst.count(fn.gkey)) return false;
-    const bool usesGlobal = dxFunctionUsesGlobal(fn);
+    const bool usesGlobal = dxReadSource(fn);
     ID3D12Resource* spanRes = nullptr;
     uint64_t spanSize = 0;
     uint64_t first = 0;   // the first pointer-looking parameter picks the heap (same test as below)
@@ -3301,7 +3323,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     }
     // T1 kernels: their own block shape and grid, as launch() computes them for the Vulkan route
     uint32_t bk[3] = {block[0], block[1], block[2]}, gr[3] = {grid[0], grid[1], grid[2]};
-    const KernelMeta& m = fn.meta;
+    const KernelMeta& m = fn.dxMeta;
     if (m.t1_dispatch) {
         for (int d = 0; d < 3; d++) {
             bk[d] = m.t1_block[d];
