@@ -291,14 +291,14 @@ zero backend errors, CPU image copies, previous-frame outputs or recorded
 crashes. Output scans are disabled in this unprofiled game run; standalone
 finite/exact-image gates supply its numerical coverage. Results:
 `test-results/silent-hill2-k-vshare-wgp-4k`. See
-[windows-performance.md](windows-performance.md#combined-k-game-check).
+[windows-performance.md](https://github.com/countervolts/d4r/blob/win-old/docs/windows-performance.md#combined-k-game-check).
 
 Native replay benchmarks now compare fresh exact allocations before timing,
 support event/dispatch profiling and paired batches, retain independent host
 completion intervals, and reject invalid or incomplete timings. Eleven K
 same-module controls pass both timing modes. Real K/4K enc0/enc1/dec0 captures
 and CU/WGP, cache, token-tiling and packed-storage experiments are recorded in
-[windows-performance.md](windows-performance.md#controlled-native-replay-timings).
+[windows-performance.md](https://github.com/countervolts/d4r/blob/win-old/docs/windows-performance.md#controlled-native-replay-timings).
 Packed storage lowers enc1 VGPRs but does not speed it up. Enc0's shared-V
 implementation preserves every tested output and gives about a 5% isolated
 layer saving at both small and 4K workloads; the strict gfx12 baseline now
@@ -334,7 +334,7 @@ translated input. The private recipe/test tools retain these reproducible
 experiments, while the installer still accepts only the two validated output
 variants. Rebuilt output objects retain their SHA256 values, and the ordinary
 translated-output control comparison passes four further finite frames. See
-[windows-performance.md](windows-performance.md#rejected-k-input-rounding-overrides).
+[windows-performance.md](https://github.com/countervolts/d4r/blob/win-old/docs/windows-performance.md#rejected-k-input-rounding-overrides).
 
 The next diagnostics add `-ProfileCudaApi` (ZLUDA patch 0015): aggregate host
 CUDA API durations without HIP-event waits. Boundary stages now separate
@@ -522,7 +522,7 @@ regresses performance; the opt-in hardware packing preserves all 254 finite
 FP8 encodings and all forty captures, with exact RGB in four additional 4K
 frames. Paired in-process event tests confirm reduced packing cost, but the
 full-network measurement does not establish a win over FP16. Production keeps
-the baseline. See [windows-performance.md](windows-performance.md) for timings
+the baseline. See [windows-performance.md](https://github.com/countervolts/d4r/blob/win-old/docs/windows-performance.md) for timings
 and one-command replay/paired profiling.
 
 Final production-mode K/4K verification completes 1838 frames and 22056 native
@@ -603,7 +603,7 @@ reports 49-51 FPS and 53% GPU usage. Aggregated sampled access/capture time
 falls from 977.528 to 233.606 ms/s across threads; it includes parallel lock
 waits and must not be treated as serial frame time. Median recording interval
 is 19.473 ms. `-ProfileCommandHooks` is optional and off during ordinary play.
-Detailed scope and timings are in [windows-performance.md](windows-performance.md).
+Detailed scope and timings are in [windows-performance.md](https://github.com/countervolts/d4r/blob/win-old/docs/windows-performance.md).
 Post-cache full-pipeline checks also pass: three K/4K HDR frames and four M
 512x288 frames match their previously validated controls with max absolute and
 relative RGB error 0, all RGBA finite. Public archive validation checks all 63
@@ -620,7 +620,7 @@ errors. Replacing PowerShell's line-oriented stdout/stderr collection with
 concurrent raw byte copies removes substantial diagnostic backpressure:
 mean Evaluate host time drops from 25.715 to 3.350 ms despite per-kernel HIP
 event synchronization. Native/translated GPU times, scope and limitations are
-in [windows-performance.md](windows-performance.md). Quiet successful API
+in [windows-performance.md](https://github.com/countervolts/d4r/blob/win-old/docs/windows-performance.md). Quiet successful API
 logging is separately selectable via `D4R_QUIET_API=1`; error checks stay active.
 
 An additional K game run (`silent-hill2-k-output-stages.zip`) completes 1688
@@ -1181,12 +1181,10 @@ experimental binaries; it does not mark them validated.
 The synthetic D3D12 K frame probe has not produced a frame. Smart App Control
 blocked the unsigned injector in Ghost of Tsushima; a direct synthetic probe
 was also blocked by Application Control, and auto-review rejected a proposed
-indirect test as a policy bypass. Security settings were left untouched. See
-[`windows-parity-checklist.md`](windows-parity-checklist.md) for the complete
-evidence log and restoration checks.
+indirect test as a policy bypass. Security settings were left untouched.
 
 The remaining dated sections below record earlier results; newer evidence is
-summarized here and in the checklist.
+summarized here.
 
 ## Upstream RDNA4 update (checked 2026-09-30)
 
