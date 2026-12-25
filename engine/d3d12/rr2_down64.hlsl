@@ -113,7 +113,7 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
     [unroll] for (int r = 0; r < 2; ++r)
     {
         const float3 lin = mad(exp2(clamp(v[r], 1e-4, 3.0) * K), inv, -inv);
-        // half a binary16 place first: the driver's store truncates
-        if (pix.y + r < dst1.y) S40[PI2(48) + pix + int2(0, r)] = float4(asfloat(asuint(lin) + 0x1000u), 1.0);
+        // (the store truncates to binary16, as the formatted one of NVIDIA's kernel does)
+        if (pix.y + r < dst1.y) S40[PI2(48) + pix + int2(0, r)] = float4(lin, 1.0);
     }
 }
