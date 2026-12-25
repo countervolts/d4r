@@ -7,6 +7,7 @@ Built from source by d4r (GPL-3.0-only, d4r/licenses/d4r-LICENSE.txt):
   d4r/nvngx.dll          NGX shim            tools/d4r_nvngx_shim.cpp in the d4r repository
   d4r/nvcuda.dll.so      Wine CUDA bridge    tools/wine_nvcuda_bridge.c
   d4r/d4r_nvapi64.dll    optional latency NVAPI router, tools/d4r_nvapi_router.cpp
+  d4r/d4r-python.sh      unpacks and runs the Python below for the package's scripts
   d4r/d4r-features.py    per-game opt-in setup and exact INI backups
   d4r/kernels/           native RDNA3/RDNA4 kernels for the DLSS 4 and 4.5 network layers, kernels/k and kernels/m
                          (d4r-kernels.txt lists hashes of the DLSS code each kernel replaces; it holds no NVIDIA code)
@@ -51,6 +52,16 @@ Third-party software, unmodified or patched by d4r:
                          GNU LGPL 2.1), unmodified, from Ubuntu 22.04's libelf1 and libnuma1 packages; their
                          sources are Ubuntu's elfutils 0.186-1ubuntu0.1 and numactl 2.0.14-3ubuntu2 source packages.
                          Licenses: d4r/licenses/ROCm-lib*-copyright.txt
+  d4r/python/cpython-@PYTHON_VERSION@+*.tar.gz
+                         Python @PYTHON_VERSION@ (unmodified, python-build-standalone's build with the libraries linked
+                         into it), for the installer, the model builder and the frame generation setup;
+                         https://github.com/astral-sh/python-build-standalone, whose release tag (the date after
+                         the +) has the build recipes and the libraries' source URLs. d4r/d4r-python.sh pins its
+                         URL and SHA-256 and unpacks it into ~/.cache/d4r.
+                         Licenses: d4r/licenses/Python-LICENSE.txt, d4r/licenses/Python-LIBRARY-LICENSES.txt
+  d4r/python/numpy-@NUMPY_VERSION@-*.whl
+                         NumPy @NUMPY_VERSION@ (unmodified wheel from PyPI), unpacked into that Python.
+                         License, with those of the libraries in it: d4r/licenses/numpy-LICENSE.txt
   dxgi.dll               OptiScaler 10.0.0-pre1 (GNU GPL 3.0), unmodified OptiScaler.dll renamed.
                          Pinned nightly-20261225. Exact source, archive digest and per-file hashes:
                          d4r/source/optiscaler.json (custom build inputs are identified separately).

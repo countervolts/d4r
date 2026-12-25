@@ -7,12 +7,15 @@ import configparser
 import hashlib
 import itertools
 import os
+import re
 import sys
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
+from urllib.parse import unquote
 import zipfile
 
 from platform_support import WINDOWS, bash, build_elf_library
@@ -184,6 +187,20 @@ class OptiScalerConfigTests(unittest.TestCase):
             (repo / 'packaging').mkdir(exist_ok=True)
             shutil.copy2(ROOT / 'packaging/d4r_asi_install.py', repo / 'packaging/d4r_asi_install.py')
             license_path = fixture(inputs / 'license.txt')
+            # The package's own Python: archives of the pinned names and layout, with their hashes pinned instead
+            shutil.copytree(ROOT / 'third_party/python-build-standalone', repo / 'third_party/python-build-standalone')
+            helper = (ROOT / 'packaging/d4r-python.sh').read_text()
+            pin = lambda name: re.search(rf'^D4R_{name}=(\S+)', helper, re.MULTILINE)[1]
+            python = [unquote(pin(f'{part}_URL').split('/')[-1]) for part in ('PYTHON', 'NUMPY')]
+            with tarfile.open(fixture(inputs / 'python' / python[0]), 'w:gz') as archive:
+                archive.add(license_path, f"python/lib/python{pin('PYTHON_VERSION').rsplit('.', 1)[0]}/LICENSE.txt")
+            with zipfile.ZipFile(fixture(inputs / 'python' / python[1]), 'w') as archive:
+                archive.writestr('numpy-2.dist-info/licenses/LICENSE.txt', 'numpy fixture')
+                archive.writestr('numpy-2.dist-info/licenses/numpy/fft/LICENSE.md', 'fft fixture')
+            for part, name in zip(('PYTHON', 'NUMPY'), python):
+                digest = hashlib.sha256((inputs / 'python' / name).read_bytes()).hexdigest()
+                helper = helper.replace(pin(f'{part}_SHA256'), digest)
+            (repo / 'packaging/d4r-python.sh').write_text(helper, newline='\n')
             for name in ('LICENSE-APACHE', 'LICENSE-MIT', 'ext/llvm-project/llvm/LICENSE.TXT', 'LICENSE', 'COPYING'):
                 fixture(inputs / 'source' / name)
             # Prebuilt L texture names keep the full flow from calling an emitter.
@@ -203,6 +220,7 @@ class OptiScalerConfigTests(unittest.TestCase):
                        D4R_ZLUDA_DIR=str(inputs / 'zluda'), D4R_VKD3D_DIR=str(inputs / 'vkd3d'),
                        D4R_ROCM_RUNTIME=str(inputs / 'rocm'), D4R_OPTISCALER_LICENSE=str(license_path),
                        D4R_ZLUDA_SRC=str(inputs / 'source'), D4R_VKD3D_SRC=str(inputs / 'source'),
+                       D4R_PYTHON_DIR=str(inputs / 'python'),
                        D4R_BUNDLE_DLSS=str(dlss), D4R_BUNDLE_NGX=str(core), D4R_BUNDLE_TEX=str(inputs / 'tex'),
                        D4R_GLSLANG=str(inputs / 'glslang'), D4R_GLSLANG_LICENSE=str(license_path))
             version = (repo / 'packaging/VERSION').read_text().strip()
@@ -283,6 +301,17 @@ class OptiScalerConfigTests(unittest.TestCase):
                         for part in ('nvngx.dll_dlssg_host.dll', 'layer/libVkLayer_nvxrt.so', 'layer/nvxrt_layer.json',
                                      'tools/dlssg-setup', 'translator/translate.py', 'source/host/dlssg_host.cpp'):
                             self.assertIn('d4r/fg/dlssg/' + part, archive.namelist())
+                        # its own Python, whole, in every variant
+                        self.assertEqual({n for n in archive.namelist() if n.startswith('d4r/python/')},
+                                         {'d4r/python/' + n for n in python})
+                        for part in python:
+                            self.assertEqual(archive.read('d4r/python/' + part), (inputs / 'python' / part).read_bytes())
+                        self.assertEqual(archive.read('d4r/d4r-python.sh').decode(), helper)
+                        self.assertEqual(archive.read('d4r/licenses/Python-LICENSE.txt'), license_path.read_bytes())
+                        self.assertIn('d4r/licenses/Python-LIBRARY-LICENSES.txt', archive.namelist())
+                        for text in (b'numpy fixture', b'fft fixture'):
+                            self.assertIn(text, archive.read('d4r/licenses/numpy-LICENSE.txt'))
+                        self.assertNotIn(b'@NUMPY', archive.read('d4r/source/SOURCES.txt'))
                         kit = 'd4r/tools/models/'
                         self.assertEqual('d4r/tools/build-engine-models.sh' in archive.namelist(), bundled == 'installer')
                         if bundled == 'installer':

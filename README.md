@@ -19,7 +19,7 @@ The zips contain no NVIDIA files; the installers download the official ones from
 **Linux (Proton)**
 
 1. Extract `d4r-<version>.zip` next to the game's main `.exe`.
-2. Run `bash install.sh` there (needs curl, sha256sum, 7-Zip, python3 + numpy; no sudo or ROCm).
+2. Run `bash install.sh` there (needs curl, sha256sum and 7-Zip; no Python, sudo or ROCm).
 3. Pick a Proton version in Steam (tested: GE-Proton11-3). No launch options needed.
 
 When updating, replace `dxgi.dll`, `d4r_boot.dll`, `d3d12.dll`, `d3d12core.dll` and `d4r/nvngx.dll` together. Full guide: [D4R_README.txt](packaging/D4R_README.txt). Already using an OptiScaler nightly? Take the `-asi` zip instead: extract it anywhere, run `bash install.sh` and pick the game; it adds d4r as a plugin ([ASI guide](packaging/ASI_README.txt)).

@@ -74,8 +74,8 @@ Linux / Proton
 --------------
 You need:
 - an AMD Radeon GPU, RDNA3 or RDNA4 recommended;
-- Bash, curl, sha256sum, 7zz, 7z or 7za, Python 3 with numpy, and a Proton in Steam. ROCm is in the
-  package, and nothing needs sudo;
+- Bash, curl, sha256sum, 7zz, 7z or 7za, and a Proton in Steam. ROCm is in the package, and so is d4r's
+  own Python, the only one it uses. Nothing needs sudo;
 - a current OptiScaler v10 nightly in the game, unchanged, set up with its setup_linux.sh:
   https://github.com/optiscaler/OptiScaler-nightly/releases
   The installer stops at one that cannot load d4r as a plugin. For 0.9.4 see below.
@@ -148,7 +148,8 @@ OptiScaler 0.9.4, which has no plugin interface:
    d4r.asi and sets [Plugins] Path to that folder.
 2. Steam launch options (tested with GE-Proton11-3):
      PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 %command%
-3. python3 d4r/d4r-features.py --help shows how to set up its frame generation and latency options.
+3. bash d4r/d4r-python.sh d4r/d4r-features.py --help shows how to set up its frame generation and
+   latency options.
 OptiScaler's nvngx.dll mode loads no plugins.
 
 An OptiScaler.ini that is not above the plugin folder, such as GE-Proton's own

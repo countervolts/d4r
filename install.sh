@@ -57,9 +57,26 @@ usage() {
     '   path and the normal path elsewhere. A model that fails to build is skipped (the rest of the install goes on).' \
     '3. Games that ship NVIDIA'"'"'s nvngx_dlssg.dll get DLSS Frame Generation on RDNA3/RDNA4: its kernels are translated' \
     '   on this machine (~1-2 minutes, once per DLL). Run install.sh again after a game update replaces that DLL.' \
-    'Requires Bash, curl, sha256sum, 7zz/7z/7za, python3 with numpy, and a Proton in Steam (or' \
-    'D4R_PROTON=/path/to/proton-folder). No sudo needed. NVIDIA license terms apply. D4R_CACHE_DIR moves the cache.'
+    'Requires Bash, curl, sha256sum, tar, 7zz/7z/7za, and a Proton in Steam (or D4R_PROTON=/path/to/proton-folder).' \
+    'No Python needed: d4r brings its own (unpacked once into ~/.cache/d4r).' \
+    'No sudo needed. NVIDIA license terms apply. D4R_CACHE_DIR moves the cache.'
 }
+# d4r's own Python (d4r/d4r-python.sh), first in PATH from here on: every python3 below, the builder's, the frame
+# generation setup's and Proton's own is that one, never the system's. Unpacked when a step first needs it.
+PYTHON_STATE=''
+need_python() {
+  if [[ -z "$PYTHON_STATE" ]]; then
+    PYTHON_STATE=failed
+    if [[ ! -f "$RUNTIME/d4r-python.sh" ]]; then
+      echo "install.sh: $RUNTIME/d4r-python.sh is missing. Extract the whole release ZIP again." >&2
+    else
+      . "$RUNTIME/d4r-python.sh"
+      ! d4r_python || PYTHON_STATE=ready
+    fi
+  fi
+  [[ "$PYTHON_STATE" == ready ]]
+}
+NO_PYTHON="d4r's own Python could not be set up"
 DO_DLLS=1 DO_ENGINE=1 EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1 DO_OPTIPATCHER=1 GAME_ARG=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -90,7 +107,7 @@ GAME=$(dirname -- "$RUNTIME")
 # folder) d4r.asi already is where it belongs.
 PLUGIN=0 OPTI=''
 if [[ -f "$ROOT/d4r.asi" && -z "${D4R_OPTISCALER_INI:-}" ]]; then
-  command -v python3 >/dev/null || fail 'python3 is required to set up d4r.asi.'
+  need_python || fail "$NO_PYTHON (see above). Nothing was changed."
   PLACED=$(mktemp)
   python3 "$RUNTIME/d4r_asi_install.py" --place "$ROOT" --result "$PLACED" ${GAME_ARG:+--game "$GAME_ARG"} \
     $( (( YES == 0 )) || echo --yes) || { rm -f -- "$PLACED"; exit 1; }
@@ -318,7 +335,7 @@ setup_fg() {
     return 0
   fi
   [[ -f "$feat" && -f "$RUNTIME/fg/dlssg/nvngx.dll_dlssg_host.dll" && -f "$game/OptiScaler.ini" ]] || return 0
-  command -v python3 >/dev/null || { echo 'DLSS Frame Generation: not set up (python3 is missing).'; return 0; }
+  need_python || { echo "DLSS Frame Generation: not set up ($NO_PYTHON)."; return 0; }
   fg_gpu "$feat" || { echo 'DLSS Frame Generation: not set up (it runs on RDNA3 and RDNA4 GPUs).'; return 0; }
   ! fg_was_off || was_off=1
   # NVIDIA's DLSS-G 310.9.16 when available (FG Lite, tuned kernels; also for games without DLSS-G), else the game's own
@@ -363,7 +380,7 @@ setup_fsr_rr() {
   (( DO_FSR_RR )) || return 0
   local dst="$RUNTIME/amd_fidelityfx_denoiser_dx12.dll" cache="$CACHE/amd/amd_fidelityfx_denoiser_dx12-1.2.0.2740.dll"
   valid "$dst" "$FSR_RR_SHA256" && return 0
-  if [[ -f "$RUNTIME/d4r-features.py" ]] && command -v python3 >/dev/null && ! fg_gpu "$RUNTIME/d4r-features.py"; then
+  if [[ -f "$RUNTIME/d4r-features.py" ]] && need_python && ! fg_gpu "$RUNTIME/d4r-features.py"; then
     return 0   # RDNA2: FSR RR needs RDNA3's or RDNA4's matrix instructions
   fi
   if ! valid "$cache" "$FSR_RR_SHA256"; then
@@ -411,7 +428,7 @@ setup_optipatcher() {
   local ini="${D4R_OPTISCALER_INI:-$GAME/OptiScaler.ini}" plugins out cache
   cache="$CACHE/optipatcher/OptiPatcher_v$OPTIPATCHER_VERSION.asi"
   [[ -f "$ini" && -f "$RUNTIME/d4r-features.py" ]] || return 0
-  command -v python3 >/dev/null || { echo 'OptiPatcher: not installed (python3 is missing).'; return 0; }
+  need_python || { echo "OptiPatcher: not installed ($NO_PYTHON)."; return 0; }
   # the plugin leaves an OptiPatcher that is there
   if (( PLUGIN )) && [[ -n "$(find "$ROOT" -maxdepth 1 -type f -iname 'OptiPatcher*.asi' -print -quit)" ]]; then
     echo 'OptiPatcher is already installed.'; return 0
@@ -452,7 +469,7 @@ print(f.ini_value(Path(sys.argv[2]), "Plugins", "LoadAsiPlugins", "").strip().lo
 # d4r.asi beside this installer: connect it to OptiScaler (D3D12 pair, OptiScaler.ini)
 setup_asi() {
   [[ -f "$ROOT/d4r.asi" ]] || return 0
-  command -v python3 >/dev/null || fail 'python3 is required to set up d4r.asi.'
+  need_python || fail "$NO_PYTHON (see above)."
   local where=()
   if (( PLUGIN )); then where=(--game "$GAME"); else where=(--ini "$D4R_OPTISCALER_INI"); fi
   python3 "$RUNTIME/d4r_asi_install.py" "$ROOT" "${where[@]}" || fail 'could not set up d4r.asi (see above).'
@@ -502,6 +519,7 @@ key() {   # key EXACT(0|1)
 }
 have() { python3 "$RUNTIME/tools/models/model_tools.py" validate "$1" "${models[@]}" 2>/dev/null; }
 STAMP="$RUNTIME/engine/.d4r-models"
+[[ "$DO_ENGINE" == 0 ]] || need_python || fail "$NO_PYTHON (see above), so there are no engine models. --no-engine installs without them."
 if [[ "$EXACT" == ask ]]; then
   EXACT=0
   for e in 0 1; do [[ -f "$STAMP" && "$(cat "$STAMP")" == "$(key $e)" ]] && EXACT=$e; done

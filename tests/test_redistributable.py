@@ -1,8 +1,10 @@
 """scripts/check_redistributable.py: what may reach the repository and each release variant."""
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -14,8 +16,8 @@ NVIDIA_PE = (b'MZ' + b'\0' * 62 + 'CompanyName'.encode('utf-16-le') + b'\0\0'
              + 'NVIDIA Corporation'.encode('utf-16-le'))
 
 
-def run(*args, cwd=None):
-    return subprocess.run([sys.executable, str(CHECK), *args], cwd=cwd, text=True, capture_output=True)
+def run(*args, cwd=None, check=CHECK):
+    return subprocess.run([sys.executable, str(check), *args], cwd=cwd, text=True, capture_output=True)
 
 
 def write(path, data=b'fixture'):
@@ -120,6 +122,44 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 for name in refused:
                     self.assertIn(name + ':', result.stderr)
+
+    def test_only_the_pinned_python_archives_pass(self):
+        """a copy of the checker beside installers that pin these stand-ins"""
+        linux, windows = 'cpython-3.14.1+20260101-x86_64-install_only.tar.gz', 'python-3.14.1-embed-amd64.zip'
+        files = {'d4r/python/' + name: name.encode() for name in (linux, 'numpy-2-linux.whl', windows, 'numpy-2-win.whl')}
+        digest = lambda name: hashlib.sha256(name.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            (repo / 'scripts').mkdir()
+            check = Path(shutil.copy2(CHECK, repo / 'scripts'))
+            write(repo / 'packaging/d4r-python.sh', (
+                f'D4R_PYTHON_URL=https://example.invalid/{linux.replace("+", "%2B")}\nD4R_PYTHON_SHA256={digest(linux)}\n'
+                f'D4R_NUMPY_URL=https://example.invalid/numpy-2-linux.whl\nD4R_NUMPY_SHA256={digest("numpy-2-linux.whl")}\n').encode())
+            write(repo / 'install.ps1', (
+                "$PythonVersion = '3.14.1'\r\n"
+                '$PythonUrl = "https://example.invalid/$PythonVersion/python-$PythonVersion-embed-amd64.zip"\r\n'
+                f"$PythonSha256 = '{digest(windows)}'\r\n$NumpyUrl = 'https://example.invalid/numpy-2-win.whl'\r\n"
+                f"$NumpySha256 = '{digest('numpy-2-win.whl')}'\r\n").encode())
+            for name, extra, problem in (
+                    ('pinned', files, None), ('changed', {**files, 'd4r/python/' + linux: b'other'}, linux),
+                    ('added', {**files, 'd4r/python/extra.whl': b'x'}, 'extra.whl')):
+                with self.subTest(name):
+                    stage = repo / name
+                    self.stage(stage, extra)
+                    result = run('release', 'installer', str(stage), check=check)
+                    self.assertEqual(result.returncode, 0 if problem is None else 1, result.stderr)
+                    if problem:
+                        self.assertEqual(result.stderr.count(': '), 1, result.stderr)
+                        self.assertIn(f'd4r/python/{problem}: not an archive', result.stderr)
+
+    def test_the_repository_pins_four_python_archives(self):
+        sys.path.insert(0, str(CHECK.parent))
+        from check_redistributable import pinned_python
+        pins = pinned_python()
+        self.assertEqual(len(pins), 4)
+        for name, digest in pins.items():
+            self.assertRegex(name, r'^d4r/python/(cpython|python|numpy)-[\w.+-]+\.(tar\.gz|zip|whl)$')
+            self.assertRegex(digest, r'^[0-9a-f]{64}$')
 
 
 if __name__ == '__main__':

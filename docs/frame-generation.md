@@ -17,7 +17,7 @@ HUD handling may be less reliable. Restart when requested by OptiScaler.
 Alternatively, close the game and run this from its executable folder:
 
 ```sh
-python3 d4r/d4r-features.py . --fg xefg --input dlssg
+bash d4r/d4r-python.sh d4r/d4r-features.py . --fg xefg --input dlssg
 ```
 
 Use `--input fsrfg` for native FSR 3.1 FG, `fsrfg30` for FSR 3.0, or `upscaler`
@@ -40,7 +40,7 @@ routes above are the starting point for testing.
 (again after a game update replaces it); by hand, with the game closed, from its executable folder:
 
 ```sh
-python3 d4r/d4r-features.py . --fg dlssg       # --exact, --lite, --dll PATH; --fg off undoes it
+bash d4r/d4r-python.sh d4r/d4r-features.py . --fg dlssg       # --exact, --lite, --dll PATH; --fg off undoes it
 ```
 
 It translates the DLL's CUDA kernels for this GPU (RDNA4: `~/.cache/nvxrt`, with hand-written network kernels;
@@ -66,13 +66,13 @@ context. These settings do not change d4r's `[Latency] FrameAge`.
 To explicitly restore automatic latency selection with FG disabled:
 
 ```sh
-python3 d4r/d4r-features.py . --fg off --latency auto
+bash d4r/d4r-python.sh d4r/d4r-features.py . --fg off --latency auto
 ```
 
 To disable FG and request Reflex output through Proton:
 
 ```sh
-python3 d4r/d4r-features.py . --fg off --latency proton
+bash d4r/d4r-python.sh d4r/d4r-features.py . --fg off --latency proton
 ```
 
 In v10, `--latency proton` selects `LowLatencyOutput=6` (Reflex); OptiScaler may

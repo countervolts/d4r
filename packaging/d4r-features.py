@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -381,6 +382,8 @@ def setup_dlssg(game, runtime, dll, exact, lite, force, plugin=False):
     # kernels first: a DLL the translator cannot handle (DLSS-G 3.x) leaves everything untouched
     env = dict(os.environ, NVXRT_ARCH=arch, NVXRT_CACHE=str(cache))
     kit = runtime / 'tools/models/bin'
+    if sys.executable:   # the setup script's python3 is the one that runs this
+        env['PATH'] = f'{Path(sys.executable).parent}:{env.get("PATH", "")}'
     if kit.is_dir():
         env['PATH'] = f'{kit}:{env.get("PATH", "")}'
     if subprocess.run(['bash', str(fg / 'tools/dlssg-setup'), str(dll)], env=env).returncode:

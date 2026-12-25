@@ -15,11 +15,14 @@ Exit status 1 lists every finding; 0 means none were found. This is a safeguard 
 that a file set is free of third-party rights.
 """
 import fnmatch
+import functools
+import hashlib
 import re
 import subprocess
 import sys
 import zipfile
 from pathlib import Path, PurePosixPath
+from urllib.parse import unquote
 
 # Files the native engine's tools write from NVIDIA's DLSS (engine/README.md); NOTICE names them.
 MODEL_DATA = {'weights.bin', 'offsets.bin', 'lut.bin', 'hipnet.bin', 'model.json'}
@@ -40,6 +43,11 @@ SHIM_RELEASE_PATH = 'd4r/nvngx.dll'
 # fg/dlssg's NGX host, built from fg/dlssg/host (its name must contain nvngx.dll: DLSS-G checks its caller's path)
 DLSSG_HOST_RELEASE_PATH = 'd4r/fg/dlssg/nvngx.dll_dlssg_host.dll'
 FULL_RELEASE_NVIDIA = {'d4r/nvngx_dlss.dll', 'd4r/ngx/_nvngx.dll'}
+# d4r's own Python: the only archives a release holds, exactly the files the installers pin (the files inside stay unchecked)
+PYTHON_FOLDER = 'd4r/python/'
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON_PINS = (('packaging/d4r-python.sh', r'^D4R_{}_{}=(\S+)', ('PYTHON', 'NUMPY'), ('URL', 'SHA256')),
+               ('install.ps1', r'^\${}{} = ["\'](.+)["\']', ('Python', 'Numpy'), ('Url', 'Sha256')))
 # Large binaries in the tree are not d4r's style (sources, patches, docs); one is most likely captured data.
 TREE_BINARY_LIMIT = 1 << 20
 COMPANY = 'CompanyName'.encode('utf-16-le')
@@ -57,6 +65,21 @@ def nvidia_pe(data):
             return True
         at = data.find(COMPANY, at + 1)
     return False
+
+
+@functools.cache
+def pinned_python():
+    """{release path: SHA-256} of the Python archives that install.ps1 and d4r-python.sh pin"""
+    pins = {}
+    for file, pattern, parts, (url, digest) in PYTHON_PINS:
+        text = (ROOT / file).read_text(encoding='utf-8')
+        value = lambda *key: re.search(pattern.format(*key), text, re.MULTILINE)[1].strip()
+        for part in parts:
+            name = value(part, url).split('/')[-1]
+            if '$PythonVersion' in name:
+                name = name.replace('$PythonVersion', value(part, 'Version'))
+            pins[PYTHON_FOLDER + unquote(name)] = value(part, digest).lower()
+    return pins
 
 
 def findings_for(path, read, release=None):
@@ -79,6 +102,8 @@ def findings_for(path, read, release=None):
     if release == 'clean' and any(fnmatch.fnmatch(lower, pattern) for pattern in PTX_KERNELS):
         problems.append('kernel built from NVIDIA\'s PTX')
     data = read()
+    if release is not None and path.startswith(PYTHON_FOLDER) and pinned_python().get(path) != hashlib.sha256(data).hexdigest():
+        problems.append('not an archive of d4r\'s own Python that the installers pin')
     if TRANSLATION_MARKER.search(b'\n'.join(data[:4096].split(b'\n')[:TRANSLATION_HEADER_LINES])):
         problems.append('translation of NVIDIA PTX')
     if nvidia_pe(data) and not (full and path in FULL_RELEASE_NVIDIA):

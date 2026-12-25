@@ -3,7 +3,9 @@ real in fake game folders: the counterpart of test_windows_plugin_installer.py.
 
 Every file is a small dummy, OptiScaler included (a file with the texts the installer looks for). The downloads come from
 a fake cache whose hashes replace the pins in a copy of install.sh, and curl is a stand-in that fails, so nothing is
-downloaded; HOME is a temporary folder, no model is built and no GPU is used. That OptiScaler really loads the plugin is
+downloaded; HOME is a temporary folder, no model is built and no GPU is used. d4r's own Python is a stand-in for
+d4r/d4r-python.sh that runs this one, and the python3 in PATH, the system's, only notes that it was called: no script may.
+The real one is tested where its archives are in ~/.cache/d4r-python (package_release.sh puts them there). That OptiScaler really loads the plugin is
 not tested here.
 """
 import mmap
@@ -30,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LINUX_FG_KEYS = {k: v for k, v in FG_KEYS.items() if not k.startswith(('ForceReflex', 'LowLatencyOutput'))}
 STREAMLINE = ('nvngx_dlssg.dll', 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll')
 QUIET = ('--yes', '--no-engine', '--no-fg', '--no-fsr-rr', '--no-optipatcher')
+ARCHIVES = Path(os.environ.get('D4R_PYTHON_DIR') or Path.home() / '.cache/d4r-python')
 PAIR = {'d3d12.dll': b'MZ vkd3d, loads d4r12core.dll', 'd4r12core.dll': b'MZ d4r12core'}
 
 
@@ -48,9 +51,15 @@ class PluginCase(unittest.TestCase):
             write(self.cache / 'nvidia/dlssg' / name, data)
         curl = write(self.tmp / 'bin/curl', f'#!/bin/sh\necho "$@" >> "{self.tmp}/downloads"\nexit 22\n')
         curl.chmod(0o755)
+        for file, script in {'bin/python3': f'#!/bin/sh\necho "$@" >> "{self.tmp}/system-python"\nexit 99\n',
+                             'own/python3': f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'}.items():
+            write(self.tmp / file, script).chmod(0o755)
+        self.own_python = (f'd4r_python() {{\n  echo set up >> "{self.tmp}/own-python"\n'
+                           f'  export PATH="{self.tmp}/own:$PATH"\n}}\n').encode()
 
     def tearDown(self):
         self.assertFalse((self.tmp / 'downloads').exists(), 'the installer tried to download')
+        self.assertFalse((self.tmp / 'system-python').exists(), "the system's python3 was used")
 
     def installer(self):
         """install.sh with the fake files' hashes as its pins"""
@@ -75,6 +84,7 @@ class PluginCase(unittest.TestCase):
         files = {'d4r.asi': b'MZ d4r plugin 1', 'd4r/nvngx.dll': b'MZ d4r plugin 1', 'd4r/nvcuda.dll.so': b'ELF bridge',
                  'd4r/d4r_boot.dll': b'MZ boot', 'd4r/zluda/libcuda.so': b'ELF zluda',
                  'd4r/kernels/gfx1201/layer.hsaco': b'kernel 1', 'd4r/d4r-features.py': features.encode(),
+                 'd4r/d4r-python.sh': self.own_python, 'd4r/python/python.tar.gz': b'archive 1',
                  'd4r/fg/dlssg/nvngx.dll_dlssg_host.dll': b'MZ host', 'd4r/fg/dlssg/layer/libVkLayer_nvxrt.so': b'ELF layer',
                  'd4r/fg/dlssg/layer/nvxrt_layer.json': b'{}', 'd4r/fg/dlssg/tools/dlssg-setup': b'echo translated\n',
                  'install.sh': self.installer(), 'uninstall.sh': (ROOT / 'uninstall.sh').read_bytes()}
@@ -163,7 +173,8 @@ class InstallTests(PluginCase):
                 self.assertEqual(self.ini(game), expected.replace('\n', '\r\n') if '\r' in original else expected)
                 plugins = game / 'OptiScaler/plugins'
                 installed = tree(plugins)
-                for name in ('d4r.asi', 'd4r/nvcuda.dll.so', 'd4r/d4r_boot.dll', 'd4r/zluda/libcuda.so', 'd4r/d4r.ini'):
+                for name in ('d4r.asi', 'd4r/nvcuda.dll.so', 'd4r/d4r_boot.dll', 'd4r/zluda/libcuda.so', 'd4r/d4r.ini',
+                             'd4r/d4r-python.sh', 'd4r/python/python.tar.gz'):
                     self.assertEqual(installed[name], unpacked[name])
                 for name in ('install.sh', 'uninstall.sh'):   # for later, when the package is gone
                     self.assertEqual(installed[f'd4r/{name}'], unpacked[name])
@@ -463,6 +474,125 @@ class ModeTests(PluginCase):
         self.assertIn('nothing to change', self.run_mode(plugins, '--fg', plugins)[0])
         self.uninstall(plugins / 'd4r')
         self.assertEqual(self.ini(game), INI)
+
+
+class PythonTests(PluginCase):
+    """d4r's own Python is the only one any script uses"""
+
+    def without_python(self):
+        """a PATH with every tool of this system but no Python"""
+        tools = self.tmp / 'tools'
+        tools.mkdir()
+        for folder in dict.fromkeys(os.environ['PATH'].split(os.pathsep)):
+            for tool in Path(folder).iterdir() if Path(folder).is_dir() else ():
+                if not tool.name.startswith('python') and not (tools / tool.name).is_symlink():
+                    (tools / tool.name).symlink_to(tool)
+        (self.tmp / 'bin/python3').unlink()
+        environment = self.environment
+        self.environment = lambda: {**environment(), 'PATH': f"{self.tmp / 'bin'}{os.pathsep}{tools}"}
+        self.assertIsNone(shutil.which('python3', path=self.environment()['PATH']))
+
+    def test_no_python_on_the_system(self):
+        self.without_python()
+        game = self.game('common/my game')
+        before = self.files(game)
+        package = self.package()
+        out = self.install(package, '--game', game, *FeatureTests.ARGS)
+        self.assertIn('DLSS Frame Generation: ready', out)
+        self.assertEqual((self.tmp / 'own-python').read_text(), 'set up\n')   # once for the whole install
+        self.uninstall(package, '--game', game)
+        self.assertEqual(self.files(game), before)
+
+    def test_only_when_it_is_needed(self):
+        game = self.game()
+        package = self.package()
+        for script in ('install.sh', 'uninstall.sh'):
+            self.run_command('bash', package / script, '--help')
+        self.install(package, '--game', game, *QUIET)
+        (self.tmp / 'own-python').unlink()
+        self.uninstall(game / 'OptiScaler/plugins/d4r')   # the installed plugin knows its game
+        self.assertFalse((self.tmp / 'own-python').exists())
+
+    def test_cannot_be_set_up(self):
+        game = self.game()
+        before = tree(game)
+        for number, helper in enumerate((None, b'd4r_python() { echo broken >&2; return 1; }\n')):
+            with self.subTest(number=number):
+                package = self.package(f'package {number}', {'d4r/d4r-python.sh': helper})
+                unpacked = tree(package)
+                out = self.install(package, '--game', game, *QUIET, ok=False)
+                self.assertIn("d4r's own Python could not be set up", out)
+                self.assertIn('Nothing was changed', self.uninstall(package, '--game', game, ok=False))
+                self.assertEqual(tree(game), before)
+                self.assertEqual(tree(package), unpacked)
+        # an installed plugin is removed without it
+        self.install(self.package(), '--game', game, *QUIET)
+        (game / 'OptiScaler/plugins/d4r/d4r-python.sh').unlink()
+        self.uninstall(game / 'OptiScaler/plugins/d4r')
+        self.assertEqual(self.files(game), self.files_of(before))
+
+    @staticmethod
+    def files_of(files):
+        return {n: d for n, d in files.items() if '.d4r-backup.' not in n}
+
+    def test_update_replaces_the_archives(self):
+        game = self.game()
+        self.install(self.package(), '--game', game, *QUIET)
+        new = {'d4r/python/python.tar.gz': None, 'd4r/python/python-2.tar.gz': b'archive 2'}
+        self.install(self.package('newer', new), '--game', game, *QUIET)
+        archives = game / 'OptiScaler/plugins/d4r/python'
+        self.assertEqual({p.name: p.read_bytes() for p in archives.iterdir()}, {'python-2.tar.gz': b'archive 2'})
+
+    def test_model_builder(self):
+        builder = write(self.tmp / 'd4r/tools/build-engine-models.sh', (ROOT / 'packaging/build_engine_models.sh').read_bytes())
+        write(self.tmp / 'd4r/tools/models/engine/x', b'')
+        write(self.tmp / 'd4r/d4r.ini', b'')
+        self.assertIn('k-ldr', self.run_command('bash', builder, '--list-sr-models'))
+        self.assertIn('d4r-python.sh is missing', self.run_command('bash', builder, ok=False))
+        write(self.tmp / 'd4r/d4r-python.sh', self.own_python)
+        write(self.tmp / 'd4r/tools/models/bin/glslangValidator', '#!/bin/sh\n').chmod(0o755)
+        self.assertIn('model_tools.py', self.run_command('bash', builder, ok=False))   # past Python: the kit is not here
+        self.assertTrue((self.tmp / 'own-python').is_file())
+
+    def test_frame_generation_translator(self):
+        """the real dlssg-setup in a d4r folder, with a translator that notes which Python runs it"""
+        fg = self.tmp / 'd4r/fg/dlssg'
+        setup = write(fg / 'tools/dlssg-setup', (ROOT / 'fg/dlssg/tools/dlssg-setup').read_bytes())
+        write(self.tmp / 'd4r/d4r-python.sh', self.own_python)
+        for file in (fg / 'tools/nvxrt-scan', self.tmp / 'bin/glslangValidator'):
+            write(file, '#!/bin/sh\necho 0123456789ab module kernel\n').chmod(0o755)
+        write(fg / 'translator/build_cache.py', f'open({str(self.tmp / "translated")!r}, "a").write("run\\n")\nprint("done")\n')
+        for name in ('ptxc.py', 'rt.glsl', 't1_apply.py'):
+            write(fg / 'translator' / name, b'')
+        dll = write(self.tmp / 'nvngx_dlssg.dll', b'fake dlssg')
+        for _ in range(2):   # the second run has nothing to do and needs no Python
+            self.run_command('bash', setup, dll, self.tmp / 'kernels')
+            self.assertEqual((self.tmp / 'translated').read_text(), 'run\n')
+            self.assertEqual((self.tmp / 'own-python').read_text(), 'set up\n')
+
+    def test_the_real_one(self):
+        helper = (ROOT / 'packaging/d4r-python.sh').read_text()
+        archives = [ARCHIVES / re.search(rf'(?m)^D4R_{pin}_URL=.*/(\S+)$', helper)[1].replace('%2B', '+') for pin in ('PYTHON', 'NUMPY')]
+        if not all(a.is_file() for a in archives):
+            self.skipTest(f"no archives of d4r's own Python in {ARCHIVES}")
+        self.without_python()
+        game = self.game('common/my game')
+        before = self.files(game)
+        package = self.package(extra={'d4r/d4r-python.sh': helper.encode(), 'd4r/python/python.tar.gz': None,
+                                      **{f'd4r/python/{a.name}': a.read_bytes() for a in archives}})
+        out = self.install(package, '--game', game, *FeatureTests.ARGS)
+        self.assertIn("Unpacking d4r's own Python", out)
+        self.assertIn('DLSS Frame Generation: ready', out)
+        unpacked = [p for p in self.cache.glob('python-*') if p.is_dir()]
+        self.assertEqual(len(unpacked), 1)
+        self.uninstall(package, '--game', game, '--partial')
+        self.assertEqual(self.files(game), before)
+        self.assertTrue((unpacked[0] / 'bin/python3').exists())
+        package = self.package('again', {'d4r/d4r-python.sh': helper.encode()})
+        self.assertNotIn('Unpacking', self.install(package, '--game', game, *FeatureTests.ARGS))
+        self.uninstall(package, '--game', game, '--full')   # found with the Python that this deletes
+        self.assertEqual(self.files(game), before)
+        self.assertFalse(self.cache.exists())
 
 
 if __name__ == '__main__':

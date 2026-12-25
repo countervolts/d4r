@@ -26,6 +26,8 @@
 #   D4R_VKD3D_SRC    vkd3d-proton source checkout, for its license files     default ~/.cache/d4r-vkd3d-proton
 #   D4R_ZLUDA_SRC    ZLUDA source checkout, for its license files            default: D4R_ZLUDA_DIR's ../d4r-zluda-upstream
 #   SOURCE_DATE_EPOCH  timestamp given to every packaged file                default: the last commit's
+#   D4R_PYTHON_DIR   the release's own Python: python-build-standalone's CPython and numpy's wheel, which
+#                    packaging/d4r-python.sh pins; those it lacks are downloaded into it    default ~/.cache/d4r-python
 #   D4R_BUILD_INFO    optional build-toolchain/provenance text to include in d4r/source/
 #   D4R_VERSION       optional nightly artifact version; stable packaging/VERSION is unchanged
 #   D4R_PACKAGE_KERNEL_JOBS  independent target builds at once (default 1)
@@ -85,6 +87,13 @@ done
 OPTISCALER_LICENSE="${D4R_OPTISCALER_LICENSE:-/usr/share/licenses/spdx/GPL-3.0-only.txt}"
 [[ -n "${D4R_OPTISCALER_LICENSE:-}" || -f "$OPTISCALER_LICENSE" ]] || OPTISCALER_LICENSE=/usr/share/common-licenses/GPL-3
 [[ -f "$OPTISCALER_LICENSE" ]] || { echo "missing OptiScaler GPL-3.0 license; set D4R_OPTISCALER_LICENSE to an existing file" >&2; exit 2; }
+
+# The release's own Python, unmodified, by the pins of packaging/d4r-python.sh (downloaded when missing, verified)
+. "$ROOT/packaging/d4r-python.sh"
+D4R_PYTHON_ARCHIVES="${D4R_PYTHON_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/d4r-python}"
+mkdir -p "$D4R_PYTHON_ARCHIVES"
+PYTHON_TAR="$(d4r_python_archive "$D4R_PYTHON_URL" "$D4R_PYTHON_SHA256" "$D4R_PYTHON_ARCHIVES")" || exit 2
+NUMPY_WHEEL="$(d4r_python_archive "$D4R_NUMPY_URL" "$D4R_NUMPY_SHA256" "$D4R_PYTHON_ARCHIVES")" || exit 2
 
 # D4R_SKIP_BUILD=1 packages the shim and bridge already in build/ (e.g. the binaries that were tested)
 if [[ "${D4R_SKIP_BUILD:-0}" != 1 ]]; then
@@ -161,6 +170,11 @@ fi
 cp "$ROOT/packaging/d4r.ini" "$STAGE/d4r/d4r.ini"
 cp "$ROOT/packaging/d4r-check.sh" "$STAGE/d4r/d4r-check.sh"
 cp "$ROOT/packaging/d4r-features.py" "$STAGE/d4r/d4r-features.py"
+# the Python for all of the package's scripts (d4r-python.sh unpacks it into its cache); not in d4r/tools, whose files
+# key the built models
+cp "$ROOT/packaging/d4r-python.sh" "$STAGE/d4r/d4r-python.sh"
+mkdir -p "$STAGE/d4r/python"
+cp "$PYTHON_TAR" "$NUMPY_WHEEL" "$STAGE/d4r/python/"
 # Legacy ASI installs may still use OptiScaler 0.9's external latency router.
 if [[ "$INSTALL_MODE" == asi ]]; then
   cp "$ROOT/build/d4r_nvapi64.dll" "$STAGE/d4r/d4r_nvapi64.dll"
@@ -249,6 +263,17 @@ VKD3D_SRC="${D4R_VKD3D_SRC:-$HOME/.cache/d4r-vkd3d-proton}"
 L="$STAGE/d4r/licenses"
 cp "$ROOT/LICENSE" "$L/d4r-LICENSE.txt"
 cp "$ROOT/NOTICE" "$L/d4r-NOTICE.txt"
+tar -xzOf "$PYTHON_TAR" "python/lib/python${D4R_PYTHON_VERSION%.*}/LICENSE.txt" > "$L/Python-LICENSE.txt"
+cp "$ROOT/third_party/python-build-standalone/LIBRARY-LICENSES.txt" "$L/Python-LIBRARY-LICENSES.txt"
+python3 - "$NUMPY_WHEEL" > "$L/numpy-LICENSE.txt" <<'PY'
+import sys, zipfile
+wheel = zipfile.ZipFile(sys.argv[1])
+names = sorted(n for n in wheel.namelist() if '.dist-info/licenses/' in n and not n.endswith('/'))
+top = [n for n in names if n.endswith('.dist-info/licenses/LICENSE.txt')]   # numpy's and its bundled libraries'
+assert len(top) == 1, names
+for name in top + [n for n in names if n not in top]:
+    sys.stdout.write(f"{'=' * 80}\n{name.split('/licenses/', 1)[1]}\n{'=' * 80}\n\n{wheel.read(name).decode()}\n\n")
+PY
 cp "$ZLUDA_SRC/LICENSE-APACHE" "$L/ZLUDA-LICENSE-APACHE.txt"
 cp "$ZLUDA_SRC/LICENSE-MIT" "$L/ZLUDA-LICENSE-MIT.txt"
 cp "$ZLUDA_SRC/ext/llvm-project/llvm/LICENSE.TXT" "$L/LLVM-LICENSE.txt"
@@ -264,6 +289,7 @@ VKD3D_COMMIT="$(git -C "$VKD3D_SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
 variant() { sed -n -e "s/^@$VARIANT //" -e '/^@[a-z]* /d' -e p; }
 file_version() { [[ -f "$1" ]] && strings -el "$1" | grep -A1 '^FileVersion$' | sed -n 2p | tr ',' '.' | tr -d ' '; }
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@ZLUDA_COMMIT@/$ZLUDA_COMMIT/g" -e "s/@VKD3D_COMMIT@/$VKD3D_COMMIT/g" \
+  -e "s/@PYTHON_VERSION@/$D4R_PYTHON_VERSION/g" -e "s/@NUMPY_VERSION@/$D4R_NUMPY_VERSION/g" \
   -e "s/@DLSS_VERSION@/$(file_version "$STAGE/d4r/nvngx_dlss.dll")/g" -e "s/@NGX_VERSION@/$(file_version "$STAGE/d4r/ngx/_nvngx.dll")/g" \
   "$ROOT/packaging/SOURCES.txt" | variant > "$STAGE/d4r/source/SOURCES.txt"
 if [[ -n "${D4R_BUILD_INFO:-}" ]]; then

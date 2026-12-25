@@ -12,7 +12,8 @@
 #                       them: the bundled D3D12 test app renders one frame per model through this d4r folder under
 #                       Proton, and the uploads are saved (the frames after the first render at the same time;
 #                       the first run also compiles DLSS's kernels and creates a temporary Proton prefix)
-# Needs python3 with numpy, and for Super Resolution a Proton (D4R_PROTON=/path/to/proton-folder to choose one).
+# Python with numpy is d4r's own (d4r/d4r-python.sh). Super Resolution needs a Proton (D4R_PROTON=/path/to/proton-folder
+# to choose one), whose script runs on that Python too.
 # The models are the fastest builds (this GPU's own arithmetic; engine/README.md). --exact builds NVIDIA's roundings
 # instead: bit-identical to the CUDA path, about 20% slower (K is the same either way, but on RDNA2, where the fastest
 # build of K, L and M is docs/rdna2-speedups.md's and --exact keeps the standard one).
@@ -216,8 +217,9 @@ GAME="$(dirname -- "$RUNTIME")"
 DLSSD_SHA256=4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80   # nvngx_dlssd.dll 310.9.1
 DLSS_SHA256=be6e434a94ca32499515eb62ca0e6c274526055d568d0426e4c652dcdfb6ee6e    # nvngx_dlss.dll 310.7.0
 
-command -v python3 > /dev/null || fail 'python3 is missing (install Python 3)'
-python3 -c 'import numpy' 2> /dev/null || fail 'numpy is missing (install python-numpy / python3-numpy)'
+[[ -f "$TOOLS/../d4r-python.sh" ]] || fail "$(dirname -- "$TOOLS")/d4r-python.sh is missing: extract the whole release again"
+. "$TOOLS/../d4r-python.sh"
+d4r_python || fail "d4r's own Python could not be set up (see above)"   # first in PATH: python3 is this one from here on
 export PATH="$KIT/bin:$PATH"   # the bundled glslangValidator
 glslangValidator --version > /dev/null 2>&1 || fail "glslangValidator ($KIT/bin) does not run on this system"
 sha() { sha256sum -- "$1" | cut -d' ' -f1; }

@@ -35,9 +35,9 @@ What you need
   ROCm 7.2.4 runtime in d4r/rocm. RocmDir in d4r/d4r.ini selects another ROCm installation instead.
 - Proton, selected for the game in Steam. Most versions work; tested: GE-Proton11-3. GE-Proton also
   supplies AMD's FSR 4 library for FSR 4.1.
-@installer - Internet access, Bash, curl, sha256sum and 7-Zip to run the included install.sh, and python3
-@installer   with numpy for the engine models it builds. NVIDIA DLLs are downloaded during installation,
-@installer   under NVIDIA's terms.
+@installer - Internet access, Bash, curl, sha256sum and 7-Zip to run the included install.sh. No Python: the zip
+@installer   has its own (d4r/python), the only one d4r uses. NVIDIA DLLs are downloaded during
+@installer   installation, under NVIDIA's terms.
 @clean - Two NVIDIA files, which this zip does not include:
 @clean   - nvngx_dlss.dll, the DLSS library, version 310.7 or 310.9 (tested: 310.7.0 and 310.9.1).
 @clean     Many games ship one, but often an older version. The d4r kernels check the DLSS code they
@@ -63,7 +63,7 @@ anywhere, run bash install.sh and pick the game; its d4r/README.txt has the deta
    If the folder already has a dxgi.dll or OptiScaler.ini (another OptiScaler install), move those
    out of the way first. Also remove PROTON_USE_OPTISCALER from the game's launch options if you
    used GE-Proton's built-in OptiScaler: d4r brings its own.
-@installer 2. Run bash install.sh from a terminal (Bash, curl, sha256sum, 7zz/7z/7za and python3 with numpy
+@installer 2. Run bash install.sh from a terminal (Bash, curl, sha256sum and 7zz/7z/7za
 @installer    required). It downloads DLSS 310.7.0, DLSS Ray Reconstruction 310.9.1 and the NGX core from
 @installer    official NVIDIA sources, checks SHA-256, and installs d4r/nvngx_dlss.dll, d4r/nvngx_dlssd.dll and
 @installer    d4r/ngx/_nvngx.dll. No sudo is needed. The driver archive is about 915 MiB; it is extracted,
@@ -245,19 +245,21 @@ If something goes wrong
   above. Enable [Kernels] NativeFp8; the scalar FP8 RR path is not validated.
 - XeFG, FSR FG and Nukem's DLL are included in OptiScaler/, with upstream licenses.
   FG is off by default. Select its input/output in the Insert menu, or with the game closed run
-    python3 d4r/d4r-features.py . --fg xefg --input dlssg
+    bash d4r/d4r-python.sh d4r/d4r-features.py . --fg xefg --input dlssg
   from its main executable folder. Use --input fsrfg for native FSR 3.1 FG or
   --input upscaler for games without native FG. --fg fsrfg selects FSR FG output.
   Restart, enable the native FG input in-game, and activate FG in OptiScaler.
   XeFG needs borderless mode and SDR/HDR10 (not scRGB). Verify with FG debug view.
-- Optional Reflex-to-AL2/XeLL/LFX: python3 d4r/d4r-features.py . --latency auto
+- Optional Reflex-to-AL2/XeLL/LFX:
+    bash d4r/d4r-python.sh d4r/d4r-features.py . --latency auto
   Then enable Reflex in-game. The provider selects an available method; AL2 on
   Proton also requires host/vkd3d support. This does not change FrameAge.
   v10 hooks latency interfaces on Proton's NVAPI; keep [fakenvapi] UseFakenvapi=false
   to preserve GPU/topology queries. No separate fakenvapi.dll or d4r router is needed.
   Latency output defaults to OptiScaler's automatic selection. FG is experimental and off
   by default. Each setup change creates an exact INI backup.
-  Disable FG and request Proton Reflex output: python3 d4r/d4r-features.py . --fg off --latency proton
+  Disable FG and request Proton Reflex output:
+    bash d4r/d4r-python.sh d4r/d4r-features.py . --fg off --latency proton
 - NVIDIA's DLSS Frame Generation runs on RDNA3 and RDNA4 (set up by install.sh, see above). On other GPUs,
   OptiScaler can instead convert DLSSG inputs into XeFG or FSR FG as above. Not supported: DirectX 11.
 - Development builds expose an experimental native Vulkan NGX path using CPU staging.

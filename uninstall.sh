@@ -27,6 +27,18 @@ usage() {
     '  --yes          do not ask (also the behaviour without a terminal)' \
     '  --dry-run      only list what would be removed'
 }
+# d4r's own Python, first in PATH (d4r/d4r-python.sh); only finding a game from an extracted ASI package needs it
+own_python() {
+  if [[ -f "$RUNTIME/d4r-python.sh" ]]; then
+    . "$RUNTIME/d4r-python.sh"
+    ! d4r_python || return 0
+  fi
+  # named a game: do not remove something else instead
+  [[ -z "$GAME_ARG" ]] || fail "d4r's own Python could not be set up, so $GAME_ARG was not searched. Run the uninstall.sh in the game's OptiScaler/plugins/d4r folder; it needs no Python. Nothing was changed."
+  echo "uninstall.sh: d4r's own Python could not be set up, so no game was searched. If d4r is in a game, run the uninstall.sh" >&2
+  echo "  in its OptiScaler/plugins/d4r folder; it needs no Python." >&2
+  return 1
+}
 YES=0 KIND=ask DRY=0 GAME_ARG=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,7 +65,7 @@ if [[ -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; then
   INPLACE=0
   if [[ -f "$RUNTIME/plugin-install.txt" || -f "$RUNTIME/installed-files.sha256" ]] ||
      { [[ -f "$RUNTIME/ngx/_nvngx.dll" ]] && ! grep -q '  d4r/ngx/_nvngx\.dll$' "$RUNTIME/package-files.sha256" 2>/dev/null; }; then INPLACE=1; fi
-  if [[ -n "$GAME_ARG" || $INPLACE == 0 ]] && [[ -f "$RUNTIME/d4r_asi_install.py" ]] && command -v python3 >/dev/null; then
+  if [[ -n "$GAME_ARG" || $INPLACE == 0 ]] && [[ -f "$RUNTIME/d4r_asi_install.py" ]] && own_python; then
     FOUND=$(mktemp)
     if python3 "$RUNTIME/d4r_asi_install.py" --locate "$(dirname -- "$RUNTIME")" --result "$FOUND" ${GAME_ARG:+--game "$GAME_ARG"} \
         $( (( YES == 0 )) || echo --yes); then
