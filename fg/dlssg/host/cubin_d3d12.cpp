@@ -4054,7 +4054,7 @@ RWByteAddressBuffer mem : register(u0);
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (mode == 3u) {
-        uint idx = (id.y * 65535u + id.x) * 4u;
+        uint idx = (id.y * 65535u * 64u + id.x) * 4u;   // rows of 65535 groups
         uint4 val = uint4(v0, v1, v2, v3);
         if (idx + 4u <= p1) {
             mem.Store4(p0 + idx * 4u, val);
@@ -4080,11 +4080,11 @@ ID3D12PipelineState* dxClearPipeline()
     if (tried) return pso;
     tried = true;
     if (!g.dxOk || !g.dxRs) return nullptr;
-    std::string out = g_dxDirS + "/dx_clear_v1.dxil";
+    std::string out = g_dxDirS + "/dx_clear_v2.dxil";
     std::vector<uint8_t> blob;
     if (!readFile(out, blob)) {
         if (g_dxc.empty()) return nullptr;
-        std::string src = g_dxDirS + "/dx_clear_v1.hlsl";
+        std::string src = g_dxDirS + "/dx_clear_v2.hlsl";
         HANDLE f = CreateFileW(wide(src).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE) return nullptr;
         DWORD w = 0;
