@@ -7,19 +7,20 @@ translator change); the kernel then keeps its generated source.
 
 The issue's tree ran the DXIL route with NVX_HLSL_FAST=1 (rt.hlsl NVX_RDNA4_FAST): its numbers and its "bit-identical"
 checks are against that runtime. Here:
-- always on a gfx12 cache: the changes exact by construction (2D group ids, wave64 without cross-lane operations,
-  128-bit loads and stores of the same values): aff0f846 and the k_conv_fp16_nhwc.fa kernels
+- always on a gfx12 cache: the changes exact by construction (2D group ids, wave64 whose halves are the kernel's 32-lane
+  warps, 128-bit loads and stores of the same values, the same products in registers): aff0f846, the image kernels at the
+  end of this text and the network's layers
 - only with NVX_HLSL_FAST=1, like the runtime's other assumptions: the direct UAV writes of 7947c805 / 7185c71d (they
-  read the surface handle once per wave, NVX_RDNA4_FAST's wave-uniform descriptor assumption), the 2b9970f9 rewrite
-  (written against NVX_RDNA4_FAST's texture helpers) and the 8e067766 loop order (max 1/1023 on the issue's captures)
+  read the surface handle once per wave, NVX_RDNA4_FAST's wave-uniform descriptor assumption) and the 2b9970f9 rewrite
+  (written against NVX_RDNA4_FAST's texture helpers)
 
 Measured with [Host] AccFast=1 TexHw=1 (the defaults), so they apply to the .fa / .hw variants those load:
 - aff0f846 BlendCandidatesFGLite.hw: native 2D 16x16 groups + wave64 (0.351 -> 0.277 ms)
 - 7947c805 DownsampleRGBAndEstimateUIFused: surface stores as direct UAV writes + wave64 with 32-lane shuffles
   (0.224 -> 0.180 ms)
 - 7185c71d Prev2CurrUnpackPull: direct UAV writes
-- k_conv_fp16_nhwc.fa: 128-bit weight loads (wv4), 128-bit output stores (stvec4), 32-bit bias loads (all of
-  them since issue #109, which measured 3-21% less time for most of these kernels)
+- the network's layers: rdna4_layers.py; a k_conv_fp16_nhwc.fa it does not know: 32-bit bias loads (issue #109) and
+  128-bit output stores (stvec4)
 - 2b9970f9 EstimateIntermMvecsScatter: replaced by overrides/2b9970f9_fast2_unroll.hlsl (0.134 -> 0.101 ms)
 
 Full 310.7.0 (its kernels are all called main_kernel; 1440p 2x, ms per generated frame, all exact: byte-identical frames).
@@ -28,12 +29,18 @@ stores without a bounds test (rt.hlsl) its kernels take 2.18 ms instead of 2.74;
 Full went from 2.68 to 2.20 and Lite from 1.48 to 1.21 before the one-instruction rounding:
 - WAVE64: kernels that nothing ties to a wave size, as wave64 (0.52 -> 0.42 ms for the thirteen). The Vulkan route has
   its own list (t1/wave64-gfx12.txt), and other kernels gain there.
-- 90fdbb7d (the output's pull step): its byte array in shared memory as one word per byte, no atomics; and its
-  shuffles by 1, 2, 4, 8, 16 as xor exchanges like 99eae6a2's (0.220 -> 0.186 ms)
-- 99eae6a2 (BlendCandidatesFused): the xor exchanges of t1/pipe_bcf_3107.py (0.211 -> 0.200 ms)
+- 90fdbb7d (the output's pull step): its byte array in shared memory as one word per byte, no atomics; its shuffles by
+  1, 2, 4, 8, 16 as xor exchanges like 99eae6a2's; two warps a wave of 64 (0.220 -> 0.142 ms)
+- 99eae6a2 (BlendCandidatesFused): the xor exchanges of t1/pipe_bcf_3107.py, two warps a wave (0.211 -> 0.151 ms; the
+  bandwidth of its loads and stores alone takes 0.13)
+- 39e86087, 6323b61a: two warps a wave (0.100 -> 0.087 and 0.061 -> 0.053 ms)
+- GROUPS: the layers whose groups share out the image's tiles in a loop (t1/_up2x.py): a number of groups that fills the
+  GPU's 32 workgroup processors evenly, instead of 45, 46 and 103 (0.143 -> 0.114 ms for the four)
 """
 import os
 import re
+
+import rdna4_layers
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -86,60 +93,6 @@ uint nvx_shfl_down_w64(uint a, uint b, uint c, out bool p)
     return WaveReadLaneAt(a, base | j);
 }
 '''
-
-
-WV_STORE = re.compile(
-    r"""        \[unroll\] for \(uint it = 0u; it < 9u; it\+\+\) \{
-            uint e = lid \+ it \* (?P<nthr>\d+)u;
-            uint kp = e & 7u, n = \(e >> 3\) & 15u, q = e >> 7, t = q % (?P<nt>\d+)u, tap = q / (?P=nt)u;
-            if \(e < 9u \* (?P=nt)u \* 128u\)
-                smem\[\(\((?P<at>[^\n]+)\) >> 1\) \+ kp\] = wv\[it\];
-        \}""")
-
-
-def patch_conv_wv4(s, nthr, nt, C, label):
-    n_wv4 = 9 * nt * 32
-    it_cnt = (n_wv4 + nthr - 1) // nthr
-    s = rep1(s, 'uint wv[9];', 'uvec4 wv4[%d];' % it_cnt, label + ' wv decl')
-    old_ld = f"""        [unroll] for (uint it = 0u; it < 9u; it++) {{
-            uint e = min(lid + it * {nthr}u, 9u * {nt}u * 128u - 1u);
-            uint kp = e & 7u, n = (e >> 3) & 15u, q = e >> 7, t = q % {nt}u, tap = q / {nt}u;
-            uint kx = tap / 3u, ky = tap % 3u, gg = (zt + t) * 2u + (n >> 3), k = kp * 2u;
-            uint blk = ((gg * 3u + ky) * 3u + kx) * {C}u + cl;
-            uint pos = 16u * (n & 7u) + 4u * ((k & 7u) >> 1) + ((k & 8u) != 0u ? 2u : 0u);
-            wv[it] = nvx_ld_NvxU32(wp + uint64_t((blk * 128u + pos) * 2u));
-        }}"""
-    t_expr = '0u' if nt == 1 else 'q & 1u'
-    tap_expr = 'e2 >> 5' if nt == 1 else 'q >> 1'
-    new_ld = f"""        [unroll] for (uint it = 0u; it < {it_cnt}u; it++) {{
-            uint e2 = min(lid + it * {nthr}u, {n_wv4}u - 1u);
-            uint hn = e2 & 1u, n = (e2 >> 1) & 15u, q = e2 >> 5, t = {t_expr}, tap = {tap_expr};
-            uint kx = tap / 3u, ky = tap % 3u, gg = (zt + t) * 2u + (n >> 3);
-            uint blk = ((gg * 3u + ky) * 3u + kx) * {C}u + cl;
-            uint pos = 16u * (n & 7u) + hn * 8u;
-            wv4[it] = nvx_ld_NvxU32x4a4(wp + uint64_t((blk * 128u + pos) * 2u));
-        }}"""
-    # the column's place in shared memory: dense (256 values a tile), or T1_LDS=32768's packed rows (t1/_conv.py)
-    m = WV_STORE.search(s)
-    if not m or (int(m['nthr']), int(m['nt'])) != (nthr, nt):
-        raise Miss(label + ' wv store: %s' % (m['at'] if m else 'not found'))
-    old_st = m[0]
-    new_st = f"""        [unroll] for (uint it = 0u; it < {it_cnt}u; it++) {{
-            uint e2 = lid + it * {nthr}u;
-            if (e2 < {n_wv4}u) {{
-                uint hn = e2 & 1u, n = (e2 >> 1) & 15u, q = e2 >> 5, t = {t_expr}, tap = {tap_expr};
-                uint sb = (({m['at']}) >> 1) + hn * 2u;
-                smem[sb + 0u] = wv4[it].x;
-                smem[sb + 1u] = wv4[it].z;
-                smem[sb + 4u] = wv4[it].y;
-                smem[sb + 5u] = wv4[it].w;
-            }}
-        }}"""
-    c = s.count(old_ld)
-    if c not in (1, 2):
-        raise Miss('%s: expected 1-2 weight loads, found %d' % (label, c))
-    s = s.replace(old_ld, new_ld)
-    return rep1(s, old_st, new_st, label + ' wv store')
 
 
 STVEC4 = re.compile(
@@ -209,23 +162,6 @@ def conv_bias32(s, label):
     return s[:m.start()] + new + s[m.end():]
 
 
-def conv_8e06_ckxky(s, label):
-    # channels outside, taps inside: no 3x reloads of the input row (not exact: max 1/1023 on the issue's captures)
-    s = rep1(s, '    for (uint kx_ = 0u; kx_ < 3u; kx_++) {\n    for (uint c = 0u; c < 8u; c++) {\n        uint s = kx_ * 8u + c;',
-             '    for (uint c = 0u; c < 8u; c++) {\n        uint s = c;', label + ' head')
-    s = rep1(s, 'if (s + 1u < 24u) {', 'if (s + 1u < 8u) {', label + ' prefetch')
-    s = rep1(s, 'uint kx = kx_;', '[unroll] for (uint kx = 0u; kx < 3u; kx++) {', label + ' kx')
-    return rep1(s, """                        { /* fast accumulation: no per-step fp16 rounding of acc[i] (NVX_T1_ACC=fast) */ }
-                    }
-                }
-    }
-    }""", """                        { /* fast accumulation: no per-step fp16 rounding of acc[i] (NVX_T1_ACC=fast) */ }
-                    }
-                }
-        }
-    }""", label + ' tail')
-
-
 def _aff0(s, fast):
     return wave64(to_2d(s, 'aff0f846'), 'aff0f846')
 
@@ -251,21 +187,6 @@ def _7185(s, fast):
     return sub_sust_img(s, 2, '7185c71d')
 
 
-def _conv(nthr, nt, C, ckxky=False):
-    def f(s, fast):
-        label = 'k_conv %d/%d/%d' % (nthr, nt, C)
-        s = conv_bias32(s, label)
-        if ckxky and fast:
-            s = conv_8e06_ckxky(s, label)
-        s = patch_conv_wv4(s, nthr, nt, C, label)
-        return patch_conv_stvec4(s, label)
-    return f
-
-
-def _bias32(s, fast):
-    return conv_bias32(s, 'k_conv')
-
-
 def _bias32_stvec4(s, fast):
     return patch_conv_stvec4(conv_bias32(s, 'k_conv'), 'k_conv')
 
@@ -287,16 +208,25 @@ def _override(file):
 
 # what ties a kernel to its wave size: warp operations, the subgroup's ids and count, cooperative matrices
 WAVE_BOUND = re.compile(r'nvx_shfl|nvx_sdx|nvx_clustered|gl_Subgroup|gl_NumSubgroups|NVX_NSUB|Wave[A-Z]\w*\(|[mM]atrix|Quad[A-Z]')
+# rt.hlsl's shuffles stay in the 32-lane half of a wave of 64
+WARP_SHUFFLE = re.compile(r'\bnvx_(?:shfl_(?:down|down_k|bfly|up|idx)|sdx)\(')
 
 
-def _wave64(s, fast):
-    """the kernel as wave64 (glsl2hlsl.py's NVX_WAVE): the group's invocations do not change, only how many share a wave"""
-    body = re.sub(r'//[^\n]*', '', s[s.index('#include "rt.hlsl"'):s.index('[RootSignature(')])
-    m = WAVE_BOUND.search(body)
+def _wave64(s, fast, warps=False):
+    """the kernel as wave64 (glsl2hlsl.py's NVX_WAVE): the group's invocations do not change, only how many share a wave;
+    warps: with shuffles, whose 32 lanes are then a half of the wave"""
+    body = re.sub(r'//[^\n]*', '', s[s.index('void nvx_main()' if warps else '#include "rt.hlsl"'):s.index('[RootSignature(')])
+    m = WAVE_BOUND.search(WARP_SHUFFLE.sub('(', body) if warps else body)
     if m:
         raise Miss('wave64: the kernel uses %s' % m[0])
     dxc, rest = s.split('\n', 1)
+    if warps:       # (build_hlsl.py's line for a T1 kernel that fell back to its plain translation)
+        rest = rest.replace('#undef NVX_WAVE\n#define NVX_WAVE 32\n', '', 1)
     return dxc + '\n#undef NVX_WAVE\n#define NVX_WAVE 64\n' + rest
+
+
+def _warps64(s, fast):
+    return _wave64(s, fast, warps=True)
 
 
 SHFL_XOR = '''
@@ -304,9 +234,9 @@ SHFL_XOR = '''
 // reduction reads in the end, and a lane swap for the GPU instead of an indexed read
 uint nvx_sdx(uint a, uint b, uint c, out bool p)
 {
-    uint lane = WaveGetLaneIndex(), segmask = (c >> 8) & 31u, cval = c & 31u;
+    uint lane = NVX_WARP_LANE, segmask = (c >> 8) & 31u, cval = c & 31u;
     p = lane + b <= ((lane & segmask) | (cval & ~segmask));
-    return WaveReadLaneAt(a, lane ^ b);
+    return WaveReadLaneAt(a, NVX_WARP_AT(lane ^ b));
 }
 '''
 SHFL_DOWN = re.compile(r'nvx_shfl_down\(([^,()]+), (1|2|4|8|16)u, ([0-9]+)u, ([^()]+)\)')
@@ -333,11 +263,11 @@ def _90fd(s, fast):
     if (stores, loads) != (2, 25) or 'Interlocked' in s:
         raise Miss('%s: %d byte stores, %d byte loads' % (label, stores, loads))
     s = rep1(s, 'groupshared uint smem[196];\n', 'groupshared uint smem[196];\ngroupshared uint smem8[784];\n', label + ' smem')
-    return shfl_xor(s, 32, label)
+    return _warps64(shfl_xor(s, 32, label), fast)
 
 
 def _99ea(s, fast):
-    return shfl_xor(s, 180, '99eae6a2')
+    return _warps64(shfl_xor(s, 180, '99eae6a2'), fast)
 
 
 # Full 310.7.0's kernels that ran faster as wave64 on this route (RX 9070 XT); the others gained nothing or lost
@@ -352,6 +282,31 @@ WAVE64 = ('d5bd8c06_main_kernel', 'ca6fa2e7_main_kernel', '920229a6_main_kernel'
           '4a622621_Kernel_Prev2CurrPushFine', '059a2302_Kernel_WarpBlendingWeights',
           '059a2302_Kernel_WarpBlendingWeights.hw', '9b79bd4e_k_initial_merge', '0d287dd0_Kernel_InitMvecQualityMask')
 
+# kernels whose groups each make every n-th tile of the image: how many groups (three of them share a tile in 5f3520a3)
+GROUPS = {
+    '5f3520a3_custom_block0_conv_bot0_hf_kernel.fa': 96, 'b27e85d6_custom_block1_conv_bot0_hf_kernel.fa': 64,
+    'b5286e13_custom_block1_conv_bot1_hf_kernel.fa': 96, 'c7a5b3be_custom_block0_conv_bot1_hf_kernel.fa': 96,
+}
+
+
+def _groups(n):
+    def f(s, fast):
+        if 'gl_NumWorkGroups.x' not in s:
+            raise Miss('groups: no loop over the tiles')
+        dxc, rest = s.split('\n', 1)
+        return dxc + '\n// t1_fixed %d 1 1\n' % n + rest
+    return f
+
+
+def _layer(layer):
+    def f(s, fast):
+        out = rdna4_layers.source(layer, s)
+        if out is None:
+            raise Miss('layer: not a T1 kernel with matrices')
+        return out
+    return f
+
+
 def _2b99(s, fast):
     return _override('2b9970f9_fast2_unroll.hlsl')(s, fast) if fast else _wave64(s, fast)
 
@@ -362,17 +317,16 @@ TRANSFORMS = {
     '7947c805_Kernel_DownsampleRGBAndEstimateUIFused': _fast_only(_7947),
     '7185c71d_Kernel_Prev2CurrUnpackPull': _fast_only(_7185),
     '2b9970f9_Kernel_EstimateIntermMvecsScatter': _2b99,
-    'fcda7303_k_conv_fp16_nhwc.fa': _conv(256, 2, 3),
-    '6f0f48f8_k_conv_fp16_nhwc.fa': _conv(256, 2, 4),
-    '43c9ce68_k_conv_fp16_nhwc.fa': _conv(128, 1, 8),
-    '8e067766_k_conv_fp16_nhwc.fa': _conv(128, 1, 8, ckxky=True),
-    '07993acc_k_conv_fp16_nhwc.fa': _bias32,    # no leaky ReLU: its output store has another form
     '90fdbb7d_main_kernel': _90fd,
     '6d656fea_Kernel_OutputPull': _90fd,
     '99eae6a2_main_kernel': _99ea,
+    '39e86087_main_kernel': _warps64,
+    '6323b61a_main_kernel': _warps64,
     **{name: _wave64 for name in WAVE64},
+    **{name: _groups(n) for name, n in GROUPS.items()},
+    **{name: _layer(layer) for name, layer in rdna4_layers.LAYERS.items()},
 }
-# the other k_conv_fp16_nhwc.fa kernels: the 32-bit bias loads and the 128-bit output store
+# the k_conv_fp16_nhwc.fa kernels rdna4_layers.py does not know: the 32-bit bias loads and the 128-bit output store
 CONV_SUFFIX = '_k_conv_fp16_nhwc.fa'
 
 

@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'fg' / 'dlssg' / 'translator'))
+import rdna4_layers  # noqa: E402
 import rdna4_opt  # noqa: E402
 
 ENTRY = ('// dxc: -T cs_6_6 -E main\n#include "rt.hlsl"\nvoid nvx_main() {\n}\n'
@@ -83,6 +84,62 @@ class Rdna4OptTest(unittest.TestCase):
         for odd in (loop % (512, 3137, 4096), loop % (512, 3136, 4097), 'no loop'):
             with self.assertRaises(rdna4_opt.Miss):
                 rdna4_opt.conv_bias32(odd, 'k')
+
+    def test_warps_as_halves_of_a_wave(self):
+        kernel = ENTRY.replace('void nvx_main() {\n', 'void nvx_main() {\n    x = nvx_shfl_down(a, 1u, 31u, p);\n')
+        out, missed = rdna4_opt.apply('39e86087_main_kernel', kernel)
+        self.assertIsNone(missed)
+        self.assertIn('#define NVX_WAVE 64\n', out)
+        # a T1 kernel that fell back to its plain translation names 32 lanes itself (build_hlsl.py)
+        fell_back = kernel.replace('#include', '#undef NVX_WAVE\n#define NVX_WAVE 32\n#include')
+        self.assertEqual(rdna4_opt.apply('39e86087_main_kernel', fell_back)[0], out)
+        # anything else that depends on the wave keeps it at 32
+        bound = kernel.replace('    x = ', '    y = nvx_clustered_add8(b);\n    x = ')
+        self.assertEqual(rdna4_opt.apply('39e86087_main_kernel', bound)[0], bound)
+        # the runtime's shuffles take their lanes from the half
+        runtime = (ROOT / 'fg/dlssg/translator/rt.hlsl').read_text(encoding='utf-8')
+        shuffles = runtime[runtime.index('#define NVX_WARP_LANE'):runtime.index('#define nvx_shfl_down_k')]
+        self.assertEqual(shuffles.count('return WaveReadLaneAt(a, NVX_WARP_AT('), 4)
+        self.assertEqual(shuffles.count('lane = NVX_WARP_LANE;'), 4)
+
+    def test_tile_loops_have_their_own_group_count(self):
+        name = 'b27e85d6_custom_block1_conv_bot0_hf_kernel.fa'
+        loop = ENTRY.replace('void nvx_main() {\n', 'void nvx_main() {\n    t += gl_NumWorkGroups.x;\n')
+        out, missed = rdna4_opt.apply(name, loop)
+        self.assertIsNone(missed)
+        self.assertEqual(out.split('\n')[1], '// t1_fixed 64 1 1')
+        self.assertEqual(out.replace('// t1_fixed 64 1 1\n', ''), loop)
+        self.assertEqual(rdna4_opt.apply(name, ENTRY)[0], ENTRY)
+
+    def test_layers_with_weights_in_registers(self):
+        t1 = ENTRY.replace('void nvx_main() {\n', 'void nvx_main() {\n    c = matrixMultiplyAdd(a, b, c);\n')
+        t1 = t1.replace('[RootSignature', '// A flat group: ...\n[RootSignature')
+        for name, layer in rdna4_layers.LAYERS.items():
+            out, missed = rdna4_opt.apply(name, t1)
+            self.assertIsNone(missed, name)
+            lines = out.split('\n')
+            self.assertEqual(lines[0], t1.split('\n')[0])
+            self.assertEqual(lines[1], '// t1_block 32 %d 1' % layer.tiles)
+            grid = [int(v) for v in lines[2].removeprefix('// t1_grid ').split()]
+            self.assertEqual((grid[3], grid[5]), (layer.rows, layer.tiles))
+            self.assertTrue(out.endswith(t1[t1.index('// A flat group'):]), name)
+            self.assertNotIn('c = matrixMultiplyAdd(a, b, c);', out)
+            defines = dict(l.split(' ', 2)[1:] for l in lines if l.startswith('#define ') and l.count(' ') > 1)
+            # D3D12 gives a group 32 KB of shared memory, and a group is at most the GPU's 1024 invocations
+            self.assertLessEqual(int(defines.get('D4R_WMMA_SHARED_WORDS', '0u')[:-1]), 8192, name)
+            if layer.dense:     # every word the last pixel's operand reads is one the input fills
+                self.assertGreaterEqual(int(defines['ROW'][:-1]), 15 * layer.cin // 2 + 8 * int(defines['N'][:-1]), name)
+            # the pooled layers put two rows into one
+            self.assertTrue(layer.kind != 'pool' or layer.rows % 2 == 0, name)
+        # without the T1 kernel's matrices (another cache) the generated source stays
+        name = 'fcda7303_k_conv_fp16_nhwc.fa'
+        self.assertEqual(rdna4_opt.apply(name, ENTRY)[0], ENTRY)
+
+    def test_host_takes_the_shape_from_the_source(self):
+        host = (ROOT / 'fg/dlssg/host/cubin_d3d12.cpp').read_text(encoding='utf-8')
+        launch = host[host.index('bool dxLaunchImpl('):]
+        self.assertIn('const KernelMeta& m = fn.dxMeta;', launch[:launch.index('ID3D12PipelineState* pso = dxPso(fn, block);')])
+        self.assertIn('"// t1_"', host)
 
     def test_copy_format_is_opt_in(self):
         host = (ROOT / 'fg/dlssg/host/dlssg_host.cpp').read_text(encoding='utf-8')

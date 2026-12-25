@@ -660,46 +660,54 @@ void nvx_sust_b(uint64_t h, int xb, int y, uint4 d, uint esz, uint n, bool clamp
 }
 
 // ---------------------------------------------------------------- warp (wave32)
+// (or the halves of a wave of 64: a warp is 32 lanes)
+#if NVX_WAVE == 64
+#define NVX_WARP_LANE (WaveGetLaneIndex() & 31u)
+#define NVX_WARP_AT(j) ((WaveGetLaneIndex() & 32u) | (j))
+#else
+#define NVX_WARP_LANE WaveGetLaneIndex()
+#define NVX_WARP_AT(j) (j)
+#endif
 uint nvx_shfl_down(uint a, uint b, uint c, out bool p)
 {
-    uint lane = WaveGetLaneIndex();
+    uint lane = NVX_WARP_LANE;
     uint segmask = (c >> 8) & 31u, cval = c & 31u;
     uint maxl = (lane & segmask) | (cval & ~segmask);
     uint j = lane + (b & 31u);
     p = j <= maxl;
     if (!p) j = lane;
-    return WaveReadLaneAt(a, j);
+    return WaveReadLaneAt(a, NVX_WARP_AT(j));
 }
 uint nvx_shfl_bfly(uint a, uint b, uint c, out bool p)
 {
-    uint lane = WaveGetLaneIndex();
+    uint lane = NVX_WARP_LANE;
     uint segmask = (c >> 8) & 31u, cval = c & 31u;
     uint maxl = (lane & segmask) | (cval & ~segmask);
     uint j = lane ^ (b & 31u);
     p = j <= maxl;
     if (!p) j = lane;
-    return WaveReadLaneAt(a, j);
+    return WaveReadLaneAt(a, NVX_WARP_AT(j));
 }
 uint nvx_shfl_up(uint a, uint b, uint c, out bool p)
 {
-    uint lane = WaveGetLaneIndex();
+    uint lane = NVX_WARP_LANE;
     uint segmask = (c >> 8) & 31u, cval = c & 31u;
     uint maxl = (lane & segmask) | (cval & ~segmask);
     int j = int(lane) - int(b & 31u);
     p = j >= int(maxl);
     if (!p) j = int(lane);
-    return WaveReadLaneAt(a, uint(j));
+    return WaveReadLaneAt(a, NVX_WARP_AT(uint(j)));
 }
 uint nvx_shfl_idx(uint a, uint b, uint c, out bool p)
 {
-    uint lane = WaveGetLaneIndex();
+    uint lane = NVX_WARP_LANE;
     uint segmask = (c >> 8) & 31u, cval = c & 31u;
     uint maxl = (lane & segmask) | (cval & ~segmask);
     uint minl = lane & segmask;
     uint j = minl | (b & 31u & ~segmask);
     p = j <= maxl;
     if (!p) j = lane;
-    return WaveReadLaneAt(a, j);
+    return WaveReadLaneAt(a, NVX_WARP_AT(j));
 }
 #define nvx_shfl_down_k nvx_shfl_down
 // subgroupClusteredAdd / Or(x, 8 or 16): pairs, then fours, then eights, the order AMD's Vulkan driver adds a cluster in
