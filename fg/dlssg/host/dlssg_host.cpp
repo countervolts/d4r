@@ -1152,6 +1152,9 @@ struct Dumper {
             Pending pe{}; UINT64 total = 0;
             dev->GetCopyableFootprints(&d, 0, 1, 0, &pe.fp, &pe.rows, &pe.rowBytes, &total);
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+            // whole rows, as flush() maps and writes them: the footprint's total ends with the last row's pixels, and a Map
+            // range beyond the buffer fails (1708-wide motion and depth were left out of the capture without a word)
+            total = std::max<UINT64>(total, (UINT64)pe.fp.Footprint.RowPitch * pe.rows);
             D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total; bd.Height = 1;
             bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
             bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -1185,6 +1188,8 @@ struct Dumper {
                 writeFile(pe.file, m, (size_t)pe.fp.Footprint.RowPitch * pe.rows);
                 D3D12_RANGE w{0, 0}; pe.rb->Unmap(0, &w);
                 logf("dump: wrote %s", pe.file.c_str());
+            } else {
+                logf("dump: cannot map %s", pe.file.c_str());
             }
             pe.rb->Release();
             pend.erase(pend.begin() + i);
