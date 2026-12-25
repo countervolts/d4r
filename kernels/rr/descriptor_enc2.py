@@ -216,6 +216,7 @@ def phases():
                             "part of the result; there is no row maximum anywhere",
                 },
                 "reciprocal": "rcp.approx.ftz.f32 on f32(f16 sum), rounded to f16",
+            },
             "transpose": {"op": "movmatrix.sync.trans.aligned.m8n8.b16",
                           "count": 48, "source_phase": 6,
                           "note": "one per phase 6 D register; 48 x 64 = the whole "
