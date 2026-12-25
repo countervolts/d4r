@@ -20,7 +20,8 @@ RWTexture2D<float4> outImg : register(u2);
 #endif
 #if ROWS_FLOW       // in turns with the reconstruction, without a barrier
 globallycoherent RWByteAddressBuffer src : register(u3);
-#define ROWS_DONE u4
+globallycoherent RWByteAddressBuffer rowsDone : register(u4);
+#define ROWS_BUFFER rowsDone
 #include "rows64.hlsli"
 #else
 ByteAddressBuffer src : register(t3);
@@ -56,7 +57,7 @@ void main(uint3 group : SV_GroupID, uint id : SV_GroupIndex)
 {
     const DownParams p = params.Load<DownParams>(0u);
 #if ROWS_FLOW
-    group.y += TURN_ROW;
+    group.y += turn.row;
 #endif
     const int item = int(id);
     const int2 lid = int2(id & 63u, id >> 6);

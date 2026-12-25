@@ -156,8 +156,8 @@ struct Pipeline
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> state;
     const std::vector<Binding> *bindings = nullptr;
-    // word: a third root parameter, one 32-bit constant at b0 (rows64.hlsli)
-    void create(ID3D12Device *device, const std::string &path, const std::vector<Binding> &table, bool word = false)
+    // words: 32-bit constants at b0, a third root parameter (rows64.hlsli)
+    void create(ID3D12Device *device, const std::string &path, const std::vector<Binding> &table, UINT words = 0)
     {
         bindings = &table;
         const auto dxil = slurp(path);
@@ -190,9 +190,9 @@ struct Pipeline
         p[1].Descriptor = {0, AgsSpace};
         p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p[2].Constants = {0, 0, 1};
+        p[2].Constants = {0, 0, words};
         p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_ROOT_SIGNATURE_DESC desc{word ? 3u : 2u, p, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12_ROOT_SIGNATURE_DESC desc{words ? 3u : 2u, p, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
             throw std::runtime_error(std::string("root signature: ") +

@@ -48,6 +48,7 @@ uint32_t exposureGrid(uint32_t render, uint32_t output) { return output / 2 <= r
 const std::vector<Binding> LayerB{R, R, R, R, R, UR, UR};
 // the layers that wait for one another themselves (layer_m.hlsl M_CHAIN): tokens as coherent UAVs, and the flags
 const std::vector<Binding> ChainB{R, R, R, UR, UR, UR, UR, UR};
+const std::vector<Binding> ChainFastB{R, UR, UR, UR, UR, UR, UR, UR};       // (the weights too: layer_m64.hlsl HERE)
 const std::vector<Binding> Enc0B{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR};
 const std::vector<Binding> Dec0B{R, T, TL, UT, UT, UT, UT, R, R, R};
 const std::vector<Binding> Dec0LB{R, R, R, R, R, UR, UR, R, UT, UT, UT, UT};
@@ -208,7 +209,7 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     const char* chainEnv = std::getenv("D4R_ENGINE_M_CHAIN");
     m.chained = !(chainEnv && !std::strcmp(chainEnv, "0"));
     for (unsigned l = 0; l < MLayers; ++l) m.chained = m.chained && std::filesystem::exists(path(MShader[l] + w + "_chain"));
-    if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + w + "_chain"), ChainB);
+    if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + w + "_chain"), m.fast ? ChainFastB : ChainB);
     if (!m.fast && std::filesystem::exists(path("m_tube_w2"))) m.tubeW2.create(device, path("m_tube_w2"), LayerB);
     if (const char* g = std::getenv("D4R_ENGINE_M_TUBE_W2_GROUPS")) m.tubeW2Groups = uint32_t(std::strtoul(g, nullptr, 10));
     m.enc0.create(device, path(in + w), Enc0B); m.dec0.create(device, path(ex + w), m.presetL ? Dec0LB : Dec0B);
@@ -226,11 +227,11 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
         m.turns = m.turns && std::filesystem::exists(path(stage + w + "_turns"));
     const auto& postB = m.turns ? PostTurnB : m.fast ? Post64B : PostB; const auto& downB = m.turns ? DownTurnB : m.fast ? Down64B : DownB;
     const std::string wt = m.turns ? w + "_turns" : w;
-    m.post.create(device, path(po + wt), postB, m.turns); m.postQ.create(device, path(po + "_q" + wt), postB, m.turns);
-    m.postC.create(device, path(po + "_c" + wt), postB, m.turns);
-    m.down.create(device, path("down_m" + wt), downB, m.turns);
-    if (std::filesystem::exists(path("down_m_rgb10" + wt))) m.downRgb10.create(device, path("down_m_rgb10" + wt), downB, m.turns);
-    if (std::filesystem::exists(path("down_m_e5" + wt))) m.downE5.create(device, path("down_m_e5" + wt), downB, m.turns);
+    m.post.create(device, path(po + wt), postB, m.turns ? 2 : 0); m.postQ.create(device, path(po + "_q" + wt), postB, m.turns ? 2 : 0);
+    m.postC.create(device, path(po + "_c" + wt), postB, m.turns ? 2 : 0);
+    m.down.create(device, path("down_m" + wt), downB, m.turns ? 2 : 0);
+    if (std::filesystem::exists(path("down_m_rgb10" + wt))) m.downRgb10.create(device, path("down_m_rgb10" + wt), downB, m.turns ? 2 : 0);
+    if (std::filesystem::exists(path("down_m_e5" + wt))) m.downE5.create(device, path("down_m_e5" + wt), downB, m.turns ? 2 : 0);
     m.exp0.create(device, path("exposure_m0"), Exp0B); m.exp1.create(device, path("exposure_m1"), Exp1B);
     const char* exp2Env = std::getenv("D4R_EXPOSURE_M2");
     if ((!exp2Env || std::strcmp(exp2Env, "0") != 0) && std::filesystem::exists(path("exposure_m2")))
@@ -364,7 +365,7 @@ struct MEngine::Impl {
                 device->CreateUnorderedAccessView(s.resource, nullptr, &v, h);
             } else if (b.kind == Kind::RwRaw) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC v{}; v.Format = DXGI_FORMAT_R32_TYPELESS; v.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                v.Buffer = {0, UINT(s.resource->GetDesc().Width / 4), 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
+                v.Buffer = {s.offset / 4, UINT((s.resource->GetDesc().Width - s.offset) / 4), 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
                 device->CreateUnorderedAccessView(s.resource, nullptr, &v, h);
             }
         }
@@ -426,7 +427,7 @@ struct MEngine::Impl {
             for (unsigned k = 0; k < MLayers; ++k) {
                 const auto& slots = tables[tableAt.at(ChainBase + UINT(ChainB.size()) * k)];
                 for (UINT i = 0; i < slots.size(); ++i)
-                    use(slots[i].resource, ChainB[i].kind == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    use(slots[i].resource, (*model.chain[k].bindings)[i].kind == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             flush(list);
         }
@@ -469,7 +470,8 @@ struct MEngine::Impl {
             list->SetPipelineState(p.state.Get());
             list->SetComputeRootDescriptorTable(0, gpu(table));
             list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
-            list->SetComputeRoot32BitConstant(2, from, 0);
+            const UINT turn[] = {from, 0};
+            list->SetComputeRoot32BitConstants(2, 2, turn, 0);
             list->Dispatch(x, std::min(count, total - from), 1);
         };
         const UINT postRows = (hh + 15) / 16, downRows = (oh + 7) / 8;
@@ -623,7 +625,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
             ID3D12Resource* tube[6] = {e.tubeA.Get(), e.tubeB.Get(), e.tubeMore[0].Get(), e.tubeMore[1].Get(), e.tubeMore[2].Get(), e.tubeMore[3].Get()};
             for (unsigned t = 0; t < 6; ++t) { out[2 + t] = tube[t]; in[3 + t] = tube[t]; }
             for (unsigned l = 0; l < MLayers; ++l)
-                e.table(Impl::ChainBase + UINT(ChainB.size()) * l, ChainB, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.layers[l][1]),
+                e.table(Impl::ChainBase + UINT(ChainB.size()) * l, *m.chain[l].bindings, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.layers[l][1]),
                         Slot{in[l]}, Slot{skip[l] == e.dummyIn.Get() ? e.dummyOut.Get() : skip[l]}, Slot{out[l]}, Slot{merged[l]}, s(e.flags)});
         }
     }

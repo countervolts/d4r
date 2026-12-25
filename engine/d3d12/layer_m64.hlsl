@@ -14,14 +14,20 @@
 #ifndef XC
 #define XC 16
 #endif
+#ifndef MLP_STEPS
+#define MLP_STEPS 2
+#endif
+#ifndef HEAD_STEPS
+#define HEAD_STEPS 1
+#endif
 #if KIND > 2
 #error layer_m64.hlsl: KIND 0 - 2 (preset M's layers)
 #endif
 #include "w64.hlsli"
 ByteAddressBuffer prm : register(t0);
-ByteAddressBuffer w8 : register(t1);
-ByteAddressBuffer w16 : register(t2);
 #ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
+RWByteAddressBuffer w8 : register(u1);        // (never written, see HERE)
+RWByteAddressBuffer w16 : register(u2);
 globallycoherent RWByteAddressBuffer inb : register(u3);
 globallycoherent RWByteAddressBuffer skb : register(u4);
 globallycoherent RWByteAddressBuffer out0 : register(u5);
@@ -33,6 +39,8 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u7);
 #define FLOW_FLAGS flowFlags
 #include "flow.hlsli"
 #else
+ByteAddressBuffer w8 : register(t1);
+ByteAddressBuffer w16 : register(t2);
 ByteAddressBuffer inb : register(t3);
 ByteAddressBuffer skb : register(t4);
 RWByteAddressBuffer out0 : register(u5);
@@ -46,6 +54,10 @@ static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 
 float4 half4_(uint2 v) { return float4(unhalf(v.x), unhalf(v.y)); }
 float4 vec(uint at) { return half4_(w16.Load2(2u * cb + 2u * at)); }                       // a vector's values cb ... cb + 3
 float4 vecAt(uint rw, uint at) { return half4_(w16.Load2(rw + 2u * at)); }
+// Two waves a SIMD do not hide a load that each of them waits for, so the weights of a step are asked for while the step
+// before computes, into the registers it is done with. AMD's compiler moves a load down to its use, but not past a
+// memory barrier nor a point where paths join: HERE is both, in a branch that is never taken, which the driver cannot know.
+#define HERE [branch] if (opaqueZero != 0u) { DeviceMemoryBarrier(); }
 int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 // 1 / sqrt(the token's sum of squares), and the normalised token in FP8
 float norm(float4 x[NT])
@@ -136,36 +148,58 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             FOR(n, NT) { RES[w][n] = x[n] + off[n]; H1[w][n] = normed(x[n], r, gain[n]); }
         }
     }
-    // ------------------------------------------------------------ attention, one head at a time
-    ROLLED(hd, NH)
+    // ------------------------------------------------------------ attention, one head at a time: the queries of the four
+    // windows, the values, the products with the scores
     {
-        const uint rq = RW + 64u * UC * hd, ro = RW + 32u * UC * hd;
-        uint wq[2][NT], wv[2][NT], wo[NT][2], Q[4][2];
-        uint2 V[4][2];
-        FOR(m, 2) FOR(k, NT) { wq[m][k] = TILE(rq, HB, k, 32, m); wv[m][k] = TILE(rq, HB + 32u * UC, k, 32, m); }
-        FOR(n, NT) FOR(m, 2) wo[n][m] = TILE(ro, 0u, m, C, n);
-        // V transposed: rows are the tokens (the keys), columns the head's channels
-        FOR(w, 4) FOR(m, 2)
+        uint wq[2][NT], wv[2][NT], wo[NT][2];
+        uint2 bias;
+        uint rq = RW, ro = RW, rb = 32u * tk + cb;
+#define ASK_Q(at, m, k) wq[m][k] = TILE(at, HB, k, 32, m);
+        FOR(m0, 2) FOR(k0, NT) ASK_Q(rq, m0, k0)
+        ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS)
         {
-            float4 q = 0.0, v = 0.0;
-            [unroll] for (uint k = 0u; k < NT; k += 2u)
+            uint Q[4][2], o[4][2];
+            uint2 V[4][2];
+            FOR(m, 2)
             {
-                q = k32(q, wq[m][k], H1[w][k], wq[m][k + 1u], H1[w][k + 1u]);
-                v = k32(v, H1[w][k], wv[m][k], H1[w][k + 1u], wv[m][k + 1u]);
+                FOR(w, 4)
+                {
+                    float4 q = 0.0;
+                    [unroll] for (uint k = 0u; k < NT; k += 2u) q = k32(q, wq[m][k], H1[w][k], wq[m][k + 1u], H1[w][k + 1u]);
+                    Q[w][m] = q8(q);
+                }
+                FOR(j, NT) wv[m][j] = TILE(rq, HB + 32u * UC, j, 32, m);
+                HERE
             }
-            Q[w][m] = q8(q); V[w][m] = h4(v);
-        }
-        // the scores: rows are the keys (token cb / 2, the next one, and both 8 further), columns the queries, on the
-        // relative position bias [query][key]
-        const uint rb = 32u * tk + cb + 512u * hd;
-        const float4 pos = float4(unhalf(w16.Load(rb + 2u * HB16)), unhalf(w16.Load(rb + (2u * HB16 + 16u))));
-        FOR(w, 4)
-        {
-            const float4 e = softmaxE(k32(pos, Q[w][0], Q[w][0], Q[w][1], Q[w][1]));
-            const uint2 p = h4(e * (1.0 / columnSum(e)));
-            uint o[2];
-            FOR(m, 2) o[m] = q8(f4(mma16(uint4(V[w][m], 0u, 0u), uint4(p, 0u, 0u), m4(float4(0.0, 0.0, 0.0, 0.0)))));
-            FOR(n, NT) RES[w][n] = k32(RES[w][n], wo[n][0], o[0], wo[n][1], o[1]);
+            // V transposed: rows are the tokens (the keys), columns the head's channels
+            FOR(m1, 2)
+            {
+                FOR(w, 4)
+                {
+                    float4 v = 0.0;
+                    [unroll] for (uint k = 0u; k < NT; k += 2u) v = k32(v, H1[w][k], wv[m1][k], H1[w][k + 1u], wv[m1][k + 1u]);
+                    V[w][m1] = h4(v);
+                }
+                FOR(j, NT / 2u) FOR(i, 2) wo[m1 * (NT / 2u) + j][i] = TILE(ro, 0u, i, C, m1 * (NT / 2u) + j);
+                if (m1 == 0u) bias = uint2(w16.Load(rb + 2u * HB16), w16.Load(rb + (2u * HB16 + 16u)));
+                HERE
+            }
+            // (the scores: rows are the keys (token cb / 2, the next one, and both 8 further), columns the queries, on the
+            // relative position bias [query][key])
+            const float4 pos = float4(unhalf(bias.x), unhalf(bias.y));
+            FOR(w2, 4)
+            {
+                const float4 e = softmaxE(k32(pos, Q[w2][0], Q[w2][0], Q[w2][1], Q[w2][1]));
+                const uint2 p = h4(e * (1.0 / columnSum(e)));
+                FOR(m, 2) o[w2][m] = q8(f4(mma16(uint4(V[w2][m], 0u, 0u), uint4(p, 0u, 0u), m4(float4(0.0, 0.0, 0.0, 0.0)))));
+            }
+            rq += 64u * UC; ro += 32u * UC; rb += 512u;
+            FOR(n, NT)
+            {
+                FOR(w, 4) RES[w][n] = k32(RES[w][n], wo[n][0], o[w][0], wo[n][1], o[w][1]);
+                FOR(j, 2) ASK_Q(rq, (2u * n + j) / NT, (2u * n + j) % NT)
+                HERE
+            }
         }
     }
     // ------------------------------------------------------------ norm 2; the residual stream then scaled as the activation
@@ -178,24 +212,39 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             FOR(n, NT) { H1[w][n] = normed(RES[w][n], r, gain[n]); RES[w][n] = ACT_SCALE * RES[w][n] + ACT_SCALE * off[n]; }
         }
     }
-    // ------------------------------------------------------------ the MLP, 32 hidden channels at a time
-    ROLLED(c, C / 8)
+    // ------------------------------------------------------------ the MLP, 32 hidden channels at a time: into them for the four
+    // windows, then out of them
     {
-        const uint rw = RW + 64u * UC * c;
         uint w1[2][NT], w2[NT][2];
-        float4 b[2];
-        FOR(m, 2) { b[m] = vecAt(2u * cb + 1024u * c, MB16 + 16u * m); FOR(k, NT) w1[m][k] = TILE(rw, MB, k, 32, m); }
-        FOR(n, NT) FOR(m, 2) w2[n][m] = TILE(rw, MB + 32u * UC, m, C, n);
-        FOR(w, 4)
+        uint2 b16[2];
+        uint rw = RW, rb = 2u * cb;
+#define ASK_1(at, m, k) w1[m][k] = TILE(at, MB, k, 32, m);
+#define ASK_B(at) FOR(i, 2) b16[i] = w16.Load2((at) + (2u * MB16 + 32u * i));
+        ASK_B(rb)
+        FOR(m0, 2) FOR(k0, NT) ASK_1(rw, m0, k0)
+        ROLLED(c, C / 8 / MLP_STEPS) FOR(step, MLP_STEPS)
         {
-            uint g[2];
+            uint g[4][2];
             FOR(m, 2)
             {
-                float4 h = b[m];
-                [unroll] for (uint k = 0u; k < NT; k += 2u) h = k32(h, w1[m][k], H1[w][k], w1[m][k + 1u], H1[w][k + 1u]);
-                g[m] = q8(act2(h));
+                const float4 b = half4_(b16[m]);
+                FOR(w, 4)
+                {
+                    float4 h = b;
+                    [unroll] for (uint k = 0u; k < NT; k += 2u) h = k32(h, w1[m][k], H1[w][k], w1[m][k + 1u], H1[w][k + 1u]);
+                    g[w][m] = q8(act2(h));
+                }
+                FOR(j, NT / 2u) FOR(i, 2) w2[m * (NT / 2u) + j][i] = TILE(rw, MB + 32u * UC, i, C, m * (NT / 2u) + j);
+                HERE
             }
-            FOR(n, NT) RES[w][n] = k32(RES[w][n], w2[n][0], g[0], w2[n][1], g[1]);
+            rw += 64u * UC; rb += 1024u;
+            ASK_B(rb)
+            FOR(n, NT)
+            {
+                FOR(w, 4) RES[w][n] = k32(RES[w][n], w2[n][0], g[w][0], w2[n][1], g[w][1]);
+                FOR(j, 2) ASK_1(rw, (2u * n + j) / NT, (2u * n + j) % NT)
+                HERE
+            }
         }
     }
     // ------------------------------------------------------------ the block output, FP8

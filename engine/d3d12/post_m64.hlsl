@@ -47,7 +47,8 @@ globallycoherent
 #endif
 RWByteAddressBuffer packedOut : register(u11);
 #if ROWS_FLOW
-#define ROWS_DONE u13
+globallycoherent RWByteAddressBuffer rowsDone : register(u13);
+#define ROWS_BUFFER rowsDone
 #include "rows64.hlsli"
 #endif
 static PostParams p;
@@ -95,7 +96,7 @@ float3 history(float2 q, float2 inv)
 void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
 {
 #if ROWS_FLOW
-    group.y += TURN_ROW;
+    group.y += turn.row;
 #endif
     p = params.Load<PostParams>(0u);
     const int2 lid = int2(li & 15u, li >> 4), gid = int2(group.xy) * int2(16, 8) + lid;
