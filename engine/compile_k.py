@@ -437,36 +437,85 @@ def wave64_stages(output, ldr, planar):
             build('output_k64.comp', store + suffix, *([f'-D{define}=1'] if define else []), *([f'-DLIN_BLEND={blend}'] if blend else []))
 
 
-def wave64_weights(index, weights):
-    """weights_w64.bin's tensors: d3d12_weight_tiles(llpc=True), except in the places of
+def folds(index):
+    """Whether fold_ends applies: enc0 and dec0 have 32 channels, a constant attention and their gains in the matrices"""
+    return all(index[name]['C'] == 32 and index[name]['posattn'] and index[name].get('fold_gains', True) for name in ('enc0', 'dec0'))
+
+
+def fold_ends(index, weights, gelu=1.0):
+    """The 32-channel layers' matrices multiplied together where nothing lies between them: d3d12_weight_tiles(llpc=True),
+    except in the places of
     - enc0's and dec0's output projections: Wv Wo (C x C) as binary16. Their attention is a constant matrix P, so
       P (X Wv) Wo = P (X (Wv Wo)) takes half the products; about 85 dB from the two-step form, as far as that is from
       the reference with exact sums
     - dec0's head: the sixteen values of head16, C x 16. The head is linear, so the MLP's second matrices take it in
-      (W2 W_H, 32 x 16) and its bias takes b2 W_H: the block's output itself is never formed"""
+      (W2 W_H, 32 x 16) and its bias takes b2 W_H: the block's output itself is never formed
+    gelu: a factor on the MLPs' second matrices (layer_k_t.hlsl K_LEAN's activation is twice the GELU: 0.5)"""
     source = np.frombuffer(weights, dtype='<f2')
     packed = np.frombuffer(d3d12_weight_tiles(index, weights, llpc=True), dtype='<f2').copy()
-    def tiles(w):
+    if not folds(index):
+        raise ValueError('the value and output projections cannot be folded')
+    def matrix(offset, k, n):
+        return source[offset:offset + k * n].reshape(k, n).astype(np.float64)
+    def write(offset, w):
         k, n = w.shape
-        return w.reshape(k // 16, 16, n // 16, 16).transpose(0, 3, 2, 1).ravel()
+        w = w.astype(np.float16)
+        if not np.isfinite(w).all():
+            raise ValueError('a folded matrix leaves binary16')
+        packed[offset:offset + k * n] = w.reshape(k // 16, 16, n // 16, 16).transpose(0, 3, 2, 1).ravel()
     for name in ('enc0', 'dec0'):
         e = index[name]
         c = e['C']
         for h in range(e['H']):
-            v, o = e['qkv'][3 * h + 2], e['wo'][h]
-            wvo = (source[v:v + c * 32].reshape(c, 32).astype(np.float64) @
-                   source[o:o + 32 * c].reshape(32, c).astype(np.float64)).astype(np.float16)
-            if c != 32 or not e['posattn'] or not np.isfinite(wvo).all():
-                raise ValueError(f'{name}: the value and output projections cannot be folded')
-            packed[o:o + c * c] = tiles(wvo)
-    e = index['dec0']
-    c, w, b = e['C'], e['head_w'], e['head_b']
-    head, bias = (head16(source[o:o + k * 48].reshape(k, 48).astype(np.float64)) for o, k in ((w, c), (b, 1)))
-    packed[w:w + c * 16] = tiles(head.astype(np.float16))
-    for o in e['w2']:
-        packed[o:o + 32 * 16] = tiles((source[o:o + 32 * c].reshape(32, c).astype(np.float64) @ head).astype(np.float16))
-    packed[b:b + 16] = (bias + source[e['b2']:e['b2'] + c].astype(np.float64) @ head).astype(np.float16).ravel()
+            write(e['wo'][h], matrix(e['qkv'][3 * h + 2], c, 32) @ matrix(e['wo'][h], 32, c))
+        head = head16(matrix(e['head_w'], c, 48)) if name == 'dec0' else None
+        for o in e['w2']:
+            if head is not None or gelu != 1.0:
+                write(o, gelu * (matrix(o, 32, c) if head is None else matrix(o, 32, c) @ head))
+        if head is not None:
+            write(e['head_w'], head)
+            packed[e['head_b']:e['head_b'] + 16] = (head16(matrix(e['head_b'], 1, 48)) + matrix(e['b2'], 1, c) @ head).astype(np.float16).ravel()
     return packed.tobytes()
+
+
+# the layers of d3d12/layer_k_stream.hlsl
+STREAM_LAYERS = ('enc1', 'enc2', 'enc3', 'dec3', 'dec2', 'dec1')
+
+
+def stream_weights(index, weights, names):
+    """weights_stream_d3d12.bin's tensors, and per layer of NAMES the byte offsets layer_k_stream.hlsl is compiled with. The
+    numbers are d3d12_weight_tiles', but the MLPs' second matrices are halved (the shader's activation is twice the GELU);
+    every 16x16 tile lies in one piece, and the tiles lie in the order of their use."""
+    source = np.frombuffer(weights, dtype='<u2')
+    parts, at = [], 0
+    def add(data):
+        nonlocal at
+        start, data = at, np.ascontiguousarray(data).tobytes()
+        parts.append(data + b'\0' * (-len(data) % 512))
+        at += len(parts[-1])
+        return start
+    def tiles(offset, k, n):        # K x N -> [K / 16][N / 16][n][k]
+        return source[offset:offset + k * n].reshape(k // 16, 16, n // 16, 16).transpose(0, 2, 3, 1)
+    offsets = {}
+    for name in names:
+        e = index[name]
+        c, d = e['C'], {}
+        # a head: Q, K, V by channel tile (a constant attention: V), then O by output tile; an MLP branch: the same
+        projected = lambda o: tiles(o, 32, c).transpose(1, 0, 2, 3).ravel()
+        half = lambda w: (w.view('<f2') * np.float16(0.5)).view('<u2')
+        d['S_MAIN'] = add(np.concatenate(
+            [np.concatenate([tiles(o, c, 32).ravel() for o in e['qkv'][3 * h + (2 if e['posattn'] else 0):3 * h + 3]] + [projected(e['wo'][h])])
+             for h in range(e['H'])] + [np.concatenate([tiles(a, c, 32).ravel(), half(projected(b))]) for a, b in zip(e['w1'], e['w2'])]))
+        d['S_TABLE'] = add(np.concatenate([source[o:o + 4096].reshape(4, 16, 4, 16).transpose(0, 2, 1, 3).ravel() for o in e['table']]))
+        d['S_BO'], d['S_B2'] = (add(source[e[key]:e[key] + c]) for key in ('bo', 'b2'))
+        d['S_B1'] = add(np.concatenate([source[o:o + 32] for o in e['b1']]))
+        if e['kind'] == 'enc':
+            d['S_MERGE'], d['S_MERGE_B'] = add(tiles(e['merge_w'], 4 * c, e['merge_n']).transpose(1, 0, 2, 3)), add(source[e['merge_b']:e['merge_b'] + e['merge_n']])
+        if e['kind'] == 'dec':
+            d['S_EXPAND'] = add(tiles(e['expand_w'], e['X'], 4 * c).reshape(-1, 4, c // 16, 16, 16).transpose(1, 0, 2, 3, 4))
+            d['S_EXPAND_B'] = add(source[e['expand_b']:e['expand_b'] + 4 * c])
+        offsets[name] = [f'-D{key}={value}u' for key, value in d.items()]
+    return b''.join(parts), offsets
 
 
 def gfx12_layout(arch):
@@ -544,6 +593,11 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
     use_compact_head = not vkd3d and not k_exact and not fast_approx and os.environ.get('K_COMPACT_HEAD', '1') != '0'
     use_wmma_split = not vkd3d and gfx12 and not k_exact and os.environ.get('K_WMMA_SPLIT', '1') != '0'
     transposed_schedule = {}
+    # The full-width layers with folded matrices and packed arithmetic (layer_k_t.hlsl K_LEAN), the ones between with their
+    # weights in the order of use (layer_k_stream.hlsl). K_LEAN=0 / K_STREAM=0: layer_k_t.hlsl as it was
+    lean = transposed and use_compact_head and not wvo_scaled and folds(index) and os.environ.get('K_LEAN', '1') != '0'
+    stream = STREAM_LAYERS if lean and os.environ.get('K_STREAM', '1') != '0' and all(index[n].get('fold_gains', True) for n in STREAM_LAYERS) else ()
+    streamed, stream_offsets = stream_weights(index, (output / 'weights.bin').read_bytes(), stream) if stream else (b'', {})
     if transposed:
         wvo_flag = ['-DK_WVO_SCALED=1'] if wvo_scaled else []
         transposed_schedule = {
@@ -559,6 +613,9 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
             dec0_flags = (['-DK_CLEAN_K1=1', '-DK_NATIVE_F32_HADD=1'] +
                           (['-DD4R_COMPACT_HEAD=1'] if use_compact_head else []) + wvo_flag)
             transposed_schedule['dec0'] = (2, 2, dec0_flags)
+        if lean:
+            for name in ('enc0', 'dec0'):
+                transposed_schedule[name][2].extend(['-DK_WVO_SCALED=1', '-DK_LEAN=1'])
     # Multi-WG WMMA phase-split schedule for CU-starved deep layers on gfx1200 (100% inf dB bit-exact).
     # Maps layer -> (CH_PER_WG, N_PER_WG, extra_dxc_flags). Monolithic fallback .dxil is still emitted.
     wmma_split_schedule = {
@@ -587,18 +644,19 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
         (output / f'{name}_split.bin').unlink(missing_ok=True)      # of an earlier build for another target
         if name in transposed_schedule:
             pk, pn, kt_extra = transposed_schedule[name]
+            source = 'layer_k_stream.hlsl' if name in stream else 'layer_k_t.hlsl'
             extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
                      f'-DPREFETCH_K={pk}', f'-DPREFETCH_N={pn}'] + kt_extra +
-                     (['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' else []) + layer_ov)
+                     (['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' else []) + stream_offsets.get(name, []) + layer_ov)
             shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
                              '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra),
-                             str(HERE / 'd3d12' / 'layer_k_t.hlsl'), '-Fo', str(output / (name + '.dxil'))])
+                             str(HERE / 'd3d12' / source), '-Fo', str(output / (name + '.dxil'))])
             # the same layer without barriers to its neighbours (d3d12/flow.hlsli); K_CHAIN=0: none
             (output / (name + '_chain.dxil')).unlink(missing_ok=True)
             if os.environ.get('K_CHAIN', '1') != '0':
                 shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
                                  '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra + ['-DK_CHAIN=1']),
-                                 str(HERE / 'd3d12' / 'layer_k_t.hlsl'), '-Fo', str(output / (name + '_chain.dxil'))])
+                                 str(HERE / 'd3d12' / source), '-Fo', str(output / (name + '_chain.dxil'))])
             continue
         tpw = 2 if vkd3d and e['C'] == 32 and e['kind'] != 'dec0' else 1
         if e['C'] == 128:
@@ -646,6 +704,14 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
                                  str(HERE / 'd3d12' / 'layer_k_groups.hlsl'), '-Fo', str(output / f'{name}_s{n}.dxil')])
     for job in layer_builds:
         shader_pool.submit(hlsl_build.build, HERE / 'layer.comp', *job, wave=32, unroll=True)
+    for name in ('weights_stream_d3d12.bin', 'warm_k.dxil', 'warm_k_stream.dxil'):
+        (output / name).unlink(missing_ok=True)
+    if stream:
+        layers = sum(1 << list(index).index(name) for name in stream)
+        (output / 'weights_stream_d3d12.bin').write_bytes(b'D4RWST01' + struct.pack('<II', layers, 0) + streamed)
+        for name, flag in (('warm_k', 0), ('warm_k_stream', 1)):
+            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-O3', f'-DK_WEIGHTS_UAV={flag}',
+                             str(HERE / 'd3d12' / 'warm_k.hlsl'), '-Fo', str(output / (name + '.dxil'))])
     out_approx = ['-DK_AMD_HIRES_BILINEAR=1'] if fast_approx else []
     hires_def = ['-DD4R_HIRES_R16G16=1'] if use_r16g16 else []
     win_out_base = ['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=0',
@@ -662,6 +728,16 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
     shader_pool.submit(hlsl_build.build, HERE / 'input_k.comp', output / 'input_k.dxil',
                        hist + ldr_define + ['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else []) +
                        os.environ.get('K_DEFS_INPUT_K', '').split(), wave=64, profile='cs_6_6')
+
+    # RDNA 4: the stage for 64-lane waves (d3d12/output_k64.hlsl), beside the network's compact head. K_OUTPUT_64=0: output_k.comp
+    wide_output = lean and bool(hist) and use_r16g16 and os.environ.get('K_OUTPUT_64', '1') != '0'
+    if wide_output:
+        for blend, suffix in ((None, ''),) + ((('0.5', '_lin50'), ('1.0', '_lin100')) if not ldr else ()):
+            for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1'])):
+                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                 '-I', str(HERE), '-I', str(HERE / 'd3d12'), *flags, *(['-DLDR=1'] if ldr else []),
+                                 *([f'-DLIN_BLEND={blend}'] if blend else []), str(HERE / 'd3d12' / 'output_k64.hlsl'),
+                                 '-Fo', str(output / f'output_k{store}{suffix}.dxil')])
 
     def output_stages(opt, tag=''):
         # Four lanes share each token's input feature reduction. On RADV and
@@ -680,7 +756,8 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
                                    [f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
                 shader_pool.submit(hlsl_build.build, HERE / 'output_k.comp', output / f'output_k_rgb10{suffix}{tag}.dxil',
                                    ['-DOUTPUT_RGB10=1', f'-DLIN_BLEND={blend}'] + base, wave=64, profile=stage_profile)
-    output_stages(win_out_opt)
+    if not wide_output:
+        output_stages(win_out_opt)
     # The compact head is the DXIL dec0's: an external network (d3dhip, d3daco: the HIP layers) writes all 40 values,
     # which these read (runtime_d3d12.cpp takes them for an engine with an external network)
     win_out_h40 = [d for d in win_out_base if d != '-DD4R_NO_TOKOUT=1']
@@ -703,7 +780,9 @@ def build_dxil(index, output, ldr, target='windows', arch=''):
         (output / 'd3d12_k_relu.bin').write_bytes(b'D4RKRL01')
     marker = output / 'd3d12_layer_cbv.bin'
     packed_weights = output / 'weights_d3d12.bin'
-    packed_weights.write_bytes(b'D4RWTB01' + d3d12_weight_tiles(index, (output / 'weights.bin').read_bytes(), llpc=not vkd3d, wvo_scaled=wvo_scaled and transposed))
+    source = (output / 'weights.bin').read_bytes()
+    packed_weights.write_bytes(b'D4RWTB01' + (fold_ends(index, source, gelu=0.5) if lean else
+                                              d3d12_weight_tiles(index, source, llpc=not vkd3d, wvo_scaled=wvo_scaled and transposed)))
     marker.write_bytes(b'D4RCBV02' if vkd3d else (b'D4RCBV09' if use_compact_head else (b'D4RCBV08' if use_r16g16 else b'D4RCBV07')))
 # layer_dot2_split.comp: the deep layers as up to seven dispatches over many small workgroups (the runtime takes
 # <layer>_dot2_s<k>.spv and <layer>_dot2_split.bin, each phase's z group count, 0 for none). For the same build
@@ -998,7 +1077,7 @@ def main():
     # (not from weights packed for the v_dot2 network: --rdna2 and K_I8_*)
     if os.name != 'nt' and not (a.rdna2 or i8_qkv or i8_wo or i8_mlp) and all(e.get('fold_gains', True) for e in index.values()):
         # RDNA4 on RADV (runtime.cpp MatrixRdna4): the layers for a 64-lane wave, their weights and the stages around them
-        (a.output / 'weights_w64.bin').write_bytes(b'D4RW6402' + wave64_weights(index, (a.output / 'weights.bin').read_bytes()))
+        (a.output / 'weights_w64.bin').write_bytes(b'D4RW6402' + fold_ends(index, (a.output / 'weights.bin').read_bytes()))
         for name, e in index.items():
             if name in WAVE64_LAYERS:
                 subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *defines(e, []),

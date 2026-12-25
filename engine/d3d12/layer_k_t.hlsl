@@ -5,6 +5,7 @@
 //   MatrixAcc16 / MatrixB16: chan (8*hf + 2*j + k, tok = row_tok) in reg[j] (j=0..3)
 //   MatrixAcc32:             chan (8*hf + i, tok = row_tok) in reg[i] (i=0..7)
 //   MatrixA16 (W^T):         (out_chan = row_tok, in_chan = 8*hf + 2*j + k) in reg[j]
+// K_LEAN (enc0, dec0): what their weights allow (compile_k.py fold_ends) and packed 16-bit arithmetic between the products.
 // Keeps X0 -> RMSNorm1 -> Q/O -> S -> softmax -> P -> O -> M -> H -> GELU -> GA -> output in registers,
 // eliminating intermediate LDS round-trips for the layer intermediates.
 
@@ -163,8 +164,15 @@ MatH packM(f16vec4 lo, f16vec4 hi) {
     [unroll] for (uint i = 4; i < 8; ++i) m.reg[i] = 0u;
     return m;
 }
+float16_t2 halves(uint v) { return unpackFloat2x16(v); }
+uint bits(float16_t2 v) { return packFloat2x16(v); }
 MatH haccAdd(MatH a, MatH b) {
-#if K_NATIVE_F32_HADD && D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF
+#if K_LEAN
+    // (a sum of two binary16 rounds the same through binary32)
+    MatH r = a;
+    [unroll] for (uint i = 0; i < 4; ++i) r.reg[i] = bits(halves(a.reg[i]) + halves(b.reg[i]));
+    return r;
+#elif K_NATIVE_F32_HADD && D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF
     return packM(f16vec4(vec4(mLo4(a)) + vec4(mLo4(b))), f16vec4(vec4(mHi4(a)) + vec4(mHi4(b))));
 #elif D4R_AGS_ELEMENTWISE_ADD && D4R_ACCUMULATE_F16
     return matrixAdd(MatrixAcc16, a, b);
@@ -202,6 +210,20 @@ f16vec4 gelu4(f16vec4 x) {
     precise f16vec4 u = f16vec4(0.41216981) - f16vec4(0.08108133) * abs(c);
     precise f16vec4 y = f16vec4(0.5) + c * u;
     return x * y;
+}
+
+// twice the GELU (compile_k.py halves the matrix that takes it): x + |x| m (2 a - 2 b m), m = min(|x|, 2)
+MatH gelu2(MatH x) {
+    [unroll] for (uint i = 0; i < 4; ++i) {
+        const float16_t2 v = halves(x.reg[i]), a = halves(x.reg[i] & 0x7fff7fffu), m = min(a, float16_t(2.0));
+        const float16_t2 u = mad(m, float16_t(-0.16216266), float16_t(0.82433962));
+        x.reg[i] = bits(mad(a, m * u, v));
+    }
+    return x;
+}
+MatH relu(MatH x) {
+    [unroll] for (uint i = 0; i < 4; ++i) x.reg[i] = bits(max(halves(x.reg[i]), float16_t(0.0)));
+    return x;
 }
 
 #define SYNC GroupMemoryBarrierWithGroupSync();
@@ -249,7 +271,11 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
             const MatH b = loadU4Mat(inb_b.Load4(src * 2u));
             [unroll] for (uint nt = 0u; nt < NT; ++nt) {
                 const MatH rh = toHalfAcc(matrixMultiplyAdd(embA[nt], b, embB[nt]));
+#if K_LEAN
+                residual[nt] = relu(rh);
+#else
                 residual[nt] = packM(max(mLo4(rh), f16vec4(0.0)), max(mHi4(rh), f16vec4(0.0)));
+#endif
             }
         }
 #else
@@ -341,6 +367,12 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
 
     // ---- 2. RMSNorm1 + init acc = bias_o ----
     FORW {
+#if K_LEAN
+        // the squares of the lane's own half, two numbers an instruction (v_dot2_f32_f16), and its neighbour's sum
+        float sq[4] = { 0.0, 0.0, 0.0, 0.0 };
+        [unroll] for (uint nq = 0u; nq < NT; ++nq) [unroll] for (uint i = 0u; i < 4u; ++i) { const float16_t2 v = halves(residual[nq].reg[i]); sq[i] = dot2add(v, v, sq[i]); }
+        float s = (sq[0] + sq[1]) + (sq[2] + sq[3]);
+#else
         precise vec4 s4L = vec4(0.0), s4R = vec4(0.0);
         [unroll] for (uint nt = 0u; nt < NT / 2u; ++nt) {
             const vec4 f0 = vec4(mLo4(residual[nt])), f1 = vec4(mHi4(residual[nt]));
@@ -353,6 +385,7 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
             s4R += g0 * g0; s4R += g1 * g1; s4R += f0 * f0; s4R += f1 * f1;
         }
         precise float s = (hf == 0u) ? (((s4L.x + s4L.y) + s4L.z) + s4L.w) : (((s4R.x + s4R.y) + s4R.z) + s4R.w);
+#endif
         s += subgroupShuffleXor(s, 16u);
         const float16_t r = float16_t(inversesqrt(float(float16_t(s))));
         [unroll] for (uint nt = 0u; nt < NT; ++nt) {
@@ -363,6 +396,7 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
 
     // ---- 3. Attention (Q, S, P, O in registers; K/V shared across window in LDS) ----
 #if K_WVO_SCALED && POSATTN && C == 32
+    // K_LEAN: W_VO = W_V @ W_O as it is, straight into the sum.
     // Opt-in D4R_K_WVO_SCALED=1: pre-fused W_VO = (W_V @ W_O) * 0.125 (max|w| < 1.0, HDR-safe).
     // Eliminates per-head V projection + LDS round-trip; scales attention delta by 8.0 in f32 + bias_o.
     {
@@ -374,8 +408,10 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
             storeVT_LDS(xn[1], VSH_OFF + 16u * SV + mt * 16u, SV);
         }
         SYNC
+#if !K_LEAN
         MatH ad_ TILES[2];
         FORW { ad_ TILE[0] = haccZero(); ad_ TILE[1] = haccZero(); }
+#endif
         for (uint h = 0u; h < uint(NH); ++h) {
             const uint otab = WEIGHT_OFFSET(7u + 5u * h), owo = WEIGHT_OFFSET(8u + 5u * h);
             MatH OA0 TILES, OA1 TILES;
@@ -400,14 +436,20 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
                 a1[i] = loadWtA(owo + 16u * UC + i * 16u, UC);
             }
             FORW { [unroll] for (uint i = 0u; i < 2u; ++i) {
+#if K_LEAN      // (the fused matrices as they are)
+                acc[i] = matrixMultiplyAdd(a1[i], OA1 TILE, matrixMultiplyAdd(a0[i], OA0 TILE, acc[i]));
+#else
                 ad_ TILE[i] = matrixMultiplyAdd(a1[i], OA1 TILE, matrixMultiplyAdd(a0[i], OA0 TILE, ad_ TILE[i]));
+#endif
             } }
         }
+#if !K_LEAN
         FORW { [unroll] for (uint i = 0u; i < 2u; ++i) {
             const vec4 rlo = vec4(mLo4(ad_ TILE[i])) * 8.0 + vec4(mLo4(acc[i]));
             const vec4 rhi = vec4(mHi4(ad_ TILE[i])) * 8.0 + vec4(mHi4(acc[i]));
             acc[i] = packM(f16vec4(rlo), f16vec4(rhi));
         } }
+#endif
 #if KIND == 1
         SYNC
 #endif
@@ -573,6 +615,32 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
 #endif
 
     // ---- 4. Residual + MLP (in registers) ----
+#if K_LEAN && HEAD
+    // The head's matrix is folded into the MLP's second ones and reduced to the sixteen numbers of a token that the output
+    // stage and the token feature read (compile_k.py head16): the layer's own output is never formed.
+    MatF ho TILES;
+    {
+        MatH m_ TILES[C / 16], hw[C / 16];
+        [unroll] for (uint n = 0u; n < NT; ++n) hw[n] = loadWtA(WEIGHT_OFFSET(106) + n * 256u, 16u);
+        FORW {
+            ho TILE = loadBiasT_Acc(WEIGHT_OFFSET(107));
+            [unroll] for (uint n = 0u; n < NT; ++n) {
+                m_ TILE[n] = haccAdd(acc[n], residual[n]);
+                ho TILE = matrixMultiplyAdd(hw[n], m_ TILE[n], ho TILE);
+            }
+        }
+        for (uint ch = 0u; ch < (UC / 8u); ++ch) {
+            const uint ow1 = WEIGHT_OFFSET(44u + 3u * ch), ob1 = WEIGHT_OFFSET(45u + 3u * ch), ow2 = WEIGHT_OFFSET(46u + 3u * ch);
+            MatH aw[2 * NT], b0 = loadBiasT_Acc(ob1), b1 = loadBiasT_Acc(ob1 + 16u), w2a = loadWtA(ow2, 16u), w2b = loadWtA(ow2 + 256u, 16u);
+            [unroll] for (uint i = 0u; i < 2u * NT; ++i) aw[i] = loadWtA(ow1 + (i >> 1) * 512u + (i & 1u) * 16u, 32u);
+            FORW {
+                MatH h0 = b0, h1 = b1;
+                [unroll] for (uint k = 0u; k < NT; ++k) { h0 = matrixMultiplyAdd(aw[2u * k], m_ TILE[k], h0); h1 = matrixMultiplyAdd(aw[2u * k + 1u], m_ TILE[k], h1); }
+                ho TILE = matrixMultiplyAdd(w2b, gelu2(h1), matrixMultiplyAdd(w2a, gelu2(h0), ho TILE));
+            }
+        }
+    }
+#else
     {
         MatH m_ TILES[C / 16];
 #define mm m_ TILE
@@ -607,8 +675,12 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
             MatH GA0 TILES, GA1 TILES;
             FORW {
                 const MatH h0h = toHalfAcc(H0 TILE), h1h = toHalfAcc(H1 TILE);
+#if K_LEAN
+                GA0 TILE = gelu2(h0h); GA1 TILE = gelu2(h1h);
+#else
                 GA0 TILE = packM(gelu4(mLo4(h0h)), gelu4(mHi4(h0h)));
                 GA1 TILE = packM(gelu4(mLo4(h1h)), gelu4(mHi4(h1h)));
+#endif
             }
             FORW { [unroll] for (uint i = 0u; i < uint(PREFETCH_N) && i < NT; ++i) {
                 acc[i] = matrixMultiplyAdd(w2b[i], GA1 TILE, matrixMultiplyAdd(w2a[i], GA0 TILE, acc[i]));
@@ -625,10 +697,27 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
         }
 #undef mm
     }
+#endif
 
     // ---- 5. Outputs ----
 #define OUTV const bool inside = ty >= 0 && ty < pH && tx >= 0 && tx < pW; const uint dst = uint(ty * pW + tx);
-#if HEAD
+#if HEAD && K_LEAN
+    FORW {
+        WINV OUTV
+        // (c0 c1, mean c9) of two sub-blocks a half
+        const MatH h = ho TILE;
+        if (inside) {
+            out0_b.Store4(dst * 32u + hf * 16u, uint4(h.reg[0], h.reg[1] >> 16u, h.reg[2], h.reg[3] >> 16u));
+#if D4R_DEC0_TOKOUT
+            const float2 own = float2(halves(h.reg[1]).x, halves(h.reg[3]).x), other = subgroupShuffleXor(own, 16u);
+            if (hf == 0u) {
+                const float4 ms = float4(own, other);
+                tokOut[ivec2(tx, ty)] = ms * inversesqrt(1.0 + dot(ms, ms));
+            }
+#endif
+        }
+    }
+#elif HEAD
     {
         MatF HO TILES[3];
         FORW { [unroll] for (uint nt = 0u; nt < 3u; ++nt) HO TILE[nt] = loadBiasT_Acc(WEIGHT_OFFSET(107) + nt * 16u); }

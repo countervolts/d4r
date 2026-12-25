@@ -21,6 +21,39 @@
 #ifndef N_PER_WG
 #define N_PER_WG 2
 #endif
+// A wave's chain of products reads a tile of tokens and some of weights a step. These layers have too few waves to fill the
+// GPU, so a wave that waits for each load before it issues the next one spends its life waiting: it keeps QUEUE_* steps of
+// loads in flight. The products and their order are the same.
+#ifndef QUEUE_X     // the expansion: C / 16 + 1 tiles a step
+#define QUEUE_X 4
+#endif
+#ifndef QUEUE_A     // Q, K, V: 7
+#define QUEUE_A 5
+#endif
+#ifndef QUEUE_O     // the attention's projection: 2 + 2 N_PER_WG
+#define QUEUE_O 5
+#endif
+#ifndef QUEUE_F     // fc1: 1 + 2 CH_PER_WG
+#define QUEUE_F 8
+#endif
+#ifndef QUEUE_G     // fc2: 2 + 2 N_PER_WG
+#define QUEUE_G 10
+#endif
+#ifndef QUEUE_M     // the merge: 3
+#define QUEUE_M 14
+#endif
+// AMD's compiler moves a load down to its use, which undoes that, but not out of a branch: each step's loads are in one that is
+// always taken (AHEAD, which the driver does not know).
+#ifndef HOLD
+#define HOLD 1
+#endif
+#if HOLD
+#define AHEAD [branch] if (pW > 0)
+#else
+#define AHEAD
+#endif
+#define STEPS(n, depth) const uint QN = uint(n), QD = min(uint(n), uint(depth)); AHEAD { [unroll] for (uint q_ = 0u; q_ < QD; ++q_) { LOAD_STEP(q_, q_) } } \
+    [unroll] for (uint kt = 0u; kt < QN; ++kt) { const uint q = kt % QD; USE_STEP(q, kt) if (kt + QD < QN) { AHEAD { LOAD_STEP(q, (kt + QD)) } } }
 
 struct LayerConstants { int4 shape; uint4 offsets[27]; };
 ConstantBuffer<LayerConstants> layerConstants : register(b0);
@@ -153,12 +186,14 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     const uint src = uint(mirror(tdiv2(Y0) + int(row >> 2), H2) * W2 + mirror(tdiv2(X0) + int(row & 3u), W2)) * uint(XC);
     MatF ex[C / 16];
     [unroll] for (uint nt = 0u; nt < NT; ++nt) ex[nt] = loadBiasT_Acc(WEIGHT_OFFSET(105) + q * UC + nt * 16u);
-    for (uint kt = 0u; kt < uint(XC) / 16u; ++kt) {
-        const MatH b = loadU4Mat(inb_b.Load4((src + kt * 16u + ch0) * 2u));
-        [unroll] for (uint nt = 0u; nt < NT; ++nt) {
-            const MatH a = loadWtA(WEIGHT_OFFSET(104) + kt * 16u * 4u * UC + q * UC + nt * 16u, 4u * UC);
-            ex[nt] = matrixMultiplyAdd(a, b, ex[nt]);
-        }
+    {
+        MatH qb[QUEUE_X], qa[QUEUE_X][C / 16];
+#define LOAD_STEP(s, k) qb[s] = loadU4Mat(inb_b.Load4((src + (k) * 16u + ch0) * 2u)); \
+        { [unroll] for (uint n = 0u; n < NT; ++n) qa[s][n] = loadWtA(WEIGHT_OFFSET(104) + (k) * 16u * 4u * UC + z * UC + n * 16u, 4u * UC); }
+#define USE_STEP(s, k) { [unroll] for (uint n = 0u; n < NT; ++n) ex[n] = matrixMultiplyAdd(qa[s][n], qb[s], ex[n]); }
+        STEPS(uint(XC) / 16u, QUEUE_X)
+#undef LOAD_STEP
+#undef USE_STEP
     }
     const uint tok = ((row >> 2) * 2u + (q >> 1)) * 8u + ((row & 3u) * 2u + (q & 1u));
     const int ty = Y0 + int(tok >> 3), tx = X0 + int(tok & 7u);
@@ -208,14 +243,20 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     const uint oq = WEIGHT_OFFSET(4u + 5u * h), ok = WEIGHT_OFFSET(5u + 5u * h), ov = WEIGHT_OFFSET(6u + 5u * h);
     const uint otab = WEIGHT_OFFSET(7u + 5u * h);
     MatF q0 = accZero(), q1 = accZero(), k0 = accZero(), k1 = accZero(), v0 = accZero(), v1 = accZero();
-    for (uint kt = 0u; kt < NT; ++kt) {
-        const MatH xk = loadScrMat(scrTileOff(offXN, wi, NT, kt, tok, ch0));
-        q0 = matrixMultiplyAdd(loadWtA(oq + kt * 512u, 32u), xk, q0);
-        q1 = matrixMultiplyAdd(loadWtA(oq + kt * 512u + 16u, 32u), xk, q1);
-        k0 = matrixMultiplyAdd(loadWtA(ok + kt * 512u, 32u), xk, k0);
-        k1 = matrixMultiplyAdd(loadWtA(ok + kt * 512u + 16u, 32u), xk, k1);
-        v0 = matrixMultiplyAdd(loadWtA(ov + kt * 512u, 32u), xk, v0);
-        v1 = matrixMultiplyAdd(loadWtA(ov + kt * 512u + 16u, 32u), xk, v1);
+    MatF st[4];
+    [unroll] for (uint t_ = 0u; t_ < 4u; ++t_) st[t_] = loadRawT_AccCMJ(otab + mt * 1024u + t_ * 16u, 64u);
+    {
+        MatH qx[QUEUE_A], qw[QUEUE_A][6];
+#define LOAD_STEP(s, k) qx[s] = loadScrMat(scrTileOff(offXN, wi, NT, k, tok, ch0)); \
+        qw[s][0] = loadWtA(oq + (k) * 512u, 32u); qw[s][1] = loadWtA(oq + (k) * 512u + 16u, 32u); \
+        qw[s][2] = loadWtA(ok + (k) * 512u, 32u); qw[s][3] = loadWtA(ok + (k) * 512u + 16u, 32u); \
+        qw[s][4] = loadWtA(ov + (k) * 512u, 32u); qw[s][5] = loadWtA(ov + (k) * 512u + 16u, 32u);
+#define USE_STEP(s, k) q0 = matrixMultiplyAdd(qw[s][0], qx[s], q0); q1 = matrixMultiplyAdd(qw[s][1], qx[s], q1); \
+        k0 = matrixMultiplyAdd(qw[s][2], qx[s], k0); k1 = matrixMultiplyAdd(qw[s][3], qx[s], k1); \
+        v0 = matrixMultiplyAdd(qw[s][4], qx[s], v0); v1 = matrixMultiplyAdd(qw[s][5], qx[s], v1);
+        STEPS(NT, QUEUE_A)
+#undef LOAD_STEP
+#undef USE_STEP
     }
     storeK_LDS(toHalfAcc(k0), mt * 16u * SQ + 0u, SQ);
     storeK_LDS(toHalfAcc(k1), mt * 16u * SQ + 16u, SQ);
@@ -224,8 +265,6 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     GroupMemoryBarrierWithGroupSync();
 
     const MatH qa0 = toHalfAcc(q0), qa1 = toHalfAcc(q1);
-    MatF st[4];
-    [unroll] for (uint kt = 0u; kt < 4u; ++kt) st[kt] = loadRawT_AccCMJ(otab + mt * 1024u + kt * 16u, 64u);
     [unroll] for (uint kt = 0u; kt < 4u; kt += 2u) {
         const MatH ka0 = loadK_A(kt * 16u * SQ, SQ);
         const MatH ka1 = loadK_A((kt + 1u) * 16u * SQ, SQ);
@@ -279,13 +318,18 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     MatF acc[N_PER_WG];
     [unroll] for (uint ni = 0u; ni < uint(N_PER_WG); ++ni)
         acc[ni] = loadBiasT_Acc(WEIGHT_OFFSET(1) + (nt0 + ni) * 16u);
-    for (uint h = 0u; h < uint(NH); ++h) {
-        const uint owo = WEIGHT_OFFSET(8u + 5u * h);
-        const MatH oa0 = loadScrMat(scrTileOff(offAO, wi, uint(NH) * 2u, h * 2u + 0u, tok, ch0));
-        const MatH oa1 = loadScrMat(scrTileOff(offAO, wi, uint(NH) * 2u, h * 2u + 1u, tok, ch0));
-        [unroll] for (uint ni = 0u; ni < uint(N_PER_WG); ++ni)
-            acc[ni] = matrixMultiplyAdd(loadWtA(owo + 16u * UC + (nt0 + ni) * 16u, UC), oa1,
-                      matrixMultiplyAdd(loadWtA(owo + (nt0 + ni) * 16u, UC), oa0, acc[ni]));
+    {
+        MatH qo[QUEUE_O][2], qw[QUEUE_O][N_PER_WG][2];
+#define LOAD_STEP(s, h) { const uint owo = WEIGHT_OFFSET(8u + 5u * (h)); \
+        qo[s][0] = loadScrMat(scrTileOff(offAO, wi, uint(NH) * 2u, (h) * 2u + 0u, tok, ch0)); \
+        qo[s][1] = loadScrMat(scrTileOff(offAO, wi, uint(NH) * 2u, (h) * 2u + 1u, tok, ch0)); \
+        [unroll] for (uint n = 0u; n < uint(N_PER_WG); ++n) { \
+            qw[s][n][0] = loadWtA(owo + (nt0 + n) * 16u, UC); qw[s][n][1] = loadWtA(owo + 16u * UC + (nt0 + n) * 16u, UC); } }
+#define USE_STEP(s, h) { [unroll] for (uint n = 0u; n < uint(N_PER_WG); ++n) \
+            acc[n] = matrixMultiplyAdd(qw[s][n][1], qo[s][1], matrixMultiplyAdd(qw[s][n][0], qo[s][0], acc[n])); }
+        STEPS(NH, QUEUE_O)
+#undef LOAD_STEP
+#undef USE_STEP
     }
 #if KIND == 2
     const uint offX0 = OFF_XY_H(nWin);
@@ -313,13 +357,16 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
         H0[c_] = loadBiasT_Acc(ob1);
         H1[c_] = loadBiasT_Acc(ob1 + 16u);
     }
-    for (uint kt = 0u; kt < NT; ++kt) {
-        const MatH mk = loadScrMat(scrTileOff(offMM, wi, NT, kt, tok, ch0));
-        [unroll] for (uint c_ = 0u; c_ < uint(CH_PER_WG); ++c_) {
-            const uint ow1 = WEIGHT_OFFSET(44u + 3u * (chBase + c_));
-            H0[c_] = matrixMultiplyAdd(loadWtA(ow1 + kt * 512u, 32u), mk, H0[c_]);
-            H1[c_] = matrixMultiplyAdd(loadWtA(ow1 + kt * 512u + 16u, 32u), mk, H1[c_]);
-        }
+    {
+        MatH qm[QUEUE_F], qw[QUEUE_F][CH_PER_WG][2];
+#define LOAD_STEP(s, k) qm[s] = loadScrMat(scrTileOff(offMM, wi, NT, k, tok, ch0)); \
+        { [unroll] for (uint c = 0u; c < uint(CH_PER_WG); ++c) { const uint ow1 = WEIGHT_OFFSET(44u + 3u * (chBase + c)); \
+            qw[s][c][0] = loadWtA(ow1 + (k) * 512u, 32u); qw[s][c][1] = loadWtA(ow1 + (k) * 512u + 16u, 32u); } }
+#define USE_STEP(s, k) { [unroll] for (uint c = 0u; c < uint(CH_PER_WG); ++c) { \
+            H0[c] = matrixMultiplyAdd(qw[s][c][0], qm[s], H0[c]); H1[c] = matrixMultiplyAdd(qw[s][c][1], qm[s], H1[c]); } }
+        STEPS(NT, QUEUE_F)
+#undef LOAD_STEP
+#undef USE_STEP
     }
     [unroll] for (uint c_ = 0u; c_ < uint(CH_PER_WG); ++c_) {
         const MatH h0h = toHalfAcc(H0[c_]), h1h = toHalfAcc(H1[c_]);
@@ -339,13 +386,18 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
         const MatH mmi = loadScrMat(scrTileOff(offMM, wi, NT, nt0 + ni, tok, ch0));
         acc[ni] = haccAdd(mmi, toHalfAcc(loadBiasT_Acc(WEIGHT_OFFSET(3) + (nt0 + ni) * 16u)));
     }
-    for (uint ch = 0u; ch < (UC / 8u); ++ch) {
-        const uint ow2 = WEIGHT_OFFSET(46u + 3u * ch);
-        const MatH ga0 = loadScrMat(scrTileOff(offGA, wi, (UC / 8u) * 2u, ch * 2u + 0u, tok, ch0));
-        const MatH ga1 = loadScrMat(scrTileOff(offGA, wi, (UC / 8u) * 2u, ch * 2u + 1u, tok, ch0));
-        [unroll] for (uint ni = 0u; ni < uint(N_PER_WG); ++ni)
-            acc[ni] = matrixMultiplyAdd(loadWtA(ow2 + 16u * UC + (nt0 + ni) * 16u, UC), ga1,
-                      matrixMultiplyAdd(loadWtA(ow2 + (nt0 + ni) * 16u, UC), ga0, acc[ni]));
+    {
+        MatH qg[QUEUE_G][2], qw[QUEUE_G][N_PER_WG][2];
+#define LOAD_STEP(s, h) { const uint ow2 = WEIGHT_OFFSET(46u + 3u * (h)); \
+        qg[s][0] = loadScrMat(scrTileOff(offGA, wi, (UC / 8u) * 2u, (h) * 2u + 0u, tok, ch0)); \
+        qg[s][1] = loadScrMat(scrTileOff(offGA, wi, (UC / 8u) * 2u, (h) * 2u + 1u, tok, ch0)); \
+        [unroll] for (uint n = 0u; n < uint(N_PER_WG); ++n) { \
+            qw[s][n][0] = loadWtA(ow2 + (nt0 + n) * 16u, UC); qw[s][n][1] = loadWtA(ow2 + 16u * UC + (nt0 + n) * 16u, UC); } }
+#define USE_STEP(s, h) { [unroll] for (uint n = 0u; n < uint(N_PER_WG); ++n) \
+            acc[n] = matrixMultiplyAdd(qw[s][n][1], qg[s][1], matrixMultiplyAdd(qw[s][n][0], qg[s][0], acc[n])); }
+        STEPS(UC / 8u, QUEUE_G)
+#undef LOAD_STEP
+#undef USE_STEP
     }
     const int ty = Y0 + int(tok >> 3), tx = X0 + int(tok & 7u);
     const bool inside = ty >= 0 && ty < pH && tx >= 0 && tx < pW;
@@ -380,14 +432,15 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     MatF mg0 = loadBiasT_Acc(WEIGHT_OFFSET(105) + n0 * 16u);
     MatF mg1 = loadBiasT_Acc(WEIGHT_OFFSET(105) + n1 * 16u);
     const uint ry = row >> 2, rx = row & 3u;
-    [unroll] for (uint qq = 0u; qq < 4u; ++qq) {
-        const uint tok = (ry * 2u + (qq >> 1)) * 8u + (rx * 2u + (qq & 1u));
-        for (uint nt = 0u; nt < NT; ++nt) {
-            const uint kt = qq * NT + nt;
-            const MatH b = loadScrMat(scrTileOff(offY, wi, NT, nt, tok, ch0));
-            mg0 = matrixMultiplyAdd(loadWtA(WEIGHT_OFFSET(104) + kt * 16u * MN + n0 * 16u, MN), b, mg0);
-            mg1 = matrixMultiplyAdd(loadWtA(WEIGHT_OFFSET(104) + kt * 16u * MN + n1 * 16u, MN), b, mg1);
-        }
+    {
+        MatH qb[QUEUE_M], qw[QUEUE_M][2];
+        // step k: tile k % NT of the patch's token k / NT
+#define LOAD_STEP(s, k) qb[s] = loadScrMat(scrTileOff(offY, wi, NT, (k) % NT, (ry * 2u + (((k) / NT) >> 1)) * 8u + (rx * 2u + (((k) / NT) & 1u)), ch0)); \
+        qw[s][0] = loadWtA(WEIGHT_OFFSET(104) + (k) * 16u * MN + n0 * 16u, MN); qw[s][1] = loadWtA(WEIGHT_OFFSET(104) + (k) * 16u * MN + n1 * 16u, MN);
+#define USE_STEP(s, k) mg0 = matrixMultiplyAdd(qw[s][0], qb[s], mg0); mg1 = matrixMultiplyAdd(qw[s][1], qb[s], mg1);
+        STEPS(4u * NT, QUEUE_M)
+#undef LOAD_STEP
+#undef USE_STEP
     }
     const int ym = tdiv2(Y0) + int(ry), xm = tdiv2(X0) + int(rx);
     if (ym >= 0 && ym < pH / 2 && xm >= 0 && xm < pW / 2) {

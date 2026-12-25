@@ -121,8 +121,9 @@ struct Pipeline {
     std::vector<Binding> bindings;
     bool ags = false;     // root parameter 1: the AGS intrinsic UAV
     bool layerCbv = false;
-    void create(ID3D12Device* device, const std::vector<char>& dxil, std::vector<Binding> table, bool wmma, bool cbv = false, const char* name = nullptr) {
-        bindings = std::move(table); ags = wmma; layerCbv = cbv;
+    bool constant = false; // the last root parameter: one 32-bit constant, b0 (warm_k.hlsl)
+    void create(ID3D12Device* device, const std::vector<char>& dxil, std::vector<Binding> table, bool wmma, bool cbv = false, const char* name = nullptr, bool word = false) {
+        bindings = std::move(table); ags = wmma; layerCbv = cbv; constant = word;
         std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
         for (UINT i = 0; i < bindings.size(); ++i) {
@@ -146,12 +147,16 @@ struct Pipeline {
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         parameters[1].Descriptor = {0, AgsSpace};
         parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        if (layerCbv) {
+        if (constant) {
+            auto& root32 = parameters[ags ? 2 : 1];
+            root32.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            root32.Constants = {0, 0, 1}; root32.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        } else if (layerCbv) {
             auto& cb = parameters[ags ? 2 : 1];
             cb.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             cb.Descriptor = {0, 0}; cb.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
-        D3D12_ROOT_SIGNATURE_DESC desc{(ags ? 2u : 1u) + (layerCbv ? 1u : 0u), parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12_ROOT_SIGNATURE_DESC desc{(ags ? 2u : 1u) + (layerCbv || constant ? 1u : 0u), parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
             throw std::runtime_error(std::string("root signature: ") + (error ? static_cast<const char*>(error->GetBufferPointer()) : "?"));
@@ -231,6 +236,12 @@ struct Heap {
 struct Model::Impl {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Resource> weights, lut, upload;
+    // layer_k_stream.hlsl's layers: their weights in the order of use, in a buffer of their own that the shaders could write
+    // (they never do: AMD's compiler keeps the loads of such a buffer where they are, between barriers)
+    ComPtr<ID3D12Resource> stream;
+    std::vector<char> streamData;
+    std::array<bool, KLayers> streamed{};
+    Pipeline warm, warmStream;      // warm_k.hlsl
     KModelData data;
     struct SplitLayer {
         std::array<Pipeline, 6> phase;
@@ -340,6 +351,20 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     // the layers in several dispatches: a gfx12 package's (layer_k_t_split.hlsl) on RDNA 4, a portable package's
     // (layer_k_groups.hlsl) on the other GPUs. Those have not been run on RDNA 4, which keeps the portable whole layers
     const bool allowSplit = gfx12Wmma != portable && (!std::getenv("D4R_K_NO_SPLIT") || std::strcmp(std::getenv("D4R_K_NO_SPLIT"), "1") != 0);
+    if (m.dxilNetwork && fileExists(directory + "/weights_stream_d3d12.bin")) {
+        m.streamData = readFile(directory + "/weights_stream_d3d12.bin");
+        uint32_t layers = 0;
+        if (m.streamData.size() <= 16 || std::memcmp(m.streamData.data(), "D4RWST01", 8) || !m.layerCbv || !m.rawLayerTokens || m.srvLayerInputs)
+            throw std::runtime_error("incompatible D3D12 weight stream");
+        std::memcpy(&layers, m.streamData.data() + 8, 4);
+        for (unsigned i = 0; i < KLayers; ++i) m.streamed[i] = layers >> i & 1;
+        m.streamData.erase(m.streamData.begin(), m.streamData.begin() + 16);
+        m.stream = buffer(device, m.streamData.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (fileExists(directory + "/warm_k.dxil") && fileExists(directory + "/warm_k_stream.dxil")) {
+            m.warm.create(device, shader("warm_k"), {N, {Bind::Raw}, {Bind::RwRaw}}, false, false, "warm_k", true);
+            m.warmStream.create(device, shader("warm_k_stream"), {N, {Bind::RwRaw}, {Bind::RwRaw}}, false, false, "warm_k_stream", true);
+        }
+    }
     // an unusable network's pipelines are not even created (only an external network runs with this model)
     for (unsigned i = 0; m.dxilNetwork && i < KLayers; ++i) {
         const std::string layer = KLayerNames[i];
@@ -363,12 +388,15 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         // A portable package's whole layer is only the fallback of its split one, and AMD's compiler takes long for the deep
         // ones (offline for gfx1101: enc4, dec5 and dec4 27 s of the 47 s for all layers, whole and split)
         if (portable && m.split[i].active) continue;
-        try { m.network[i].create(device, shader(layer), layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens), true, m.layerCbv, KLayerNames[i]); }
+        auto whole = layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens);
+        if (m.streamed[i]) whole[1] = {Bind::RwRaw};
+        try { m.network[i].create(device, shader(layer), std::move(whole), true, m.layerCbv, KLayerNames[i]); }
         catch (const std::exception& e) { throw std::runtime_error(std::string(KLayerNames[i]) + " (AMD WMMA): " + e.what()); }
         const char* chainEnv = std::getenv("D4R_ENGINE_K_CHAIN");      // 0: a barrier before every layer
         if (!(chainEnv && !std::strcmp(chainEnv, "0")) && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs && !m.split[i].active &&
             fileExists(directory + "/" + layer + "_chain.dxil")) {
             auto table = layerBindings(true, false, i == KLayers - 1 && m.dec0TokOut, true);
+            if (m.streamed[i]) table[1] = {Bind::RwRaw};
             table.push_back({Bind::RwRaw});
             m.chain[i].create(device, shader(layer + "_chain"), std::move(table), true, true, (layer + "_chain").c_str());
         }
@@ -455,13 +483,21 @@ void Model::recordUpload(ID3D12GraphicsCommandList* list) {
     auto& m = *impl;
     if (m.uploaded) throw std::runtime_error("model upload already recorded");
     const UINT64 lutAt = (m.data.weights.size() + 255) / 256 * 256;
-    m.upload = buffer(m.device.Get(), lutAt + m.data.lut.size(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    const UINT64 streamAt = (lutAt + m.data.lut.size() + 255) / 256 * 256;
+    m.upload = buffer(m.device.Get(), streamAt + m.streamData.size(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     void* mapped = nullptr;
     D3D12_RANGE none{0, 0};
     DXCHECK(m.upload->Map(0, &none, &mapped));
     std::memcpy(mapped, m.data.weights.data(), m.data.weights.size());
     std::memcpy(static_cast<char*>(mapped) + lutAt, m.data.lut.data(), m.data.lut.size());
+    if (m.stream) std::memcpy(static_cast<char*>(mapped) + streamAt, m.streamData.data(), m.streamData.size());
     m.upload->Unmap(0, nullptr);
+    if (m.stream) {
+        list->CopyBufferRegion(m.stream.Get(), 0, m.upload.Get(), streamAt, m.streamData.size());
+        const auto ready = transition(m.stream.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &ready);
+        std::vector<char>().swap(m.streamData);
+    }
     list->CopyBufferRegion(m.weights.Get(), 0, m.upload.Get(), 0, m.data.weights.size());
     list->CopyBufferRegion(m.lut.Get(), 0, m.upload.Get(), lutAt, m.data.lut.size());
     const D3D12_RESOURCE_BARRIER barriers[] = {
@@ -598,11 +634,12 @@ struct Engine::Impl {
             list->ClearUnorderedAccessViewFloat(heap.gpuHandle(c), heap.cpuOnly(c), (i % 2 ? h.alpha : h.cg).Get(), zero, 0, nullptr);
         }
     }
-    void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX, UINT z = 1) {
+    void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX, UINT z = 1, UINT word = 0) {
         list->SetComputeRootSignature(p.root.Get());
         list->SetPipelineState(p.state.Get());
         list->SetComputeRootDescriptorTable(0, heap.gpuHandle(table));
         if (p.ags) list->SetComputeRootUnorderedAccessView(1, dummy->GetGPUVirtualAddress());
+        if (p.constant) list->SetComputeRoot32BitConstant(p.ags ? 2 : 1, word, 0);
         if (p.layerCbv) {
             UINT64 off = cbvOffset;
             if (off == UINT64_MAX) {
@@ -771,12 +808,14 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             e.expParams = buffer(d, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     e.heap.create(d, Impl::BindingBase + Impl::Blocks * Impl::BlockSlots);
-    const auto lb = layerBindings(e.model.layerCbv, e.model.srvLayerInputs, false, e.model.rawLayerTokens);
     if (!e.external)     // an external network runs the layers itself: their tables would have no buffers
     for (unsigned i = 0; i < KLayers; ++i) {
         const UINT s = i * Impl::LayerSlots;
+        auto lb = layerBindings(e.model.layerCbv, e.model.srvLayerInputs, false, e.model.rawLayerTokens);
+        ID3D12Resource* const weights = e.model.streamed[i] ? e.model.stream.Get() : e.model.weights.Get();
+        if (e.model.streamed[i]) lb[1] = {Bind::RwRaw};
         if (!e.model.layerCbv) e.bufferView(s + 0, e.params.Get(), lb[0], e.model.layerParamOffset(i), sizeof(KLayerParams));
-        e.bufferView(s + 1, e.model.weights.Get(), lb[1]);
+        e.bufferView(s + 1, weights, lb[1]);
         e.bufferView(s + 2, e.activation(i), lb[2]);
         e.bufferView(s + 3, i >= 6 ? e.skip[10 - i].Get() : (e.model.srvLayerInputs ? e.dummySrv.Get() : e.dummy.Get()), lb[3]);
         e.bufferView(s + 4, e.activation(i + 1), lb[4]);
@@ -784,7 +823,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             e.imageView(e.heap.cpuHandle(s + 5), e.history[1].feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             const UINT a = Impl::Dec0AltSlot;
             if (!e.model.layerCbv) e.bufferView(a + 0, e.params.Get(), lb[0], e.model.layerParamOffset(i), sizeof(KLayerParams));
-            e.bufferView(a + 1, e.model.weights.Get(), lb[1]);
+            e.bufferView(a + 1, weights, lb[1]);
             e.bufferView(a + 2, e.activation(i), lb[2]);
             e.bufferView(a + 3, e.skip[10 - i].Get(), lb[3]);
             e.bufferView(a + 4, e.activation(i + 1), lb[4]);
@@ -807,7 +846,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             const auto copy = [&](UINT to, UINT from) {
                 for (UINT k = 1; k < Impl::LayerSlots; ++k)
                     if (k != 5 || i != KLayers - 1 || !e.model.dec0TokOut) {
-                        ID3D12Resource* r[] = {nullptr, e.model.weights.Get(), e.activation(i), i >= 6 ? e.skip[10 - i].Get() : e.dummy.Get(),
+                        ID3D12Resource* r[] = {nullptr, weights, e.activation(i), i >= 6 ? e.skip[10 - i].Get() : e.dummy.Get(),
                                                e.activation(i + 1), i < 5 ? e.skip[i].Get() : e.dummy.Get()};
                         e.bufferView(to + k, r[k], lb[k]);
                     } else e.imageView(e.heap.cpuHandle(to + k), e.history[from].feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -1074,6 +1113,19 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     }
     const auto groups = kLayerGroups(e.shape, e.trim);
     const unsigned layers = kRecordedLayers();
+    // The weights of the middle layers (3 MB) are read once a frame and by few waves, which each wait for theirs: a small
+    // dispatch beside enc2 fetches them into the L2 cache first
+    auto warm = [&](unsigned layer) {
+        if (layer != 2 || !e.model.warm.state) return;
+        auto first = [&](unsigned i) {
+            uint32_t at = UINT32_MAX;
+            for (uint32_t offset : e.model.data.offsets[i]) if (offset) at = std::min(at, offset);
+            return at * 2 / 256;        // binary16 values -> blocks of 256 bytes
+        };
+        const UINT from = first(4), to = first(7), stream = UINT(e.model.stream->GetDesc().Width / 256);        // enc4, dec5, dec4
+        if (to > from) e.dispatch(list, e.model.warm, 4 * Impl::LayerSlots, (to - from + 63) / 64, 1, UINT64_MAX, 1, from);
+        e.dispatch(list, e.model.warmStream, 3 * Impl::LayerSlots, (stream + 63) / 64, 1);
+    };
     if (e.model.srvLayerInputs) {
         for (unsigned i = 0; i < layers; ++i) {
             std::vector<D3D12_RESOURCE_BARRIER> lb;
@@ -1100,6 +1152,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             if (e.model.chains(i)) {
                 const UINT table = Impl::ChainBase + (i == KLayers - 1 && e.model.dec0TokOut && e.previous ? KLayers : i) * Impl::ChainSlots;
                 e.dispatch(list, e.model.chain[i], table, groups[i][0], groups[i][1]);
+                warm(i);
                 mark(4 + i);
                 continue;
             }
@@ -1119,6 +1172,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
                 const UINT table = (i == KLayers - 1 && e.model.dec0TokOut && e.previous) ? Impl::Dec0AltSlot : (i * Impl::LayerSlots);
                 e.dispatch(list, e.model.network[i], table, groups[i][0], groups[i][1]);
             }
+            warm(i);
             mark(4 + i);
         }
     }
