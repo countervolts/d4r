@@ -471,12 +471,16 @@ class Builder:
                 self.say('\n'.join(log.read_text(errors='replace').splitlines()[-15:]), sys.stderr)
             self.fail(f'model {name}: incomplete or invalid test frame (diagnostics in {w})')
 
+    rr_fold = None   # (--rr-fold)
+
     def rr_environment(self, name=None):
         """the environment RR model NAME is compiled in, or without NAME its later steps'. A D4R_RR_* / D4R_RR2_* / D4R_PTX2RR_* variable left in the user's
         must not change the model (build-engine-models.sh clears them the same way)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith(('D4R_RR_', 'D4R_RR2_', 'D4R_PTX2RR_'))}
         if name:
             env.update(D4R_RR_GFX11='1' if name in RR_GFX11_MODELS else '0', D4R_RR_ULTRA='1' if name in RR_FAST_MODELS else '0')
+        if name == 'rr-f' and self.rr_fold:
+            env['D4R_RR2_FOLDFIT'] = str(self.rr_fold)
         return env
 
     def rr_lanes(self, models):
@@ -650,6 +654,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=float(os.environ.get('D4R_MODEL_TIMEOUT', 3600)),
                         help='seconds allowed for each step (default 3600: the first frame compiles DLSS)')
     parser.add_argument('--keep', action='store_true', help='keep the captures and logs')
+    parser.add_argument('--rr-fold', type=Path, metavar='DIR',
+                        help="rr-f: engine/rr/rr2_fold_fit.py's output (faster, not NVIDIA's exact weights)")
     a = parser.parse_args()
     if a.list_models:
         print(','.join(gpu_models(hip_device_only(quiet=True))) or 'none')
@@ -710,6 +716,10 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='build.', dir=root))
     b = Builder(runtime, kit, work, a.timeout)
+    if a.rr_fold:
+        if not any(a.rr_fold.glob('*.npz')):
+            fail(f'--rr-fold {a.rr_fold}: no fitted stages in it')
+        b.rr_fold = a.rr_fold.resolve()
     b.arch = arch
     b.total = len(models)
     failed = False
