@@ -1,0 +1,39 @@
+name: Bug report
+description: Crash, wrong image, bad performance or a feature that does not start
+labels: [bug]
+body:
+  - type: input
+    id: game
+    attributes: {label: Game}
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: d4r version, placeholder: 0.2.0 or nightly 2026-12-19}
+    validations: {required: true}
+  - type: input
+    id: gpu
+    attributes: {label: GPU, placeholder: RX 9070 XT}
+    validations: {required: true}
+  - type: input
+    id: system
+    attributes: {label: OS and driver, placeholder: 'Windows 11, Adrenalin 26.12.1 / Fedora 43, Mesa 26.3, GE-Proton11-3'}
+    validations: {required: true}
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens
+      description: Steps, resolution, upscaling mode and DLSS model. Add a screenshot for a wrong image.
+    validations: {required: true}
+  - type: textarea
+    id: check
+    attributes:
+      label: d4r-check output
+      description: 'From the game folder. Windows: `d4r\d4r-check.cmd`. Linux: `sh d4r/d4r-check.sh`.'
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Attach `d4r/d4r_nvngx.log` and `OptiScaler.log` (`LogToFile=true` under `[Log]` in `OptiScaler.ini`). If there is no `d4r_nvngx.log`, say so.
+    validations: {required: true}
