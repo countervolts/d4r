@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from platform_support import bash
@@ -38,6 +39,20 @@ class RepositoryTests(unittest.TestCase):
                 if ':' not in target:
                     with self.subTest(path=path.relative_to(ROOT), target=target):
                         self.assertTrue((path.parent / target).exists())
+
+    def test_commits_that_credit_an_agent_are_refused(self):
+        def commit(name, message):
+            git('-c', 'user.name=' + name, '-c', 'user.email=a@example.com', 'commit', '-q', '--allow-empty', '-m', message)
+            return subprocess.run(bash(ROOT / 'scripts/check_commits.sh', '-1'), cwd=repo, capture_output=True).returncode
+
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                subprocess.run(['git', *args], cwd=repo, check=True)
+            git('init', '-q')
+            self.assertEqual(commit('Claude Martin', 'fix: cursor of the Codex menu\n\nCo-authored-by: A <a@example.com>'), 0)
+            self.assertEqual(commit('A', 'fix: x\n\nCo-Authored-By: Claude <noreply@anthropic.com>'), 1)
+            self.assertEqual(commit('A', 'fix: x\n\nGenerated with [Claude Code](https://example.com)'), 1)
+            self.assertEqual(commit('Codex', 'fix: x'), 1)
 
 
 if __name__ == '__main__':
