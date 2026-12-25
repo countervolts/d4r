@@ -53,7 +53,7 @@ static const uint HB = 32u * uint(NH) * UC, MB = 3u * HB, EB = MB + 8u * UC * UC
 static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 64u * UC;
 #define TILE(rw, base, ks, stride, noff) w8.Load((rw) + ((base) + 256u * ((ks) * (uint(stride) / 16u) + (noff))))
 float4 half4_(uint2 v) { return float4(unhalf(v.x), unhalf(v.y)); }
-float4 vec(uint at) { return half4_(w16.Load2(2u * cb + 2u * at)); }                       // a vector's values cb ... cb + 3
+float4 vec(uint at) { return min(half4_(w16.Load2(2u * cb + 2u * at)), 1e4); }        // a vector's values cb ... cb + 3 (min: or the driver converts them again for each window)
 float4 vecAt(uint rw, uint at) { return half4_(w16.Load2(rw + 2u * at)); }
 int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 // 1 / sqrt(the token's sum of squares), and the normalised token in FP8
