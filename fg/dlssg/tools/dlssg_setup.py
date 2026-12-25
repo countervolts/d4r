@@ -76,7 +76,10 @@ def setup(dll, arch, cache, scan, env):
         # T1 replacements are keyed by module hash + entry; kernels of other DLL versions keep their T0 translation
         if run([sys.executable, '-I', str(TR / 't1_apply.py'), str(cache), str(T1)], log, env):
             raise SystemExit(f'dlssg_setup: T1 kernels failed, see {log}')
-        # fp32-accumulation variants of the T1 WMMA kernels (ENTRY.fa.spv, used with NVXRT_ACC=fast)
+        # fp32-accumulation variants of the T1 WMMA kernels (ENTRY.fa.spv, used with NVXRT_ACC=fast). On Windows the host
+        # runs them as D3D12 compute, which allows a workgroup 32 KB of shared memory (t1/_conv.py; RDNA4's layouts only)
+        if os.name == 'nt' and arch == 'gfx12':
+            env = {**env, 'NVX_T1_LDS': env.get('NVX_T1_LDS', '32768')}
         if run([sys.executable, '-I', str(TR / 't1_apply.py'), str(cache), str(T1), '--acc', 'fast'], log, env):
             raise SystemExit(f'dlssg_setup: fp32-accumulation variants failed, see {log}')
     with open(stamp, 'a', encoding='utf-8') as out:

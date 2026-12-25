@@ -158,7 +158,7 @@ void main() {
 
 def patch(src):
     head, sep, _ = src.partition('\nvoid main() {')
-    if not _conv.RDNA4 or not sep or 'shared uint smem[196];' not in head:     # (_conv.py: RDNA4 on Linux)
+    if not _conv.RDNA4 or not sep or 'shared uint smem[196];' not in head:     # (_conv.py)
         return None
     head = head.replace('shared uint smem[196];\n', '', 1)
     return head.replace('#extension GL_KHR_shader_subgroup_shuffle : require',

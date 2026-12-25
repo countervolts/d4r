@@ -2788,7 +2788,8 @@ bool dxInit()
 ID3D12PipelineState* dxPso(CuFunction& fn, const uint32_t block[3])
 {
     char key[64];
-    snprintf(key, sizeof key, ".%ux%ux%u", block[0], block[1], block[2]);
+    const uint32_t wave = fn.meta.t1_wave64 ? 64 : 32;
+    snprintf(key, sizeof key, ".%ux%ux%u%s", block[0], block[1], block[2], wave == 64 ? ".w64" : "");
     std::string k = fn.module->hash + fn.name + key;
     DxPso& e = g_dxPsos[k];
     if (e.tried) return e.pso;
