@@ -2392,6 +2392,11 @@ NgxResult evaluate_unlocked(ID3D12GraphicsCommandList* list, const NgxHandle* ha
     p.sharpness = get_float_or(parameters, "Sharpness", 0.0f);
     p.preExposure = get_float_or(parameters, "DLSS.Pre.Exposure", 1.0f);
     p.exposureScale = get_float_or(parameters, "DLSS.Exposure.Scale", 1.0f);
+    // NGX takes a value that is zero or negative as not given (some games leave them at 0)
+    if (p.preExposure <= 0.0f)
+        p.preExposure = 1.0f;
+    if (p.exposureScale <= 0.0f)
+        p.exposureScale = 1.0f;
     p.frameTime = get_float_or(parameters, "FrameTimeDeltaInMsec", 16.6f);
     p.reset = get_int_or(parameters, "Reset", 0);
     p.invertX = get_int_or(parameters, "DLSS.Indicator.Invert.X.Axis", 0);
