@@ -1882,8 +1882,9 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
             presetOverride.apply(presets);
         }
     }
-    // NGX runs the preset of the feature's quality mode.
-    feature->preset = presets[d4r_preset_slot(quality)];
+    // NGX runs the preset of the slot that fits the feature's sizes.
+    const int presetSlot = d4r_preset_slot(quality, createWidth, createOutWidth);
+    feature->preset = presets[presetSlot];
     // A GPU older than RDNA 3 on native Windows (g_engineGpuOff: no engine, no M/L packages) runs M and L on ZLUDA's
     // translation of NVIDIA's kernels with emulated matrix math: an RX 6650 XT took 8-12 s a frame on L and then lost
     // its device. Such a request runs K instead; D4R_ALLOW_SLOW_PRESETS=1 ([Env]) keeps it, for testing.
@@ -1917,8 +1918,21 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
         // DLSSD 310.9 uses F for every hint except explicit D/E when F is installed.
         if (rayReconstruction && feature->preset != 4 && feature->preset != 5 && native_engine_rr(6))
             feature->preset = 6;
-        if (feature->preset == 0) feature->preset = rayReconstruction ? 4 : 11;
+        if (feature->preset == 0) feature->preset = rayReconstruction ? 4 : d4r_default_super_resolution_preset(presetSlot);
         const bool ldrFeature = (feature->flags & 1u) == 0;
+        // L's stages (and M's without the set for 64-lane waves) take neither an odd output size nor less than 64 rendered
+        // pixels: K runs such a feature, which would otherwise have every frame refused.
+        if (!rayReconstruction && (feature->preset == 12 || feature->preset == 13) && native_engine_available(ldrFeature) &&
+            (createOutWidth % 2 != 0 || createOutHeight % 2 != 0 || createWidth < 64 || createHeight < 64))
+        {
+            const d4r::dx::MModel* const model = native_engine_m(ldrFeature, feature->preset == 12);
+            if (model == nullptr || !model->has64Lanes())
+            {
+                logf("native D3D12: %ux%u -> %ux%u is no size for preset %c; the feature runs K", createWidth, createHeight,
+                     createOutWidth, createOutHeight, feature->preset == 12 ? 'L' : 'M');
+                feature->preset = 11;
+            }
+        }
         bool presetM = (feature->preset == 13 || feature->preset == 12) && !rayReconstruction &&
                        (native_engine_m(ldrFeature, feature->preset == 12) != nullptr ||
                         native_engine_m_rdna3(ldrFeature, feature->preset == 12) != nullptr);

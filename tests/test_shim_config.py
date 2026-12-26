@@ -419,6 +419,20 @@ int main() {
     assert(d4r_preset_slot(4) == 5);   // UltraQuality
     assert(d4r_preset_slot(5) == 0);   // DLAA
     assert(d4r_preset_slot(-1) == 1 && d4r_preset_slot(9) == 1);
+    // the sizes decide, whatever the mode says; Ultra Quality and unknown modes take the DLAA slot at every size
+    const int fixed[] = {-1, 4, 6, 9}, scaled[] = {0, 1, 2, 3, 5};
+    for (int mode : fixed)
+        assert(d4r_preset_slot(mode, 1280, 3840) == 0 && d4r_preset_slot(mode, 2560, 3840) == 0 && d4r_preset_slot(mode, 0, 0) == 0);
+    for (int mode : scaled) {
+        assert(d4r_preset_slot(mode, 1280, 3840) == 4 && d4r_preset_slot(mode, 1920, 3840) == 3);
+        assert(d4r_preset_slot(mode, 2227, 3840) == 2 && d4r_preset_slot(mode, 2560, 3840) == 1);
+        assert(d4r_preset_slot(mode, 2954, 3840) == 5 && d4r_preset_slot(mode, 3648, 3840) == 5);
+        assert(d4r_preset_slot(mode, 3840, 3840) == 0 && d4r_preset_slot(mode, 1000, 3840) == 4);
+    }
+    assert(d4r_preset_slot(0, 0, 3840) == 3 && d4r_preset_slot(5, 1920, 0) == 0);
+    assert(d4r_default_super_resolution_preset(3) == 13 && d4r_default_super_resolution_preset(4) == 12);
+    assert(d4r_default_super_resolution_preset(0) == 11 && d4r_default_super_resolution_preset(1) == 11);
+    assert(d4r_default_super_resolution_preset(2) == 11 && d4r_default_super_resolution_preset(5) == 11);
 ''')
 
 

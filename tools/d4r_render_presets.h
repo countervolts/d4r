@@ -131,3 +131,31 @@ inline int d4r_preset_slot(int quality)
     static const int slots[6] = {3, 2, 1, 4, 5, 0};
     return quality >= 0 && quality < 6 ? slots[quality] : 1;
 }
+
+// NGX takes the slot from the sizes of the feature and not from its quality mode: a game that creates "Quality" at half the
+// output width gets the Performance slot. Here: the mode whose documented render scale is the nearest, DLAA only without
+// scaling. Ultra Quality and unknown modes get the DLAA slot at every size. The mode decides where a size is missing.
+inline int d4r_preset_slot(int quality, unsigned int renderWidth, unsigned int outputWidth)
+{
+    if (quality < 0 || quality == 4 || quality > 5)
+        return 0;
+    if (renderWidth == 0 || outputWidth == 0)
+        return d4r_preset_slot(quality);
+    const double scale = double(renderWidth) / double(outputWidth);
+    if (scale > 0.99)
+        return 0;
+    static const struct { double scale; int slot; } modes[] = {
+        {1.0 / 3.0, 4}, {0.5, 3}, {0.58, 2}, {2.0 / 3.0, 1}, {0.77, 5}};
+    int best = 0;
+    for (int index = 1; index < 5; ++index)
+        if (scale - modes[index - 1].scale > modes[index].scale - scale)
+            best = index;
+    return modes[best].slot;
+}
+
+// The Super Resolution model of a slot without a hint, as NVIDIA's SDK documents it for DLSS 4.5: M for Performance, L for
+// Ultra Performance, K for the others.
+inline unsigned int d4r_default_super_resolution_preset(int slot)
+{
+    return slot == 3 ? 13u : slot == 4 ? 12u : 11u;
+}
