@@ -1,14 +1,14 @@
 // Adapter between a D3D12 game's own textures and the preset M engine (runtime_m_d3d12.h): the D3D12 counterpart of
-// ../game_m.h. Everything is recorded into the game's command list; the inputs are read where they are (origin
-// zero) and the output is stored directly with typed UAV stores.
+// ../game_m.h. Everything is recorded into the game's command list; the inputs are read where they are and the
+// output is stored directly with typed UAV stores.
 #pragma once
 #include "game_d3d12.h"
 #include "runtime_m_d3d12.h"
 
 namespace d4r::dx {
 struct GameFrameM {
-    GameTexture color, depth, motion, output;       // as GameFrame (origins must be zero)
-    MFrameSettings settings;
+    GameTexture color, depth, motion, output;       // as GameFrame (origins other than zero: MModel::hasOrigins)
+    MFrameSettings settings;                        // (its origins come from the textures)
 };
 class GameUpscalerM {
 public:
@@ -21,6 +21,7 @@ public:
     GameUpscalerM(MModel& model, uint32_t outputWidth, uint32_t outputHeight, uint32_t maxRenderWidth, uint32_t maxRenderHeight,
                   const ExternalNetworkDx* external);
     ~GameUpscalerM();   // only once every recorded frame has retired (idle)
+    void continueFrom(const GameUpscalerM& previous);   // before the first frame (MEngine::continueFrom)
     GameUpscalerM(const GameUpscalerM&) = delete;
     GameUpscalerM& operator=(const GameUpscalerM&) = delete;
     // Records the frame; then exactly one of submitted or discarded. The game's textures are transitioned from their

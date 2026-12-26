@@ -1,5 +1,69 @@
 # Preset M on the native Windows D3D12 backend: tuning notes
 
+## NVIDIA's own arithmetic for a 64-lane wave (RDNA 4, 2026-12-25)
+
+On RDNA 4 with AMD's driver, `Speed = exact` (the default) now gives NVIDIA's picture, in less time than the HIP layers it
+replaces. The stages are `front_x64.hlsl` (input and expansion), `layer_x64.hlsl` (network), `post_x64.hlsl` and
+`down_x64.hlsl`, built as `*_x64.dxil` (`compile_m.py exact_dxil_stages`). `Speed = fast` still takes `*_w64.dxil`, without the
+binary16 roundings. Preset L, vkd3d-proton and packages without the new files run the 32-lane stages as before.
+
+RX 9070 XT at AMD's default clocks, driver 32.0.32031, Performance mode, GPU milliseconds of `EvaluateFeature` in a game's
+command list, behind other work (`d3d12_dlss_harness.exe` with `D4R_HARNESS_GPU_TIMING`, `D4R_HARNESS_THRASH_MB=1024` and
+`D4R_HARNESS_THRASH_REPEAT=16`; without so much of it the card stays in a state 1.5 times slower). NVIDIA's are from its DLSS
+programming guide:
+
+| | 1080p | 1440p | 4K |
+|---|---:|---:|---:|
+| 32-lane exact stages, before | 1.18 | 1.96 | 4.36 |
+| HIP layers, before (without the roundings) | 1.01 | 1.66 | 3.47 |
+| **exact** | **0.75** | **1.30** | **2.85** |
+| `Speed = fast` | 0.63 | 1.05 | 2.32 |
+| RTX 5070 | 0.75 | 1.33 | 2.98 |
+| RTX 5080 | 0.49 | 0.80 | 1.74 |
+
+**Picture.** 140 random sequences that nothing had been checked with before (outputs of 139x149 to 2560x1920, half of them odd, ratios
+of 1 to 3, HDR and LDR, render- and display-resolution motion, jittered vectors, rectangles, resets, changing render sizes, NaN and
+infinities) are NVIDIA's (its kernels through ZLUDA) pixel for pixel. For this comparison the half-resolution history has to
+be stored as ZLUDA stores it, `D4R_ENGINE_M_HALF_F32=1` (rgba32f). The default is RGB10A2, NVIDIA's own format; AMD's sampler
+returns its codes up to three f32 ulps from the others, and the network's feedback turns that into 54 dB (45 at worst, 40 other
+sequences), as it does any difference. `Speed = fast` is 48 dB from NVIDIA's there (43 at worst), the stages from before 49 (35 at
+worst; they refused 22 of the 40).
+
+**What NVIDIA's parameters are**
+- The reconstruction is 1.5 times the output, rounded up, its half-resolution image rounded up again, and the downsample takes
+  an odd output as the next even one (`../m_sizes.h`).
+- The network runs over the tokens of the largest render size, whatever the frame's; those past the picture are its mirror image.
+- A changed render size keeps the history. Only a frame larger than the buffers starts anew, with larger ones: they
+  grow at most four times (`grownCapacity`), and the frame counter, the previous jitter and the exposure go on.
+- The exposure's grid depends on the quality mode (`../exposure_grid.h`), and the order of its additions decides the last bit.
+- The ratios of the sizes are quotients of their own; none is another one's reciprocal.
+
+**What the arithmetic takes**
+- Two 16-deep products on an f32 sum, then one rounding to binary16. `r16` (`w64.hlsli`) rounds in two f32 fused multiply-adds,
+  which a 64-lane wave issues on both vector units; a conversion there and back takes three cycles, and `f16tof32(f32tof16(x))`
+  truncates in this driver.
+- Binary16 sums and products that have to be binary16: AGS's element-wise operations, the only ones that the driver packs in pairs.
+- The driver fuses, reorders and shares float operations, `precise` or not. `ADD` and `MUL` (`exact_m.hlsli`) pass a one or a zero
+  that it does not know. It also merges an f32 sum with the conversion behind it, which rounds once where NVIDIA rounds twice.
+- The order of every sum: the attention's normalisation, the softmax's denominator, the filters' taps.
+- A constant such as `cond ? 0.5 : 1.0` is a double in HLSL, and so is what it is multiplied with.
+
+**Where the time went**
+- No barriers: the layers wait for the blocks they read (`flow.hlsli`), and expansion, reconstruction and downsample run in turns
+  of a few rows through two rings of at most 256 rows (`tail64.hlsli`). As whole images those are 125 MB at 4K, which leave the
+  caches. `D4R_ENGINE_M_CHAIN=0` and `D4R_ENGINE_M_TURNS=0` put the barriers back, `D4R_ENGINE_M_X64=0` takes the old stages.
+  `tests/test_m_exact_set.py` checks every wait for every size: one for a row that comes later costs 26 ms.
+- The tube's blocks are four token rows high instead of eight: its grid has too few of the long waves to fill the GPU to a block's end.
+- Loads are asked for early and kept there by a branch that is never taken; so are the registers of a loop.
+
+Tried without gain: the exact stages shared with `Speed = fast` (5% slower there), 16 x 16 pixels a wave in the reconstruction,
+packed 16-bit sums in the layers, f32 sums for the reconstruction, other ring and turn sizes, a rounding in one instruction.
+
+Differences of `Speed = fast` that are not roundings: its network leaves out the tokens past the picture, and it refuses render sizes
+under 64.
+
+## First version (2026-10-23)
+
 2026-10-23, RX 9070 XT, AMD D3D12 driver 32.0.32015. Replay runner `d4r-m-d3d12` on the Linux handoff's
 `m-1440p` / `m-4k` cases (`build/linux-all-presets-handoff-20261022/cases`), 160 timed frames, stage timestamps
 (`D4R_ENGINE_M_LAYER_STAMPS=1`). Quality: final RGB PSNR, fixed peak 1, against NGX's output through ZLUDA on a

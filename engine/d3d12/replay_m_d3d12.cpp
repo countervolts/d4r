@@ -29,6 +29,8 @@
 #include <vector>
 #ifdef D4R_ENGINE_D3DHIP
 #include "hip_net_d3d12.h"
+#include "../exposure_grid.h"
+#include "../m_sizes.h"
 #else
 namespace d4r::dx {
 struct HipNetworkDx {
@@ -71,7 +73,6 @@ struct ExposureParams { int32_t origin[2], size[2]; float invCount, scale, key; 
                         float gameScale = 1, invPre = 1; };
 static_assert(sizeof(MEnc0Params) == 144 && sizeof(MDec0Params) == 64 && sizeof(MPostParams) == 88 && sizeof(MDownParams) == 52 &&
               sizeof(MLayerParams) == 304 && sizeof(ExposureParams) == 56, "the stages' parameter blocks");
-uint32_t exposureGrid(uint32_t render, uint32_t output) { return output / 2 <= render ? output / 2 : std::max(render / 2, 256u); }
 
 #include "replay_resources.h"
 
@@ -260,7 +261,8 @@ int main(int argc, char** argv) try {
             throw std::runtime_error(model + " has no " + f + ".dxil: build it with compile_m.py --dxil yes");
 
     // ---------------------------------------------------------------- resources (runtime_m.inc MEngine)
-    const uint32_t hw = ow / 2 * 3, hh = oh / 2 * 3;
+    const d4r::MSizes sizes(ow, oh);
+    const uint32_t hw = sizes.hiW, hh = sizes.hiH;
     const uint32_t gw = (rw + 31) / 32 * 32, gh = (rh + 31) / 32 * 32, tw = gw / 2, th = gh / 2;
     const bool quality = uint64_t(hw) < 3ull * rw || uint64_t(hh) < 3ull * rh;
     const bool compactTier = quality && 20ull * rw <= 9ull * hw && 20ull * rh <= 9ull * hh;
@@ -317,7 +319,7 @@ int main(int argc, char** argv) try {
     Res gates = d.texture(rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM), mix = d.texture(rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM);
     Res cov = d.texture(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT);
     std::array<Res, 2> hist{d.texture(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT), d.texture(hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT)};
-    std::array<Res, 2> half{d.texture(hw / 2, hh / 2, DXGI_FORMAT_R32G32B32A32_FLOAT), d.texture(hw / 2, hh / 2, DXGI_FORMAT_R32G32B32A32_FLOAT)};
+    std::array<Res, 2> half{d.texture(sizes.halfW, sizes.halfH, DXGI_FORMAT_R32G32B32A32_FLOAT), d.texture(sizes.halfW, sizes.halfH, DXGI_FORMAT_R32G32B32A32_FLOAT)};
     Res output = d.texture(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT);
     // the game's inputs (render-resolution motion)
     Res color = d.texture(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT), motion = d.texture(rw, rh, DXGI_FORMAT_R16G16_FLOAT);
@@ -474,7 +476,7 @@ int main(int argc, char** argv) try {
             const MEnc0Params e0{{int32_t(rw), int32_t(rh)}, {L ? lsx : 2, 2}, {int32_t(tw), int32_t(th)}, {jitter[0], jitter[1]},
                                  {prevJitter[0], prevJitter[1]}, {fx, fy}, {0, 0}, {fx, fy}, {1.f / fx, 1.f / fy}, {float(hw), float(hh)},
                                  lConst[0], lConst[1],
-                                 1u, reset ? 1u : 0u, frameIndex & 7u, 1.f, 0.f, {1.f / float(hw), 1.f / float(hh)}, {1.f / float(rw), 1.f / float(rh)},
+                                 1u, reset ? 1u : 0u, frameIndex & 7u, 1.f, 0.f, {1.f / float(2 * sizes.halfW), 1.f / float(2 * sizes.halfH)}, {1.f / float(rw), 1.f / float(rh)},
                                  0u, {int32_t(ow) - 1, int32_t(oh) - 1}, {float(ow) / float(rw), float(oh) / float(rh)}};
             const MDec0Params d0{{int32_t(rw), int32_t(rh)}, int32_t(tw), reset ? 1u : 0u, {jitter[0], jitter[1]}, {fx, fy}, {float(hw), float(hh)},
                                  {prevJitter[0], prevJitter[1]}, lConst[2], lConst[3], {1.f / float(rw), 1.f / float(rh)}};
@@ -482,7 +484,8 @@ int main(int argc, char** argv) try {
                                  {1.f / float(rw), 1.f / float(rh)}, lConst[4], reset ? 1u : 0u, 1.f, 0.f, {0, 0}, {fx, fy}, {0, 0}};
             const MDownParams dn{{int32_t(hw), int32_t(hh)}, {0, 0}, {0, 0}, {int32_t(rw), int32_t(rh)}, {float(rw) / float(ow), float(rh) / float(oh)},
                                  {jitter[0], jitter[1]}, 1.f};
-            const uint32_t sw = exposureGrid(rw, ow), sh = exposureGrid(rh, oh), bx = (sw + 31) / 32, by = (sh + 31) / 32;
+            const auto [sw, sh] = d4r::exposureGrid(rw, rh, ow, oh);
+            const uint32_t bx = (sw + 31) / 32, by = (sh + 31) / 32;
             const ExposureParams ex{{0, 0}, {int32_t(rw), int32_t(rh)}, 1.f / (float(sw) * float(sh)), 1.f, 0.23547087609767914f,
                                     1u | (reset ? 2u : 0u), bx * by, bx, {int32_t(sw), int32_t(sh)}};
             prevJitter[0] = jitter[0]; prevJitter[1] = jitter[1];

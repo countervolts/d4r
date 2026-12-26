@@ -14,6 +14,7 @@ struct InputParams {
     uint displayMv;
     int2 mvMax;
     float2 mvPix;
+    int2 colOrigin, mvOrigin, depOrigin;        // of the frame's rectangles in the game's textures
 };
 ByteAddressBuffer params : register(t0);
 Texture2D<float4> colorTex : register(t1);

@@ -1928,6 +1928,7 @@ struct Feature
     bool engineKAcoFailed = false; // preset K's d3daco network could not be created (D4R_D3DACO_K)
     unsigned int engineMLastWidth = 0, engineMLastHeight = 0;
     unsigned int engineMRenderWidth = 0, engineMRenderHeight = 0; // first evaluation's effective extent
+    uint32_t engineMCapacity[2] = {0, 0}, engineMGrowths = 0; // native D3D12, M and L: grow_m_capacity
     std::unique_ptr<d4r::GameUpscalerE> engineE; // presets E/F (DLSS 3's CNN): fixed render size, rebuilt on a change
     unsigned int engineERenderWidth = 0, engineERenderHeight = 0;
     std::unique_ptr<vkhip::RRStages> engineRVkHip; // outlives the denoiser and its borrowed stage recorder

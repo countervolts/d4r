@@ -5,6 +5,7 @@
 // the command-list stubs live in d4r_nvngx_shim.cpp, which assembles them once
 #define D4R_D3D12_SPLIT_DECL 1
 #include "d4r_nvngx_shim_internal.h"
+#include "../engine/m_sizes.h"
 
 #ifdef D4R_ENGINE_D3DHIP
 
@@ -369,8 +370,9 @@ d4r::dx::MModel* native_engine_m(bool ldr, bool presetL)
                     return;
                 }
                 g_engineDx.modelM[presetL][ldr] = std::move(model);
+                const auto& loaded = *g_engineDx.modelM[presetL][ldr];
                 logf("engine backend (D3D12): preset %s model %s loaded%s", name, directory.c_str(),
-                     g_engineDx.modelM[presetL][ldr]->isFast() ? " (Speed = fast)" : "");
+                     loaded.isFast() ? " (Speed = fast)" : loaded.has64Lanes() ? " (exact, 64-lane waves)" : "");
                 return;
             }
             catch (const std::exception& error)
@@ -806,6 +808,42 @@ static bool engine_m_hip_allowed()
 }
 #endif
 
+// the nearest binary16 number that is not farther from zero
+inline float cut_to_half(float value)
+{
+    const uint16_t bits = float_to_half(value);
+    const float nearest = half_to_float(bits);
+    return std::fabs(nearest) > std::fabs(value) ? half_to_float(static_cast<uint16_t>(bits - 1)) : nearest;
+}
+// MVJittered (creation flag 4): NGX adds the change of the jitter, in render pixels, to the game's vectors. Its kernels get that
+// change cut to binary16, over MV.Scale, and cut again; the first frame's previous jitter is 0. Without the flag there is none.
+inline void jittered_motion_offset(const Feature& feature, const FrameParams& p, const float (&previous)[2], float (&offset)[2])
+{
+    if ((feature.flags & 0x4) == 0 || p.mvScaleX == 0.0f || p.mvScaleY == 0.0f)
+        return;
+    offset[0] = cut_to_half(cut_to_half(p.jitterX - previous[0]) / p.mvScaleX);
+    offset[1] = cut_to_half(cut_to_half(p.jitterY - previous[1]) / p.mvScaleY);
+}
+
+// The render size a D3D12 engine for presets M and L is made for: the one the feature was created with (NGX's maximum) until
+// a frame is larger, then what NVIDIA's buffers grow to (engine/m_sizes.h). A dynamic resolution that keeps climbing thus starts a
+// new engine, and with it a new history, four times at most. True when this frame made it grow.
+static bool grow_m_capacity(Feature& feature, uint32_t width, uint32_t height)
+{
+    uint32_t (&capacity)[2] = feature.engineMCapacity;
+    if (feature.engineMGrowths == 0)
+    {
+        capacity[0] = std::min(feature.width, feature.outWidth);
+        capacity[1] = std::min(feature.height, feature.outHeight);
+    }
+    if (width <= capacity[0] && height <= capacity[1])
+        return false;
+    ++feature.engineMGrowths;
+    capacity[0] = d4r::grownCapacity(feature.outWidth, width, feature.engineMGrowths);
+    capacity[1] = d4r::grownCapacity(feature.outHeight, height, feature.engineMGrowths);
+    return true;
+}
+
 // Presets M and L on GPUs without FP8 WMMA (engine/d3d12/runtime_m_rdna3.h): the same frame, recorded into the game's
 // command list with FP16 WMMA and software FP8 storage. Same contract as engine_evaluate_d3d12_m.
 // d3dhip (default when the package has them; D4R_D3DHIP_M=0 or D4R_DX_NET=dxil: the DXIL network): the ten Swin layers on the package's native HIP layers (compile_m.py --hip with a gfx110x
@@ -1008,8 +1046,9 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
 
 static bool engine_m_d3dhip_package(const std::string& directory, const d4r::dx::MModel& model)
 {
-    // [DLSS] Speed = fast: M's 64-lane set, faster than the HIP layers (RX 9070 XT, 720p -> 1440p: 1.04 against 1.74 ms)
-    if (!engine_m_hip_allowed() || model.isFast()) return false;
+    // M's sets for a 64-lane wave are faster than the HIP layers, the default one with NVIDIA's own roundings (RX 9070 XT,
+    // 720p -> 1440p: 1.25 against 1.74 ms, [DLSS] Speed = fast 1.02)
+    if (!engine_m_hip_allowed() || model.has64Lanes()) return false;
     const bool presetL = model.isPresetL();
     auto exists = [&](const char* name) {
         return GetFileAttributesA((directory + "/" + name).c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -1133,8 +1172,9 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
                               : "display-resolution motion vectors need an M model rebuilt by the current compile_m.py");
     if (output == color || output == motion || output == depth)
         return refuse("input/output texture aliasing is not supported");
-    if (p.colorBaseX || p.colorBaseY || p.depthBaseX || p.depthBaseY || p.mvBaseX || p.mvBaseY || p.outputBaseX || p.outputBaseY)
-        return refuse("texture rectangles with nonzero origins are not implemented for preset M");
+    if (!model->hasOrigins() &&
+        (p.colorBaseX || p.colorBaseY || p.depthBaseX || p.depthBaseY || p.mvBaseX || p.mvBaseY || p.outputBaseX || p.outputBaseY))
+        return refuse("texture rectangles with nonzero origins need preset M's stages for RDNA 4");
     std::call_once(g_engineDx.hooksOnce, [] {
         const char* failure = "";
         g_engineDx.hooks = d4r_submit::install(g.device, &failure);
@@ -1153,21 +1193,22 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
     {
         ID3D12Resource* resource;
         d4r::dx::GameTexture* texture;
-        uint32_t width, height;
+        uint32_t x, y, width, height;
         D3D12_RESOURCE_STATES state;
         const char* plane;
     };
     const Source sources[4] = {
-        {color, &game.color, p.renderWidth, p.renderHeight, inputState, "color"},
-        {depth, &game.depth, p.renderWidth, p.renderHeight, depthState, "depth"},
-        {motion, &game.motion, displayMotion ? feature.outWidth : p.renderWidth, displayMotion ? feature.outHeight : p.renderHeight, inputState, "motion"},
-        {output, &game.output, feature.outWidth, feature.outHeight, outputState, "output"},
+        {color, &game.color, p.colorBaseX, p.colorBaseY, p.renderWidth, p.renderHeight, inputState, "color"},
+        {depth, &game.depth, p.depthBaseX, p.depthBaseY, p.renderWidth, p.renderHeight, depthState, "depth"},
+        {motion, &game.motion, p.mvBaseX, p.mvBaseY, displayMotion ? feature.outWidth : p.renderWidth,
+         displayMotion ? feature.outHeight : p.renderHeight, inputState, "motion"},
+        {output, &game.output, p.outputBaseX, p.outputBaseY, feature.outWidth, feature.outHeight, outputState, "output"},
     };
     for (const Source& source : sources)
     {
         if (source.resource == nullptr)
             return refuse("a texture is missing");
-        *source.texture = {source.resource, source.state, DXGI_FORMAT_UNKNOWN, 0, 0};
+        *source.texture = {source.resource, source.state, DXGI_FORMAT_UNKNOWN, source.x, source.y};
         const char* reason = nullptr;
         if (source.texture != &game.output && !d4r::dx::gameInputTexture(g.device, *source.texture, &reason))
             return refuse(reason);
@@ -1175,31 +1216,18 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
         source.resource->GetDesc(&desc);
         if (source.texture == &game.output && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
             return refuse("the output does not allow unordered access");
-        if (source.width > desc.Width || source.height > desc.Height)
-            return engine_dx_skip_uncovered(feature, ", M", source.plane, 0, 0, source.width, source.height, desc, frame);
+        if (uint64_t(source.x) + source.width > desc.Width || uint64_t(source.y) + source.height > desc.Height)
+            return engine_dx_skip_uncovered(feature, ", M", source.plane, source.x, source.y, source.width, source.height, desc, frame);
     }
     auto& s = game.settings;
     s.renderWidth = p.renderWidth; s.renderHeight = p.renderHeight;
     s.jitter[0] = p.jitterX; s.jitter[1] = p.jitterY;
     s.motionScale[0] = p.mvScaleX; s.motionScale[1] = p.mvScaleY;
     s.displayMotion = displayMotion;
-    if ((feature.flags & 0x4) != 0 && p.mvScaleX != 0.0f && p.mvScaleY != 0.0f)
-    {
-        s.motionOffset[0] = (p.jitterX - feature.engineJitter[0]) / p.mvScaleX;
-        s.motionOffset[1] = (p.jitterY - feature.engineJitter[1]) / p.mvScaleY;
-    }
+    jittered_motion_offset(feature, p, feature.engineJitter, s.motionOffset);
     s.reset = p.reset != 0 || feature.engineDx == nullptr || feature.engineHistoryLost;
     s.depthInverted = (feature.flags & 0x8) != 0;
-    // capacity: the render size the feature was created with (NGX's maximum), at least this frame's; a larger frame
-    // starts a new engine at its size
-    if (feature.engineDx != nullptr && feature.engineDx->upscalerM &&
-        (p.renderWidth > feature.engineDx->upscalerM->maxRenderWidth() || p.renderHeight > feature.engineDx->upscalerM->maxRenderHeight()))
-    {
-        logf("engine backend (D3D12, M): render size %ux%u beyond the engine's %ux%u: a new engine (history restarts)",
-             p.renderWidth, p.renderHeight, feature.engineDx->upscalerM->maxRenderWidth(), feature.engineDx->upscalerM->maxRenderHeight());
-        release_engine_dx(feature);
-        s.reset = true;
-    }
+    s.quality = feature.quality;
 #ifdef D4R_ENGINE_D3DHIP
     // the HIP network's code objects are built for one render size: a different one starts a new engine at its size
     if (feature.engineDx != nullptr && feature.engineDx->hip &&
@@ -1217,14 +1245,24 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
         s.reset = true;
     }
 #endif
+    // a frame beyond the engine's capacity starts a new engine, which goes on from the old one's exposure, jitter and frame counter
+    grow_m_capacity(feature, p.renderWidth, p.renderHeight);
+    const uint32_t capacityWidth = feature.engineMCapacity[0], capacityHeight = feature.engineMCapacity[1];
+    const bool outgrown = feature.engineDx != nullptr && feature.engineDx->upscalerM &&
+        (p.renderWidth > feature.engineDx->upscalerM->maxRenderWidth() || p.renderHeight > feature.engineDx->upscalerM->maxRenderHeight());
+    if (outgrown)
+    {
+        logf("engine backend (D3D12, M): render size %ux%u beyond the engine's %ux%u: a new engine for %ux%u (history restarts)",
+             p.renderWidth, p.renderHeight, feature.engineDx->upscalerM->maxRenderWidth(), feature.engineDx->upscalerM->maxRenderHeight(),
+             capacityWidth, capacityHeight);
+        s.reset = true;
+    }
     try
     {
-        if (feature.engineDx == nullptr)
+        if (feature.engineDx == nullptr || outgrown)
         {
-            const uint32_t capacityWidth = std::min(feature.outWidth, std::max(feature.width, p.renderWidth));
-            const uint32_t capacityHeight = std::min(feature.outHeight, std::max(feature.height, p.renderHeight));
 #ifdef D4R_ENGINE_D3DHIP
-            if (!feature.engineMHipFailed)
+            if (!feature.engineMHipFailed && !outgrown)
             {
                 const std::string directory = engine_m_directory(ldr, presetL);
                 if (engine_m_d3dhip_package(directory, *model) && engine_dx_split_ready() &&
@@ -1262,11 +1300,16 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
                 }
             }
 #endif
-            if (feature.engineDx == nullptr)
+            if (feature.engineDx == nullptr || outgrown)
             {
                 auto state = std::make_unique<EngineDxFeature>();
                 state->upscalerM = std::make_unique<d4r::dx::GameUpscalerM>(*model, feature.outWidth, feature.outHeight,
                                                                             capacityWidth, capacityHeight);
+                if (outgrown)
+                {
+                    state->upscalerM->continueFrom(*feature.engineDx->upscalerM);
+                    release_engine_dx(feature);
+                }
                 feature.engineDx = std::move(state);
                 logf("engine backend (D3D12): feature %u runs preset %c in the game's command list (%ux%u -> %ux%u, capacity %ux%u%s)",
                      feature.handle.Id, presetL ? 'L' : 'M', p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight, capacityWidth,

@@ -13,6 +13,7 @@ struct PostParams {
     int2 mvSize;
     float2 mvScale, mvOffs;
     float sigma;
+    int2 mvOrigin;      // of the motion's rectangle in the game's texture
 };
 #ifndef DISPLAY_MV
 #define DISPLAY_MV 1
@@ -114,7 +115,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
             const int2 t = clamp(origin + int2(te % TILE_W, te / TILE_W), 0, last);
             const float3 c = e1 * colorTex.Load(int3(p.colOrigin + t, 0)).rgb;
             float3 l;
-            [unroll] for (int k = 0; k < 3; ++k) l[k] = abs(c[k]) < INF ? min(c[k], 32752.0) : 0.0;
+            [unroll] for (int k = 0; k < 3; ++k) l[k] = c[k] > -INF ? min(c[k], 32752.0) : 0.0;
 #if !LDR
             l = log2(max(mad(l, 100.0, 1.0), 1e-4)) * G;
 #endif
@@ -173,7 +174,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         [branch] if (p.mvSize.x > 0)
         {
             const int2 t = int2(centre * (float2(p.mvSize) * invSize));
-            mvA = p.mvScale * (motionTex.Load(int3(clamp(t, 0, p.mvSize - 1), 0)).xy + p.mvOffs);
+            mvA = p.mvScale * (motionTex.Load(int3(p.mvOrigin + clamp(t, 0, p.mvSize - 1), 0)).xy + p.mvOffs);
             mvB = mvA; mvC = mvA; displayMv = true;
         }
         else
@@ -210,12 +211,14 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
             if (out1) h1 = own;
             if (second ? out2 : out1) h2 = own;
         }
-        float3 hist = unpack(mad(h2 - h1, b2, h1));
+        const float3 kept = mad(h2 - h1, b2, h1);
+        float3 hist = unpack(kept);
 #if !LDR
         hist = mad(hist, ratio, 1.0 - ratio);
 #endif
         const float3 lin = unpack(cur);
-        if (!(abs(hist.x + hist.y + hist.z) < INF)) hist = lin;
+        // this frame's colour where a motion vector is not a number. unpack makes a number of it, hence kept
+        if (!(abs(hist.x + hist.y + kept.z) < INF)) hist = lin;
         const float g0 = saturate(p.gain * a1.y);
         const float2 gg = a1.zw * inv, gate = mad(g0, 1.0 - gg, gg);
         const float3 diff = lin - hist, outA = mad(diff, gate.x, hist), outB = mad(diff, gate.y, hist);

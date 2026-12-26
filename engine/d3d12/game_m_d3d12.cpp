@@ -1,6 +1,7 @@
 #include "game_m_d3d12.h"
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace d4r::dx {
@@ -12,8 +13,6 @@ void prepareFrame(MEngine& engine, std::vector<D3D12_RESOURCE_BARRIER>& entry, s
     if (frame.output.resource == frame.color.resource || frame.output.resource == frame.motion.resource ||
         frame.output.resource == frame.depth.resource)
         throw std::runtime_error("input/output texture aliasing is not supported");
-    for (const auto* t : {&frame.color, &frame.depth, &frame.motion, &frame.output})
-        if (t->x || t->y) throw std::runtime_error("preset M on D3D12 reads its textures at origin zero");
     constexpr D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     entry.clear();
     exit.clear();
@@ -31,10 +30,17 @@ void prepareFrame(MEngine& engine, std::vector<D3D12_RESOURCE_BARRIER>& entry, s
     };
     require(frame.output, write);
     for (const auto* t : {&frame.color, &frame.motion, &frame.depth}) require(*t, read);
+    MFrameSettings settings = frame.settings;
+    const std::pair<const GameTexture&, int32_t*> corners[] = {{frame.color, settings.colorOrigin}, {frame.motion, settings.motionOrigin},
+                                                               {frame.depth, settings.depthOrigin}, {frame.output, settings.outputOrigin}};
+    for (const auto& [t, at] : corners) {
+        if (t.x > INT32_MAX / 2 || t.y > INT32_MAX / 2) throw std::runtime_error("texture rectangle exceeds shader coordinate range");
+        at[0] = int32_t(t.x); at[1] = int32_t(t.y);
+    }
     // setFrame validates everything before a command is recorded
     engine.setFrame({{frame.color.resource, frame.color.format}, {frame.motion.resource, frame.motion.format},
                      {frame.depth.resource, frame.depth.format}, {}},
-                    frame.settings, FrameOutput{frame.output.resource, frame.output.format});
+                    settings, FrameOutput{frame.output.resource, frame.output.format});
 }
 } // namespace
 
@@ -53,6 +59,7 @@ GameUpscalerM::GameUpscalerM(MModel& model, uint32_t outputWidth, uint32_t outpu
                              uint32_t maxRenderHeight, const ExternalNetworkDx* external)
     : impl(std::make_unique<Impl>(model, outputWidth, outputHeight, maxRenderWidth, maxRenderHeight, external)) {}
 GameUpscalerM::~GameUpscalerM() = default;
+void GameUpscalerM::continueFrom(const GameUpscalerM& previous) { impl->engine.continueFrom(previous.impl->engine); }
 
 void GameUpscalerM::record(ID3D12GraphicsCommandList* list, const GameFrameM& frame, const FrameProfiler& profiler) {
     auto& g = *impl;

@@ -286,6 +286,37 @@ def fast_dxil_stages(ldr):
     return stages
 
 
+def exact_dxil_stages(ldr):
+    """preset M's exact set for AMD's D3D12 driver on RDNA 4 (d3d12/*_x64.hlsl): (file, source, defines)"""
+    stages = []
+    for name, stem in SHADERS.items():
+        C, heads, npm, cin = mm.LAYERS[name]
+        flags = [f'-DC={C}', f'-DNH={heads}', f'-DKIND={1 if npm else 2 if cin else 0}', f'-DXC={npm or cin or 16}']
+        stages += [(stem + '_x64', 'layer_x64.hlsl', flags), (stem + '_x64_chain', 'layer_x64.hlsl', flags + ['-DM_CHAIN=1'])]
+        if name == 'enc3_tube':     # the layers with the fewest blocks: twice as many of half the height
+            stages.append((stem + '_x64_half_chain', 'layer_x64.hlsl', flags + ['-DM_CHAIN=1', '-DBLOCK_H=4']))
+    stages.append(('enc0_m_x64', 'front_x64.hlsl', ['-DSTAGE=0'] + ldr))
+    tail = [('dec0_m', 'front_x64.hlsl', ['-DSTAGE=1'] + ldr)]
+    for tier, w, h in (('', 9, 7), ('_q', 15, 9), ('_c', 11, 7)):
+        tail.append(('post_m' + tier, 'post_x64.hlsl', [f'-DTILE_W={w}', f'-DTILE_H={h}'] + ldr))
+    for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1']), ('_e5', ['-DOUTPUT_E5B9G9R9=1'])):
+        tail.append(('down_m' + store, 'down_x64.hlsl', flags + ldr))
+    # the last three stages one after the other, and in turns (tail64.hlsli)
+    return stages + [(stem + '_x64' + way, source, flags + rows) for stem, source, flags in tail
+                     for way, rows in (('', []), ('_turns', ['-DROWS_FLOW=1']))]
+
+
+def compile_exact_dxil(output, ldr, dxc):
+    """RDNA 4 on AMD's D3D12 driver: preset M for a 64-lane wave with every rounding that NVIDIA's kernels have, the same
+    pictures as theirs (d3d12/windows-m-tuning.md). It reads the 32-lane set's weights and stays beside it: runtime_m_d3d12.cpp takes
+    it wherever the fast set is not asked for. M_EXACT64_SET=0 leaves it out."""
+    for old in output.glob('*_x64*.dxil'): old.unlink()     # (an earlier build's in the same folder: the runtime would take them)
+    if not EXACT or os.environ.get('M_EXACT64_SET') == '0': return
+    for stem, source, flags in exact_dxil_stages(ldr):
+        shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'main', '-HV', '2021', '-enable-16bit-types', '-O2',
+                         '-I', str(HERE / 'd3d12'), *flags, str(HERE / 'd3d12' / source), '-Fo', str(output / (stem + '.dxil'))])
+
+
 def compile_fast_dxil(output, ldr, dxc):
     """RDNA4 on AMD's D3D12 driver: preset M's whole evaluation for a 64-lane wave in f32, without NVIDIA's binary16
     roundings between the products, as compile_fast_wave64 on Linux. It reads the other set's weights and stays beside it:
@@ -438,7 +469,9 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
         shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
                          '-I', str(HERE), '-I', str(HERE / 'd3d12'), str(HERE / 'd3d12' / 'exposure_m2.hlsl'),
                          '-Fo', str(output / 'exposure_m2.dxil')])
-        if not preset_l: compile_fast_dxil(output, ldr_define, dxc)
+        if not preset_l:
+            compile_exact_dxil(output, ldr_define, dxc)
+            compile_fast_dxil(output, ldr_define, dxc)
 
 
 def blob_of(directory, ptr_offset=0):

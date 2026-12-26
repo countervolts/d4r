@@ -24,7 +24,9 @@ public:
     bool isLdr() const;              // NGX's LDR stages: no exposure measurement
     bool isPresetL() const;          // a preset L package (offsets.bin D4RL0002): its own input, expansion and reconstruction
     bool isFast() const;             // the fast set, [DLSS] Speed = fast (*_w64.dxil)
+    bool has64Lanes() const;         // that or the exact set for a 64-lane wave (*_x64.dxil): RDNA 4
     bool hasDisplayMotion() const;
+    bool hasOrigins() const;         // MFrameSettings' origins: preset M's sets for a 64-lane wave
     bool hasRgb10Output() const;
 private:
     struct Impl;
@@ -39,6 +41,9 @@ struct MFrameSettings {
                                                     // pixels with displayMotion)
     float motionOffset[2] = {0, 0};
     bool reset = false, depthInverted = true, displayMotion = false;
+    int quality = 2;                                // NGX's quality mode (PerfQualityValue): the exposure's grid (exposure_grid.h)
+    // the corners of the frame's rectangles in the game's textures; other than zero with MModel::hasOrigins() only
+    int32_t colorOrigin[2] = {0, 0}, motionOrigin[2] = {0, 0}, depthOrigin[2] = {0, 0}, outputOrigin[2] = {0, 0};
 };
 
 // The network run by something else (the native HIP layers, d3d12/hip_net_d3d12.h): ExternalNetworkDx, declared by
@@ -65,7 +70,11 @@ public:
     static uint64_t networkBufferBytes(uint32_t renderWidth, uint32_t renderHeight);
     MEngine(const MEngine&) = delete;
     MEngine& operator=(const MEngine&) = delete;
-    // The game's colour, motion and depth in NON_PIXEL_SHADER_RESOURCE at origin zero; the output in
+    // Before this engine's first frame: takes over from one whose capacity a frame exceeded, as NVIDIA's M does with larger
+    // buffers. The history starts anew, but the frame counter (the windows' shifts), the previous frame's jitter and the exposure
+    // go on. `previous` is of the same model and may be destroyed as soon as its own frames have retired.
+    void continueFrom(const MEngine& previous);
+    // The game's colour, motion and depth in NON_PIXEL_SHADER_RESOURCE; the output in
     // UNORDERED_ACCESS with typed UAV stores (RGB10A2 through the packaged rgb10 downsample). Retained until the frames
     // using them retire.
     void setFrame(const FrameTextures& textures, const MFrameSettings& settings, FrameOutput output);

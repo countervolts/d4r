@@ -11,29 +11,32 @@
 #define FLOW_GX FLOW_WORD(2)          // the window columns and rows of the layer waited for
 #define FLOW_GY FLOW_WORD(3)
 #define FLOW_SHIFT FLOW_WORD(4)       // its window shift, x | y << 16
-#define FLOW_MODE FLOW_WORD(5)        // its tokens: 0 this layer's, 1 twice as fine (a merge), 2 half (an expansion)
+#define FLOW_MODE FLOW_WORD(5)        // its tokens: 0 this layer's, 1 twice as fine (a merge), 2 half (an expansion); + 256 if its blocks are four token rows high
 #define FLOW_COLS FLOW_WORD(6)        // this layer's window columns
 #define FLOW_EPOCH FLOW_WORD(7)       // the frame, never 0
+#ifndef FLOW_ROWS
+#define FLOW_ROWS 8                   // the token rows in a block of this layer
+#endif
 #ifndef FLOW_SPINS
 #define FLOW_SPINS (1u << 18)
 #endif
-int2 flowRange(int c0, int shift, int size, uint mode)
+int2 flowRange(int c0, int count, int shift, int size, uint mode, uint block)
 {
-    int a = c0, b = c0 + 7;
-    if (mode == 2u) { a = c0 >> 1; b = (c0 + 7) >> 1; size >>= 1; }
+    int a = c0, b = c0 + count - 1;
+    if (mode == 2u) { a >>= 1; b >>= 1; size >>= 1; }
     int lo = max(a, 0), hi = min(b, size - 1);
     if (a < 0) hi = max(hi, min(-a, size - 1));
     if (b > size - 1) lo = min(lo, max(2 * size - 2 - b, 0));
     if (mode == 1u) { lo = 2 * lo; hi = 2 * hi + 1; }
-    return (int2(lo, hi) + shift) >> 3;
+    return (int2(lo, hi) + shift) >> block;
 }
 void flowWait(uint lane, int x0, int y0)
 {
     const uint first = FLOW_IN;
     if (first != 0u && lane < 9u)
     {
-        const uint shift = FLOW_SHIFT, mode = FLOW_MODE;
-        const int2 rx = flowRange(x0, int(shift & 0xffffu), FLOW_W, mode), ry = flowRange(y0, int(shift >> 16), FLOW_H, mode);
+        const uint shift = FLOW_SHIFT, word = FLOW_MODE, mode = word & 0xffu;
+        const int2 rx = flowRange(x0, 8, int(shift & 0xffffu), FLOW_W, mode, 3u), ry = flowRange(y0, FLOW_ROWS, int(shift >> 16), FLOW_H, mode, 3u - (word >> 8));
         const int2 n = int2(rx.x + int(lane % 3u), ry.x + int(lane / 3u));
         const int gx = int(FLOW_GX);
         if (n.x <= rx.y && n.y <= ry.y && n.x < gx && n.y < int(FLOW_GY))

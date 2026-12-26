@@ -94,7 +94,7 @@ void main(uint3 group : SV_GroupID, uint id : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
     const int2 pix = int2(group.xy) * int2(BLOCK_X, BLOCK_Y) + int2(lid.x, 2 * lid.y);
-    if (3 * pix.x >= 2 * p.srcSize.x || 3 * pix.y >= 2 * p.srcSize.y) return;
+    if (3 * pix.x + 1 >= 2 * p.srcSize.x || 3 * pix.y + 1 >= 2 * p.srcSize.y) return;        // (1.5 times the output, rounded up)
     const uint o = uint(3 * lid.y * BLOCK_X + lid.x) * 3u;
     float3 t[7];
     { [unroll] for (uint k = 0u; k < 7u; ++k) { const uint i = o + k * uint(3 * BLOCK_X); t[k] = float3(rows[i], rows[i + 1u], rows[i + 2u]); } }
@@ -113,6 +113,6 @@ void main(uint3 group : SV_GroupID, uint id : SV_GroupIndex)
         const float3 lin = mad(exp2(v[r] * float3(0.0011968734906986356 * K, 0.0011968734906986356 * K, 0.002394916955381632 * K)), inv, -inv);
 #endif
         const int2 c = clamp(int2(floor((float2(q) + 0.5) * p.out2rnd + p.rndOffs)), 0, p.colSize - 1) + p.colOrigin;
-        [branch] if (3 * q.y < 2 * p.srcSize.y) outImg[p.outOrigin + q] = finalOutputValue(float4(lin, colorTex.Load(int3(c, 0)).a));
+        [branch] if (3 * q.y + 1 < 2 * p.srcSize.y) outImg[p.outOrigin + q] = finalOutputValue(float4(lin, colorTex.Load(int3(c, 0)).a));
     }
 }

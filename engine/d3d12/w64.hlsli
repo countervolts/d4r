@@ -5,6 +5,9 @@
 // first registers of its matrix: four f32 for an accumulator, one word for an FP8 operand; the rest is ignored.
 // An f32 instruction of a 64-lane wave issues on both of the SIMD's vector units at once, a binary16 or integer one
 // does not: everything beside the products is f32 (../w64_math.glsl).
+#ifndef ROUNDED
+#define ROUNDED 0            // 1: NVIDIA's binary16 roundings (preset M's exact set)
+#endif
 #define M_EXACT 0
 #define D4R_WMMA_SHARED_WORDS 1
 #include "ags_wmma.hlsli"
@@ -14,10 +17,16 @@
 static uint lane, col, cb;
 static uint opaqueWord;      // 0, of which the driver knows no bit: a constant added to a sum with it stays the instruction's offset, not an OR
 static uint opaqueZero;      // 0 (the driver does not know): keeps it from unrolling the loops over heads and branches
+#if ROUNDED
+static float opaque8192, opaqueOne;      // 8192 and 1, the same way: r16, f32
+#endif
 void lanes(uint2 group)
 {
     opaqueZero = group.x >> 31;
     opaqueWord = group.x >> 16;
+#if ROUNDED
+    opaque8192 = asfloat(0x46000000u + opaqueZero); opaqueOne = asfloat(0x3F800000u + opaqueZero);
+#endif
     lane = WaveGetLaneIndex(); col = lane & 15u; cb = (((lane & 16u) >> 1) | ((lane & 32u) >> 3)) + opaqueWord;
 }
 #define ROLLED(i, n) [loop] for (uint i = 0u; i < uint(n) + opaqueZero; ++i)
@@ -90,5 +99,78 @@ float columnSum(float4 v)
     s += WaveReadLaneAt(s, WaveGetLaneIndex() ^ 16u);
     return s;
 }
+
+#if ROUNDED
+// ---------------------------------------------------------------- NVIDIA's binary16 roundings (nearest even)
+// An f32 value to binary16's precision, in f32 and two instructions of one cycle each (a conversion there and back takes
+// three): v * 8191 rounds away the bits that the exact v * 8192 minus it then lacks. Right for every f32 mantissa, ties
+// included; for results below binary16's normal range it keeps too many bits, which no sum of FP8 products reaches (they
+// are multiples of 2^-18). The zero, which the driver does not know, keeps it from adding the two factors up.
+float4 r16(float4 v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
+float r16(float v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
+// Arithmetic in binary16, four values in two words: AGS's element-wise operations are the only ones that AMD's D3D12
+// driver packs in a 64-lane wave (v_pk_add_f16, v_pk_mul_f16: two values an instruction of two cycles)
+uint2 element16(uint op, uint2 a, uint2 b)
+{
+    const uint4 u = uint4(a, 0u, 0u), v = uint4(b, 0u, 0u);
+    [unroll] for (uint i = 0; i < 4; ++i) amdOp(0x35, 0, matrixIO(i, 1), i < 2u ? u[2 * i] : 0u, i < 2u ? u[2 * i + 1u] : 0u);
+    [unroll] for (uint j = 0; j < 4; ++j) amdOp(0x35, 0, matrixIO(j, 2), j < 2u ? v[2 * j] : 0u, j < 2u ? v[2 * j + 1u] : 0u);
+    amdOp(0x35, 1, MatrixAcc16, op, 0);
+    uint r[8];
+    [unroll] for (uint k = 0; k < 8; ++k) r[k] = amdOp(0x35, 2, (k & 3u) | ((k >> 2) << 4), 0, 0);
+    return uint2(r[0], r[1]);
+}
+uint2 add16(uint2 a, uint2 b) { return element16(1u, a, b); }
+uint2 sub16(uint2 a, uint2 b) { return element16(2u, a, b); }
+// The driver fuses a product with the sum it goes into: that is what NVIDIA's code does in the softmax (mul16 there). Where
+// it rounds the product, mulr16 fuses it with a zero that the driver does not know, in the same time.
+uint2 mul16(uint2 a, uint2 b) { return element16(3u, a, b); }
+uint2 mulr16(uint2 a, uint2 b) { return add16(mul16(a, b), uint2(opaqueZero, opaqueZero)); }
+#define TWICE(half) uint2((half) * 0x10001u, (half) * 0x10001u)
+// binary16 to f32 (exact): as a fused multiply-add, which issues on both vector units, where the conversion does not
+float4 f32(uint2 v) { return mad(float4(unhalf(v.x), unhalf(v.y)), opaqueOne, 0.0); }
+float4 sum32(uint2 a, uint2 b) { return mad(float4(unhalf(a.x), unhalf(a.y)), opaqueOne, float4(unhalf(b.x), unhalf(b.y))); }
+// an f32 value that binary16 holds, to it: a conversion that truncates takes two values an instruction
+uint2 pack16(float4 v) { return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16)); }
+uint exchange(uint v, uint lanes) { return WaveReadLaneAt(v, WaveGetLaneIndex() ^ lanes); }
+// The sums over a matrix column of two words of each lane, in NVIDIA's order: the lane's two, the lanes 32 and 16 further, the pair
+#define COLUMN_SUMS(N) void columnSums16(uint2 v[N], out float r[N]) \
+{ \
+    uint s[N]; \
+    FOR(i0, N) s[i0] = add16(uint2(v[i0].x, 0u), uint2(v[i0].y, 0u)).x; \
+    FOR(i1, N) s[i1] = add16(uint2(s[i1], 0u), uint2(exchange(s[i1], 32u), 0u)).x; \
+    FOR(i2, N) s[i2] = add16(uint2(s[i2], 0u), uint2(exchange(s[i2], 16u), 0u)).x; \
+    FOR(i3, N) r[i3] = f16tof32(add16(uint2(s[i3], 0u), uint2(s[i3] >> 16, 0u)).x); \
+}
+COLUMN_SUMS(4) COLUMN_SUMS(2)
+// The softmax's numerator: v = 1.375 + (0.9273 - t t) t, whose bits shifted are its exponential; the even value's carry
+// reaches the odd one, as in NVIDIA's
+uint2 softmax16(uint2 s)
+{
+    const uint2 u = mulr16(s, TWICE(0x2466u));      // 0.0972222164273262 / 5.656854152679443
+    const float4 c = clamp(f32(u), -0.55615234375, 0.55615234375);
+    const uint2 t = pack16(c);
+    const uint2 v = add16(mul16(t, sub16(TWICE(0x3B6Bu), mul16(t, t))), TWICE(0x3D80u));
+    return (v << 5) + 0x7FF88000u;
+}
+half2 halves(uint w) { return asfloat16(uint16_t2(uint16_t(w & 0xffffu), uint16_t(w >> 16))); }
+// The activation of an f32 sum whose last rounding is still to come, in FP8: x (0.5 + y (0.412109375 - 0.0810546875 |y|)),
+// y = clamp(x, -2, 2), every operation rounded. |y| / 2 and the second factor (0.5 + x / 4 beyond +-2) are saturations, which
+// cost nothing. (Single binary16 operations issue on both vector units too)
+#define ACTIVATIONS(N) void activations(float4 sum[N], out uint r[N]) \
+{ \
+    const half zero = asfloat16(uint16_t(opaqueZero));          /* (keeps the driver from fusing a product with the sum behind it) */ \
+    half4 x[N], a[N], y[N]; \
+    FOR(i0, N) { const uint2 w = h4(sum[i0]); x[i0] = half4(halves(w.x), halves(w.y)); } \
+    FOR(i1, N) a[i1] = saturate(abs(x[i1]) * half(0.5)); \
+    FOR(i2, N) y[i2] = mad(a[i2], (half4)half(0.162109375), (half4)zero); \
+    FOR(i3, N) y[i3] = half(0.412109375) - y[i3]; \
+    FOR(i4, N) y[i4] = mad(x[i4], y[i4], (half4)zero); \
+    FOR(i5, N) y[i5] = saturate(half(0.5) + y[i5]); \
+    FOR(i6, N) y[i6] = x[i6] * y[i6]; \
+    FOR(i7, N) r[i7] = q8(mad(float4(y[i7]), opaqueOne, 0.0)); \
+}
+ACTIVATIONS(4) ACTIVATIONS(2)
+#endif
 
 #define WAVE_SYNC GroupMemoryBarrier();   // between lanes of the group's one wave
