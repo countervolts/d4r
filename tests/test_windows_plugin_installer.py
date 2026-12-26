@@ -645,6 +645,13 @@ Write-Host "home=[$env:PYTHONHOME] path=[$env:PYTHONPATH] user=[$env:PYTHONNOUSE
         for name in ('Python', 'numpy'):
             self.assertIn(f'"$L/{name}-LICENSE.txt"', packager)
 
+    def test_both_frame_generation_models_from_install_sh_s_dll(self):
+        text = (ROOT / 'install.ps1').read_text(encoding='utf-8')
+        pin = re.search(r"'nvngx_dlssg\.dll' = '([0-9a-f]{64})'", text)[1]
+        self.assertIn(f'"nvngx_dlssg.dll {pin}"', (ROOT / 'install.sh').read_text(encoding='utf-8'))
+        self.assertIn("$dlssg = Join-Path $dir 'nvngx_dlssg.dll'", text)
+        self.assertIn('--full $dlssg --lite $dlssg', text)
+
 
 class FrameGenerationSetupTests(unittest.TestCase):
     """packaging/windows/fg_install.py with a stand-in for the kernel translation"""

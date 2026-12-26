@@ -5,7 +5,7 @@ release (install.ps1 runs it after the engine models; the Windows counterpart of
   - translates both DLSS-G DLLs' CUDA kernels for this GPU's generation (d4r\\fg\\dlssg\\tools\\dlssg_setup.py) into
     %LOCALAPPDATA%\\d4r\\nvxrt-gfx11 (RDNA3) or %LOCALAPPDATA%\\d4r\\nvxrt (RDNA4), and converts them to HLSL for the
     host's D3D12 (DXIL) route (d4r\\fg\\dlssg\\translator\\build_hlsl.py; compiled to DXIL in the game on first use),
-  - puts the DLLs in d4r\\fg\\dlssg\\full (DLSS-G 310.7.0) and lite (310.9.16), Streamline's DLLs in OptiScaler's
+  - puts the DLLs in d4r\\fg\\dlssg\\full and lite (both DLSS-G 310.9.16), Streamline's DLLs in OptiScaler's
     streamline folder (its DLSS-G output) and d4r's shim beside them as the host's next core,
   - writes d4r.ini [FrameGeneration] and routes OptiScaler's NGX path through the DLSS-G host, with the OptiScaler
     settings frame generation was set up and run with on RDNA3 (Ghost of Tsushima, 2026-11-03). A game that ships
@@ -61,7 +61,7 @@ D4R_INI_SECTION = """[FrameGeneration]
 Backend = dlssg
 ; true: bit-exact kernels. false: texture-unit filtering and fp32 accumulation, less GPU time.
 Exact = false
-; full: DLSS-G's full model (DLSS-G 310.7.0, d4r\\fg\\dlssg\\full). lite: NVIDIA's FG Lite, much faster and a little
+; full: DLSS-G's full model (DLSS-G 310.9.16, d4r\\fg\\dlssg\\full). lite: NVIDIA's FG Lite, much faster and a little
 ; softer (DLSS-G 310.9.16, d4r\\fg\\dlssg\\lite). auto: Lite on RDNA3, full on RDNA4. Env: D4R_FG_MODEL
 Model = auto
 ; Folder of the translated kernels for this GPU (install.cmd writes it). auto: %LOCALAPPDATA%\\d4r\\nvxrt-gfx11 on
@@ -186,8 +186,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('runtime', type=Path, help='the game\'s d4r folder')
     parser.add_argument('--check', action='store_true', help='only check the GPU (exit 0 supported, 3 not)')
-    parser.add_argument('--full', type=Path, help='DLSS-G 310.7.0 nvngx_dlssg.dll')
-    parser.add_argument('--lite', type=Path, help='DLSS-G 310.9.16 nvngx_dlssg.dll (Streamline 2.14.16)')
+    parser.add_argument('--full', type=Path, help='nvngx_dlssg.dll for the full model (install.ps1: DLSS-G 310.9.16)')
+    parser.add_argument('--lite', type=Path, help='nvngx_dlssg.dll for FG Lite (DLSS-G 310.9.16 or newer)')
     parser.add_argument('--streamline', type=Path, help='folder with Streamline 2.14.16\'s DLLs')
     parser.add_argument('--plugin', action='store_true', help='d4r is a plugin of the user\'s OptiScaler (d4r.asi)')
     parser.add_argument('--opti-dir', type=Path, help='--plugin: OptiScaler\'s folder of DLLs ([Libraries] OptiDllPath)')

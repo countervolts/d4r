@@ -48,9 +48,9 @@ RDNA3: `~/.cache/nvxrt-gfx11`, with the same hand-written kernels in RDNA3's lay
 `HwSchMode=2` in the Proton prefix and `[FrameGeneration] Backend = dlssg` in `d4r.ini`. `d4r_boot.dll` enables the
 Vulkan layer at launch: no launch options. Enable DLSS Frame Generation in the game. `d4r.ini [FrameGeneration]
 Model = lite` switches to NVIDIA's FG Lite (DLSS-G 310.9.16 or newer; RX 7700 XT 4x: 3.8 instead of 11.6 ms per real
-frame), `Model = full` back; no setup run needed. DLSS-G 310.7.0 is the tested
+frame), `Model = full` back; no setup run needed. DLSS-G 310.9.16 is the tested
 version; 3.x DLLs (encrypted PTX) are refused, as are newer 310.x builds the translator cannot handle yet, without
-changing anything (`--dll` can point at a 310.7.0 copy). Cost at 2560x1440: RDNA4 2.2 ms per real frame for 2x
+changing anything (`--dll` can point at a 310.9.16 copy). Cost at 2560x1440: RDNA4 2.2 ms per real frame for 2x
 (upstream, RX 9070); RDNA3 5.4 ms for 2x and 11.7 ms for 4x (RX 7700 XT, harness; Ghost of Tsushima 4x: 10.1 ms). Details: [fg/dlssg/README.md](../fg/dlssg/README.md).
 
 ## Latency and GPU identity

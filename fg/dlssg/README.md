@@ -53,8 +53,8 @@ are needed. Then enable DLSS Frame Generation in the game. `d4r.ini [FrameGenera
 NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.ini` Lite). Logs: `d4r/d4r_boot.log`,
 `d4r/fg/dlssg/dlssg_host.log`, `d4r/fg/dlssg/nvxrt.log`. Run it again after a game update replaces the DLL.
 
-- Tested: DLSS-G 310.7.0 (two builds). All DLSS-G 310.x DLLs on hand translate, including Streamline 2.14.16's
-  (October 2026, DLSS-G 310.9.16, needed for FG Lite). DLSS-G 3.x keeps most of its PTX encrypted and is
+- Tested: DLSS-G 310.9.16 (Streamline 2.14.16, October 2026; both installers use it, FG Lite needs it) and 310.7.0
+  (two builds). All DLSS-G 310.x DLLs on hand translate. DLSS-G 3.x keeps most of its PTX encrypted and is
   refused; `d4r-features.py` stops without changing anything if a kernel cannot be translated.
 - Mesa 26.2.5 or newer (26.2.2 miscompiles the convolution kernels on RDNA4).
 - Deploying the host yourself in OptiScaler's own plugin folder (`Nvngx_Custom`, e.g. `custom\d4r\dlssg\`, #76): name

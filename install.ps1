@@ -36,10 +36,8 @@ $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVer
 $PythonSha256 = 'a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310'
 $NumpyUrl = 'https://files.pythonhosted.org/packages/52/9a/e1e512ebc948d5b9dd33b08736760f0ebbed2848fd4eda1f553088a6dcee/numpy-2.5.4-cp314-cp314-win_amd64.whl'
 $NumpySha256 = '2ca144f15135b6212a5c47b1e2aeca6e412f102f95a2d5d88d8aec77eb255de3'
-# DLSS Frame Generation (d4r\fg\dlssg): DLSS-G 310.7.0 from the DLSS repository (the full model) and Streamline
-# 2.14.16's DLSS-G 310.9.16 (FG Lite) with its DLLs for OptiScaler's DLSS-G output, as install.sh pins them
-$DlssgUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/a291cc7d2cc642a51566f3dfd5376f635cd1b284/lib/Windows_x86_64/rel/nvngx_dlssg.dll'
-$DlssgSha256 = '135eaf0733c1e37381a8c28abcf7a862404a54132b81787c04e35d09efc5e36f'
+# DLSS Frame Generation (d4r\fg\dlssg): Streamline 2.14.16's DLSS-G 310.9.16 (the full model and FG Lite) with its
+# DLLs for OptiScaler's DLSS-G output, as install.sh pins them
 $SlUrl = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
 $SlSha256 = '32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b'
 $SlFiles = [ordered]@{
@@ -432,24 +430,13 @@ function Install-FrameGeneration {
     if ($LASTEXITCODE -ne 0) { return }
     $dir = Join-Path $Nvidia 'dlssg'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $full = Join-Path $Nvidia 'nvngx_dlssg-310.7.0.dll'
     $missing = @($SlFiles.Keys | Where-Object { -not (Valid (Join-Path $dir $_) $SlFiles[$_]) })
-    $needFull = -not (Valid $full $DlssgSha256)
-    if ($missing -or $needFull) {
-        Write-Host "DLSS Frame Generation uses NVIDIA's DLSS-G 310.7.0 and the Streamline SDK 2.14.16, under NVIDIA's license terms:"
-        Write-Host '  https://github.com/NVIDIA/DLSS/blob/v310.9.1/LICENSE.txt'
+    if ($missing) {
+        Write-Host "DLSS Frame Generation uses NVIDIA's DLSS-G 310.9.16 from the Streamline SDK 2.14.16, under NVIDIA's license terms:"
         Write-Host '  https://github.com/NVIDIA-RTX/Streamline/blob/main/license.txt'
-        $size = $(if ($missing) { 263 } else { 0 }) + $(if ($needFull) { 8 } else { 0 })
-        if (-not (Ask "Download them now (~$size MiB, once: later installs use $Nvidia)?" $true)) {
+        if (-not (Ask "Download it now (~263 MiB, once: later installs use $Nvidia)?" $true)) {
             Write-Host 'DLSS Frame Generation: not set up (not downloaded). Run the installer again to set it up.'; return
         }
-    }
-    if ($needFull) {
-        Write-Host 'Downloading DLSS-G 310.7.0...'
-        $file = Join-Path $Tmp 'nvngx_dlssg.dll'
-        Download $DlssgUrl $file; Verify $file $DlssgSha256; Keep $file 'nvngx_dlssg-310.7.0.dll'
-    }
-    if ($missing) {
         Write-Host 'Downloading NVIDIA Streamline SDK 2.14.16 (~263 MiB)...'
         $zip = Join-Path $Tmp 'streamline.zip'
         Download $SlUrl $zip; Verify $zip $SlSha256
@@ -470,8 +457,9 @@ function Install-FrameGeneration {
             Move-Item -LiteralPath (Join-Path $dir "$name.tmp") -Destination (Join-Path $dir $name) -Force
         }
     }
+    $dlssg = Join-Path $dir 'nvngx_dlssg.dll'   # one DLL holds both models
     $route = $(if ($Plugin) { @('--plugin', '--opti-dir', $Plugin.Opti) } else { @() })
-    Native { & $python $setup $Runtime --full $full --lite (Join-Path $dir 'nvngx_dlssg.dll') --streamline $dir @route }
+    Native { & $python $setup $Runtime --full $dlssg --lite $dlssg --streamline $dir @route }
     if ($LASTEXITCODE -ne 0) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
     elseif ($Plugin) { Set-PluginKeys $optiIni $Runtime 'fg' }
 }
