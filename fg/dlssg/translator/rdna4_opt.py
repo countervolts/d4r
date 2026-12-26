@@ -13,7 +13,7 @@ checks are against that runtime. Here:
 - also always on: the direct UAV writes of 7185c71d / 6323b61a (their surface handles are launch parameters, the same
   for the whole wave) and the 2b9970f9 / d5bd8c06 rewrite (byte-identical frames)
 - only with NVX_HLSL_FAST=1, like the runtime's other assumptions: the direct UAV writes of 7947c805 (they read the
-  surface handle once per wave, NVX_RDNA4_FAST's wave-uniform descriptor assumption)
+  surface handle once per wave, NVX_RDNA4_FAST's wave-uniform descriptor assumption); without it, two warps a wave
 
 Measured with [Host] AccFast=1 TexHw=1 (the defaults), so they apply to the .fa / .hw variants those load:
 - aff0f846 BlendCandidatesFGLite.hw: native 2D 16x16 groups + wave64 (0.351 -> 0.277 ms)
@@ -37,6 +37,11 @@ Full went from 2.68 to 2.20 and Lite from 1.48 to 1.21 before the one-instructio
 - 39e86087, 6323b61a: two warps a wave (0.100 -> 0.087 and 0.061 -> 0.053 ms)
 - GROUPS: the layers whose groups share out the image's tiles in a loop (t1/_up2x.py): a number of groups that fills the
   GPU's 32 workgroup processors evenly, instead of 45, 46 and 103 (0.143 -> 0.114 ms for the four)
+
+Full 310.9.16 has the same kernels under other names (6d656fea is 90fdbb7d, 940f071f is ca6fa2e7), but for two: 7947c805
+and BlendCandidatesFused (76f335da), which is faster than 99eae6a2 as it is. 940f071f and 7947c805 with two warps a wave:
+1440p 2x 1.45 -> 1.41 ms, 4x 2.94 -> 2.85 ms (310.7.0: 1.42 and 2.86), byte-identical frames. Lite, which runs 7947c805
+too: 2x the same, 4x 1.148 -> 1.163 ms.
 """
 import os
 import re
@@ -167,15 +172,9 @@ def _aff0(s, fast):
     return wave64(to_2d(s, 'aff0f846'), 'aff0f846')
 
 
-def _fast_only(f):
-    def g(s, fast):
-        if not fast:
-            return s   # not a miss: these need NVX_HLSL_FAST=1
-        return f(s, fast)
-    return g
-
-
 def _7947(s, fast):
+    if not fast:
+        return _warps64(s, fast)
     s = sub_sust_img(s, 38, '7947c805')
     s = rep1(s, 'void nvx_main() {', SHFL_DOWN_W64 + 'void nvx_main() {', '7947c805 helper')
     if 'nvx_shfl_down(' not in s:
@@ -316,8 +315,8 @@ def _wave64(s, fast, warps=False):
     if m:
         raise Miss('wave64: the kernel uses %s' % m[0])
     dxc, rest = s.split('\n', 1)
-    if warps:       # (build_hlsl.py's line for a T1 kernel that fell back to its plain translation)
-        rest = rest.replace('#undef NVX_WAVE\n#define NVX_WAVE 32\n', '', 1)
+    # build_hlsl.py's line for a T1 kernel that fell back to its plain translation would undo it
+    rest = rest.replace('#undef NVX_WAVE\n#define NVX_WAVE 32\n', '', 1)
     return dxc + '\n#undef NVX_WAVE\n#define NVX_WAVE 64\n' + rest
 
 
@@ -415,7 +414,7 @@ def _2b99(s, fast):
 # generated source name (CACHE/hlsl/<module8>_<entry><variant>.hlsl) -> transform
 TRANSFORMS = {
     'aff0f846_Kernel_BlendCandidatesFGLite.hw': _aff0,
-    '7947c805_Kernel_DownsampleRGBAndEstimateUIFused': _fast_only(_7947),
+    '7947c805_Kernel_DownsampleRGBAndEstimateUIFused': _7947,
     '7185c71d_Kernel_Prev2CurrUnpackPull': _7185,
     '2b9970f9_Kernel_EstimateIntermMvecsScatter': _2b99,
     'd5bd8c06_main_kernel': _2b99,
@@ -425,6 +424,7 @@ TRANSFORMS = {
     '39e86087_main_kernel': _warps64,
     '6323b61a_main_kernel': _6323,
     'ca6fa2e7_main_kernel': _ca6f,
+    '940f071f_Kernel_OutputPushFine': _ca6f,
     '7e656600_k_element_wise': _7e65,
     **{name: _wave64 for name in WAVE64},
     **{name: _groups(n) for name, n in GROUPS.items()},

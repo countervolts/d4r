@@ -34,10 +34,18 @@ class Rdna4OptTest(unittest.TestCase):
         self.assertEqual(out, changed)
         self.assertIn('wave64', missed)
 
-    def test_fast_only_transforms_wait_for_nvx_hlsl_fast(self):
+    def test_downsample_writes_uavs_directly_only_with_nvx_hlsl_fast(self):
         name = '7947c805_Kernel_DownsampleRGBAndEstimateUIFused'
-        self.assertEqual(rdna4_opt.apply(name, ENTRY, fast=False), (ENTRY, None))
+        out, missed = rdna4_opt.apply(name, ENTRY, fast=False)
+        self.assertIsNone(missed)
+        self.assertEqual(out, ENTRY.replace('#include', '#undef NVX_WAVE\n#define NVX_WAVE 64\n#include', 1))
         self.assertIn('surface stores', rdna4_opt.apply(name, ENTRY, fast=True)[1])
+
+    def test_same_kernel_under_both_versions_names(self):
+        """310.7.0 calls every kernel main_kernel, 310.9.16 names them"""
+        for old, new in (('ca6fa2e7_main_kernel', '940f071f_Kernel_OutputPushFine'),
+                         ('90fdbb7d_main_kernel', '6d656fea_Kernel_OutputPull')):
+            self.assertIs(rdna4_opt.TRANSFORMS[old], rdna4_opt.TRANSFORMS[new])
 
     def test_scatter_is_replaced_on_both_runtimes(self):
         for name in ('2b9970f9_Kernel_EstimateIntermMvecsScatter', 'd5bd8c06_main_kernel'):
