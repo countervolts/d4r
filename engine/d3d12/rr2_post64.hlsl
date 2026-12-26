@@ -169,9 +169,9 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint id : SV_GroupIndex)
             const int2 at = clamp(first + int2(cell % COLS, cell / COLS) - 2, 0, inSize - 1);
             const uint2 c_ = arena.Load2(picture + 8u * (pitch * uint(at.y) + uint(at.x)));
             const float3 c = curve3(float3(unhalf(c_.x), f16tof32(c_.y)) * 100.0), f = FEAT.Load(int3(at, 0)).rgb,
-                         k = KERNEL.Load(int3(at, 0)).rgb;
-            TEX[cell] = uint4(pack2(c.xy), pack2(float2(c.z, f.x)), pack2(f.yz), pack2(k.xy * -0.72134751081466675));
-            XY[cell] = k.z * -1.4426950216293335;
+                         k = KERNEL.Load(int3(at, 0)).rgb;      // (the Gaussian's factors as in M's filter, front_x64.hlsl)
+            TEX[cell] = uint4(pack2(c.xy), pack2(float2(c.z, f.x)), pack2(f.yz), pack2(k.xy * -0.721325));
+            XY[cell] = k.z * -1.44265;
         }
     }
     GroupMemoryBarrierWithGroupSync();
