@@ -2050,7 +2050,7 @@ bool engine_evaluate(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Re
             feature.engineHead32 = model->hasCompactHead();
             const bool vkhip = engine_k_wants_vkhip(*model) &&
                                create_engine_vkhip(feature, directory, tokenBytes, headBytes);
-            if (!vkhip && engine_k_native_rdna3())
+            if (!vkhip && !g.engineOnly && engine_k_native_rdna3())
                 return refuse("vkhip is unavailable, and [Engine] Enabled = auto keeps K on the native kernels on "
                               "RDNA3 (faster than the Vulkan network)");
             const bool hip = !vkhip &&

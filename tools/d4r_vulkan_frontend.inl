@@ -1658,6 +1658,14 @@ D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmd, const
     if (NgxResult engineResult; owner.frames.empty() && native_vk_engine(owner, cmd, p, engineResult))
         return engineResult;
     if (owner.feature->rayReconstruction) return NGX_FAIL_FEATURE_NOT_SUPPORTED; // the engine's alone (logged)
+    if (g.engineOnly)
+    {
+        // as on D3D12: there is no NGX core for the staging path
+        if (++owner.feature->engineMisses <= 3 || owner.feature->engineMisses % 600 == 0)
+            logf("engine-only feature %u: a Vulkan frame was not recorded by the engine (%u so far); the game keeps its own "
+                 "output for it", owner.feature->handle.Id, owner.feature->engineMisses);
+        return NGX_FAIL_FEATURE_NOT_SUPPORTED;
+    }
     if (owner.feature->cudaCreationDeferred)
     {
         // the engine did not take this frame: the staging path needs NGX's CUDA feature, created here as at

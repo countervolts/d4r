@@ -1093,6 +1093,7 @@ struct Global
     bool ngxInitialized = false;
     unsigned int initRefCount = 0; // under mutex: tracks shared Init/Shutdown across OptiScaler Dlss + Dlssd providers
     bool nativeD3d12Only = false;
+    bool engineOnly = false; // Vulkan/vkhip engine without NGX core or CUDA fallback (e.g. D4R_ENGINE_ONLY=1 or core unavailable)
     // the native Vulkan frontend (d4r_vulkan_frontend.inl) initialised NGX: its Ray Reconstruction runs on the engine only
     bool nativeVulkan = false;
     ID3D12Device* device = nullptr;

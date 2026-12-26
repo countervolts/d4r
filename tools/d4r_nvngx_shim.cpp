@@ -619,12 +619,17 @@ static DenoiserCapability denoiser_capability()
 // The native Vulkan frontend stages only Super Sampling's inputs, so its Ray Reconstruction is the engine's alone: on
 // offer with the engine on and a preset D, E or F package installed (nvngx_dlssd.dll is not used)
 
-static bool native_vk_rr_package()
+static bool engine_rr_package_present()
 {
-    if (!engine_requested() || env_uint("D4R_VULKAN_ENGINE", 1) == 0) return false;
+    if (!engine_requested()) return false;
     for (int slot = 0; slot < 3; ++slot)
         if (GetFileAttributesA((rr_model_directory(slot) + "\\rr.txt").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
     return false;
+}
+
+static bool native_vk_rr_package()
+{
+    return env_uint("D4R_VULKAN_ENGINE", 1) != 0 && engine_rr_package_present();
 }
 
 static bool dlss_rr_available()
@@ -635,6 +640,8 @@ static bool dlss_rr_available()
         return native_engine_rr_present(6) || native_engine_rr_present(4) || native_engine_rr_present(5);
     if (g.nativeVulkan)
         return native_vk_rr_package();
+    if (g.engineOnly)
+        return engine_rr_package_present();
     const DenoiserCapability capability = denoiser_capability();
     return g.ngxInitialized && g.denoiser.cudaCapable && capability.known && capability.available != 0;
 }
@@ -669,6 +676,9 @@ static const char* rr_denial_reason_for(RrBackend backend)
     if (g.nativeVulkan)
         return dlss_rr_available() ? "available (native Vulkan engine RR D/E/F)"
                                    : "the native Vulkan frontend needs the engine and an RR D/E/F package (engine\\rr-f)";
+    if (g.engineOnly)
+        return dlss_rr_available() ? "available (engine-only RR D/E/F)"
+                                   : "engine-only mode has no RR D/E/F package for this GPU";
     if (!g.denoiser.cudaCapable)
         return g.denoiserAttempted ? "nvngx_dlssd.dll has no NVSDK_NGX_CUDA_* entry points (needs a 3.10.7 build)"
                                    : "no nvngx_dlssd.dll was found next to this DLL";
@@ -729,6 +739,25 @@ static bool native_d3d12_requested()
     return env_uint("D4R_ENGINE", 0) != 0 &&
         (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") == nullptr ||
          env_uint("D4R_ENGINE_NATIVE_D3D12", 0) != 0);
+}
+
+static bool engine_only_requested()
+{
+    ensure_portable_config();
+    return env_uint("D4R_ENGINE_ONLY", 0) != 0;
+}
+
+static bool engine_rr_any_package_present()
+{
+    ensure_portable_config();
+    if (!engine_requested())
+        return false;
+    for (const wchar_t* folder : {L"\\engine\\rr-d", L"\\engine\\rr-e", L"\\engine\\rr-f", L"\\engine\\rr-f-fast",
+                                  L"\\engine\\rr-d-gfx11", L"\\engine\\rr-e-gfx11", L"\\engine\\rr-f-gfx11",
+                                  L"\\engine\\rr-f-gfx11-fast", L"\\engine\\rr-f-gfx10", L"\\engine\\rr-f-gfx10-fast"})
+        if (GetFileAttributesW((g_portable.dir + folder + L"\\rr.txt").c_str()) != INVALID_FILE_ATTRIBUTES)
+            return true;
+    return false;
 }
 
 // vkd3d-proton's own object behind a proxy (ReShade), through an interface every vkd3d-proton build has: a proxy
@@ -839,10 +868,66 @@ static NgxResult initialize(unsigned long long applicationId, const wchar_t* dat
         for (const std::string& note : g_portable.notes)
             logf("d4r: %s", note.c_str());
     }
-    if (g.core == nullptr && !load_libraries())
+    const bool engineOnlyCapable =
+        (engine_requested() || engine_only_requested()) &&
+        (vkd3d || (device == nullptr && env_uint("D4R_VULKAN_ENGINE", 1) != 0));
+    const bool skipCore = engineOnlyCapable && engine_only_requested();
+    if (skipCore || (g.core == nullptr && !load_libraries()))
     {
+        if (!engineOnlyCapable)
+        {
+            g.core = nullptr;
+            return NGX_FAIL_PLATFORM_ERROR;
+        }
         g.core = nullptr;
-        return NGX_FAIL_PLATFORM_ERROR;
+        if (device != nullptr)
+        {
+            device->AddRef();
+            g.device = device;
+            LUID luid;
+            device->GetAdapterLuid(&luid);
+            set_cuda_adapter_luid(luid);
+            std::string adapterDetail, adapterPci;
+            d4r_true_identity(device, adapterDetail, &adapterPci);
+            if (adapterPci.empty())
+            {
+                adapterPci = render_adapter_pci_address(device);
+                if (!adapterPci.empty()) adapterDetail += " (PCI address from the kernel adapter query)";
+            }
+            SetEnvironmentVariableA("D4R_RENDER_PCI", adapterPci.empty() ? nullptr : adapterPci.c_str());
+            logf("engine-only adapter mapping: %s; PCI match %s", adapterDetail.c_str(),
+                 adapterPci.empty() ? "unavailable (multiple compute devices will be refused)" : adapterPci.c_str());
+            if (env_string("D4R_FSR4_IDENTITY") != "0")
+            {
+                std::string detail;
+                d4r_fsr4_identity::install(device, detail);
+                logf("FSR 4 identity: %s", detail.c_str());
+            }
+            std::call_once(g_vk.once, init_vram_interop);
+            if (g_vk.interop == nullptr || g_vk.lifetime == nullptr)
+            {
+                logf("engine-only mode requires lifetime-aware d4r d3d12.dll/d3d12core.dll");
+                g.device->Release();
+                g.device = nullptr;
+                return NGX_FAIL_PLATFORM_ERROR;
+            }
+            std::call_once(g_engine.vulkanOnce, init_engine_vulkan);
+        }
+        g.engineOnly = true;
+        g.ngxInitialized = true;
+        g.initRefCount = 1;
+        logf("engine-only mode: %s; running on d4r's Vulkan/vkhip engine without the NGX core or CUDA fallback",
+             skipCore ? "requested by D4R_ENGINE_ONLY=1" : "NGX core/CUDA unavailable (e.g. intercepted by OptiScaler)");
+        if (rr_enabled() && (env_string("D4R_RR_SWITCHABLE") == "1" || rr_backend() == RrBackend::Fsr))
+        {
+            fsr_rr_prepare_runtime();
+            logf("Ray Reconstruction (engine-only): %s, now %s: %s",
+                 env_string("D4R_RR_SWITCHABLE") == "1" ? "switchable backends" : "requested backend",
+                 rr_backend_key(rr_backend()), rr_denial_reason());
+        }
+        if (device != nullptr)
+            start_engine_preload();
+        return NGX_SUCCESS;
     }
     if (device != nullptr)
     {
@@ -1134,7 +1219,7 @@ static void note_rr_capability(bool offered, const char* route)
 
 static NgxResult fill_capabilities(void* parameters)
 {
-    if (g.nativeD3d12Only)
+    if (g.nativeD3d12Only || g.engineOnly)
     {
         d4r_ngx_set_int(parameters, "SuperSampling.Available", 1);
         d4r_ngx_set_int(parameters, "SuperSampling.NeedsUpdatedDriver", 0);
@@ -1148,7 +1233,7 @@ static NgxResult fill_capabilities(void* parameters)
         d4r_ngx_set_uint(parameters, "SuperSamplingDenoising.MinDriverVersionMinor", 0);
         d4r_ngx_set_uint(parameters, "SuperSampling.MinDriverVersionMajor", 0);
         d4r_ngx_set_uint(parameters, "SuperSampling.MinDriverVersionMinor", 0);
-        note_rr_capability(rr, "native D3D12");
+        note_rr_capability(rr, g.nativeD3d12Only ? "native D3D12" : g.nativeVulkan ? "native Vulkan" : "engine-only");
         d4r_ngx_set_void(parameters, "DLSSDOptimalSettingsCallback",
                          rr ? reinterpret_cast<void*>(&native_optimal_settings) : nullptr);
         d4r_ngx_set_void(parameters, "DLSSOptimalSettingsCallback", reinterpret_cast<void*>(&native_optimal_settings));
@@ -1390,12 +1475,34 @@ D4R_EXPORT NgxResult NVSDK_NGX_D3D12_GetFeatureRequirements(void* adapter, const
         if (SUCCEEDED(static_cast<IDXGIAdapter*>(adapter)->GetDesc(&desc)))
             set_cuda_adapter_luid(desc.AdapterLuid);
     }
+    auto answerEngineOnly = [&] {
+        const bool rrOk =
+            rr_enabled() &&
+            ((rr_backend() == RrBackend::Dlss && engine_rr_any_package_present()) ||
+             (rr_backend() == RrBackend::Fsr && (g.ngxInitialized ? fsr_rr_ready() : fsr_rr_present())));
+        requirement->FeatureSupported =
+            (feature == NGX_FEATURE_SUPER_SAMPLING || (feature == NGX_FEATURE_RAY_RECONSTRUCTION && rrOk)) ? 0 : 1;
+        return NGX_SUCCESS;
+    };
+    if (discovery != nullptr && engine_only_requested())
+        return answerEngineOnly();
     {
         std::lock_guard<std::mutex> lock(g.mutex);
         // Load the provider without initializing NGX: creation keeps the game's identity, and
         // feature 13's acceptance is decided later from ray_reconstruction_available().
-        if (ensure_workers_started() != NGX_SUCCESS || (g.core == nullptr && !load_libraries()))
+        if (ensure_workers_started() != NGX_SUCCESS)
             return NGX_FAIL_PLATFORM_ERROR;
+        if (g.core == nullptr && !g.engineOnly && !load_libraries())
+        {
+            if (engine_requested())
+            {
+                logf("GetFeatureRequirements: NGX core unavailable; answering for engine-only mode");
+                return answerEngineOnly();
+            }
+            return NGX_FAIL_PLATFORM_ERROR;
+        }
+        if (g.engineOnly)
+            return answerEngineOnly();
         if (feature == NGX_FEATURE_RAY_RECONSTRUCTION &&
             rr_backend() == RrBackend::Dlss)
             load_denoiser_library();
@@ -1459,6 +1566,8 @@ static float get_float_or(void* parameters, const char* name, float fallback)
 
 static NgxResult create_cuda_feature(Feature& feature)
 {
+    if (g.engineOnly) // no NGX core: its functions are null
+        return NGX_FAIL_FEATURE_NOT_SUPPORTED;
     const auto createStarted = std::chrono::steady_clock::now();
     logf("CUDA_CREATE_BEGIN preset=%u render=%ux%u output=%ux%u flags=0x%x", feature.preset,
          feature.width, feature.height, feature.outWidth, feature.outHeight, feature.flags);
@@ -1714,7 +1823,7 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
     if (rayReconstruction && rr_enabled())
         d4r_plugin_rr_fallback();
     const RrBackend selectedBackend = rr_backend();
-    if (rayReconstruction && selectedBackend == RrBackend::Dlss)
+    if (rayReconstruction && selectedBackend == RrBackend::Dlss && !g.engineOnly && !g.nativeD3d12Only)
     {
         // A game may create feature 13 without ever asking for capabilities, so the core's
         // account of the denoiser is fetched here if it has not been already.
@@ -1918,6 +2027,10 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
         if (nativeD3d12)
             logf("engine backend: native D3D12 feature, %s preset %c (this route has no CUDA fallback: a frame the "
                  "engine cannot record is logged and the game keeps its own output)",
+                 rayReconstruction ? "Ray Reconstruction" : "Super Resolution",
+                 feature->preset >= 1 && feature->preset <= 26 ? char('A' + feature->preset - 1) : '?');
+        else if (g.engineOnly)
+            logf("engine backend: engine-only feature, %s preset %c (no NGX core/CUDA fallback)",
                  rayReconstruction ? "Ray Reconstruction" : "Super Resolution",
                  feature->preset >= 1 && feature->preset <= 26 ? char('A' + feature->preset - 1) : '?');
         else
@@ -2316,12 +2429,13 @@ NgxResult evaluate_unlocked(ID3D12GraphicsCommandList* list, const NgxHandle* ha
         // On vkd3d-proton too: such a frame used to start the CUDA fallback synchronously on the game thread.
         return NGX_SUCCESS;
     }
-    if (feature->nativeD3d12)
+    if (feature->nativeD3d12 || g.engineOnly)
     {
-        // no CUDA backend without vkd3d-proton: say so rather than leaving the game's output unwritten in silence
+        // no CUDA backend in native D3D12 or engine-only mode: say so rather than leaving the game's output unwritten in silence
         if (++feature->engineMisses <= 3 || feature->engineMisses % 600 == 0)
-            logf("native D3D12 feature %u: frame %u not recorded by the engine (%u so far; %u recorded); the game "
+            logf("%s feature %u: frame %u not recorded by the engine (%u so far; %u recorded); the game "
                  "keeps its own output for it",
+                 feature->nativeD3d12 ? "native D3D12" : "engine-only",
                  feature->handle.Id, frame, feature->engineMisses, feature->engineFrames);
         return NGX_FAIL_FEATURE_NOT_SUPPORTED;
     }
@@ -3053,11 +3167,13 @@ void finish_shutdown()
     if (g.ngxInitialized)
     {
         drain_pipeline();
-        if (!g.nativeD3d12Only) g.worker.call([] { return g.ngx.shutdown(); });
+        if (!g.nativeD3d12Only && !g.engineOnly && g.ngx.shutdown != nullptr)
+            g.worker.call([] { return g.ngx.shutdown(); });
     }
     // No separate denoiser shutdown: the core loaded it and the core's shutdown releases it.
     g.ngxInitialized = false;
     g.nativeD3d12Only = false;
+    g.engineOnly = false;
     g.shutdownPending = false;
     if (g.device != nullptr)
     {
@@ -3747,7 +3863,8 @@ void plugin_draw_tab(void*)
                                   {"F", native_engine_rr_present(6)}}))
                              .c_str());
         api.TextDisabled((std::string("d4r ") + D4R_RUNTIME_BUILD_ID + " (plugin API v" + std::to_string(api.version) +
-                          "). More settings: d4r.ini in the d4r folder.")
+                          "). More settings: d4r.ini in the d4r folder." +
+                          (g.engineOnly ? " Engine-only mode: no NGX core or CUDA fallback." : ""))
                              .c_str());
     }
 }

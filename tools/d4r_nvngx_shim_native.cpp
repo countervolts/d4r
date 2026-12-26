@@ -7,7 +7,7 @@
 
 bool engine_requested()
 {
-    static const bool requested = env_uint("D4R_ENGINE", 0) != 0;
+    static const bool requested = env_uint("D4R_ENGINE", 0) != 0 || env_uint("D4R_ENGINE_ONLY", 0) != 0;
     return requested && !g_engineGpuOff.load();
 }
 
@@ -533,6 +533,8 @@ bool create_engine_network(Feature& feature, const std::string& directory, const
         return false;
     };
     std::call_once(g_engineNet.once, [] {
+        if (g.cuda == nullptr)
+            return;
         g_engineNet.ready = load_export(g.cuda, "d4rEngineNetCreate", g_engineNet.create) &&
                             load_export(g.cuda, "d4rEngineNetLaunch", g_engineNet.launch) &&
                             load_export(g.cuda, "d4rEngineNetDone", g_engineNet.done) &&

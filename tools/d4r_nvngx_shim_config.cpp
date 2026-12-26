@@ -561,6 +561,8 @@ void load_portable_config()
             portable_set("D4R_ENGINE_K", "0");
     }
     portable_set("D4R_ENGINE_VKHIP", ini_flag(ini, "engine", "ExperimentalVkHip", 1) ? "1" : "0");
+    if (const std::string engineOnly = ascii_lower(ini_value(ini, "engine", "EngineOnly")); !engineOnly.empty() && engineOnly != "auto")
+        portable_set("D4R_ENGINE_ONLY", ini_flag(ini, "engine", "EngineOnly", 0) ? "1" : "0");
     // Ray Reconstruction's native stages follow ExperimentalVkHip (on by default for A - F on AMD's driver, A - E on
     // RADV); an explicit true or false overrides that ("auto", d4r.ini.default's value, keeps the default)
     if (const std::string rr = ascii_lower(ini_value(ini, "engine", "ExperimentalRrVkHip")); !rr.empty() && rr != "auto")
@@ -629,8 +631,11 @@ void load_portable_config()
         g_portable.notes.push_back("nvngx_dlssd.dll is missing: copy NVIDIA's DLSS-Denoiser library (3.10.7, the "
                                    "build that exports NVSDK_NGX_CUDA_*) into the d4r folder to get Ray "
                                    "Reconstruction");
+    char engineOnlyEnv[8] = {};
+    const DWORD engineOnlyLen = GetEnvironmentVariableA("D4R_ENGINE_ONLY", engineOnlyEnv, sizeof(engineOnlyEnv));
+    const bool engineOnly = engineOnlyLen > 0 && engineOnlyLen < sizeof(engineOnlyEnv) && engineOnlyEnv[0] == '1';
     wchar_t corePath[MAX_PATH] = {};
     const DWORD coreLength = GetEnvironmentVariableW(L"D4R_NGX_CORE", corePath, MAX_PATH);
-    if (coreLength > 0 && coreLength < MAX_PATH && !file_exists(corePath))
+    if (!engineOnly && coreLength > 0 && coreLength < MAX_PATH && !file_exists(corePath))
         g_portable.notes.push_back("the NGX core is missing: copy NVIDIA's _nvngx.dll into d4r\\ngx");
 }

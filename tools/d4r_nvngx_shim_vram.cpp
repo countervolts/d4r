@@ -375,12 +375,16 @@ void init_vram_interop()
     PFN_vkGetInstanceProcAddr instanceProc = nullptr;
     if (vulkan != nullptr)
         load_export(vulkan, "vkGetInstanceProcAddr", instanceProc);
-    load_export(g.cuda, "d4rImportVulkanMemory", g_vk.import);
-    load_export(g.cuda, "d4rReleaseVulkanMemory", g_vk.release);
-    if (!exportable || instanceProc == nullptr || g_vk.import == nullptr || g_vk.release == nullptr)
+    if (g.cuda != nullptr)
+    {
+        load_export(g.cuda, "d4rImportVulkanMemory", g_vk.import);
+        load_export(g.cuda, "d4rReleaseVulkanMemory", g_vk.release);
+    }
+    const bool cudaBridge = g_vk.import != nullptr && g_vk.release != nullptr;
+    if (instanceProc == nullptr)
     {
         logf("VRAM interop: unavailable (external_memory_win32 %d, vulkan-1 %p, bridge exports %d)", exportable,
-             reinterpret_cast<void*>(instanceProc), g_vk.import != nullptr && g_vk.release != nullptr);
+             reinterpret_cast<void*>(instanceProc), cudaBridge);
         return;
     }
     auto deviceProc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(instanceProc(instance, "vkGetDeviceProcAddr"));
@@ -435,19 +439,21 @@ void init_vram_interop()
     if (env_uint("D4R_SHIM_INPLACE", 0) == 0 ||
         FAILED(g.device->QueryInterface(__uuidof(ID3D12DXVKInteropDeviceD4R3), reinterpret_cast<void**>(&g_vk.linear))))
         g_vk.linear = nullptr;
-    g_vk.ready = ok;
-    if (ok && (env_uint("D4R_SHIM_FUSE_RGBA8_INPUT", 1) != 0 ||
-               env_uint("D4R_SHIM_FUSE_R11_OUTPUT", 0) != 0 || env_uint("D4R_SHIM_FUSE_R11_INPUT", 0) != 0))
+    g_vk.ready = ok && exportable && cudaBridge;
+    if (g_vk.ready && (env_uint("D4R_SHIM_FUSE_RGBA8_INPUT", 1) != 0 ||
+                       env_uint("D4R_SHIM_FUSE_R11_OUTPUT", 0) != 0 || env_uint("D4R_SHIM_FUSE_R11_INPUT", 0) != 0))
     {
         g_fusedColorReady = g_fusedColorStage.init(g_vk.device, deviceProc);
         if (!g_fusedColorReady) g_fusedColorStage.destroy();
     }
-    if (ok && env_uint("D4R_SHIM_GPU_COMPLETION", 1) != 0)
+    if (g_vk.ready && env_uint("D4R_SHIM_GPU_COMPLETION", 1) != 0)
     {
         g_waitReady = g_waitStage.init(g_vk.device, deviceProc) && g_waitStage.wait_ready();
         if (!g_waitReady) g_waitStage.destroy();
     }
-    logf("VRAM interop: %s (VkDevice %p), split frames %s", ok ? "ready" : "missing Vulkan entry points",
+    logf("VRAM interop: %s (VkDevice %p), split frames %s",
+         g_vk.ready ? "ready"
+                    : (!exportable || !cudaBridge ? "engine-only (no CUDA bridge exports)" : "missing Vulkan entry points"),
          static_cast<void*>(g_vk.device), g_vk.split != nullptr ? "available" : "unavailable (stock vkd3d-proton)");
 }
 
