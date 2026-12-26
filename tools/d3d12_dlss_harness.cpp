@@ -3319,7 +3319,9 @@ int main(int argc, char** argv)
         QueryPerformanceCounter(&counterStart);
         // D4R_HARNESS_THRASH_MB=N: copy N MB between two private buffers ahead of the evaluation, as a game's
         // own rendering does, so DLSS starts with its weights and history evicted from L2 and Infinity Cache
-        // instead of finding them warm from the previous back-to-back frame.
+        // instead of finding them warm from the previous back-to-back frame. D4R_HARNESS_THRASH_REPEAT=N: N times. The
+        // GPU's clocks follow its load over some 50 ms: with less than that ahead, most frames of a replay (an RX 9070 XT
+        // idles while the next one is read) run in a state 1.5 times slower. 16 x 1024 MB hold them up.
         static const UINT64 thrashBytes = std::getenv("D4R_HARNESS_THRASH_MB") != nullptr
             ? std::clamp<UINT64>(std::strtoull(std::getenv("D4R_HARNESS_THRASH_MB"), nullptr, 10), 0, 1024) << 20 : 0;
         static ID3D12Resource* thrashSource = nullptr;
@@ -3330,7 +3332,11 @@ int main(int argc, char** argv)
             thrashTarget = create_buffer(D3D12_HEAP_TYPE_DEFAULT, thrashBytes, D3D12_RESOURCE_STATE_COMMON);
         }
         if (thrashSource != nullptr && thrashTarget != nullptr)
-            g_list->CopyBufferRegion(thrashTarget, 0, thrashSource, 0, thrashBytes);
+        {
+            static const char* const thrashRepeat = std::getenv("D4R_HARNESS_THRASH_REPEAT");
+            for (int copy = 0; copy < (thrashRepeat != nullptr ? std::clamp(std::atoi(thrashRepeat), 1, 100) : 1); ++copy)
+                g_list->CopyBufferRegion(thrashTarget, 0, thrashSource, 0, thrashBytes);
+        }
         // D4R_HARNESS_GPU_TIMING=<file>: one "frame gpu_us" line per frame, from two queue timestamps written into the
         // game's list right before and right after EvaluateFeature. A list the shim splits records the second one into
         // its second part, so the figure covers everything the game's queue waits for: input copies, cross-queue
