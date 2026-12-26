@@ -6,7 +6,7 @@
 #        bash d4r/tools/build-engine-models.sh --find-proton      prints the Proton it would use (or nothing)
 #        bash d4r/tools/build-engine-models.sh --list-sr-models   prints the Super Resolution models it builds here
 #        bash d4r/tools/build-engine-models.sh --gpu-arch         prints the GPU target (gfx1201; for install.sh's cache)
-#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-fast, rr-f-gfx11-fast, rr-f-gfx10, rr-f-gfx10-fast)   from d4r/nvngx_dlssd.dll 310.9.1 alone (about half a minute)
+#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-fast, rr-f-gfx11-fast, rr-f-gfx10, rr-f-gfx10-fast)   from d4r/nvngx_dlssd.dll 310.9.16 alone (about half a minute)
 #   Super Resolution    engine/e, f, k, k-ldr, l, l-ldr, m, m-ldr
 #                       NVIDIA's DLSS keeps these weights packed in nvngx_dlss.dll; they are read where NGX unpacks
 #                       them: the bundled D3D12 test app renders one frame per model through this d4r folder under
@@ -214,8 +214,8 @@ KIT="$TOOLS/models"
 RUNTIME="$(cd -- "${1:-$TOOLS/..}" && pwd)"
 [[ -f "$RUNTIME/d4r.ini" && -d "$KIT/engine" ]] || fail "no d4r folder with the model tools at $RUNTIME"
 GAME="$(dirname -- "$RUNTIME")"
-DLSSD_SHA256=4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80   # nvngx_dlssd.dll 310.9.1
-DLSS_SHA256=be6e434a94ca32499515eb62ca0e6c274526055d568d0426e4c652dcdfb6ee6e    # nvngx_dlss.dll 310.7.0
+DLSSD_SHA256=b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee   # nvngx_dlssd.dll 310.9.16
+DLSS_SHA256=d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e    # nvngx_dlss.dll 310.9.16
 
 [[ -f "$TOOLS/../d4r-python.sh" ]] || fail "$(dirname -- "$TOOLS")/d4r-python.sh is missing: extract the whole release again"
 . "$TOOLS/../d4r-python.sh"
@@ -274,7 +274,7 @@ run() {   # run LOG COMMAND...: the command's output in WORK/LOG, shown when it 
 
 if (( DO_RR )); then
   DLL="$RUNTIME/nvngx_dlssd.dll"
-  [[ -f "$DLL" && "$(sha "$DLL")" == "$DLSSD_SHA256" ]] || fail "Ray Reconstruction models need nvngx_dlssd.dll 310.9.1 in $RUNTIME (run install.sh)"
+  [[ -f "$DLL" && "$(sha "$DLL")" == "$DLSSD_SHA256" ]] || fail "Ray Reconstruction models need nvngx_dlssd.dll 310.9.16 in $RUNTIME (run install.sh)"
   echo 'Building the Ray Reconstruction models (presets D, E and F) from nvngx_dlssd.dll...'
   # Build both portable arithmetic variants; runtime selects by device capabilities. Do not let the build
   # host (or an inherited developer switch) silently determine what another game/GPU receives from the cache.
@@ -324,7 +324,7 @@ fi
 
 if (( DO_SR )); then
   DLL="$RUNTIME/nvngx_dlss.dll"
-  [[ -f "$DLL" && "$(sha "$DLL")" == "$DLSS_SHA256" ]] || fail "Super Resolution models need nvngx_dlss.dll 310.7.0 in $RUNTIME (run install.sh)"
+  [[ -f "$DLL" && "$(sha "$DLL")" == "$DLSS_SHA256" ]] || fail "Super Resolution models need nvngx_dlss.dll 310.9.16 in $RUNTIME (run install.sh)"
   [[ -f "$RUNTIME/ngx/_nvngx.dll" ]] || fail "missing $RUNTIME/ngx/_nvngx.dll (run install.sh)"
   find_proton
   [[ -n "$PROTON" && -x "$PROTON/proton" ]] ||

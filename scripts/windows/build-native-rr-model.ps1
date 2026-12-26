@@ -10,9 +10,9 @@ $ErrorActionPreference='Stop'
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $DlssdDll=(Get-Item -LiteralPath $DlssdDll -ErrorAction Stop).FullName
 $GitBash=(Get-Item -LiteralPath $GitBash -ErrorAction Stop).FullName
-$expectedHash='4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80'
+$expectedHash='b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'
 $hash=(Get-FileHash -LiteralPath $DlssdDll -Algorithm SHA256).Hash.ToLowerInvariant()
-if($hash -ne $expectedHash){throw "Unsupported nvngx_dlssd.dll SHA256 $hash; expected NVIDIA DLSS 310.9.1 ($expectedHash)."}
+if($hash -ne $expectedHash){throw "Unsupported nvngx_dlssd.dll SHA256 $hash; expected NVIDIA DLSS 310.9.16 ($expectedHash)."}
 if(!$OutputDirectory){$OutputDirectory=Join-Path $repo ("build/native-rr-$($Preset.ToLower())-windows-gfx1101")}
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
 $buildRoot=[IO.Path]::GetFullPath((Join-Path $repo 'build'))

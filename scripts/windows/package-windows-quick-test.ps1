@@ -70,7 +70,7 @@ foreach ($launch in @(@{name='START-E.cmd'; arguments='-Preset 5'},@{name='START
         Set-Content -LiteralPath $path -Encoding ASCII
     $files.Add(@{path=$launch.name; sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash; version=$null})
 }
-$ngxCoreSha256='66767018C36B3BAB46398DADE3ADF173DAA3730FDA75965689EA848C9BC4E79B'
+$ngxCoreSha256='2C951332A889FB33D73F7A1E5C0CE6096F3A2BA0A51ACD1B9F3F396D6091B727'
 $bundledNvidia=$null
 if ($NvidiaDirectory) {
     # Opt-in for local testing or a distributor with appropriate permission.

@@ -4,13 +4,16 @@
 # Installs NVIDIA's DLLs and then builds the native engine's models from them on this machine. Both are kept in
 # ~/.cache/d4r, so the next game's install copies them instead of downloading or building again.
 set -euo pipefail
-DLSS_URL=https://raw.githubusercontent.com/NVIDIA/DLSS/a291cc7d2cc642a51566f3dfd5376f635cd1b284/lib/Windows_x86_64/rel/nvngx_dlss.dll
-DLSS_SHA256=be6e434a94ca32499515eb62ca0e6c274526055d568d0426e4c652dcdfb6ee6e
-DLSSD_URL=https://raw.githubusercontent.com/NVIDIA/DLSS/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel/nvngx_dlssd.dll
-DLSSD_SHA256=4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80
-DRIVER_URL=https://us.download.nvidia.com/Windows/596.36/596.36-desktop-win10-win11-64bit-international-dch-whql.exe
-DRIVER_SHA256=4a1793d2bc7792f43270fe8286ec381ae24409fe29049dbe1eb8530ed89e19cf
-NGX_SHA256=0e3423b3b7afa1019c7ecac053a8408df8e5d9d9d904434705c6aaeacec02fef
+DLSS_URL=https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlss.dll
+DLSS_SHA256=d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e
+DLSSD_URL=https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlssd.dll
+DLSSD_SHA256=b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee
+DRIVER_URL=https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe
+DRIVER_SHA256=8b85d8d1b3012b98b153fa7709e807656c44fdccf7ea470f68b02399cd8d7cd5
+NGX_SHA256=2c951332a889fb33d73f7a1e5c0ce6096f3a2ba0a51acd1b9f3f396d6091b727
+# The NGX cores of the drivers pinned before (596.36, 617.14). DLSS runs the same with them: a copy that is already here saves
+# the 1 GB driver download.
+NGX_EARLIER_SHA256=(0e3423b3b7afa1019c7ecac053a8408df8e5d9d9d904434705c6aaeacec02fef 66767018c36b3bab46398dade3adf173daa3730fda75965689ea848c9bc4e79b)
 # DLSS Frame Generation 310.9.16 (FG Lite capable; d4r's tuned RDNA3/RDNA4 kernels match it) and the Streamline 2.14.16
 # DLLs that OptiScaler uses for games without DLSS-G of their own: NVIDIA's Streamline SDK release
 # AMD's FSR Ray Regeneration denoiser (FidelityFX SDK 2.3.0, AMD's signed binary, the one d4r is tested with): the FSR RR
@@ -50,8 +53,8 @@ usage() {
     '  --no-fg           do not set up DLSS Frame Generation' \
     '  --no-fsr-rr       do not download AMD'"'"'s FSR Ray Regeneration denoiser (the FSR RR choice for Ray Reconstruction)' \
     '  --no-optipatcher  do not add OptiPatcher (OptiScaler'"'"'s ASI plugin for DLSS inputs in supported games)' \
-    '1. Downloads official NVIDIA DLSS 310.7.0 (Super Resolution), DLSS Ray Reconstruction 310.9.1 and NGX from' \
-    '   driver 596.36 (~1 GiB, once: verified copies are kept in ~/.cache/d4r/nvidia).' \
+    '1. Downloads official NVIDIA DLSS 310.9.16 (Super Resolution and Ray Reconstruction) and NGX from' \
+    '   driver 621.47 (~1.1 GiB, once: verified copies are kept in ~/.cache/d4r/nvidia).' \
     '2. Builds the native engine'"'"'s models from those DLLs into d4r/engine (once per DLL set and builder version:' \
     '   ~/.cache/d4r/engine-models), on every GPU: d4r.ini [Engine] Enabled = auto uses a model where it is the faster' \
     '   path and the normal path elsewhere. A model that fails to build is skipped (the rest of the install goes on).' \
@@ -210,12 +213,13 @@ place() {
 # A verified copy in the cache, or none. Cached files are checked again before use.
 cached() { local f="$CACHE/nvidia/$1"; valid "$f" "$2" && printf '%s\n' "$f"; }
 keep() { mkdir -p -- "$CACHE/nvidia" && cp -- "$1" "$CACHE/nvidia/$2.tmp" && mv -f -- "$CACHE/nvidia/$2.tmp" "$CACHE/nvidia/$2"; }
+valid_ngx() { local sum; for sum in "$NGX_SHA256" "${NGX_EARLIER_SHA256[@]}"; do ! valid "$1" "$sum" || return 0; done; return 1; }
 
 install_dlls() {
   local need_dlss=1 need_dlssd=1 need_ngx=1 tool src
   valid "$RUNTIME/nvngx_dlss.dll" "$DLSS_SHA256" && need_dlss=0
   valid "$RUNTIME/nvngx_dlssd.dll" "$DLSSD_SHA256" && need_dlssd=0
-  valid "$RUNTIME/ngx/_nvngx.dll" "$NGX_SHA256" && need_ngx=0
+  valid_ngx "$RUNTIME/ngx/_nvngx.dll" && need_ngx=0
   if (( need_dlss == 0 && need_dlssd == 0 && need_ngx == 0 )); then
     echo 'NVIDIA DLLs are already installed and verified.'
     return
@@ -223,14 +227,14 @@ install_dlls() {
   # earlier installs' verified copies first
   if (( need_dlss )) && src=$(cached nvngx_dlss.dll "$DLSS_SHA256"); then cp -- "$src" "$TMP/nvngx_dlss.dll"; need_dlss=2; fi
   if (( need_dlssd )) && src=$(cached nvngx_dlssd.dll "$DLSSD_SHA256"); then cp -- "$src" "$TMP/nvngx_dlssd.dll"; need_dlssd=2; fi
-  if (( need_ngx )) && src=$(cached _nvngx.dll "$NGX_SHA256"); then mkdir -p "$TMP/ngx"; cp -- "$src" "$TMP/ngx/_nvngx.dll"; need_ngx=2; fi
+  if (( need_ngx )) && src="$CACHE/nvidia/_nvngx.dll" && valid_ngx "$src"; then mkdir -p "$TMP/ngx"; cp -- "$src" "$TMP/ngx/_nvngx.dll"; need_ngx=2; fi
   if (( need_dlss == 1 || need_dlssd == 1 || need_ngx == 1 )); then
     local size=0
     (( need_dlss != 1 )) || size=$((size + 57))
     (( need_dlssd != 1 )) || size=$((size + 47))
-    (( need_ngx != 1 )) || size=$((size + 915))
+    (( need_ngx != 1 )) || size=$((size + 988))
     echo "d4r needs NVIDIA's DLSS files, downloaded from NVIDIA under NVIDIA's license terms:"
-    echo '  DLSS: https://github.com/NVIDIA/DLSS/blob/v310.9.1/LICENSE.txt'
+    echo '  DLSS: https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt'
     echo '  Driver: https://www.nvidia.com/en-us/drivers/nvidia-license/'
     ask "Download them now (~$size MiB, once: later installs use $CACHE/nvidia)?" y ||
       fail 'Not downloaded. d4r needs these files; run install.sh again when you want to install them.'
@@ -244,19 +248,19 @@ install_dlls() {
     fi
   fi
   if (( need_dlss == 1 )); then
-    echo 'Downloading DLSS 310.7.0...'
+    echo 'Downloading DLSS 310.9.16...'
     download "$DLSS_URL" "$TMP/nvngx_dlss.dll"
     verify "$TMP/nvngx_dlss.dll" "$DLSS_SHA256"
     keep "$TMP/nvngx_dlss.dll" nvngx_dlss.dll
   fi
   if (( need_dlssd == 1 )); then
-    echo 'Downloading DLSS Ray Reconstruction 310.9.1...'
+    echo 'Downloading DLSS Ray Reconstruction 310.9.16...'
     download "$DLSSD_URL" "$TMP/nvngx_dlssd.dll"
     verify "$TMP/nvngx_dlssd.dll" "$DLSSD_SHA256"
     keep "$TMP/nvngx_dlssd.dll" nvngx_dlssd.dll
   fi
   if (( need_ngx == 1 )); then
-    echo 'Downloading NVIDIA driver 596.36 (~915 MiB); extracting NGX without running the installer...'
+    echo 'Downloading NVIDIA driver 621.47 (~988 MiB); extracting NGX without running the installer...'
     download "$DRIVER_URL" "$TMP/driver.exe"
     verify "$TMP/driver.exe" "$DRIVER_SHA256"
     "$SEVENZIP" e -y -bso0 -bsp0 "-o$TMP/ngx" "$TMP/driver.exe" 'Display.Driver/_nvngx.dll' || fail 'Could not extract NGX; no DLLs installed.'

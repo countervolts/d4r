@@ -39,7 +39,7 @@ What you need
 @installer   has its own (d4r/python), the only one d4r uses. NVIDIA DLLs are downloaded during
 @installer   installation, under NVIDIA's terms.
 @clean - Two NVIDIA files, which this zip does not include:
-@clean   - nvngx_dlss.dll, the DLSS library, version 310.7 or 310.9 (tested: 310.7.0 and 310.9.1).
+@clean   - nvngx_dlss.dll, the DLSS library, version 310.7 or 310.9 (tested: 310.7.0, 310.9.1, 310.9.16).
 @clean     Many games ship one, but often an older version. The d4r kernels check the DLSS code they
 @clean     replace, so other versions still run, just slower.
 @clean   - _nvngx.dll, NVIDIA's NGX runtime from an NVIDIA Windows display driver (tested: the one from
@@ -64,9 +64,9 @@ anywhere, run bash install.sh and pick the game; its d4r/README.txt has the deta
    out of the way first. Also remove PROTON_USE_OPTISCALER from the game's launch options if you
    used GE-Proton's built-in OptiScaler: d4r brings its own.
 @installer 2. Run bash install.sh from a terminal (Bash, curl, sha256sum and 7zz/7z/7za
-@installer    required). It downloads DLSS 310.7.0, DLSS Ray Reconstruction 310.9.1 and the NGX core from
+@installer    required). It downloads DLSS and DLSS Ray Reconstruction 310.9.16 and the NGX core from
 @installer    official NVIDIA sources, checks SHA-256, and installs d4r/nvngx_dlss.dll, d4r/nvngx_dlssd.dll and
-@installer    d4r/ngx/_nvngx.dll. No sudo is needed. The driver archive is about 915 MiB; it is extracted,
+@installer    d4r/ngx/_nvngx.dll. No sudo is needed. The driver archive is about 988 MiB; it is extracted,
 @installer    never executed. Downloads are temporary. Run it again to check the files; differing existing
 @installer    DLLs are backed up before replacement.
 @installer    Verified copies are kept in ~/.cache/d4r/nvidia, so installing d4r in the next game needs no
@@ -294,8 +294,8 @@ sections 15 and 16).
 @full NVIDIA's code (listed in d4r/source/SOURCES.txt) are NVIDIA's property, are not covered by
 @full d4r's license, and are included by whoever distributes this zip, not by NVIDIA.
 
-@installer NVIDIA DLLs are downloaded by install.sh from NVIDIA/DLSS SDK 310.7.0 and 310.9.1 and driver
-@installer 596.36. The engine models install.sh builds from them in d4r/engine are NVIDIA's data, for your
+@installer NVIDIA DLLs are downloaded by install.sh from NVIDIA/DLSS SDK 310.9.16 and driver
+@installer 621.47. The engine models install.sh builds from them in d4r/engine are NVIDIA's data, for your
 @installer own use. d4r/tools/models/bin/glslangValidator is Khronos' glslang 16.6.0 (d4r/licenses).
 @installer The included kernels compiled from NVIDIA PTX remain NVIDIA's property and are not
 @installer covered by d4r's license. See d4r/source/SOURCES.txt for their provenance.

@@ -205,7 +205,7 @@ if [[ "$VARIANT" != clean ]]; then
     chmod +x "$STAGE/install.sh"
     # install.sh builds the engine's models from the downloaded DLLs (D4R_GLSLANG, D4R_GLSLANG_LICENSE)
     "$ROOT/scripts/stage_engine_kit.sh" "$STAGE/d4r"
-    # The downloader is pinned to DLSS 310.7.0: refuse mismatched release inputs.
+    # The downloader is pinned to DLSS 310.9.16: refuse mismatched release inputs.
     expected=$(sed -n "s/^DLSS_SHA256=//p" "$ROOT/install.sh")
     # hashed from stdin: sha256sum escapes a file name with a backslash (a Windows path) by prefixing the hash with "\"
     [[ "$(sha256sum < "$D4R_BUNDLE_DLSS" | cut -d' ' -f1)" == "$expected" ]] || {

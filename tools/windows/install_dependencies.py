@@ -19,21 +19,23 @@ import uuid
 
 PINS = {
     'dlss': ('nvngx_dlss.dll', 'dlss/nvngx_dlss.dll',
-             'https://raw.githubusercontent.com/NVIDIA/DLSS/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel/nvngx_dlss.dll',
-             '3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'),
+             'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlss.dll',
+             'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'),
     'dlssd': ('nvngx_dlssd.dll', 'rr/nvngx_dlssd.dll',
-              'https://raw.githubusercontent.com/NVIDIA/DLSS/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel/nvngx_dlssd.dll',
-              '4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80'),
+              'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlssd.dll',
+              'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'),
     'ngx': ('_nvngx.dll', 'ngx/_nvngx.dll', None,
-            '66767018c36b3bab46398dade3adf173daa3730fda75965689ea848c9bc4e79b'),
+            '2c951332a889fb33d73f7a1e5c0ce6096f3a2ba0a51acd1b9f3f396d6091b727'),
 }
 # Optional: AMD's FSR Ray Regeneration denoiser (FidelityFX SDK 2.3), only for [RayReconstruction] Backend = fsr.
 # AMD's file, never bundled; the same pin as scripts/windows/setup-fsr-rr.ps1.
 FSR_DENOISER = ('amd_fidelityfx_denoiser_dx12.dll', 'amd_fidelityfx_denoiser_dx12.dll',
                 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.3.0/Kits/FidelityFX/signedbin/amd_fidelityfx_denoiser_dx12.dll',
                 '48f1e5888ba6a0a3d59a98b9751e37c392b0f7b8c223d0082d5c1f40642879d3')
-DRIVER = ('https://us.download.nvidia.com/Windows/617.14/617.14-desktop-win10-win11-64bit-international-dch-whql.exe',
-          '63d3da5ed52547bf3fd86204bb9ea1455947b24e2aa2519f359126f9a6efe13f')
+DRIVER = ('https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe',
+          '8b85d8d1b3012b98b153fa7709e807656c44fdccf7ea470f68b02399cd8d7cd5')
+# The NGX core of the driver pinned before (617.14): DLSS runs the same with it, and a cached copy saves the 1 GB download
+NGX_EARLIER = ('66767018c36b3bab46398dade3adf173daa3730fda75965689ea848c9bc4e79b',)
 SEVENZIP = ('https://github.com/ip7z/7zip/releases/download/26.04/7zr.exe',
             '256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282')
 
@@ -232,10 +234,12 @@ def collect(cache, offline, fsr=False):
     assets = []
     for kind, (name, relative, url, expected) in PINS.items():
         cached = cache / 'nvidia' / name
+        if kind == 'ngx' and cached.is_file() and sha(cached) in NGX_EARLIER:
+            expected = sha(cached)
         if kind == 'ngx' and not (cached.is_file() and sha(cached) == expected):
             if offline:
-                raise RuntimeError('Missing or invalid offline NGX 617.14 core')
-            driver = verified_download(cache / 'nvidia-driver-617.14.exe', *DRIVER)
+                raise RuntimeError('Missing or invalid offline NGX 621.47 core')
+            driver = verified_download(cache / 'nvidia-driver-621.47.exe', *DRIVER)
             extractor = verified_download(cache / 'tools/7zr-26.04.exe', *SEVENZIP)
             with tempfile.TemporaryDirectory(prefix='d4r-ngx-') as work:
                 subprocess.run([str(extractor), 'e', '-y', '-o' + work, str(driver),
@@ -434,7 +438,7 @@ def main():
     if (args.install_fsr or args.enable_fsr or ini_selects_fsr(runtime)) and not (fsr_payload or native_fsr):
         parser.error("FSR Ray Regeneration needs this release's d4r/fsr payload (d4r_vkd3d_core.dll, amdxc64.dll); extract the complete ZIP")
     fsr = fsr_payload or native_fsr
-    if not args.yes and input('Download pinned DLSS/RR 310.9.1 and NGX 617.14 (~945 MiB archive)? [Y/n] ').strip().lower().startswith('n'):
+    if not args.yes and input('Download pinned DLSS/RR 310.9.16 and NGX 621.47 (~988 MiB archive)? [Y/n] ').strip().lower().startswith('n'):
         return
     result = transaction(runtime, collect(args.cache_root, args.offline, fsr), args.backup_root)
     print(json.dumps(result, indent=2))

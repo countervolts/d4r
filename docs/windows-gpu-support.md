@@ -51,7 +51,7 @@ proxy itself. Begin synchronously on an untested GPU:
 .\windows-game.ps1 -GameExe "D:\Games\Example\Game.exe" -NgxCore "C:\LocalDLLs\_nvngx.dll" -DlssDll "C:\LocalDLLs\nvngx_dlss.dll" -Preset 11 -ValidateOutput -CaptureExceptions
 ```
 
-The local DLLs must match the documented NGX version and DLSS 310.9.1 SHA256
+The local DLLs must match the documented NGX version and DLSS 310.9.16 SHA256
 in `package.json`. NVIDIA DLLs are never distributed. Retain the printed ZIP
 on failure. Async K and performance are subsequent gates; gfx1201-specific
 FP8, arithmetic and tuning experiments remain separate.

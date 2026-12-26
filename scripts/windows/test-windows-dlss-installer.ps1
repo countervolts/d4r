@@ -15,9 +15,9 @@ $NgxCore=(Get-Item -LiteralPath $NgxCore -ErrorAction Stop).FullName
 $DlssDll=(Get-Item -LiteralPath $DlssDll -ErrorAction Stop).FullName
 $DlssdDll=(Get-Item -LiteralPath $DlssdDll -ErrorAction Stop).FullName
 $expected=@{
-    '_nvngx.dll'='66767018c36b3bab46398dade3adf173daa3730fda75965689ea848c9bc4e79b'
-    'nvngx_dlss.dll'='3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'
-    'nvngx_dlssd.dll'='4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80'
+    '_nvngx.dll'='2c951332a889fb33d73f7a1e5c0ce6096f3a2ba0a51acd1b9f3f396d6091b727'
+    'nvngx_dlss.dll'='d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+    'nvngx_dlssd.dll'='b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'
 }
 $inputs=@{'_nvngx.dll'=$NgxCore;'nvngx_dlss.dll'=$DlssDll;'nvngx_dlssd.dll'=$DlssdDll}
 foreach($name in $inputs.Keys) {

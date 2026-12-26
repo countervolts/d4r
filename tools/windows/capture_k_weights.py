@@ -29,10 +29,10 @@ def main():
     args = parser.parse_args()
     if args.output.exists() or not args.output.is_relative_to((repo / 'build').resolve()):
         parser.error('use a fresh directory under ignored build/')
-    if sha(args.dlss) != '3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983':
-        parser.error('requires pinned SR 310.9.1')
-    if sha(args.core) != '66767018c36b3bab46398dade3adf173daa3730fda75965689ea848c9bc4e79b':
-        parser.error('requires pinned NGX core 617.14')
+    if sha(args.dlss) != 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e':
+        parser.error('requires pinned SR 310.9.16')
+    if sha(args.core) != '2c951332a889fb33d73f7a1e5c0ce6096f3a2ba0a51acd1b9f3f396d6091b727':
+        parser.error('requires pinned NGX core 621.47')
     args.output.mkdir(parents=True)
     capture = args.output / 'capture'
     env = {key: value for key, value in os.environ.items()

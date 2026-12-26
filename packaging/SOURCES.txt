@@ -78,9 +78,9 @@ Third-party software, unmodified or patched by d4r:
 @full zip, not by NVIDIA. NVIDIA's license does not permit redistributing it; do not share this zip:
 @full   d4r/nvngx_dlss.dll   NVIDIA DLSS Super Resolution library @DLSS_VERSION@
 @full   d4r/ngx/_nvngx.dll   NVIDIA NGX runtime from NVIDIA's Windows display driver, @NGX_VERSION@
-@installer NVIDIA DLLs are not bundled. install.sh downloads DLSS 310.7.0 from NVIDIA/DLSS
-@installer commit a291cc7d2cc642a51566f3dfd5376f635cd1b284, DLSS Ray Reconstruction 310.9.1 from commit
-@installer 374959484e79a640feaba44c93ac8cfb0a03f5b5 and _nvngx.dll from NVIDIA driver 596.36.
+@installer NVIDIA DLLs are not bundled. install.sh downloads DLSS 310.9.16 (Super Resolution and
+@installer Ray Reconstruction) from NVIDIA/DLSS commit 9981c6350dc58c0ce21f024fd65e31e851c31689
+@installer and _nvngx.dll from NVIDIA driver 621.47.
 @installer URLs and SHA-256 hashes are pinned in install.sh. NVIDIA license terms apply. The engine models
 @installer install.sh builds in d4r/engine hold values read from those DLLs: they are not part of this zip.
 @installer Included NVIDIA PTX-derived kernels (not covered by d4r licenses):

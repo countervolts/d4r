@@ -36,7 +36,7 @@ Install
    You get dxgi.dll, OptiScaler.ini, the OptiScaler folder, install.cmd, install.ps1, this file and a
    d4r folder. If the folder already has a dxgi.dll or OptiScaler.ini (another OptiScaler install), move
    those out of the way first.
-2. Double-click install.cmd. It downloads DLSS 310.7.0, DLSS Ray Reconstruction 310.9.1 and the NGX core
+2. Double-click install.cmd. It downloads DLSS and DLSS Ray Reconstruction 310.9.16 and the NGX core
    from official NVIDIA sources, checks their SHA-256, and installs d4r\nvngx_dlss.dll,
    d4r\nvngx_dlssd.dll and d4r\ngx\_nvngx.dll. The driver package is extracted, never executed. It then
    builds the engine's models in d4r\engine from those DLLs:
@@ -132,7 +132,7 @@ builder). d4r\source\SOURCES.txt says where each file comes from, and d4r\licens
 d4r is not affiliated with NVIDIA, AMD or the OptiScaler project, and is provided "as is", without
 warranty of any kind (GPL-3.0, sections 15 and 16).
 
-NVIDIA DLLs are downloaded by install.cmd from NVIDIA/DLSS SDK 310.7.0 and 310.9.1 and driver 596.36. The
+NVIDIA DLLs are downloaded by install.cmd from NVIDIA/DLSS SDK 310.9.16 and driver 621.47. The
 engine models install.cmd builds from them in d4r\engine are NVIDIA's data, for your own use: they must
 not be shared. The included kernels compiled from NVIDIA PTX remain NVIDIA's property and are not covered
 by d4r's license. See d4r\source\SOURCES.txt for their provenance.

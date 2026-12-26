@@ -57,9 +57,9 @@ integration, presets M/L runtime feature support, and preset timings remain unve
 
 ## NVIDIA runtime files
 
-The release includes `install.bat` plus `install-dlss.ps1`. It downloads SR and RR 310.9.1 from the pinned official
-NVIDIA/DLSS source, and the NGX core from NVIDIA driver 617.14. It verifies archive and DLL SHA256 values before
-changing the local d4r folder. The 991 MiB driver archive is extracted with pinned 7-Zip `7zr`; the driver installer
+The release includes `install.bat` plus `install-dlss.ps1`. It downloads SR and RR 310.9.16 from the pinned official
+NVIDIA/DLSS source, and the NGX core from NVIDIA driver 621.47. It verifies archive and DLL SHA256 values before
+changing the local d4r folder. The 988 MiB driver archive is extracted with pinned 7-Zip `7zr`; the driver installer
 never runs. Existing target DLLs are copied to `%LOCALAPPDATA%\d4r\backups` with a manifest of original paths and
 hashes. Verified files are cached under `%LOCALAPPDATA%\d4r\cache\nvidia`. The RR DLL is preparatory; RR inference is
 not connected to the Windows game shim.

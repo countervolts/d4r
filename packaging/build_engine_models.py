@@ -13,7 +13,7 @@ on ZLUDA (zluda\\), and the bridge (nvcuda.dll) saves what NGX uploads. The d4r 
 networks on RDNA3 and RDNA4, so a test frame takes seconds even with ZLUDA's cache empty (17 s for K on an RX 9070
 XT). On RDNA2 ZLUDA would compile K's, L's and M's network layers with emulated matrix products (minutes each), so
 their test frames run them as empty kernels (stub_network): only their launches are read.
-Ray Reconstruction (rr-d, rr-e, rr-f): everything comes from nvngx_dlssd.dll 310.9.1 itself, as on Linux (no test
+Ray Reconstruction (rr-d, rr-e, rr-f): everything comes from nvngx_dlssd.dll 310.9.16 itself, as on Linux (no test
 frame, no ZLUDA).
 The test frames run first, one at a time. Everything after them is compiling on the CPU: the models build side by side,
 as many as the free memory holds (room(); D4R_MODEL_JOBS sets the number, 1 builds them one after the other).
@@ -34,8 +34,8 @@ import tempfile
 import threading
 import time
 
-DLSS_SHA256 = 'be6e434a94ca32499515eb62ca0e6c274526055d568d0426e4c652dcdfb6ee6e'   # nvngx_dlss.dll 310.7.0
-DLSSD_SHA256 = '4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80'  # nvngx_dlssd.dll 310.9.1
+DLSS_SHA256 = 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'   # nvngx_dlss.dll 310.9.16
+DLSSD_SHA256 = 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'  # nvngx_dlssd.dll 310.9.16
 # model -> (preset, create flags, the dump the model is compiled from)
 FRAMES = {'k': (11, 0x4b), 'e': (5, 0xa), 'f': (6, 0xa), 'l': (12, 0x4b), 'm': (13, 0x4b)}
 RR_MODELS = ('rr-d', 'rr-e', 'rr-f')
@@ -689,11 +689,11 @@ def main():
     if rr_models:
         dlssd = runtime / 'nvngx_dlssd.dll'
         if not dlssd.is_file() or sha256(dlssd) != DLSSD_SHA256:
-            fail(f'Ray Reconstruction models need nvngx_dlssd.dll 310.9.1 in {runtime} (run install.ps1)')
+            fail(f'Ray Reconstruction models need nvngx_dlssd.dll 310.9.16 in {runtime} (run install.ps1)')
     dll = runtime / 'nvngx_dlss.dll'
     if sr_models:
         if not dll.is_file() or sha256(dll) != DLSS_SHA256:
-            fail(f'Super Resolution models need nvngx_dlss.dll 310.7.0 in {runtime} (run install.ps1)')
+            fail(f'Super Resolution models need nvngx_dlss.dll 310.9.16 in {runtime} (run install.ps1)')
         for required in ('ngx/_nvngx.dll', 'nvcuda.dll', 'zluda/nvcuda.dll', 'nvapi/nvapi64.dll'):
             if not (runtime / required).is_file():
                 fail(f'missing {runtime / required} (an incomplete d4r folder; extract the release again)')

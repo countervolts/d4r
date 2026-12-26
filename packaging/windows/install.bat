@@ -7,7 +7,7 @@ if not exist "%~dp0d4r\model-tools\python\python.exe" (
 if not "%~1"=="" goto arguments
 echo d4r will download the required NVIDIA DLSS files and NVIDIA driver archive.
 echo Releases with the FSR backend also download AMD's Ray Regeneration denoiser (14 MB).
-echo Driver archive is about 945 MiB (991 MB). It will only extract _nvngx.dll; it will not install or change drivers.
+echo Driver archive is about 988 MiB (1036 MB). It will only extract _nvngx.dll; it will not install or change drivers.
 choice /C YN /N /M "Continue? [Y/N] "
 if errorlevel 2 exit /b 0
 "%~dp0d4r\model-tools\python\python.exe" "%~dp0install-dependencies.py" --package-root "%~dp0." --yes

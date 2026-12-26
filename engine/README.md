@@ -125,7 +125,7 @@ A release's `install.sh` builds every model the shim loads, from the user's own 
 `d4r/tools/build-engine-models.sh` (`packaging/build_engine_models.sh`; `scripts/stage_engine_kit.sh` puts it and
 d4r's compilers, shaders, the D3D12 harness and glslang into the release):
 
-- Ray Reconstruction needs no capture. `nvngx_dlssd.dll` 310.9.1 holds presets D and E (the kernels and weights of
+- Ray Reconstruction needs no capture. `nvngx_dlssd.dll` 310.9.16 holds presets D and E (the kernels and weights of
   310.7) and F. `engine/rr/build_native_model.sh --dll DLL D|E OUT` and `engine/compile_rr2.py --dll DLL OUT
   --ptx-dir DIR` take the PTX from the DLL (`kernels/tools/extract_dlss_ptx.py`), the weights as before
   (`dll_weights.py`, `rr2_pack.py`) and what the capture used to supply from the DLL too: the argument-block

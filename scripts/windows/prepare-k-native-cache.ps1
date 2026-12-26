@@ -20,8 +20,8 @@ if(!$OutputDirectory.StartsWith($buildRoot,[StringComparison]::OrdinalIgnoreCase
     throw 'Private generated kernels must stay under ignored build/.'
 }
 if(Test-Path -LiteralPath $OutputDirectory){throw 'Use a new private cache directory.'}
-$expected='3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'
-if((Get-FileHash -LiteralPath $DlssDll).Hash.ToLowerInvariant() -ne $expected){throw 'Expected pinned DLSS SR 310.9.1.'}
+$expected='d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+if((Get-FileHash -LiteralPath $DlssDll).Hash.ToLowerInvariant() -ne $expected){throw 'Expected pinned DLSS SR 310.9.16.'}
 if(!$HipRoot){$HipRoot=Join-Path $repo '.tools/therock-10.2.0a20260929/_rocm_sdk_core'}
 if(!$EmitterRoot){$EmitterRoot=Join-Path $repo 'dist/zluda-windows-emitter'}
 $objects=@(Get-ChildItem -LiteralPath $NativeDirectory -Filter '*.hsaco' -File)

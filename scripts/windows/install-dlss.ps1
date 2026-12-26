@@ -28,13 +28,13 @@ foreach ($path in @($CacheRoot, $BackupRoot)) {
     }
 }
 
-$dlssUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel/nvngx_dlss.dll'
-$dlssHash = '3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'
-$dlssdUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel/nvngx_dlssd.dll'
-$dlssdHash = '4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80'
-$driverUrl = 'https://us.download.nvidia.com/Windows/617.14/617.14-desktop-win10-win11-64bit-international-dch-whql.exe'
-$driverHash = '63d3da5ed52547bf3fd86204bb9ea1455947b24e2aa2519f359126f9a6efe13f'
-$ngxHash = '66767018c36b3bab46398dade3adf173daa3730fda75965689ea848c9bc4e79b'
+$dlssUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlss.dll'
+$dlssHash = 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+$dlssdUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlssd.dll'
+$dlssdHash = 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'
+$driverUrl = 'https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe'
+$driverHash = '8b85d8d1b3012b98b153fa7709e807656c44fdccf7ea470f68b02399cd8d7cd5'
+$ngxHash = '2c951332a889fb33d73f7a1e5c0ce6096f3a2ba0a51acd1b9f3f396d6091b727'
 $sevenZipUrl = 'https://github.com/ip7z/7zip/releases/download/26.04/7zr.exe'
 $sevenZipHash = '256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282'
 
@@ -55,7 +55,7 @@ foreach ($required in @(@{kind='dlss'; hash=$dlssHash}, @{kind='dlssd'; hash=$dl
 }
 
 if (!$Yes) {
-    $answer = Read-Host 'Download DLSS 310.9.1, Ray Reconstruction 310.9.1, and NVIDIA NGX core from driver 617.14 (~945 MiB)? [Y/n]'
+    $answer = Read-Host 'Download DLSS 310.9.16, Ray Reconstruction 310.9.16, and NVIDIA NGX core from driver 621.47 (~988 MiB)? [Y/n]'
     if ($answer -match '^(?i)n') { Write-Host 'No files changed.'; exit 0 }
 }
 
@@ -98,7 +98,7 @@ try {
     $ngxCache = Join-Path $cacheNvidia '_nvngx.dll'
     $validCoreCache = (Test-Path -LiteralPath $ngxCache -PathType Leaf) -and
         (Get-Sha256 $ngxCache) -eq $ngxHash
-    if ($validCoreCache -and (Get-Item -LiteralPath $ngxCache).VersionInfo.FileVersion -ne '32.0.16.1714') {
+    if ($validCoreCache -and (Get-Item -LiteralPath $ngxCache).VersionInfo.FileVersion -ne '32.0.16.2147') {
         $validCoreCache = $false
     }
     if (!$validCoreCache) {
@@ -107,8 +107,8 @@ try {
             Move-Item -LiteralPath $ngxCache -Destination $bad
             Write-Warning "Moved invalid cache file to $bad"
         }
-        $driverPath = Join-Path $work 'nvidia-driver-617.14.exe'
-        Write-Host 'Downloading NVIDIA driver 617.14 (~945 MiB); installer will not run.'
+        $driverPath = Join-Path $work 'nvidia-driver-621.47.exe'
+        Write-Host 'Downloading NVIDIA driver 621.47 (~988 MiB); installer will not run.'
         Invoke-WebRequest -UseBasicParsing -Uri $driverUrl -OutFile $driverPath
         $driverActual = Get-Sha256 $driverPath
         if ($driverActual -ne $driverHash) { throw 'NVIDIA driver archive SHA256 mismatch; no runtime files changed.' }
@@ -174,7 +174,7 @@ try {
     } else {
         Write-Host 'All three NVIDIA DLLs already match their pinned hashes.'
     }
-    Write-Host 'Installed NVIDIA DLSS 310.9.1, Ray Reconstruction 310.9.1, and NGX 32.0.16.1714.'
+    Write-Host 'Installed NVIDIA DLSS 310.9.16, Ray Reconstruction 310.9.16, and NGX 32.0.16.2147.'
     Write-Host 'Files remain local under the applicable NVIDIA licenses; no binaries are bundled into d4r releases.'
     Write-Host 'This installer does not build local K/M/L or Ray Reconstruction model data.'
 } catch {

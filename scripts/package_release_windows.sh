@@ -36,8 +36,8 @@
 # The native kernels (scripts/stage_native_kernels.sh):
 #   D4R_ROCM_DIR     AMD HIP SDK with clang                             default: the newest C:/ROCm/<version>
 #   D4R_GPU_ARCHS    GPU targets                     default gfx1030-gfx1036, gfx1100-gfx1103, gfx1200, gfx1201
-#   D4R_BUNDLE_DLSS  nvngx_dlss.dll 310.7.0 (install.ps1's pin) for the texture kernels and the kernel manifest;
-#   D4R_BUNDLE_DLSSD nvngx_dlssd.dll 310.9.1 (install.ps1's pin) for the Ray Reconstruction texture kernels;
+#   D4R_BUNDLE_DLSS  nvngx_dlss.dll 310.9.16 (install.ps1's pin) for the texture kernels and the kernel manifest;
+#   D4R_BUNDLE_DLSSD nvngx_dlssd.dll 310.9.16 (install.ps1's pin) for the Ray Reconstruction texture kernels;
 #                    default: install.ps1's verified copies in %LOCALAPPDATA%\d4r\nvidia. Never packaged.
 #   D4R_BUNDLE_TEX   texture kernels, <target folder>/ and accuracy/<target folder>/: those it lacks are built into it
 #                    (default: a temporary folder; keep one to reuse the slow part between releases)

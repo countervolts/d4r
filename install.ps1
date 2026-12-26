@@ -22,13 +22,16 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is many times slower with its progress bar
 
 # The same pins as install.sh
-$DlssUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/a291cc7d2cc642a51566f3dfd5376f635cd1b284/lib/Windows_x86_64/rel/nvngx_dlss.dll'
-$DlssSha256 = 'be6e434a94ca32499515eb62ca0e6c274526055d568d0426e4c652dcdfb6ee6e'
-$DlssdUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel/nvngx_dlssd.dll'
-$DlssdSha256 = '4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80'
-$DriverUrl = 'https://us.download.nvidia.com/Windows/596.36/596.36-desktop-win10-win11-64bit-international-dch-whql.exe'
-$DriverSha256 = '4a1793d2bc7792f43270fe8286ec381ae24409fe29049dbe1eb8530ed89e19cf'
-$NgxSha256 = '0e3423b3b7afa1019c7ecac053a8408df8e5d9d9d904434705c6aaeacec02fef'
+$DlssUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlss.dll'
+$DlssSha256 = 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+$DlssdUrl = 'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlssd.dll'
+$DlssdSha256 = 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'
+$DriverUrl = 'https://us.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe'
+$DriverSha256 = '8b85d8d1b3012b98b153fa7709e807656c44fdccf7ea470f68b02399cd8d7cd5'
+$NgxSha256 = '2c951332a889fb33d73f7a1e5c0ce6096f3a2ba0a51acd1b9f3f396d6091b727'
+# The NGX cores of the drivers pinned before (596.36, 617.14): DLSS runs the same with them, and a copy that is already
+# here saves the 1 GB driver download
+$NgxEarlierSha256 = '0e3423b3b7afa1019c7ecac053a8408df8e5d9d9d904434705c6aaeacec02fef', '66767018c36b3bab46398dade3adf173daa3730fda75965689ea848c9bc4e79b'
 # The installer's own Python: python.org's embeddable build and numpy's wheel from PyPI, unmodified. The release has both
 # in d4r\python (scripts/package_release_windows.sh reads these pins)
 $PythonVersion = '3.14.8'
@@ -238,6 +241,7 @@ function Keep([string]$Path, [string]$Name) {
     Copy-Item -LiteralPath $Path -Destination (Join-Path $Nvidia "$Name.tmp") -Force
     Move-Item -LiteralPath (Join-Path $Nvidia "$Name.tmp") -Destination (Join-Path $Nvidia $Name) -Force
 }
+function Valid-Ngx([string]$Path) { foreach ($sum in @($NgxSha256) + $NgxEarlierSha256) { if (Valid $Path $sum) { return $true } }; $false }
 
 function Install-Dlls {
     $dlss = Join-Path $Runtime 'nvngx_dlss.dll'
@@ -245,39 +249,40 @@ function Install-Dlls {
     $ngx = Join-Path $Runtime 'ngx\_nvngx.dll'
     $needDlss = -not (Valid $dlss $DlssSha256)
     $needDlssd = -not (Valid $dlssd $DlssdSha256)
-    $needNgx = -not (Valid $ngx $NgxSha256)
+    $needNgx = -not (Valid-Ngx $ngx)
     if (-not $needDlss -and -not $needDlssd -and -not $needNgx) { Write-Host 'NVIDIA DLLs are already installed and verified.'; return }
     $dlssSource = if ($needDlss) { Cached 'nvngx_dlss.dll' $DlssSha256 } else { $null }
     $dlssdSource = if ($needDlssd) { Cached 'nvngx_dlssd.dll' $DlssdSha256 } else { $null }
-    $ngxSource = if ($needNgx) { Cached '_nvngx.dll' $NgxSha256 } else { $null }
+    $ngxCached = Join-Path $Nvidia '_nvngx.dll'
+    $ngxSource = if ($needNgx -and (Valid-Ngx $ngxCached)) { $ngxCached } else { $null }
     $size = 0
     if ($needDlss -and -not $dlssSource) { $size += 57 }
     if ($needDlssd -and -not $dlssdSource) { $size += 47 }
-    if ($needNgx -and -not $ngxSource) { $size += 915 }
+    if ($needNgx -and -not $ngxSource) { $size += 988 }
     if ($size -gt 0) {
         Write-Host "d4r needs NVIDIA's DLSS files, downloaded from NVIDIA under NVIDIA's license terms:"
-        Write-Host '  DLSS: https://github.com/NVIDIA/DLSS/blob/v310.9.1/LICENSE.txt'
+        Write-Host '  DLSS: https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt'
         Write-Host '  Driver: https://www.nvidia.com/en-us/drivers/nvidia-license/'
         if (-not (Ask "Download them now (~$size MiB, once: later installs use $Nvidia)?" $true)) {
             Fail 'Not downloaded. d4r needs these files; run the installer again when you want to install them.'
         }
     }
     if ($needDlss -and -not $dlssSource) {
-        Write-Host 'Downloading DLSS 310.7.0...'
+        Write-Host 'Downloading DLSS 310.9.16...'
         $dlssSource = Join-Path $Tmp 'nvngx_dlss.dll'
         Download $DlssUrl $dlssSource
         Verify $dlssSource $DlssSha256
         Keep $dlssSource 'nvngx_dlss.dll'
     }
     if ($needDlssd -and -not $dlssdSource) {
-        Write-Host 'Downloading DLSS Ray Reconstruction 310.9.1...'
+        Write-Host 'Downloading DLSS Ray Reconstruction 310.9.16...'
         $dlssdSource = Join-Path $Tmp 'nvngx_dlssd.dll'
         Download $DlssdUrl $dlssdSource
         Verify $dlssdSource $DlssdSha256
         Keep $dlssdSource 'nvngx_dlssd.dll'
     }
     if ($needNgx -and -not $ngxSource) {
-        Write-Host 'Downloading NVIDIA driver 596.36 (~915 MiB); extracting NGX without running the installer...'
+        Write-Host 'Downloading NVIDIA driver 621.47 (~988 MiB); extracting NGX without running the installer...'
         $driver = Join-Path $Tmp 'driver.exe'
         Download $DriverUrl $driver
         Verify $driver $DriverSha256

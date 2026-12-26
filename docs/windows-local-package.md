@@ -93,8 +93,8 @@ use v6 for the documented installer flow.
 
 Extract beside the game executable and run `install.bat`. The batch wrapper
 uses bundled isolated Python, without PowerShell, system Python or Git Bash.
-It installs pinned SR 310.9.1 at `d4r/dlss/nvngx_dlss.dll`, RR 310.9.1 at
-`d4r/rr/nvngx_dlssd.dll`, and 617.14 core at `d4r/ngx/_nvngx.dll`. Driver archive
+It installs pinned SR 310.9.16 at `d4r/dlss/nvngx_dlss.dll`, RR 310.9.16 at
+`d4r/rr/nvngx_dlssd.dll`, and 621.47 core at `d4r/ngx/_nvngx.dll`. Driver archive
 is only extracted, never executed. The Python installer retains the exact
 existing PowerShell installer URLs and SHA256 pins. Hash identity excludes old
 596.36 core fixtures.

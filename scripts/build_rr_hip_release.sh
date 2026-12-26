@@ -14,8 +14,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DLL="$(realpath "${1:?usage: build_rr_hip_release.sh NVNGX_DLSSD_DLL OUT_DIR}")"
 OUT="$(realpath -m "${2:?usage: build_rr_hip_release.sh NVNGX_DLSSD_DLL OUT_DIR}")"
-WANT=4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80   # nvngx_dlssd.dll 310.9.1, as install.sh
-[[ "$(sha256sum "$DLL" | cut -d' ' -f1)" == "$WANT" ]] || { echo "$DLL is not nvngx_dlssd.dll 310.9.1" >&2; exit 1; }
+WANT=b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee   # nvngx_dlssd.dll 310.9.16, as install.sh
+[[ "$(sha256sum "$DLL" | cut -d' ' -f1)" == "$WANT" ]] || { echo "$DLL is not nvngx_dlssd.dll 310.9.16" >&2; exit 1; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 rm -rf "$OUT"; mkdir -p "$OUT"

@@ -16,10 +16,10 @@ What you need
   The full release covers gfx1100-1103, gfx1150-1154 and gfx1200-1201; smaller ZIPs may cover a subset.
 - A DirectX 12 game without anti-cheat (OptiScaler injects a DLL; it can get an account banned).
 - NVIDIA DLSS files. The ZIP does not include them. Run install.bat to download official, pinned files.
-  It downloads DLSS SR 310.9.1, Ray Reconstruction 310.9.1, and extracts _nvngx.dll from the
-  official NVIDIA 617.14 driver without installing or changing the driver. SR is stored under d4r\dlss;
+  It downloads DLSS SR 310.9.16, Ray Reconstruction 310.9.16, and extracts _nvngx.dll from the
+  official NVIDIA 621.47 driver without installing or changing the driver. SR is stored under d4r\dlss;
   RR is stored separately under d4r\rr so SR startup cannot auto-load an RR feature. It needs internet access
-  and about 1 GiB temporary space. The driver archive and DLSS files are SHA256-verified.
+  and about 1.1 GiB temporary space. The driver archive and DLSS files are SHA256-verified.
   NVIDIA license terms apply. Files stay local and outside public d4r packages.
 
 Install

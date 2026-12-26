@@ -53,8 +53,8 @@ def main():
     args = parser.parse_args()
     if not args.output.is_relative_to((repo / 'build').resolve()):
         parser.error('derived models must stay under ignored build/')
-    if sha(args.dll) != '4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80':
-        parser.error('requires pinned NVIDIA RR 310.9.1 DLL')
+    if sha(args.dll) != 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee':
+        parser.error('requires pinned NVIDIA RR 310.9.16 DLL')
     if sha(args.glslang) != '9643709c02c83e26773f96b6a87f197ab2e84f78be0879ad8fb3619418b5d9ad':
         parser.error('requires pinned glslang 16.6.0 executable')
     env = os.environ.copy()

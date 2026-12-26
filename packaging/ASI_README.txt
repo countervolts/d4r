@@ -164,6 +164,6 @@ Licenses
 d4r is GPL-3.0-only and not affiliated with NVIDIA, AMD or the OptiScaler project. Third-party
 notices and sources are in d4r/licenses/ and d4r/source/SOURCES.txt. NVIDIA's files are downloaded
 from NVIDIA under its own terms, and the models built from them are for your own use only:
-  https://github.com/NVIDIA/DLSS/blob/v310.7.0/LICENSE.txt
+  https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt
   https://www.nvidia.com/en-us/drivers/nvidia-license/
 https://github.com/countervolts/d4r

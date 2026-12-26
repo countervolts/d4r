@@ -70,9 +70,9 @@ Third-party software, unmodified or patched by d4r:
                          FG is bundled but disabled by default.
 
 AMD's HIP runtime (amdhip64_7.dll), which ZLUDA runs on, is not bundled: AMD's Windows driver installs it.
-NVIDIA DLLs are not bundled. install.ps1 downloads DLSS 310.7.0 from NVIDIA/DLSS
-commit a291cc7d2cc642a51566f3dfd5376f635cd1b284, DLSS Ray Reconstruction 310.9.1 from commit
-374959484e79a640feaba44c93ac8cfb0a03f5b5 and _nvngx.dll from NVIDIA driver 596.36.
+NVIDIA DLLs are not bundled. install.ps1 downloads DLSS 310.9.16 (Super Resolution and
+Ray Reconstruction) from NVIDIA/DLSS commit 9981c6350dc58c0ce21f024fd65e31e851c31689
+and _nvngx.dll from NVIDIA driver 621.47.
 URLs and SHA-256 hashes are pinned in install.ps1. NVIDIA license terms apply. The engine models
 install.ps1 builds in d4r/engine hold values read from those DLLs: they are not part of this zip.
 Included NVIDIA PTX-derived kernels (not covered by d4r licenses):

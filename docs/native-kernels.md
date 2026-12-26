@@ -24,7 +24,7 @@ Kernels without a file in `DIR` are compiled from PTX as usual, so a partial set
 - The CUDA bridge serves a kernel only after NGX has loaded a module with one of the listed hashes.
 - It picks the KFD GPU with the most SIMDs, then selects that GPU's target folder. `D4R_GPU_ARCH` overrides the choice. On gfx12, `D4R_ZLUDA_WMMA_FP8_NATIVE=1` selects the `<arch>-fp8` folder.
 
-The release is built this way, with hashes from DLSS 310.7.0 and 310.9.1. The PTX of every replaced kernel is identical in those two versions.
+The release is built this way, with hashes from DLSS 310.9.16. The PTX of every replaced kernel is identical in 310.7.0, 310.9.1 and 310.9.16.
 
 ## Families
 
