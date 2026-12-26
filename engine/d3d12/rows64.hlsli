@@ -20,7 +20,7 @@ void rowWait(int first, int last, uint blocks, uint lane)
     if (lane < 4u && first + int(lane) <= last)
     {
         uint seen = 0u;
-        [loop] for (uint spin = 0u; spin < (1u << 16); ++spin)
+        [loop] for (uint spin = 0u; spin < (1u << 18); ++spin)
         {
             ROWS_BUFFER.InterlockedOr(ROW_AT(uint(first + int(lane))), 0u, seen);
             if (seen >= blocks) break;

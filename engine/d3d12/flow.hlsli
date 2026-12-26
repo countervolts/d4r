@@ -15,7 +15,7 @@
 #define FLOW_COLS FLOW_WORD(6)        // this layer's window columns
 #define FLOW_EPOCH FLOW_WORD(7)       // the frame, never 0
 #ifndef FLOW_SPINS
-#define FLOW_SPINS (1u << 15)
+#define FLOW_SPINS (1u << 18)
 #endif
 int2 flowRange(int c0, int shift, int size, uint mode)
 {
