@@ -194,7 +194,8 @@ Enabled = false
 ; EngineOnly: never load NVIDIA's NGX core (_nvngx.dll) or CUDA; run only on the engine. false (default) loads
 ; the core for the normal path and as fallback, and runs like this only when the core cannot be loaded. true implies the engine is on, needs its models (engine\k etc.)
 ; and the lifetime-aware VkD3DDir, and has no fallback: frames or features the engine cannot run leave the
-; game's own output and log why in d4r_nvngx.log. Under Proton this lets stock OptiScaler keep capturing the
+; game's own output and log why in d4r_nvngx.log. In Vulkan games a DLSS model that cannot run this way (E, F, or
+; M and L without VK_EXT_shader_float8) runs as K. Under Proton this lets stock OptiScaler keep capturing the
 ; game's DLSS inputs (Inputs.EnableDlssInputs with Hooks.HookOriginalNvngxOnly=false) without intercepting a
 ; core load, since d4r makes none. (D4R_ENGINE_ONLY)
 EngineOnly = false

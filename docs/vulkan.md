@@ -136,6 +136,10 @@ game's own `VkDevice`: the same `GameUpscaler` / `GameUpscalerM` adapters the D3
 There is no CPU staging, no CUDA evaluation and no host wait; the result belongs to the frame being recorded.
 `D4R_VULKAN_ENGINE=0` keeps the staging path. Anything the engine does not cover returns to the staging path,
 logged once as `native Vulkan engine (K|M|L): <reason>; feature N uses the staging path`.
+Engine-only mode (`[Engine] EngineOnly`, or an NGX core that did not load) has no staging path: a Super Resolution
+preset the engine cannot run (E, F, or M and L without `VK_EXT_shader_float8` or their model) runs K instead, logged as
+`native Vulkan engine: preset P cannot run in engine-only mode (<reason>); feature N runs K from frame F`. What K cannot run either
+keeps the game's own output.
 
 - Inputs are sampled through the caller's views in `SHADER_READ_ONLY_OPTIMAL` (`D4R_VULKAN_INPUT_GENERAL=1`
   for `GENERAL`); depth/stencil views get a depth-only view of their own. The output must be an RGBA16F (or,

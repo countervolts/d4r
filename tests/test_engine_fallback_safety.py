@@ -47,6 +47,17 @@ class EngineFallbackSafetyTest(unittest.TestCase):
         self.assertLess(failed, create)
         self.assertIn('feature->cudaFallbackFailed = true;', source)
 
+    def test_engine_only_vulkan_runs_k_for_presets_the_engine_lacks(self):
+        # Preset E in a Vulkan game with EngineOnly called NGX's CUDA functions, which that mode never loads (crash)
+        source = (ROOT / 'tools/d4r_vulkan_frontend.inl').read_text()
+        engine = source[source.index('static bool native_vk_engine('):]
+        refuse = engine[engine.index('auto refuse = '):engine.index('    };\n')]
+        self.assertIn('g.engineOnly && g_nativeVkEngineReady && !feature.rayReconstruction && feature.preset != 11', refuse)
+        self.assertLess(refuse.index('feature.preset = 11;'), refuse.index('return native_vk_engine(owner, cmd, p, result);'))
+        self.assertLess(refuse.index('return native_vk_engine('), refuse.index('feature.engineRefused = true;'))
+        evaluate = source[source.index('NgxResult NVSDK_NGX_VULKAN_EvaluateFeature('):]
+        self.assertLess(evaluate.index('if (g.engineOnly)'), evaluate.index('create_cuda_feature('))
+
 
 if __name__ == '__main__':
     unittest.main()

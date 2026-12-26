@@ -1365,10 +1365,22 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
     const uint32_t frame = feature.frame + 1;
     const bool presetM = feature.preset == 13 || feature.preset == 12, presetL = feature.preset == 12;
     const char* const name = feature.preset == 12 ? "L" : feature.preset == 13 ? "M" : "K";
+    // Only called before anything is recorded for this frame
     auto refuse = [&](const char* reason) {
+        // Engine-only mode has no staging path: a Super Resolution preset the engine cannot run (E, F, or an M/L without
+        // FP8 or its model) runs K rather than leaving the game without DLSS, as on native D3D12
+        if (g.engineOnly && g_nativeVkEngineReady && !feature.rayReconstruction && feature.preset != 11)
+        {
+            logf("native Vulkan engine: preset %u cannot run in engine-only mode (%s); feature %u runs K from frame %u",
+                 feature.preset, reason, feature.handle.Id, frame);
+            feature.preset = 11;
+            // M's or L's objects are destroyed once their recordings have run
+            if (owner.engine) g_nativeVkEngineRetired.push_back(std::move(owner.engine));
+            return native_vk_engine(owner, cmd, p, result);
+        }
         feature.engineRefused = true;
-        logf("native Vulkan engine (%s): %s; feature %u uses the staging path from frame %u", name, reason,
-             feature.handle.Id, frame);
+        logf("native Vulkan engine (%s): %s; feature %u %s from frame %u", name, reason, feature.handle.Id,
+             g.engineOnly ? "has no DLSS output (engine-only mode)" : "uses the staging path", frame);
         return false;
     };
     std::call_once(g_nativeVkEngineOnce, native_vk_engine_init);
