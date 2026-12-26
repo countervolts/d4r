@@ -1396,6 +1396,7 @@ struct FrameParams
 {
     float jitterX = 0, jitterY = 0, mvScaleX = 1, mvScaleY = 1, sharpness = 0;
     float preExposure = 1, exposureScale = 1, frameTime = 16.6f;
+    float mvOffsetX = 0, mvOffsetY = 0;     // what the game wants added to its vectors, in render pixels
     int reset = 0, invertX = 0, invertY = 0;
     unsigned int renderWidth = 0, renderHeight = 0;
     unsigned int colorBaseX = 0, colorBaseY = 0, depthBaseX = 0, depthBaseY = 0;

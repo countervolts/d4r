@@ -1584,6 +1584,8 @@ struct R2Engine
         putF(p, 444, model.gfx11 ? pj[1] / fh : pj[1] * (1.0f / fh));
         putF(p, 448, settings.motionScale[0] * (fiw / fr));
         putF(p, 452, settings.motionScale[1] * (fih / fh));
+        putF(p, 456, settings.motionOffset[0]);
+        putF(p, 460, settings.motionOffset[1]);
         put32(p, 464, (rst ? 256u : 0u) | (settings.roughnessPacked ? 65536u : 0u));
         put32(p, 568, (settings.depthInverted ? 1u : 0u) |
                           (images.specularHitDistance.resource || images.specularMotion.resource ? 256u : 0u) |
@@ -1619,6 +1621,8 @@ struct R2Engine
                 w[200] = layerMotion ? 1u : 0u;
                 putF(w, 296, settings.motionScale[0]);
                 putF(w, 300, settings.motionScale[1]);
+                putF(w, 304, settings.motionOffset[0]);
+                putF(w, 308, settings.motionOffset[1]);
             }
         }
         exposure.reset = rst ? 1u : 0u;

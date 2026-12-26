@@ -2127,10 +2127,12 @@ d4r::FrameSettings engine_k_settings(const Feature& feature, const FrameParams& 
     // (observed with MV.Scale 1: offset = jitter - previous jitter, the first frame's previous being 0).
     // The offset is added to the raw vector, before motionScale's own output-pixel conversion, so it carries
     // no extra output/render factor in either motion mode.
-    if ((feature.flags & 0x4) != 0 && p.mvScaleX != 0.0f && p.mvScaleY != 0.0f)
+    // MV.Offset (render pixels) is added with or without the flag.
+    if (p.mvScaleX != 0.0f && p.mvScaleY != 0.0f)
     {
-        settings.motionOffset[0] = (p.jitterX - feature.engineJitter[0]) / p.mvScaleX;
-        settings.motionOffset[1] = (p.jitterY - feature.engineJitter[1]) / p.mvScaleY;
+        const bool jittered = (feature.flags & 0x4) != 0;
+        settings.motionOffset[0] = (p.mvOffsetX + (jittered ? p.jitterX - feature.engineJitter[0] : 0.0f)) / p.mvScaleX;
+        settings.motionOffset[1] = (p.mvOffsetY + (jittered ? p.jitterY - feature.engineJitter[1] : 0.0f)) / p.mvScaleY;
     }
     settings.reset = p.reset != 0 || first;
     settings.depthInverted = (feature.flags & 0x8) != 0;

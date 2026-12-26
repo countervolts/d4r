@@ -817,14 +817,15 @@ inline float cut_to_half(float value)
     const float nearest = half_to_float(bits);
     return std::fabs(nearest) > std::fabs(value) ? half_to_float(static_cast<uint16_t>(bits - 1)) : nearest;
 }
-// MVJittered (creation flag 4): NGX adds the change of the jitter, in render pixels, to the game's vectors. Its kernels get that
-// change cut to binary16, over MV.Scale, and cut again; the first frame's previous jitter is 0. Without the flag there is none.
+// NGX adds MV.Offset, in render pixels, to the game's vectors, and with MVJittered (creation flag 4) the change of the jitter, cut
+// to binary16. Its kernels get the sum over MV.Scale, cut again; the first frame's previous jitter is 0.
 inline void jittered_motion_offset(const Feature& feature, const FrameParams& p, const float (&previous)[2], float (&offset)[2])
 {
-    if ((feature.flags & 0x4) == 0 || p.mvScaleX == 0.0f || p.mvScaleY == 0.0f)
+    const bool jittered = (feature.flags & 0x4) != 0;
+    if ((!jittered && p.mvOffsetX == 0.0f && p.mvOffsetY == 0.0f) || p.mvScaleX == 0.0f || p.mvScaleY == 0.0f)
         return;
-    offset[0] = cut_to_half(cut_to_half(p.jitterX - previous[0]) / p.mvScaleX);
-    offset[1] = cut_to_half(cut_to_half(p.jitterY - previous[1]) / p.mvScaleY);
+    offset[0] = cut_to_half((p.mvOffsetX + (jittered ? cut_to_half(p.jitterX - previous[0]) : 0.0f)) / p.mvScaleX);
+    offset[1] = cut_to_half((p.mvOffsetY + (jittered ? cut_to_half(p.jitterY - previous[1]) : 0.0f)) / p.mvScaleY);
 }
 
 // The render size a D3D12 engine for presets M and L is made for: the one the feature was created with (NGX's maximum) until
@@ -1523,6 +1524,8 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
     s.jitter[1] = p.jitterY;
     s.motionScale[0] = p.mvScaleX;
     s.motionScale[1] = p.mvScaleY;
+    if (every)
+        jittered_motion_offset(feature, p, feature.engineJitter, s.motionOffset);
     s.preExposure = p.preExposure;
     s.frameTimeMs = p.frameTime;
     s.reset = p.reset != 0 || !feature.engineDx || feature.engineHistoryLost;
@@ -1698,6 +1701,8 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         logf("engine backend (D3D12 RR): feature %u records again at frame %u (history restarted, render %ux%u)",
              feature.handle.Id, frame, p.renderWidth, p.renderHeight);
     feature.engineHistoryLost = false;
+    feature.engineJitter[0] = p.jitterX;
+    feature.engineJitter[1] = p.jitterY;
     if (frame <= 3)
         logf("engine frame %u recorded on D3D12, RR preset %c", frame, char('D' + feature.preset - 4));
     return true;

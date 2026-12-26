@@ -2387,6 +2387,8 @@ NgxResult evaluate_unlocked(ID3D12GraphicsCommandList* list, const NgxHandle* ha
     p.jitterY = get_float_or(parameters, "Jitter.Offset.Y", 0.0f);
     p.mvScaleX = get_float_or(parameters, "MV.Scale.X", 1.0f);
     p.mvScaleY = get_float_or(parameters, "MV.Scale.Y", 1.0f);
+    p.mvOffsetX = get_float_or(parameters, "MV.Offset.X", 0.0f);
+    p.mvOffsetY = get_float_or(parameters, "MV.Offset.Y", 0.0f);
     p.sharpness = get_float_or(parameters, "Sharpness", 0.0f);
     p.preExposure = get_float_or(parameters, "DLSS.Pre.Exposure", 1.0f);
     p.exposureScale = get_float_or(parameters, "DLSS.Exposure.Scale", 1.0f);

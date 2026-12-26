@@ -196,7 +196,7 @@ class JitteredVectorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.got = run_host('#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n#include <initializer_list>\n'
-                           'struct Feature { unsigned flags; };\nstruct FrameParams { float jitterX, jitterY, mvScaleX, mvScaleY; };\n' +
+                           'struct Feature { unsigned flags; };\nstruct FrameParams { float jitterX, jitterY, mvScaleX, mvScaleY, mvOffsetX = 0, mvOffsetY = 0; };\n' +
                            '\n'.join(definition_body(SHIM, 'inline ' + head) for head in
                                      ('uint16_t float_to_half(', 'float half_to_float(', 'float cut_to_half(', 'void jittered_motion_offset(')) + r'''
 int main() {
@@ -216,6 +216,11 @@ int main() {
     jittered_motion_offset(Feature{4}, p, previous, with);
     jittered_motion_offset(Feature{0x4b & ~4u}, p, previous, without);
     jittered_motion_offset(Feature{4}, FrameParams{1, 1, 0, 1}, previous, scaleless);
+    float both[2] = {0, 0}, own[2] = {0, 0};
+    const FrameParams moved{-.3f, .4f, -1280.f, 720.f, .7f, -1.3f};
+    jittered_motion_offset(Feature{4}, moved, previous, both);
+    jittered_motion_offset(Feature{0}, moved, previous, own);
+    std::printf("both %a %a\nown %a %a\n", both[0], both[1], own[0], own[1]);
     std::printf("offset %a %a\nwithout %a %a\nscaleless %a %a\n", with[0], with[1], without[0], without[1], scaleless[0], scaleless[1]);
 }
 ''')
@@ -230,6 +235,10 @@ int main() {
             return np.float32(np.nextafter(h, np.float16(0)) if abs(float(h)) > abs(float(v)) else h)
         f = np.float32
         self.assertEqual(self.got['offset'], [float(cut(cut(f(-.3) - f(.25)) / f(-1280))), float(cut(cut(f(.4) - f(-.125)) / f(720)))])
+        # MV.Offset, with and without the jitter's change
+        self.assertEqual(self.got['both'], [float(cut((f(.7) + cut(f(-.3) - f(.25))) / f(-1280))),
+                                            float(cut((f(-1.3) + cut(f(.4) - f(-.125))) / f(720)))])
+        self.assertEqual(self.got['own'], [float(cut(f(.7) / f(-1280))), float(cut(f(-1.3) / f(720)))])
         self.assertEqual(self.got['without'] + self.got['scaleless'], [0] * 4)
 
 

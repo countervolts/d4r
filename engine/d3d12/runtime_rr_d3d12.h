@@ -62,6 +62,7 @@ struct ExternalNetworkRr
 struct RFrameSettings
 {
     float jitter[2] = {0, 0}, motionScale[2] = {1, 1};
+    float motionOffset[2] = {0, 0}; // render pixels = (vector + motionOffset) * motionScale; preset F on RDNA 4 only
     float preExposure = 1, frameTimeMs = 16.666667f;
     bool reset = false, depthInverted = false, hardwareDepth = false, roughnessPacked = false;
     float worldToView[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
