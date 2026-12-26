@@ -1153,6 +1153,7 @@ const char* fsr_rr_denial_reason();
 void fsr_rr_prepare_runtime();
 d4r::dx::RModel* native_engine_rr(unsigned preset);
 bool native_engine_rr_present(unsigned preset);
+bool native_engine_rr_reads_every_guide(unsigned preset); // preset F's stages for RDNA 4
 bool native_engine_rr_fast_offered();
 std::string rr_model_directory(int slot);
 bool engine_requested();
@@ -1907,6 +1908,7 @@ struct Feature
     uint32_t engineRectMisses = 0;
     bool engineHistoryLost = false;
     bool engineFrameSkipped = false; // this frame was skipped for an uncovered texture (not a failure of the feature)
+    bool engineGuideLeftOut = false; // an optional guide could not be used (logged once)
     uint32_t evaluatedFrames = 0; // worker only
     // D4R_ENGINE: d4r's own inference, recorded into the game's command lists (game thread only). Recorded
     // lists retain `resources`, so this is destroyed only once the GPU has finished with them.

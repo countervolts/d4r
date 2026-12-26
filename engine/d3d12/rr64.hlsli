@@ -23,7 +23,9 @@ float4 bias(uint at) { return asfloat(weights.Load4(4u * cb + at)); }
 
 // ---------------------------------------------------------------- the window (rr2_win.glsl)
 uint inter(uint j) { return (j & ~31u) | (((j & 31u) >> 2) << 1) | (j & 1u) | (((j >> 1) & 1u) << 4); }
-int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
+// (a level of six tokens or fewer has windows that reach past its mirror image too: they get its last token, as NVIDIA's
+// kernels give them)
+int mirror(int v, int n) { v = abs(v); return int(min(uint(min(v, 2 * n - 2 - v)), uint(n - 1))); }
 #define WIN_LX ((col & 1u) | ((col >> 2) << 1))
 #define WIN_LY (col & 2u)
 #define WIN_DY(wv) (((wv) & 1u) + 4u * ((wv) >> 1))

@@ -11,7 +11,11 @@ namespace d4r::dx
 struct RFrameImages
 {
     FrameTexture color, motion, depth, normals, roughness, diffuseAlbedo, specularAlbedo;
+    // Optional inputs, no resource where the game gives none. NGX has one place for DLSSD.ColorBeforeFog and
+    // DLSSD.ScreenSpaceSubsurfaceScatteringGuide (subsurfaceGuide; the fog's wins), and GBuffer.SpecularMvec
+    // (specularMotion) wins over the hit distance.
     FrameTexture specularHitDistance, disocclusionMask, subsurfaceGuide, colorBeforeParticles;
+    FrameTexture specularMotion, depthOfFieldGuide, colorBeforeTransparency, responsivityMask;  // preset F on RDNA 4 only
 };
 // The network run by something else on its own queue (d3d12/hip_net_rr.h, the native HIP rr stages): the engine
 // records only its front (parameters, reset, exposure, encoder 0) and its back (the output stage for D/E; decoder 0's

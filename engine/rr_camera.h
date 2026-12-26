@@ -1,4 +1,4 @@
-// Preset D/E camera transforms in NGX 310.7's single-precision operation order.
+// The camera transforms of Ray Reconstruction's presets D, E and F in NGX 310.7's single-precision operation order.
 // Keeping the inversions and reprojection products matters: their near-zero residues feed specular motion history.
 #pragma once
 #include <array>

@@ -333,6 +333,18 @@ static uint2 flowWindow;
 """)
 
 
+def nearest_by_hand(glsl_text):
+    """The particle layer (the downsampler's texture 208) is the one point sampled image read at a position between texels.
+    NVIDIA's kernel gets a position rounded to 1/256 of a texel; AMD's texture unit cuts it off instead, so a position just
+    short of the next texel (render 987, output 1452: 276.999) gave the texel before, a seam in the picture. The layer covers
+    the render size (arguments 96 and 100, less one)."""
+    text,found=re.subn(r'textureLod\(T208, (vec2\(\w+, \w+\)), \w+\)',r'nearest208(\1)',glsl_text)
+    after=re.search(r'^uint PARAM32\(uint o\).*\n',text,re.M)
+    if found!=2 or not after:raise ValueError('the downsampler with a particle layer reads its texture 208 in another way than expected')
+    return text[:after.end()]+('vec4 nearest208(vec2 uv) { const ivec2 n = ivec2(PARAM32(96u), PARAM32(100u)) + 1; '
+                               'return texelFetch(T208, clamp(ivec2(floor(uv * vec2(n) + 0.001953125)), ivec2(0), n - 1), 0); }\n')+text[after.end():]
+
+
 def build_f(model, output, lines, compiler):
     import numpy as np
     from d3d12 import rr2_native_opt, rr2_pixel_opt
@@ -462,6 +474,7 @@ def build_f(model, output, lines, compiler):
         # word after it, which the runtime appends (and the sidecar declares).
         guard=args+4 if phased else args
         source=source_of(shader,name)
+        if is_win and name=='downp' and not f_exact:source=nearest_by_hand(source)
         blob=(model/weight).read_bytes() if weight!='-' else b''
         tiled=tiled_weights(source,blob)
         if tiled and len(blob)%256:raise ValueError('unaligned F weight tiles')

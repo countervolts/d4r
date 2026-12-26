@@ -506,7 +506,8 @@ struct REngine::Impl
 REngine::REngine(RModel &model, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool shareArena)
     : impl(std::make_unique<Impl>(*model.impl))
 {
-    if (rw < 64 || rh < 64 || rw > ow || rh > oh || ow > 16384 || oh > 16384)
+    const uint32_t least = model.impl->f && !model.gfx11() ? 1 : 64;    // (RDNA 4's F follows NVIDIA's at every size)
+    if (rw < least || rh < least || rw > ow || rh > oh || ow > 16384 || oh > 16384)
         throw std::runtime_error("unsupported RR dimensions");
     model.upload();
     auto &e = *impl;

@@ -473,6 +473,8 @@ static d4r::dx::RModel* native_engine_rr_fast()
     return g_engineDx.rrModel[3].get();
 }
 
+bool native_engine_rr_reads_every_guide(unsigned preset) { return preset == 6 && rdna4_installed(); }
+
 d4r::dx::RModel* native_engine_rr(unsigned preset)
 {
     if(preset<4 || preset>6) return nullptr;
@@ -1441,6 +1443,13 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         specular = get_resource(parameters, "GBuffer.SpecularAlbedo");
     if (!normals || !roughness || !diffuse || !specular)
         return refuse("missing required RR guides");
+    // Preset F's stages for RDNA 4 read every guide that NVIDIA's do. NGX has one place for the fog's and the subsurface guide; the
+    // fog's wins
+    const bool every = model->preset() == 6 && !model->gfx11();
+    auto spare = [&](const char *name) { return every ? get_resource(parameters, name) : nullptr; };
+    ID3D12Resource *fogOrSubsurface = spare("DLSSD.ColorBeforeFog");
+    if (!fogOrSubsurface)
+        fogOrSubsurface = get_resource(parameters, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide");
     auto inputState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_INPUT_STATE", 0x40));
     auto depthState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_DEPTH_STATE", 0x40));
     auto outputState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_OUTPUT_STATE", 0x8));
@@ -1450,6 +1459,7 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         d4r::dx::GameTexture *texture;
         D3D12_RESOURCE_STATES state;
         const char *plane;
+        bool spare = false; // left out where it cannot be read or does not cover the render size
     };
     Source sources[] = {
         {color, &game.color, inputState, "color"},
@@ -1461,8 +1471,12 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         {specular, &game.specularAlbedo, inputState, "specular albedo"},
         {get_resource(parameters, "DLSSD.SpecularHitDistance"), &game.specularHitDistance, inputState, "specular hit distance"},
         {get_resource(parameters, "DLSS.DisocclusionMask"), &game.disocclusionMask, inputState, "disocclusion mask"},
-        {get_resource(parameters, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide"), &game.subsurfaceGuide, inputState, "subsurface guide"},
+        {fogOrSubsurface, &game.subsurfaceGuide, inputState, "fog or subsurface guide", every},
         {get_resource(parameters, "DLSSD.ColorBeforeParticles"), &game.colorBeforeParticles, inputState, "color before particles"},
+        {spare("GBuffer.SpecularMvec"), &game.specularMotion, inputState, "specular motion", true},
+        {spare("DLSSD.DepthOfFieldGuide"), &game.depthOfFieldGuide, inputState, "depth of field guide", true},
+        {spare("DLSSD.ColorBeforeTransparency"), &game.colorBeforeTransparency, inputState, "color before transparency", true},
+        {spare("DLSSD.ResponsivityMask"), &game.responsivityMask, inputState, "responsivity mask", true},
         {output, &game.output, outputState, "output"}};
     for (auto &source : sources)
     {
@@ -1472,13 +1486,23 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         if (source.texture == &game.output)
             continue;
         const char *why = nullptr;
-        if (!d4r::dx::gameInputTexture(g.device, *source.texture, &why))
+        const bool readable = d4r::dx::gameInputTexture(g.device, *source.texture, &why);
+        if (!readable && !source.spare)
             return refuse(why);
         // An input larger than the render size is read from its origin (Unreal Engine pads its targets: 2295x961 in
         // 2296x964). A smaller one is a per-frame state (a resolution or menu change, issue #71): skip only this frame
         // and restart the history on the next, as the SR path does (#66), instead of ending the feature.
         D3D12_RESOURCE_DESC desc;
         source.resource->GetDesc(&desc);
+        if (source.spare && (!readable || desc.Width < p.renderWidth || desc.Height < p.renderHeight))
+        {
+            *source.texture = {};
+            if (!std::exchange(feature.engineGuideLeftOut, true))
+                logf("engine backend (D3D12 RR): feature %u: the %s texture (%llux%u, format %d) is left out: %s", feature.handle.Id,
+                     source.plane, static_cast<unsigned long long>(desc.Width), desc.Height, int(desc.Format),
+                     readable ? "smaller than the render size" : why);
+            continue;
+        }
         if (desc.Width < p.renderWidth || desc.Height < p.renderHeight)
             return engine_dx_skip_uncovered(feature, " RR", source.plane, 0, 0, p.renderWidth, p.renderHeight, desc,
                                             frame);

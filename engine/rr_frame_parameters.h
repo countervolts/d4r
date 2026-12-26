@@ -129,6 +129,41 @@ void putMat(std::vector<uint8_t> &p, uint32_t offset, const Mat4 &m)
     for (int i = 0; i < 16; ++i)
         putF(p, offset + 4 * i, static_cast<float>(m[i]));
 }
+// The camera's six matrices as NGX has them, to the last bit, from `at` on in an argument block (preset F's on RDNA 4's D3D12
+// driver): the previous frame's view times projection with this frame's camera as the origin, the projection, the projection
+// with the jitter, the inverse of this frame's view times projection, and the inverse and the previous one composed with the
+// render viewport (NDC <-> render pixels, y down). A frame without a history takes its own camera for the previous one.
+template <class S>
+void putCamera(std::vector<uint8_t> &p, uint32_t at, const S &settings, bool reset, float width, float height,
+               rr_camera::Matrix &previousView, rr_camera::Matrix &previousClip)
+{
+    rr_camera::Matrix view, clip;
+    for (int i = 0; i < 16; ++i)
+    {
+        view[i] = settings.worldToView[i];
+        clip[i] = settings.viewToClip[i];
+    }
+    if (reset)
+    {
+        previousView = view;
+        previousClip = clip;
+    }
+    const auto camera = rr_camera::transforms(view, clip, previousView, previousClip, width, height);
+    auto jittered = clip;
+    jittered[8] += (settings.jitter[0] + settings.jitter[0]) / width;
+    jittered[9] -= (settings.jitter[1] * 2.0f) / height;
+    const rr_camera::Matrix *matrices[] = {&camera.previousClip, &clip,
+                                           &jittered,            &camera.inverseClip,
+                                           &camera.inversePixels, &camera.previousPixels};
+    for (const auto *matrix : matrices)
+        for (float value : *matrix)
+        {
+            putF(p, at, value);
+            at += 4;
+        }
+    previousView = view;
+    previousClip = clip;
+}
 
 template <class E, class I, class S> void setRRParameters(E &e, const I &images, const S &settings)
 {

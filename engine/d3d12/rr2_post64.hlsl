@@ -76,7 +76,7 @@ float3 history(float2 p, float w, float2 mid, float2 inv, float3 cur, float scal
 {
     const float2 far = abs(p - mid) - mid;   // mid < 0: no history
     const float2 q = floor(p - 0.5) + 0.5;
-    const float2 f = p - q, g = 1.0 - f, fg = -0.5 * f * g;
+    const float2 f = saturate(p - q), g = 1.0 - f, fg = -0.5 * f * g;   // (a motion that is not a number: the first texel)
     const float2 w0 = fg * g, w3 = fg * f, wm = 1.0 - fg;   // (w0 + w3 = fg)
     const float2 c = q * inv, at = mad(mad(fg, 0.93 - 1.86 * f, f), inv, c), a0 = c - inv, a3 = mad(2.0, inv, c);
     const float n = w / mad(wm.y, -wm.x, wm.x + wm.y);      // the five weights' sum

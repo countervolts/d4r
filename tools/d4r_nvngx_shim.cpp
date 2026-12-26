@@ -2235,6 +2235,9 @@ static void log_guides(Feature& feature, void* parameters, uint32_t frame)
     static const char* const read[] = {"GBuffer.Normals", "GBuffer.Roughness", "DLSS.Input.DiffuseAlbedo",
         "GBuffer.DiffuseAlbedo", "DLSS.Input.SpecularAlbedo", "GBuffer.SpecularAlbedo", "DLSSD.SpecularHitDistance",
         "DLSS.DisocclusionMask", "DLSSD.ScreenSpaceSubsurfaceScatteringGuide", "DLSSD.ColorBeforeParticles"};
+    static const char* const spare[] = {"GBuffer.SpecularMvec", "DLSSD.ColorBeforeFog", "DLSSD.DepthOfFieldGuide",
+        "DLSSD.ColorBeforeTransparency", "DLSSD.ResponsivityMask"};
+    const bool every = feature.rayReconstruction && native_d3d12_requested() && native_engine_rr_reads_every_guide(feature.preset);
     std::string used, unused;
     auto add = [&](const char* name) {
         ID3D12Resource* const resource = get_resource(parameters, name);
@@ -2247,6 +2250,8 @@ static void log_guides(Feature& feature, void* parameters, uint32_t frame)
         bool known = std::strcmp(name, "ExposureTexture") == 0 && !feature.rayReconstruction;
         for (const char* const n : read)
             known = known || (feature.rayReconstruction && std::strcmp(n, name) == 0);
+        for (const char* const n : spare)
+            known = known || (every && std::strcmp(n, name) == 0);
         (known ? used : unused) += text;
     };
     for (const AuxInput& input : kAuxInputs)

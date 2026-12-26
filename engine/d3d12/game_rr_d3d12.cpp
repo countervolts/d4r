@@ -200,7 +200,11 @@ void GameDenoiser::record(ID3D12GraphicsCommandList *list, const GameFrameR &fra
                                    &frame.specularHitDistance,
                                    &frame.disocclusionMask,
                                    &frame.subsurfaceGuide,
-                                   &frame.colorBeforeParticles};
+                                   &frame.colorBeforeParticles,
+                                   &frame.specularMotion,
+                                   &frame.depthOfFieldGuide,
+                                   &frame.colorBeforeTransparency,
+                                   &frame.responsivityMask};
     for (auto *t : inputs)
     {
         if (t->resource && t->resource == frame.output.resource)
@@ -260,7 +264,11 @@ void GameDenoiser::record(ID3D12GraphicsCommandList *list, const GameFrameR &fra
                         view(frame.specularHitDistance),
                         view(frame.disocclusionMask),
                         view(frame.subsurfaceGuide),
-                        view(frame.colorBeforeParticles)};
+                        view(frame.colorBeforeParticles),
+                        view(frame.specularMotion),
+                        view(frame.depthOfFieldGuide),
+                        view(frame.colorBeforeTransparency),
+                        view(frame.responsivityMask)};
     // a capture that starts from a reset replays bit for bit offline
     const bool capturing = g.armed();
     RFrameSettings settings = frame.settings;
@@ -296,7 +304,8 @@ void GameDenoiser::record(ID3D12GraphicsCommandList *list, const GameFrameR &fra
             capture->meta += "\n";
         }
         const char *names[] = {"color",    "depth",       "motion",       "normals", "roughness", "diffuse",
-                               "specular", "hitdistance", "disocclusion", "sss",     "particles"};
+                               "specular", "hitdistance", "disocclusion", "sss",     "particles",
+                               "reflectionmotion", "depthoffield", "beforetransparency", "responsivity"};
         static_assert(std::size(names) == std::size(inputs));
         for (size_t i = 0; i < std::size(inputs); ++i)
             Impl::copy(list, *capture, names[i], inputs[i]->resource, inputs[i]->state, inputs[i]->format);

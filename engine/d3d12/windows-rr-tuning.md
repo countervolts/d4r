@@ -62,6 +62,36 @@ fresh parameter object, and exposes the native RR optimal-settings callback.
 Network timings retain the D/E replay format: decoder intervals combine both
 kernels; `hkpn` means F's complete post/down/pooled reconstruction interval.
 
+## Preset F against NVIDIA's kernels (RDNA 4, 2026-12-26)
+
+F's feedback makes any difference grow: NVIDIA's own kernels on two machines (an RTX card, ZLUDA) are 40 to 60 dB apart after a
+few frames. That is as close as a picture can come, and F comes that close on RDNA 4 with every input now. Median of the sequences'
+PSNR against NVIDIA's kernels through ZLUDA (tone-mapped), and the lowest one:
+
+| | before | now |
+|---|---:|---:|
+| 6 sequences recorded in games and samples | 46.6 (44.3) | 47.6 (45.6) |
+| 40 random sequences, with every guide that F reads | 29.3 (17.5) | 48.7 (41.2) |
+
+RX 9070 XT at default clocks, Performance mode, `EvaluateFeature` in a game's list (measured as in `windows-k-tuning.md`): 1.28,
+2.18 and 5.07 ms at 1080p, 1440p and 4K output, before 1.34, 2.28 and 5.12. NVIDIA gives 1.59, 2.72 and 5.84 for an RTX 5070.
+
+What was different, all of it for RDNA 4 only (`!RModel::gfx11()`); a model for RDNA 3 keeps the numbers it was checked with:
+- **Odd outputs.** Every size of the output passes follows from the output rounded up to even: the reconstruction is 1.5 times that,
+  its half and quarter resolution are rounded up again. Render sizes under 64 are no longer refused.
+- **Guides that were not read:** `GBuffer.SpecularMvec` (it wins over the hit distance), `DLSSD.ColorBeforeFog` (it wins over the
+  subsurface guide, whose place it shares), `DLSSD.DepthOfFieldGuide`, `DLSSD.ColorBeforeTransparency` and `DLSSD.ResponsivityMask`.
+  One that cannot be read, or is smaller than the render size, is left out and logged. F reads no other optional input.
+- **The camera** in NGX's single-precision order (`../rr_camera.h`), to the last bit: what is left of its products where nothing
+  moves reaches the reflections' history. A reset keeps the previous frame's jitter.
+- **The particle layer** is sampled at positions between texels. NVIDIA rounds them to 1/256 of a texel, AMD's texture unit cuts
+  them off, which gave the texel before at some ratios: a seam (`compile_rr_dxil.py nearest_by_hand`).
+- **Values out of range.** NVIDIA's conversions to FP8 saturate. The network's do not here (that costs 5 to 24 %), and one infinite
+  texel blackened the picture. The input stage limits what it reads to where NVIDIA's result no longer changes instead.
+
+Not copied, because NVIDIA's own picture breaks there: an infinite colour or colour before transparency, a disocclusion mask of NaN,
+infinity or -1, infinite guides. A changed render size resets the history at once here, one frame later there.
+
 ## Preset F: throughput-first results
 
 F batches FP8 encodes and binary16 RNE conversions, removes redundant codec

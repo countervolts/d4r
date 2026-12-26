@@ -438,6 +438,8 @@ struct R2Engine
     R2Model &model;
     ID3D12Device *device;
     uint32_t rw, rh, ow, oh, w0, h0, iw, ih, cw, ch, qw, qh;
+    uint32_t ew, eh;    // the output rounded up to even: every size and step of the output passes follows from it, as NGX's.
+                        // An RDNA 3 model (gfx11) keeps the output's own size, and the camera and jitter it was checked with
     bool postScale1x = false;
     // NGX runs rr2_post_kernel_3_2 below 4/3 scaling (DLAA and near-native): rr2_post_kernel with a 15x27 cache of render
     // pixels instead of 12x21, which holds a group's reach up to render/internal 0.75. post_1x.dxil's is 16x28.
@@ -647,7 +649,7 @@ struct R2Engine
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
     float prevJitter[2] = {0, 0};
     float savedJitter[2] = {0, 0};
-    Mat4 prevView{}, prevClip{}, savedView{}, savedClip{};
+    rr_camera::Matrix prevView{}, prevClip{}, savedView{}, savedClip{};
     uint32_t frame = 0;
     bool frameSet = false;
     // an external network (the native HIP stages, d3d12/hip_net_rr.h): the front is recorded, the network runs, then
@@ -826,6 +828,14 @@ struct R2Engine
                     return in.disocclusionMask.resource ? G(in.disocclusionMask) : Slot{};
                 case 288:
                     return in.subsurfaceGuide.resource ? G(in.subsurfaceGuide) : Slot{};
+                case 208:
+                    return in.specularMotion.resource ? G(in.specularMotion) : Slot{};
+                case 304:
+                    return in.depthOfFieldGuide.resource ? G(in.depthOfFieldGuide) : Slot{};
+                case 320:
+                    return in.colorBeforeTransparency.resource ? G(in.colorBeforeTransparency) : Slot{};
+                case 352:
+                    return in.responsivityMask.resource ? G(in.responsivityMask) : Slot{};
                 default:
                     return {};
                 }
@@ -959,8 +969,11 @@ struct R2Engine
     {
         w0 = (rw + 31) & ~31u;
         h0 = (rh + 31) & ~31u;
-        const uint32_t defaultIw = (ow * 3 + 1) / 2;
-        const uint32_t defaultIh = (oh * 3 + 1) / 2;
+        const uint32_t odd = model.gfx11 ? 0 : 1;
+        ew = (ow + odd) & ~odd;
+        eh = (oh + odd) & ~odd;
+        const uint32_t defaultIw = (ew * 3 + 1) / 2;
+        const uint32_t defaultIh = (eh * 3 + 1) / 2;
         iw = defaultIw;
         ih = defaultIh;
         postScale1x = false;
@@ -997,13 +1010,15 @@ struct R2Engine
                 {
                     iw = candIw;
                     ih = candIh;
+                    ew = ow;
+                    eh = oh;
                     postScale1x = true;
                 }
             }
         }
         postWide = postScale1x || (model.post1x && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh));
-        cw = iw / 2;
-        ch = ih / 2;
+        cw = (iw + odd) / 2;
+        ch = (ih + odd) / 2;
         qw = (cw + 1) / 2;
         qh = (ch + 1) / 2;
         const char *twEnv = std::getenv("D4R_RR2_TILE_W");
@@ -1023,7 +1038,7 @@ struct R2Engine
                     const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx;
                     const uint32_t y0 = ty * ih / ny, y1 = (ty + 1) * ih / ny;
                     src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? y0 - 4 : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
-                    dst.push_back({tx * ow / nx, ty * oh / ny, (tx + 1) * ow / nx, (ty + 1) * oh / ny});
+                    dst.push_back({tx * ew / nx, ty * eh / ny, (tx + 1) * ew / nx, (ty + 1) * eh / ny});
                 }
         };
         cut();
@@ -1266,7 +1281,7 @@ struct R2Engine
                 put64(p, offset, uint64_t(std::llround(units * double(unit))));
         }
         const float fr = float(rw), fh = float(rh), fiw = float(iw), fih = float(ih);
-        const float fow = float(ow), foh = float(oh);
+        const float few = float(ew), feh = float(eh);
         auto &p = blocks[R2Enc0];
         const size_t argsBytes = model.stages[R2Enc0].argsBytes;
         if (model.gather && model.stages[R2Gather].ranges)
@@ -1292,8 +1307,8 @@ struct R2Engine
         put32(p, 492, ih);
         put32(p, 496, cw);
         put32(p, 500, ch);
-        putF(p, 504, 1.0f / fiw);
-        putF(p, 508, 1.0f / fih);
+        putF(p, 504, 1.0f / (model.gfx11 ? fiw : float(2 * cw)));
+        putF(p, 508, 1.0f / (model.gfx11 ? fih : float(2 * ch)));
         putF(p, 512, 1.0f / float(2 * qw));
         putF(p, 516, 1.0f / float(2 * qh));
         put32(p, 1076, rw);
@@ -1338,18 +1353,18 @@ struct R2Engine
                 auto &w = *wb;
                 put32(w, 0, iw);
                 put32(w, 4, ih);
-                put32(w, 8, ow);
-                put32(w, 12, oh);
+                put32(w, 8, ew);
+                put32(w, 12, eh);
                 put32(w, 16, ow);
                 put32(w, 20, oh);
                 put64(w, 24, slotAt[tileSlot(i)]);
                 put64(w, 32, slotAt[tileSlot(i)] + tileB);
                 put32(w, 96, rw - 1);
                 put32(w, 100, rh - 1);
-                putF(w, 104, fr / fow);
-                putF(w, 108, fh / foh);
-                putF(w, 112, fow / fiw);
-                putF(w, 116, foh / fih);
+                putF(w, 104, fr / few);
+                putF(w, 108, fh / feh);
+                putF(w, 112, few / fiw);
+                putF(w, 116, feh / fih);
                 put32(w, 128, dst[i].x0);
                 put32(w, 132, dst[i].y0);
                 put32(w, 136, dst[i].x1);
@@ -1395,6 +1410,34 @@ struct R2Engine
                 p.staging->Unmap(0, nullptr);
     }
 
+    // an RDNA 3 model's camera: the same six matrices from double-precision products
+    void putCameraGfx11(std::vector<uint8_t> &p, const RFrameSettings &settings, bool rst)
+    {
+        Mat4 view, clip, lastView, lastClip;
+        for (int i = 0; i < 16; ++i)
+        {
+            view[i] = settings.worldToView[i];
+            clip[i] = settings.viewToClip[i];
+            lastView[i] = rst ? settings.worldToView[i] : prevView[i];
+            lastClip[i] = rst ? settings.viewToClip[i] : prevClip[i];
+            prevView[i] = settings.worldToView[i];
+            prevClip[i] = settings.viewToClip[i];
+        }
+        const Mat4 last = mul(viewFromCamera(lastView, view), lastClip);
+        view[12] = view[13] = view[14] = 0.0;
+        const Mat4 rc = mul(view, clip), inv = inverse(rc);
+        const Mat4 toNdc{2.0 / rw, 0, 0, 0, 0, -2.0 / rh, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
+        const Mat4 toPixels{rw / 2.0, 0, 0, 0, 0, -(rh / 2.0), 0, 0, 0, 0, 1, 0, rw / 2.0, rh / 2.0, 0, 1};
+        putMat(p, 644, last);
+        putMat(p, 708, clip);
+        putMat(p, 772, clip);
+        putMat(p, 836, inv);
+        putMat(p, 900, mul(toNdc, inv));
+        putMat(p, 964, mul(last, toPixels));
+        putF(p, 804, settings.jitter[0] * (2.0f / float(rw)));
+        putF(p, 808, -settings.jitter[1] * (2.0f / float(rh)));
+    }
+
     void setFrame(const RFrameImages &images, const RFrameSettings &settings, FrameOutput output)
     {
         if (recorded != SIZE_MAX)
@@ -1416,10 +1459,11 @@ struct R2Engine
             return a.resource == b.resource && a.format == b.format;
         };
         auto list = [](const RFrameImages &i) {
-            return std::array<FrameTexture, 11>{i.color,        i.motion,           i.depth,     i.normals,
+            return std::array<FrameTexture, 15>{i.color,        i.motion,           i.depth,     i.normals,
                                                 i.roughness,    i.diffuseAlbedo,    i.specularAlbedo,
                                                 i.specularHitDistance, i.disocclusionMask, i.subsurfaceGuide,
-                                                i.colorBeforeParticles};
+                                                i.colorBeforeParticles, i.specularMotion, i.depthOfFieldGuide,
+                                                i.colorBeforeTransparency, i.responsivityMask};
         };
         auto inputs = list(images);
         for (auto &t : inputs)
@@ -1432,7 +1476,7 @@ struct R2Engine
         if (images.colorBeforeParticles.resource)
             for (auto &t : pb)
                 if (!t)
-                    t = tex(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    t = tex(ew, eh, DXGI_FORMAT_R16G16B16A16_FLOAT);
         auto found = std::find_if(bindings.begin(), bindings.end(), [&](const Bindings &b) {
             auto old = list(b.images);
             for (size_t i = 0; i < old.size(); ++i)
@@ -1482,8 +1526,9 @@ struct R2Engine
         savedClip = prevClip;
         const uint32_t f = frame;
         const float fr = float(rw), fh = float(rh), fiw = float(iw), fih = float(ih);
-        const float fow = float(ow), foh = float(oh);
-        const float pj[2] = {rst ? 0.0f : prevJitter[0], rst ? 0.0f : prevJitter[1]};
+        const float few = float(ew), feh = float(eh);
+        // (0 before the first frame; a reset keeps it)
+        const float pj[2] = {rst && model.gfx11 ? 0.0f : prevJitter[0], rst && model.gfx11 ? 0.0f : prevJitter[1]};
         for (unsigned stage = 0; stage < R2Network; ++stage)
             put32(blocks[stage], 80, r2Shift(stage, f));
         for (unsigned stage = 0; stage < R2Network; ++stage)
@@ -1513,35 +1558,19 @@ struct R2Engine
         putF(p, 396, pj[1]);
         putF(p, 400, settings.jitter[0]);
         putF(p, 404, settings.jitter[1]);
-        putF(p, 440, pj[0] / fr);
-        putF(p, 444, pj[1] / fh);
+        putF(p, 440, model.gfx11 ? pj[0] / fr : pj[0] * (1.0f / fr));
+        putF(p, 444, model.gfx11 ? pj[1] / fh : pj[1] * (1.0f / fh));
         putF(p, 448, settings.motionScale[0] * (fiw / fr));
         putF(p, 452, settings.motionScale[1] * (fih / fh));
         put32(p, 464, (rst ? 256u : 0u) | (settings.roughnessPacked ? 65536u : 0u));
-        put32(p, 568, (settings.depthInverted ? 1u : 0u) | (images.specularHitDistance.resource ? 256u : 0u) |
+        put32(p, 568, (settings.depthInverted ? 1u : 0u) |
+                          (images.specularHitDistance.resource || images.specularMotion.resource ? 256u : 0u) |
                           (images.disocclusionMask.resource ? 0x1000000u : 0u));
         p[1028] = settings.hardwareDepth ? 1u : 0u;
-        Mat4 view, clip;
-        for (int i = 0; i < 16; ++i)
-        {
-            view[i] = settings.worldToView[i];
-            clip[i] = settings.viewToClip[i];
-        }
-        const Mat4 last = mul(viewFromCamera(rst ? view : prevView, view), rst ? clip : prevClip);
-        prevView = view;
-        prevClip = clip;
-        view[12] = view[13] = view[14] = 0.0;
-        const Mat4 rc = mul(view, clip), inv = inverse(rc);
-        const Mat4 toNdc{2.0 / rw, 0, 0, 0, 0, -2.0 / rh, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
-        const Mat4 toPixels{rw / 2.0, 0, 0, 0, 0, -(rh / 2.0), 0, 0, 0, 0, 1, 0, rw / 2.0, rh / 2.0, 0, 1};
-        putMat(p, 644, last);
-        putMat(p, 708, clip);
-        putMat(p, 772, clip);
-        putMat(p, 836, inv);
-        putMat(p, 900, mul(toNdc, inv));
-        putMat(p, 964, mul(last, toPixels));
-        putF(p, 804, settings.jitter[0] * (2.0f / fr));
-        putF(p, 808, -settings.jitter[1] * (2.0f / fh));
+        if (model.gfx11)
+            putCameraGfx11(p, settings, rst);
+        else
+            putCamera(p, 644, settings, rst, fr, fh, prevView, prevClip);
         put32(p, 1032, f & 7u);
         for (size_t i = 0; i < postBlocks.size(); ++i)
         {
@@ -1556,8 +1585,8 @@ struct R2Engine
                 auto &w = *wb;
                 putF(w, 120, settings.jitter[0]);
                 putF(w, 124, settings.jitter[1]);
-                putF(w, 288, settings.jitter[0] * (fow / fr));
-                putF(w, 292, settings.jitter[1] * (foh / fh));
+                putF(w, 288, settings.jitter[0] * (few / fr));
+                putF(w, 292, settings.jitter[1] * (feh / fh));
                 put32(w, 196, wb == &downBlocks[i] ? (rst ? 1u : 0u) : (rst ? 0x010101u : 0x010000u));
             }
         }
