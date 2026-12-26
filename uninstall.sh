@@ -144,7 +144,23 @@ plan_undo() {   # plan_undo FILE SECTION KEY OURS BEFORE: only where the value i
   PLANNED["$1 $2.$3"]=1; UNDO+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\t'"$5")
 }
 
-if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; then
+# ours FILE: d4r's vkd3d-proton, by the file lists' hashes; releases up to 2026-12-25 have the core as d4r12core.dll
+ours() {
+  [[ -f "$1" ]] || return 1
+  [[ "$(basename -- "$1")" != d4r12core.dll* ]] || return 0
+  ! has "$1" d4r12core || return 0
+  # install.sh logs the backups it makes too: those are the game's
+  [[ -n "$(grep -hsF -- "$(sha "$1")  " "$RUNTIME/package-files.sha256" "$RUNTIME/installed-files.sha256" | grep -vF '.d4r-backup')" ]]
+}
+# in_game FOLDER NAME: its path there, in any letter case (games ship the Agility SDK's D3D12Core.dll)
+in_game() {
+  local found
+  found=$(find "$1" -maxdepth 1 -type f -iname "$2" -print -quit 2>/dev/null)
+  printf '%s\n' "${found:-$1/$2}"
+}
+has_pair() { ours "$1/d4r12core.dll" || ours "$(in_game "$1" d3d12core.dll)"; }
+
+if [[ -f "$RUNTIME/d3d12core.dll" || -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; then
   # --- ASI: d4r.asi + d4r/ in OptiScaler's plugin folder; install.sh put the D3D12 pair beside the game -----------
   MODE=asi
   PLUGIN_DIR=$(dirname -- "$RUNTIME")
@@ -152,30 +168,37 @@ if [[ -f "$RUNTIME/d4r12core.dll" || -f "$(dirname -- "$RUNTIME")/d4r.asi" ]]; t
   for p in "${PACKAGES[@]}"; do remove "$p/d4r.asi"; remove "$p/d4r"; done
   d=$PLUGIN_DIR
   for _ in 1 2 3 4 5; do
-    [[ -z "$GAME" || ! -f "$GAME/d4r12core.dll" ]] || break
-    if [[ -f "$d/d4r12core.dll" ]]; then GAME=$d; break; fi
+    [[ -z "$GAME" ]] || ! has_pair "$GAME" || break
+    if has_pair "$d"; then GAME=$d; break; fi
     [[ "$d" != / ]] || break
     d=$(dirname -- "$d")
   done
   if [[ -n "$GAME" ]]; then
-    for name in d3d12.dll d4r12core.dll; do
-      dst="$GAME/$name" original=''
-      # the oldest backup that is not one of d4r's own (an update backs up the previous d4r version too)
+    for name in d3d12.dll d3d12core.dll d4r12core.dll; do
+      dst=$(in_game "$GAME" "$name") original=''
+      # the oldest backup that is not one of d4r's own (updates used to back up the previous d4r version too)
       while IFS= read -r backup; do
         [[ -n "$backup" ]] || continue
-        if [[ -z "$original" && "$name" == d3d12.dll ]] && ! has "$backup" d4r12core; then original=$backup
+        if [[ -z "$original" ]] && ! ours "$backup"; then original=$backup
         else remove "$backup"; fi
       done < <(ls -1tr -- "$dst".d4r-backup* 2>/dev/null)
       if [[ -n "$original" ]]; then
         RESTORE_FROM+=("$original"); RESTORE_TO+=("$dst"); PLANNED[$dst]=1
-      elif [[ "$name" == d4r12core.dll ]] || has "$dst" d4r12core; then
+      elif ours "$dst"; then
         remove "$dst"
       elif [[ -f "$dst" ]]; then
         note "kept $dst: it is not d4r's"
       fi
     done
   else
-    note "the game folder with d4r12core.dll was not found near $PLUGIN_DIR: setup never completed, nothing to restore"
+    note "the game folder with d4r's d3d12core.dll was not found near $PLUGIN_DIR: setup never completed, nothing to restore"
+  fi
+  # NVIDIA's NGX core, which d4r_boot.dll added to the Proton prefix (it notes where), while it is still d4r's copy
+  if [[ -f "$RUNTIME/prefix-files.txt" && -f "$RUNTIME/ngx/_nvngx.dll" ]]; then
+    while IFS= read -r f; do
+      [[ "$f" == /*/windows/system32/_nvngx.dll ]] && cmp -s -- "$f" "$RUNTIME/ngx/_nvngx.dll" || continue
+      remove "$f"
+    done < <(tr -d '\r' < "$RUNTIME/prefix-files.txt")
   fi
   # OptiScaler.ini routes NvngxPath to d4r.asi, or with Frame Generation to d4r's DLSS-G host in d4r/fg/dlssg: back
   # to auto, where it still points at this plugin. The INI can be beside the game, beside the loader, or in a Proton

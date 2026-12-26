@@ -334,8 +334,8 @@ if (( DO_SR )); then
   # the test app beside the D3D12 pair the game uses (proxy release: the game folder; ASI release: the d4r folder)
   APP="$WORK/app"; mkdir -p "$APP"
   cp -- "$KIT/bin/d3d12_dlss_harness.exe" "$APP/"
-  if [[ -f "$RUNTIME/d4r12core.dll" ]]; then
-    cp -- "$RUNTIME/d3d12.dll" "$RUNTIME/d4r12core.dll" "$APP/"
+  if [[ -f "$RUNTIME/d3d12core.dll" ]]; then
+    cp -- "$RUNTIME/d3d12.dll" "$RUNTIME/d3d12core.dll" "$APP/"
   elif [[ -f "$GAME/d3d12core.dll" ]]; then
     cp -- "$GAME/d3d12.dll" "$GAME/d3d12core.dll" "$APP/"
   else
@@ -354,7 +354,7 @@ if (( DO_SR )); then
     printf '  rendering one frame with model %s through d4r (%s)...\n' "$1" "$(basename "$PROTON")"
     (cd "$APP" && python3 "$MODEL_TOOLS" run --log "$w/run.log" --timeout "${D4R_MODEL_TIMEOUT:-900}" -- \
       env STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT" STEAM_COMPAT_DATA_PATH="$WORK/prefix" \
-      PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 WINEDLLOVERRIDES='d3d12=n,b;d3d12core=n,b;d4r12core=n,b' \
+      PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 WINEDLLOVERRIDES='d3d12=n,b;d3d12core=n,b' \
       D4R_ENGINE=0 D4R_SHIM_GPU_INPUT_WAIT=0 "${stub[@]}" D4R_DLSS_PRESET="$2" D4R_HARNESS_CREATE_FLAGS="${4:-0x4B}" D4R_SHIM_LOG="$(winpath "$w/shim.log")" \
       D4R_CUDA_TRACE="$(winpath "$w/cuda.log")" D4R_CUDA_VERBOSE=1 \
       D4R_CUDA_REPLAY_DUMP_DIR="$w/replay" D4R_CUDA_REPLAY_DUMP_LIMIT=60 \

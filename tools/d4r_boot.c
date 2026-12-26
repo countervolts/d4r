@@ -18,6 +18,7 @@
  *   queries. No code of Wine's modules is modified. WINE_HIDE_AMD_GPU=1 is also put into the Windows environment,
  *   so processes the game starts get Proton's own rewrite.
  * - nvapi64.dll in the prefix, which GE-Proton 11-17 and newer leave out without an NVIDIA driver: see ensure_nvapi.
+ * - for the plugin, NVIDIA's _nvngx.dll in the prefix: see ensure_ngx_core.
  *
  * Nothing is done when an NVIDIA GPU is already visible (a real one, or the launch options are still set), apart
  * from defaulting DXVK_NVAPI_GPU_ARCH when WINE_HIDE_AMD_GPU says the visible one is a hidden AMD GPU.
@@ -424,6 +425,8 @@ static int visible_vendor(int *amd, int *nvidia)
     return *amd || *nvidia;
 }
 
+typedef char *(CDECL *wine_get_unix_file_name_fn)(const wchar_t *);
+
 /* PROTON_FORCE_NVAPI=1 also puts dxvk-nvapi into the prefix. GE-Proton 11-17 and newer delete it from there at every
  * launch without an NVIDIA driver, and then NGX does not start and games see no DLSS. Take it from the running Proton
  * (Wine gives its DLL folders as WINEDLLDIR0, 1, ...), so the version always is that Proton's own. Without d4r the next
@@ -469,6 +472,49 @@ static void ensure_nvapi(void)
     logf_("no nvapi64.dll in the prefix and none in this Proton: DLSS cannot start (use PROTON_FORCE_NVAPI=1)");
 }
 
+/* The plugin only. Newer DLSS libraries in games (310.9.16, Subliminal) look for NVIDIA's NGX core where its driver puts
+ * it. An AMD GPU's prefix has none, so NGX fails with 0xbad00001 and the game does not offer DLSS. With the core in
+ * system32 the game loads it by that path and OptiScaler answers with itself; it does not answer for the nvngx.dll beside
+ * the game, as d4r needs HookOriginalNvngxOnly=true to load the real core. Proton leaves the file there, so its path is
+ * noted in d4r\prefix-files.txt for uninstall.sh. */
+static void ensure_ngx_core(void)
+{
+    wchar_t target[MAX_PATH + 32], staged[MAX_PATH + 64], source[MAX_PATH + 32], list[MAX_PATH + 32];
+    UINT length = GetSystemDirectoryW(target, MAX_PATH);
+    if (!g_plugin || !length || length >= MAX_PATH)
+        return;
+    wcscat(target, L"\\_nvngx.dll");
+    if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES)
+        return;
+    _snwprintf(source, MAX_PATH + 32, L"%ls\\d4r\\ngx\\_nvngx.dll", g_dir);
+    source[MAX_PATH + 31] = 0;
+    if (GetFileAttributesW(source) == INVALID_FILE_ATTRIBUTES) {
+        logf_("d4r\\ngx\\_nvngx.dll is missing: the game may not offer DLSS (run install.sh again)");
+        return;
+    }
+    /* as in ensure_nvapi: only a complete file gets the name */
+    _snwprintf(staged, MAX_PATH + 64, L"%ls.d4r-%lu", target, (unsigned long)GetCurrentProcessId());
+    if (!CopyFileW(source, staged, FALSE) || !MoveFileExW(staged, target, MOVEFILE_REPLACE_EXISTING)) {
+        logf_("cannot add _nvngx.dll to system32: error %lu; the game may not offer DLSS", GetLastError());
+        DeleteFileW(staged);
+        return;
+    }
+    logf_("no _nvngx.dll in the prefix: added d4r's, so the game finds NGX");
+    wine_get_unix_file_name_fn unix_name = (wine_get_unix_file_name_fn)(void *)GetProcAddress(
+        GetModuleHandleW(L"kernel32.dll"), "wine_get_unix_file_name");
+    char *path = unix_name ? unix_name(target) : NULL;
+    if (!path)
+        return;
+    _snwprintf(list, MAX_PATH + 32, L"%ls\\d4r\\prefix-files.txt", g_dir);
+    list[MAX_PATH + 31] = 0;
+    FILE *f = _wfopen(list, L"ab");
+    if (f) {
+        fprintf(f, "%s\n", path);
+        fclose(f);
+    }
+    HeapFree(GetProcessHeap(), 0, path);
+}
+
 static void setup(void)
 {
     wchar_t value[64];
@@ -495,6 +541,7 @@ static void setup(void)
             /* the launch options still hide the AMD GPU; only the architecture may be missing */
             env_default(L"DXVK_NVAPI_GPU_ARCH", arch);
             ensure_nvapi();
+            ensure_ngx_core();
             logf_("an NVIDIA identity is already visible (WINE_HIDE_AMD_GPU)");
         } else
             logf_("an NVIDIA GPU is visible: nothing to do");
@@ -511,6 +558,7 @@ static void setup(void)
     env_default(L"DXVK_NVAPI_GPU_ARCH", arch);
     env_default(L"WINE_HIDE_AMD_GPU", L"1");
     ensure_nvapi();
+    ensure_ngx_core();
 
     HMODULE user32 = LoadLibraryW(L"user32.dll");
     real_EnumDisplayDevicesA = (EnumDisplayDevicesA_fn)patch_export(user32, "EnumDisplayDevicesA",
@@ -586,7 +634,6 @@ static void bridge_path(wchar_t *out, size_t size)
 }
 
 typedef int(WINAPI *d4rSetEnv_fn)(const char *, const char *, int);
-typedef char *(CDECL *wine_get_unix_file_name_fn)(const wchar_t *);
 
 static void setup_dlssg(void)
 {

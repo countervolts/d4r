@@ -34,7 +34,8 @@ LINUX_FG_KEYS = {k: v for k, v in FG_KEYS.items() if not k.startswith(('ForceRef
 STREAMLINE = ('nvngx_dlssg.dll', 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll')
 QUIET = ('--yes', '--no-engine', '--no-fg', '--no-fsr-rr', '--no-optipatcher')
 ARCHIVES = Path(os.environ.get('D4R_PYTHON_DIR') or Path.home() / '.cache/d4r-python')
-PAIR = {'d3d12.dll': b'MZ vkd3d, loads d4r12core.dll', 'd4r12core.dll': b'MZ d4r12core'}
+PAIR = {'d3d12.dll': b'MZ vkd3d', 'd3d12core.dll': b'MZ vkd3d core'}
+OLD_PAIR = {'d3d12.dll': b'MZ vkd3d, loads d4r12core.dll', 'd4r12core.dll': b'MZ vkd3d core 1'}   # up to 2026-12-25
 
 
 class PluginCase(unittest.TestCase):
@@ -385,6 +386,60 @@ class UpdateTests(PluginCase):
         self.assertEqual((d4r / 'd4r.ini').read_text(), merged)
         self.uninstall(d4r)
         self.assertEqual(self.files(game), before)
+
+    def test_update_replaces_the_pair(self):
+        """from the core's old name, and from an earlier version; the game's own files come back at the end"""
+        for number, own in enumerate(({}, {'d3d12.dll': b"MZ the game's d3d12", 'D3D12Core.dll': b'MZ the Agility SDK'})):
+            for old in (OLD_PAIR, {n: d + b' 1' for n, d in PAIR.items()}):
+                with self.subTest(own=number, old=sorted(old)):
+                    game = self.game(f'game {number} {len(old["d3d12.dll"])}', extra=own)
+                    before = self.files(game)
+                    core = next((n for n in own if n.lower() == 'd3d12core.dll'), 'd3d12core.dll')
+                    first = {f'd4r/{n}': None for n in PAIR} | {f'd4r/{n}': d for n, d in old.items()}
+                    one = self.package('one', first)
+                    if 'd4r12core.dll' in old:   # what that version's installer did
+                        self.install(self.package('now'), '--game', game, *QUIET)
+                        d4r = game / 'OptiScaler/plugins/d4r'
+                        for name, data in {**{n: None for n in PAIR}, core: own.get(core), **old}.items():
+                            for folder in (game, d4r):
+                                if data is None:
+                                    (folder / name).unlink(missing_ok=True)
+                                else:
+                                    write(folder / name, data)
+                        (d4r / core).unlink(missing_ok=True)
+                        for backup in game.glob(f'{core}.d4r-backup.*'):
+                            backup.unlink()
+                        shutil.copy2(one / 'd4r/package-files.sha256', d4r / 'package-files.sha256')
+                        (d4r / 'installed-files.sha256').unlink()
+                    else:
+                        self.install(one, '--game', game, *QUIET)
+                    self.install(self.package('two'), '--game', game, *QUIET)
+                    self.assertFalse((game / 'd4r12core.dll').exists())
+                    self.assertEqual((game / 'd3d12.dll').read_bytes(), PAIR['d3d12.dll'])
+                    self.assertEqual((game / core).read_bytes(), PAIR['d3d12core.dll'])
+                    # only the game's own files are kept as backups
+                    kept = {p.read_bytes() for p in game.glob('*.d4r-backup.*') if not p.name.startswith('OptiScaler.ini')}
+                    self.assertEqual(kept, set(own.values()))
+                    self.uninstall(game / 'OptiScaler/plugins/d4r')
+                    self.assertEqual(self.files(game), before)
+                    for name in ('one', 'two', 'now'):
+                        shutil.rmtree(self.tmp / name, ignore_errors=True)
+
+    def test_uninstall_removes_the_ngx_core_from_the_prefix(self):
+        """d4r_boot.dll put it there and noted the path"""
+        for number, (data, kept) in enumerate(((b'fake ngx', False), (b"a newer driver's", True))):
+            with self.subTest(kept=kept):
+                game = self.game(f'game {number}')
+                self.install(self.package(f'package {number}'), '--game', game, *QUIET)
+                system32 = self.tmp / f'compatdata/{number}/pfx/dosdevices/c:/windows/system32'
+                core = write(system32 / '_nvngx.dll', data)
+                other = write(self.tmp / f'elsewhere {number}/_nvngx.dll', b'fake ngx')
+                d4r = game / 'OptiScaler/plugins/d4r'
+                write(d4r / 'prefix-files.txt', f'{core}\n{core}\n{other}\n{system32}/gone/_nvngx.dll\n')
+                self.uninstall(d4r)
+                self.assertEqual(core.is_file(), kept)
+                self.assertTrue(other.is_file())
+                self.assertFalse(d4r.exists())
 
     def test_from_an_nvngx_path_install(self):
         """what an ASI install from before the Plugin API left in OptiScaler's INI"""

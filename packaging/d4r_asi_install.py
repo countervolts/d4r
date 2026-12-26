@@ -9,10 +9,10 @@ Linux counterpart of packaging/windows/optiscaler_plugin.ps1, with the same step
   d4r_asi_install.py --locate PACKAGE --result FILE [--game DIR] [--yes]
       The game (an empty line when it is not known) and plugin folders for the uninstaller; changes nothing.
   d4r_asi_install.py PLUGIN_DIR [--game DIR] [--ini FILE]
-      PLUGIN_DIR holds d4r.asi and d4r/. Copies d4r/d3d12.dll and d4r/d4r12core.dll beside the game's exe (keeping a
-      .d4r-backup copy of a file it replaces) and sets d4r's keys in OptiScaler.ini. For OptiScaler v10 they come from
-      plugin.settings beside this file, and d4r/plugin-install.txt records them for uninstall.sh; for OptiScaler 0.9,
-      which has no Plugin API, NvngxPath points at d4r.asi.
+      PLUGIN_DIR holds d4r.asi and d4r/. Copies d4r/d3d12.dll and d4r/d3d12core.dll beside the game's exe (keeping a
+      .d4r-backup copy of a file of the game's or the user's that it replaces) and sets d4r's keys in OptiScaler.ini.
+      For OptiScaler v10 they come from plugin.settings beside this file, and d4r/plugin-install.txt records them for
+      uninstall.sh; for OptiScaler 0.9, which has no Plugin API, NvngxPath points at d4r.asi.
   d4r_asi_install.py --fg PLUGIN_DIR [--game DIR] [--ini FILE]
       The keys for DLSS Frame Generation, after it was set up.
 All of it can be repeated. The user's own choices in OptiScaler.ini are never changed."""
@@ -53,6 +53,12 @@ DEFAULTS_LEGACY = [
 RECORD = 'plugin-install.txt'
 MISSING = '<missing>'
 SCRIPTS = ('install.sh', 'uninstall.sh')
+
+# d4r's vkd3d-proton, beside the game's exe. The core keeps its real name: OptiScaler takes Vulkan calls from any module
+# it does not know by name for the game's own, sets up its Vulkan side for a D3D12 game and crashes at start (Subliminal,
+# nightly-20261226). Releases before that named it d4r12core.dll.
+PAIR = ('d3d12.dll', 'd3d12core.dll')
+OLD_CORE = 'd4r12core.dll'
 
 
 def fail(message):
@@ -633,7 +639,7 @@ def place(package: Path, game_path, yes, result_file):
     if d3d12_conflict(game, source):
         fail('OptiScaler is installed as d3d12.dll. Use another loader name (dxgi.dll or winmm.dll), then run this again')
     dlls = [p for p in target.rglob('*') if p.suffix.lower() in ('.dll', '.asi', '.so')] if target.is_dir() else []
-    busy = in_use([opti[0], plugins / 'd4r.asi', child(game, 'd3d12.dll'), child(game, 'd4r12core.dll'), *dlls])
+    busy = in_use([opti[0], plugins / 'd4r.asi', *(child(game, n) for n in (*PAIR, OLD_CORE)), *dlls])
     if busy:
         fail(f'{busy} is in use. Close the game, then run this installer again. Nothing was changed.')
     assert_writable(game)
@@ -812,15 +818,30 @@ def merge_legacy(text: str, plugin: Path, asi: Path) -> str:
 
 
 def install_pair(game: Path, runtime: Path) -> bool:
-    """d4r's D3D12 beside the game's exe, where the game's own import of d3d12.dll finds it"""
+    """d4r's D3D12 beside the game's exe, where the game's own import of d3d12.dll finds it. The hashes go to
+    installed-files.sha256: by them an update and uninstall.sh tell d4r's files from the game's."""
     changed = False
-    for name in ('d3d12.dll', 'd4r12core.dll'):
+    log = runtime / 'installed-files.sha256'
+    logged = log.read_text(encoding='utf-8').splitlines() if log.is_file() else []
+    ours = {line.split('  ', 1)[0] for line in logged if '.d4r-backup' not in line}   # those are the game's
+    for name in PAIR:
         source, destination = runtime / name, child(game, name)
-        if not source.is_file() or (destination.is_file() and destination.read_bytes() == source.read_bytes()):
+        if not source.is_file():
             continue
-        backup(destination)
-        copy_over(source, destination)
-        print(f'installed {destination}')
+        digest = sha256(source)
+        if not destination.is_file() or sha256(destination) != digest:
+            if destination.is_file() and sha256(destination) not in ours and OLD_CORE.encode() not in destination.read_bytes():
+                backup(destination)
+            copy_over(source, destination)
+            print(f'installed {destination}')
+            changed = True
+        line = f'{digest}  {destination}'
+        if line not in logged:
+            logged.append(line)
+            write_atomic(log, ('\n'.join(logged) + '\n').encode('utf-8'))
+    old_core = child(game, OLD_CORE)
+    if old_core.is_file() and (runtime / PAIR[1]).is_file():
+        old_core.unlink()
         changed = True
     return changed
 

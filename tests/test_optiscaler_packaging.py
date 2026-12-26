@@ -99,7 +99,7 @@ class OptiScalerConfigTests(unittest.TestCase):
             inputs.mkdir()
             (repo / 'scripts').mkdir(parents=True)
             for name in ('package_release.sh', 'configure_optiscaler.py', 'stage_optiscaler.py', 'check_glibc_compat.sh',
-                         'check_redistributable.py', 'private_d3d12_core.py', 'stage_engine_kit.sh',
+                         'check_redistributable.py', 'stage_engine_kit.sh',
                          'stage_native_kernels.sh', 'pe_add_import.py',
                          'patch_optiscaler_tls.py'):
                 shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
@@ -292,9 +292,11 @@ class OptiScalerConfigTests(unittest.TestCase):
                             listed = dict(reversed(line.split('  ', 1)) for line in
                                           archive.read('d4r/package-files.sha256').decode().splitlines())
                             self.assertEqual(set(listed), set(archive.namelist()) - {'d4r/package-files.sha256'})
-                            self.assertIn('d4r/d3d12.dll', archive.namelist())
-                            self.assertIn('d4r/d4r12core.dll', archive.namelist())
-                            self.assertNotIn('d4r/d3d12core.dll', archive.namelist())
+                            # the core under its real name: OptiScaler knows vkd3d-proton's modules by theirs
+                            for name in ('d3d12.dll', 'd3d12core.dll'):
+                                self.assertIn(f'd4r/{name}', archive.namelist())
+                                self.assertNotIn(b'd4r12core', archive.read(f'd4r/{name}'))
+                            self.assertNotIn('d4r/d4r12core.dll', archive.namelist())
                         # the CUDA bridge is an ELF module, which current Wine loads only from a name ending in .so
                         self.assertEqual(archive.read('d4r/nvcuda.dll.so'), elf.read_bytes())
                         self.assertNotIn('d4r/nvcuda.dll', archive.namelist())
@@ -442,7 +444,7 @@ class InstallCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             game = Path(temporary).resolve() / 'my game'
             d4r = game / 'OptiScaler/plugins/d4r'
-            for name in ('Game.exe', 'dxgi.dll', 'd3d12.dll', 'd4r12core.dll', 'OptiScaler/plugins/d4r.asi'):
+            for name in ('Game.exe', 'dxgi.dll', 'd3d12.dll', 'd3d12core.dll', 'OptiScaler/plugins/d4r.asi'):
                 (game / name).parent.mkdir(parents=True, exist_ok=True)
                 (game / name).touch()
             for name in ('nvngx.dll', 'nvcuda.dll.so', 'd4r_boot.dll', 'zluda/libcuda.so', 'd4r.ini', 'nvngx_dlss.dll',

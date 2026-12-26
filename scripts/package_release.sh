@@ -137,8 +137,7 @@ fi
 
 # d4r-patched vkd3d-proton: same-frame DLSS results
 if [[ "$INSTALL_MODE" == asi ]]; then
-  python3 "$ROOT/scripts/private_d3d12_core.py" "$VKD3D/d3d12.dll" "$STAGE/d4r/d3d12.dll"
-  cp "$VKD3D/d3d12core.dll" "$STAGE/d4r/d4r12core.dll"
+  cp "$VKD3D/d3d12.dll" "$VKD3D/d3d12core.dll" "$STAGE/d4r/"   # install.sh copies them beside the game
 else
   cp "$VKD3D/d3d12.dll" "$VKD3D/d3d12core.dll" "$STAGE/"
 fi
@@ -299,7 +298,7 @@ sed -e "s/@VERSION@/$VERSION/g" "$ROOT/packaging/D4R_README.txt" | variant | sed
 if [[ "$INSTALL_MODE" == asi ]]; then
   rm "$STAGE/D4R_README.txt"
   cp "$ROOT/packaging/ASI_README.txt" "$STAGE/d4r/README.txt"
-  printf '\nASI delivery: extract this package anywhere and run install.sh, which copies d4r.asi and d4r/ into the plugin folder of the OptiScaler you pick.\nd4r.asi is d4r/nvngx.dll renamed; install.sh (with d4r/d4r_asi_install.py) also installs the D3D12 pair beside the game and sets the keys of d4r/plugin.settings in OptiScaler.ini.\nThe dxgi.dll / OptiScaler.ini entries above apply only to proxy packages. d4r_boot.dll is d4r/d4r_boot.dll here, and d4r.asi loads it.\nd3d12.dll and the private d4r12core.dll are inside d4r/. The forwarder loader strings are retargeted by scripts/private_d3d12_core.py without changing code addresses.\n' >> "$STAGE/d4r/source/SOURCES.txt"
+  printf '\nASI delivery: extract this package anywhere and run install.sh, which copies d4r.asi and d4r/ into the plugin folder of the OptiScaler you pick.\nd4r.asi is d4r/nvngx.dll renamed; install.sh (with d4r/d4r_asi_install.py) also installs the D3D12 pair beside the game and sets the keys of d4r/plugin.settings in OptiScaler.ini.\nThe dxgi.dll / OptiScaler.ini entries above apply only to proxy packages. d4r_boot.dll is d4r/d4r_boot.dll here, and d4r.asi loads it.\nd3d12.dll and d3d12core.dll are inside d4r/.\n' >> "$STAGE/d4r/source/SOURCES.txt"
 fi
 
 # Last line of defence for the published zip: only what this variant contains, never values read from DLSS.

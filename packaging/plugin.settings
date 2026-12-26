@@ -9,7 +9,8 @@
 # LoadAsiPlugins: nightlies before 2026-12-20 take auto as false.
 # HookOriginalNvngxOnly: OptiScaler otherwise answers d4r's own load of NVIDIA's _nvngx.dll (the CUDA route) itself.
 # Not on Windows: with it OptiScaler ignores the game's load of nvngx from the game folder, the game asks the registry
-# for NVIDIA's driver, an AMD PC has none, and the game hides DLSS (Subliminal, UE 5.8, 2026-12-24).
+# for NVIDIA's driver, an AMD PC has none, and the game hides DLSS (Subliminal, UE 5.8, 2026-12-24). On Linux
+# d4r_boot.dll puts the core into the prefix's system32, where such games look next.
 # UseFakenvapi: under Proton d4r_boot.dll sets up DXVK-NVAPI as an NVIDIA GPU's, as in d4r's full Linux release, whose
 # OptiScaler.ini has the same value.
 # Left out on purpose: Plugins.Path (both install into the folder it names), Spoofing.Dxgi, UseFakenvapi on Windows and

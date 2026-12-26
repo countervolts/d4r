@@ -283,6 +283,56 @@ int wmain(int argc, wchar_t **argv) {
         self.assertIn('PROTON_DISABLE_NVAPI is set', logs['disabled'])
         self.assertIn('none in this Proton', logs['none in proton'])
 
+    def test_plugin_puts_the_ngx_core_into_the_prefix(self):
+        base = self.directory / 'ngx core'
+        cases = {   # as the plugin, d4r's own core, in system32 before
+            'added': (1, b'the core', None), 'already there': (1, b'the core', b"the driver's"),
+            'not installed': (1, None, None), 'full release': (0, b'the core', None),
+        }
+        harness, arguments = base / 'ngx.exe', []
+        for name, (plugin, core, present) in cases.items():
+            for folder, data in (('system32', present), ('plugins/d4r/ngx', core)):
+                (base / name / folder).mkdir(parents=True)
+                if data:
+                    (base / name / folder / '_nvngx.dll').write_bytes(data)
+            arguments += ['Z:' + str(base / name).replace('/', '\\'), str(plugin)]
+        self.compile_c(harness, '-I', str(ROOT / 'tools'), text=r'''
+#include <windows.h>
+#include <stdio.h>
+static wchar_t system32[MAX_PATH];
+static UINT WINAPI fake_system(wchar_t *out, UINT size) { (void)size; wcscpy(out, system32); return (UINT)wcslen(out); }
+#define GetSystemDirectoryW fake_system
+#include "d4r_boot.c"
+int wmain(int argc, wchar_t **argv) {
+    g_log = stdout;
+    for (wchar_t **a = argv + 1; a + 2 <= argv + argc; a += 2) {
+        _snwprintf(system32, MAX_PATH, L"%ls\\system32", a[0]);
+        _snwprintf(g_dir, MAX_PATH, L"%ls\\plugins", a[0]);
+        g_plugin = a[1][0] == L'1';
+        printf("== %ls\n", a[0]);
+        ensure_ngx_core();
+        ensure_ngx_core();   /* the next start: nothing to do */
+    }
+    return 0;
+}
+''')
+        result = subprocess.run(['wine', str(harness), *arguments], env=self.env, cwd=base, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        logs = {p.split('\n', 1)[0].rsplit('\\', 1)[-1]: p for p in result.stdout.replace('\r', '').split('== ')[1:]}
+        expected = {'added': b'the core', 'already there': b"the driver's"}
+        for name in cases:
+            with self.subTest(name):
+                found = {p.name: p.read_bytes() for p in (base / name / 'system32').iterdir()}
+                self.assertEqual(found, {'_nvngx.dll': expected[name]} if name in expected else {}, logs[name])
+                note = base / name / 'plugins/d4r/prefix-files.txt'
+                self.assertEqual(note.is_file(), name == 'added')
+        # uninstall.sh reads the path on the Linux side
+        noted = (base / 'added/plugins/d4r/prefix-files.txt').read_text().splitlines()
+        self.assertEqual([Path(line).resolve() for line in noted], [base / 'added/system32/_nvngx.dll'])
+        self.assertEqual(logs['added'].count('added d4r'), 1)
+        self.assertIn('run install.sh again', logs['not installed'])
+
     def test_nvapi_is_staged_before_it_gets_its_name(self):
         """a second process of the game must never load half a file"""
         body = definition_body((ROOT / 'tools/d4r_boot.c').read_text(), 'static void ensure_nvapi(')

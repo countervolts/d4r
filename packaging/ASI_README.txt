@@ -96,7 +96,7 @@ What install.sh does:
   one [Plugins] Path in OptiScaler.ini names);
 - downloads NVIDIA's DLSS files (about 1 GB, once for all games) and builds d4r's models from
   them on your PC (once for all games);
-- copies d4r's d3d12.dll and d4r12core.dll beside the game's .exe. A file of the game's or yours
+- copies d4r's d3d12.dll and d3d12core.dll beside the game's .exe. A file of the game's or yours
   that they replace is kept as <name>.d4r-backup.<time>;
 - sets these keys in OptiScaler.ini, after saving a copy as OptiScaler.ini.d4r-backup.<time>:
     [Plugins]   LoadAsiPlugins=true          (OptiScaler loads no plugins without it)
@@ -155,7 +155,7 @@ OptiScaler's nvngx.dll mode loads no plugins.
 An OptiScaler.ini that is not above the plugin folder, such as GE-Proton's own
 windows/system32/umu/OptiScaler.ini: put d4r.asi, the d4r folder and install.sh in a folder that can
 stay there and run D4R_OPTISCALER_INI=/path/OptiScaler.ini bash install.sh. It then puts d3d12.dll and
-d4r12core.dll beside that OptiScaler.ini: copy both from the d4r folder to the game's .exe yourself.
+d3d12core.dll beside that OptiScaler.ini: copy both from the d4r folder to the game's .exe yourself.
 PROTON_OPTISCALER_CONFIG values are applied again at every start: keep them in line with the keys.
 
 
