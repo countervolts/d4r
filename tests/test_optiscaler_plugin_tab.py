@@ -117,7 +117,7 @@ class PluginTabTests(unittest.TestCase):
         self.assertEqual([item[1] for item in frame if item[0] == 'section'],
                          ['Super Resolution', 'Ray Reconstruction', "Frame Generation (d4r's DLSS-G)", 'Logging & Status'])
         widgets = self.widgets(frame)
-        self.assertTrue({'DLSS Model', 'RR Model', 'FG Model', 'FG Precision', 'FG Maximum', "Write d4r's log"} <= set(widgets))
+        self.assertTrue({'DLSS Model', 'RR Model', 'FG Model', 'FG Speed', 'FG Maximum', "Write d4r's log"} <= set(widgets))
         self.assertFalse([label for label in widgets if 'Linear' in label])
         for index, item in enumerate(frame):   # every setting has a tooltip
             if item[0] in ('combo', 'checkbox'):
@@ -126,11 +126,11 @@ class PluginTabTests(unittest.TestCase):
         self.assertIsNone(out['start']['D4R_FG_MODEL'])
 
     def test_frame_generation_settings(self):
-        out = self.draw(clicks=[['FG Model', 2], ['FG Precision', 2], ['FG Maximum', 3]])
+        out = self.draw(clicks=[['FG Model', 2], ['FG Speed', 2], ['FG Maximum', 3]])
         self.assertEqual((out['saved']['FgModel'], out['saved']['FgExact'], out['saved']['FgMaxFrames']), ('lite', 'true', '3'))
         self.assertEqual(out['reinit'], 0)
         widgets = self.widgets(out['frames'][-1])
-        self.assertEqual([widgets[k][2] for k in ('FG Model', 'FG Precision', 'FG Maximum')], [2, 2, 3])
+        self.assertEqual([widgets[k][2] for k in ('FG Model', 'FG Speed', 'FG Maximum')], [2, 2, 3])
         self.assertEqual(widgets['FG Maximum'][3][3], '4x')
         start = self.draw(saved=out['saved'])['start']
         self.assertEqual((start['D4R_FG_MODEL'], start['D4R_FG_EXACT'], start['D4R_FG_MULTI_FRAME_MAX']), ('lite', 'true', '3'))

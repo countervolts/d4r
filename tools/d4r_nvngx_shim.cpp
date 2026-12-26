@@ -3457,14 +3457,53 @@ const PluginFgSetting kPluginFgSettings[] = {
      "Full: the best image.\n"
      "Lite: much less GPU time, a little softer.\n"
      "Auto: d4r.ini's choice, by default Lite on RDNA3 and Full on RDNA4."},
-    {"FG Precision", "FgExact", "D4R_FG_EXACT", 3, {"Auto (d4r.ini)", "Fast", "Exact"}, {"auto", "false", "true"},
+    {"FG Speed", "FgExact", "D4R_FG_EXACT", 3, {"Auto (d4r.ini)", "Fast", "Exact"}, {"auto", "false", "true"},
      "Fast: 15-20% less GPU time; the difference is very hard to see. The default.\n"
-     "Exact: the same calculations as NVIDIA's."},
+     "Exact: the same calculations as NVIDIA's.\n"
+     "Auto: d4r.ini's choice."},
     {"FG Maximum", "FgMaxFrames", "D4R_FG_MULTI_FRAME_MAX", 6, {"Auto (d4r.ini)", "2x", "3x", "4x", "5x", "6x"},
      {"auto", "1", "2", "3", "4", "5"},
      "The highest multiplier offered to the game and OptiScaler. You pick the one to use there.\n"
      "Auto: what the frame generation model supports."},
 };
+
+bool under_wine()
+{
+    return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+}
+
+// Under Proton d4r_boot.dll has set frame generation up from d4r.ini before the menu's saved choices are read, and hands
+// it on in D4R_DLSSG_LITE (read by the DLSS-G host) and the Linux-side NVXRT_* (read by the nvxrt layer). Neither has
+// started yet, so a saved choice still replaces both.
+void plugin_apply_fg_under_proton()
+{
+    if (env_string("D4R_DLSSG_ENABLED") != "1")
+        return;
+    const std::string model = env_string("D4R_FG_MODEL"), exact = env_string("D4R_FG_EXACT");
+    if (model == "full" || model == "lite")
+        plugin_set_env("D4R_DLSSG_LITE", model == "lite" ? "1" : "0");
+    if (exact == "true" || exact == "false")
+    {
+        HMODULE bridge = GetModuleHandleW(L"nvcuda.dll.so"); // loaded by d4r_boot.dll; nvcuda.dll in older installs
+        if (bridge == nullptr)
+            bridge = GetModuleHandleW(L"nvcuda.dll");
+        using SetEnvFn = int(WINAPI*)(const char*, const char*, int);
+        const auto setEnv = bridge == nullptr ? nullptr
+            : reinterpret_cast<SetEnvFn>(reinterpret_cast<void*>(GetProcAddress(bridge, "d4rSetEnv")));
+        if (setEnv == nullptr)
+        {
+            logf("OptiScaler plugin: FG Speed is not applied: the nvcuda bridge is not loaded");
+            return;
+        }
+        const bool fast = exact == "false"; // the values d4r_boot.dll sets for [FrameGeneration] Exact = false
+        setEnv("NVXRT_TEX", fast ? "hw" : nullptr, 1);
+        setEnv("NVXRT_ACC", fast ? "fast" : nullptr, 1);
+        setEnv("NVXRT_SHADOW", fast ? "b,c,r" : nullptr, 1);
+    }
+    if (!model.empty() || !exact.empty())
+        logf("OptiScaler plugin: frame generation from the menu: model %s, speed %s", model.empty() ? "auto" : model.c_str(),
+             exact.empty() ? "auto" : exact == "true" ? "exact" : "fast");
+}
 
 void plugin_draw_tab(void*)
 {
@@ -3592,12 +3631,15 @@ void plugin_draw_tab(void*)
                             "Auto: what d4r.ini or the game picks.\n\n"
                             "Applies at once. Save Settings keeps it.");
 
+        // only the native D3D12 engine has the smaller scales, not the Vulkan one that runs under Proton
         static const char* scaleNames[] = {"1.5x (Default)", "1.25x", "1.0x (Fast)"};
         static const char* scaleCodes[] = {"1.5", "1.25", "1.0"};
         const std::string curScale = env_string("D4R_RR2_POST_SCALE");
         int32_t scIdx = curScale == "1.0" ? 2 : (curScale == "1.25" ? 1 : 0);
         int32_t nextSc = scIdx;
-        if (api.Combo("RR Model F Scale", &nextSc, scaleNames, 3, nullptr) && nextSc != scIdx && nextSc >= 0 && nextSc < 3)
+        const bool offerScale = !under_wine();
+        if (offerScale && api.Combo("RR Model F Scale", &nextSc, scaleNames, 3, nullptr) && nextSc != scIdx && nextSc >= 0 &&
+            nextSc < 3)
         {
             plugin_set_env("D4R_RR2_POST_SCALE", nextSc == 0 ? "" : scaleCodes[nextSc]);
             if (OPTI_API_HAS(&api, SetString))
@@ -3605,7 +3647,7 @@ void plugin_draw_tab(void*)
             plugin_log(OptiLog_Info, std::string("RR Preset F internal scale: ") + scaleCodes[nextSc]);
             plugin_reinit();
         }
-        if (OPTI_API_HAS(&api, ItemTooltip))
+        if (offerScale && OPTI_API_HAS(&api, ItemTooltip))
             api.ItemTooltip("Model F works at a higher resolution than your screen and scales down at the end.\n\n"
                             "1.5x: NVIDIA's default, the cleanest.\n"
                             "1.25x and 1.0x: less GPU time, less clean edges. Not used in DLAA.\n\n"
@@ -3779,6 +3821,7 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
                 for (int32_t i = 1; i < setting.count; ++i)
                     if (_stricmp(saved, setting.codes[i]) == 0)
                         plugin_set_env(setting.env, setting.codes[i]);
+        plugin_apply_fg_under_proton();
         if (api->GetString(plugin, "Logging", saved, sizeof(saved), "auto") &&
             (_stricmp(saved, "true") == 0 || _stricmp(saved, "false") == 0))
         {
