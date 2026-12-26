@@ -1455,7 +1455,10 @@ def _fast_div_and_m24(source):
 _DOWNP_DEAD_HANDLES = (56, 224, 240, 272, 280, 320, 328, 336, 352, 368, 376)
 
 
-def _downp_dead_handles(source, stage):
+_DOWNP_LAYER_HANDLES = (224, 240, 272, 280)     # the layer's own opacity, motion and opacity history: `layer` keeps them
+
+
+def _downp_dead_handles(source, stage, layer=False):
     """Fold always-null texture/surface handles in `downp` to zero.
 
     Neither runtime_rr2.inc nor runtime_rr2_d3d12.inc ever binds these slots
@@ -1463,11 +1466,14 @@ def _downp_dead_handles(source, stage):
     flag, 0 in downp.args). Folding them lets DXC prune ~1500 lines and 94 dead
     image_loads, dropping downp from V=113/ISA=15.7KB (6w/SIMD) to V=57/ISA=6.9KB
     (12w/SIMD, -158 us on 1440q+particles). Exact (inf dB).
+    `layer`: the variant for a game that gives the layer's own opacity or motion (downp_layer.dxil).
     """
     if stage != 'downp':
         return source
     out = source
     for off in _DOWNP_DEAD_HANDLES:
+        if layer and off in _DOWNP_LAYER_HANDLES:
+            continue
         out = out.replace(f'PARAM64({off}u)', 'uint64_t(0)')
     out = out.replace('PARAM8(312u)', '0u')
     return out
@@ -1825,7 +1831,7 @@ def _dec01_qunorm8_exact(source, stage):
     return _QUNORM8_ISNAN.sub('vec4 q_unorm8(vec4 v) {\n    v = min(max(v, vec4(0.0)), vec4(1.0));', source, count=1)
 
 
-def optimize(source, stage, exact_only=False, fast_approx=False):
+def optimize(source, stage, exact_only=False, fast_approx=False, layer=False):
     """Peephole-optimize translated RR pixel HLSL (bindings unchanged).
 
     `stage` selects the context, but every rule is safe for any translated
@@ -1839,7 +1845,7 @@ def optimize(source, stage, exact_only=False, fast_approx=False):
     if not exact_only:
         source = _native_tanh(source)
     source = _dec01_qunorm8_exact(source, stage)
-    source = _downp_dead_handles(source, stage)
+    source = _downp_dead_handles(source, stage, layer)
     source = _fold_unused_counters(source, stage)
     source = _shift_guards(source)
     source = _bitcast(source)

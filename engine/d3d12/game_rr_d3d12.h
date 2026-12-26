@@ -15,6 +15,7 @@ struct GameFrameR
     GameTexture specularHitDistance, disocclusionMask, subsurfaceGuide,
         colorBeforeParticles; // as GameFrame (origins must be zero)
     GameTexture specularMotion, depthOfFieldGuide, colorBeforeTransparency, responsivityMask;
+    GameTexture particleOpacity, particleMotion; // of colorBeforeParticles
     RFrameSettings settings;
 };
 class GameDenoiser

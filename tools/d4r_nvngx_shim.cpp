@@ -2236,7 +2236,8 @@ static void log_guides(Feature& feature, void* parameters, uint32_t frame)
         "GBuffer.DiffuseAlbedo", "DLSS.Input.SpecularAlbedo", "GBuffer.SpecularAlbedo", "DLSSD.SpecularHitDistance",
         "DLSS.DisocclusionMask", "DLSSD.ScreenSpaceSubsurfaceScatteringGuide", "DLSSD.ColorBeforeParticles"};
     static const char* const spare[] = {"GBuffer.SpecularMvec", "DLSSD.ColorBeforeFog", "DLSSD.DepthOfFieldGuide",
-        "DLSSD.ColorBeforeTransparency", "DLSSD.ResponsivityMask"};
+        "DLSSD.ColorBeforeTransparency", "DLSSD.ResponsivityMask", "DLSS.TransparencyLayer", "DLSS.TransparencyLayerOpacity",
+        "DLSS.TransparencyLayerMvecs"};
     const bool every = feature.rayReconstruction && native_d3d12_requested() && native_engine_rr_reads_every_guide(feature.preset);
     std::string used, unused;
     auto add = [&](const char* name) {

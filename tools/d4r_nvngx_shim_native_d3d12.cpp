@@ -1450,6 +1450,12 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
     ID3D12Resource *fogOrSubsurface = spare("DLSSD.ColorBeforeFog");
     if (!fogOrSubsurface)
         fogOrSubsurface = get_resource(parameters, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide");
+    // The transparency layer is the particle layer under its other name, which NGX reads when the game gives no colour before
+    // particles. Its opacity and motion belong to either.
+    ID3D12Resource *particles = get_resource(parameters, "DLSSD.ColorBeforeParticles");
+    const bool transparencyLayer = particles == nullptr;
+    if (transparencyLayer)
+        particles = spare("DLSS.TransparencyLayer");
     auto inputState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_INPUT_STATE", 0x40));
     auto depthState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_DEPTH_STATE", 0x40));
     auto outputState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_OUTPUT_STATE", 0x8));
@@ -1472,7 +1478,12 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         {get_resource(parameters, "DLSSD.SpecularHitDistance"), &game.specularHitDistance, inputState, "specular hit distance"},
         {get_resource(parameters, "DLSS.DisocclusionMask"), &game.disocclusionMask, inputState, "disocclusion mask"},
         {fogOrSubsurface, &game.subsurfaceGuide, inputState, "fog or subsurface guide", every},
-        {get_resource(parameters, "DLSSD.ColorBeforeParticles"), &game.colorBeforeParticles, inputState, "color before particles"},
+        {particles, &game.colorBeforeParticles, inputState, transparencyLayer ? "transparency layer" : "color before particles",
+         transparencyLayer},
+        {particles ? spare("DLSS.TransparencyLayerOpacity") : nullptr, &game.particleOpacity, inputState,
+         "transparency layer opacity", true},
+        {particles ? spare("DLSS.TransparencyLayerMvecs") : nullptr, &game.particleMotion, inputState,
+         "transparency layer motion", true},
         {spare("GBuffer.SpecularMvec"), &game.specularMotion, inputState, "specular motion", true},
         {spare("DLSSD.DepthOfFieldGuide"), &game.depthOfFieldGuide, inputState, "depth of field guide", true},
         {spare("DLSSD.ColorBeforeTransparency"), &game.colorBeforeTransparency, inputState, "color before transparency", true},

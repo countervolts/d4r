@@ -282,10 +282,12 @@ int main() {
     def test_the_particle_layer_is_read_by_hand(self):
         import compile_rr_dxil
         read = 'x = textureLod(T208, vec2(a, b), c);\n'
-        text = compile_rr_dxil.nearest_by_hand('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + 2 * read + '}\n')
+        opacity = read.replace('208', '224')
+        text = compile_rr_dxil.nearest_by_hand('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + 2 * read + opacity + '}\n')
         self.assertEqual(text.count('= nearest208(vec2(a, b));'), 2)
-        self.assertIn(f'floor(uv * vec2(n) + {1 / 512!r})', text)      # rounded to 1/256 of a texel
-        for other in (read, 3 * read):
+        self.assertEqual(text.count('= nearest224(vec2(a, b));'), 1)
+        self.assertEqual(text.count(f'floor(uv * vec2(n) + {1 / 512!r})'), 2)      # rounded to 1/256 of a texel
+        for other in (read + opacity, 2 * read, 3 * read + opacity):
             with self.assertRaises(ValueError):
                 compile_rr_dxil.nearest_by_hand('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + other + '}\n')
 
@@ -294,7 +296,7 @@ int main() {
         read = sorted(re.findall(r'spare\("([\w.]+)"\)', evaluate))
         listed = re.search(r'static const char\* const spare\[\] = \{([^}]*)\}', definition_body(SHIM, 'static void log_guides(')).group(1)
         self.assertEqual(sorted(re.findall(r'"([\w.]+)"', listed)), read)
-        self.assertEqual(len(read), 5)
+        self.assertEqual(len(read), 8)
         self.assertIn('const bool every = model->preset() == 6 && !model->gfx11();', evaluate)
 
 

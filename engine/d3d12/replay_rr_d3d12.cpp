@@ -187,12 +187,14 @@ try
     d4r::dx::REngine &engine = *enginePtr;
     const char *names[] = {"color",    "motion",      "depth",        "normals", "roughness", "diffuse",
                            "specular", "hitdistance", "disocclusion", "sss",     "particles",
-                           "reflectionmotion", "depthoffield", "beforetransparency", "responsivity"};
+                           "reflectionmotion", "depthoffield", "beforetransparency", "responsivity",
+                           "particleopacity", "particlemotion"};
     DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,       DXGI_FORMAT_R32_FLOAT,
                              DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
                              DXGI_FORMAT_R8G8B8A8_UNORM,     DXGI_FORMAT_R32_FLOAT,          DXGI_FORMAT_R16_FLOAT,
                              DXGI_FORMAT_R16_FLOAT,          DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
-                             DXGI_FORMAT_R16_FLOAT,          DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT};
+                             DXGI_FORMAT_R16_FLOAT,          DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT,
+                             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT};
     if (std::getenv("D4R_RR_TMP_MOTION4")) // TMP: the game's RGBA16F motion
         formats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     // an albedo the game keeps in a float format is stored as RGBA16F (told by its size), others as RGBA8
@@ -313,7 +315,9 @@ try
                                           &images.specularMotion,
                                           &images.depthOfFieldGuide,
                                           &images.colorBeforeTransparency,
-                                          &images.responsivityMask};
+                                          &images.responsivityMask,
+                                          &images.particleOpacity,
+                                          &images.particleMotion};
         for (size_t i = 0; i < textures.size(); ++i)
         {
             std::string path = input + "/" + std::to_string(id) + "-" + names[i] + ".bin";

@@ -334,15 +334,16 @@ static uint2 flowWindow;
 
 
 def nearest_by_hand(glsl_text):
-    """The particle layer (the downsampler's texture 208) is the one point sampled image read at a position between texels.
+    """The particle layer and its opacity (the downsampler's textures 208 and 224) are the point sampled images read at a position between texels.
     NVIDIA's kernel gets a position rounded to 1/256 of a texel; AMD's texture unit cuts it off instead, so a position just
-    short of the next texel (render 987, output 1452: 276.999) gave the texel before, a seam in the picture. The layer covers
+    short of the next texel (render 987, output 1452: 276.999) gave the texel before, a seam in the picture. Both cover
     the render size (arguments 96 and 100, less one)."""
-    text,found=re.subn(r'textureLod\(T208, (vec2\(\w+, \w+\)), \w+\)',r'nearest208(\1)',glsl_text)
+    text,found=re.subn(r'textureLod\(T(208|224), (vec2\(\w+, \w+\)), \w+\)',r'nearest\1(\2)',glsl_text)
     after=re.search(r'^uint PARAM32\(uint o\).*\n',text,re.M)
-    if found!=2 or not after:raise ValueError('the downsampler with a particle layer reads its texture 208 in another way than expected')
-    return text[:after.end()]+('vec4 nearest208(vec2 uv) { const ivec2 n = ivec2(PARAM32(96u), PARAM32(100u)) + 1; '
-                               'return texelFetch(T208, clamp(ivec2(floor(uv * vec2(n) + 0.001953125)), ivec2(0), n - 1), 0); }\n')+text[after.end():]
+    if found!=3 or not after:raise ValueError('the downsampler with a particle layer reads its textures 208 and 224 in another way than expected')
+    return text[:after.end()]+''.join(
+        f'vec4 nearest{t}(vec2 uv) {{ const ivec2 n = ivec2(PARAM32(96u), PARAM32(100u)) + 1; '
+        f'return texelFetch(T{t}, clamp(ivec2(floor(uv * vec2(n) + 0.001953125)), ivec2(0), n - 1), 0); }}\n' for t in (208,224))+text[after.end():]
 
 
 def build_f(model, output, lines, compiler):
@@ -368,7 +369,7 @@ def build_f(model, output, lines, compiler):
     # register/fence overhead on post/down/pooled/enc0g/enc0 (enc0g VGPRs 109->96 = 16w/SIMD).
     ags_scalar_stages = frozenset(('post', 'downp', 'down', 'pooled', 'enc0g', 'enc0'))
     is_win = '-DD4R_VKD3D=1' not in _TARGET_DEFINES
-    def optimize(source,stage):
+    def optimize(source,stage,layer=False):
         if f_exact and f_exact_unopt:
             return source
         if stage!='enc0g' and stage not in F_UNGUARDED:
@@ -378,7 +379,7 @@ def build_f(model, output, lines, compiler):
                 if softmax_mode in ('cubic', 'exp2'):
                     source,_=rr2_native_opt.fast_approx_softmax_alu(source,stage,mode=softmax_mode)
         if stage in ('enc0','dec0_1','enc0g') or stage in F_UNGUARDED:
-            source=rr2_pixel_opt.optimize(source,stage,exact_only=f_exact,fast_approx=fast_approx)
+            source=rr2_pixel_opt.optimize(source,stage,exact_only=f_exact,fast_approx=fast_approx,layer=layer)
             if is_win and stage in ags_scalar_stages and not f_exact:
                 # D3D12 flushes f32 denorms to zero in hardware; verified bit-exact (inf dB)
                 source = source.replace(
@@ -487,6 +488,7 @@ def build_f(model, output, lines, compiler):
         bias=b''
         if weight!='-' and tiled:
             translated,bias=vectorize_attention_bias(translated,blob)
+        layered=optimize(translated,name,layer=True) if is_win and name=='downp' and not f_exact else None
         translated=optimize(translated,name)
         # Prepare phase shaders together so Double-K weight repacking applies atomically to main + all phases.
         info=phases.get(name)
@@ -577,6 +579,10 @@ def build_f(model, output, lines, compiler):
                 p1x_hlsl = output / 'post_1x.hlsl'
                 p1x_hlsl.write_text(post1x_src)
                 compile_dxil(p1x_hlsl, output, compiler, wave, name='post_1x', extra_defs=stage_extra, opt=stage_opt)
+        elif layered is not None:   # for a game that gives the particle layer's own opacity or motion
+            layer_hlsl = output / 'downp_layer.hlsl'
+            layer_hlsl.write_text(layered)
+            compile_dxil(layer_hlsl, output, compiler, wave, name='downp_layer', extra_defs=stage_extra, opt=stage_opt)
         elif is_win and not f_exact and name == 'down':
             down1x_src = HERE / 'd3d12' / 'down_1x.hlsl'
             if down1x_src.is_file():

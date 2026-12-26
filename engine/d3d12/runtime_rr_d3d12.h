@@ -16,6 +16,8 @@ struct RFrameImages
     // (specularMotion) wins over the hit distance.
     FrameTexture specularHitDistance, disocclusionMask, subsurfaceGuide, colorBeforeParticles;
     FrameTexture specularMotion, depthOfFieldGuide, colorBeforeTransparency, responsivityMask;  // preset F on RDNA 4 only
+    // The particle layer's own opacity (a colour each) and motion, read with colorBeforeParticles only; preset F on RDNA 4 only
+    FrameTexture particleOpacity, particleMotion;
 };
 // The network run by something else on its own queue (d3d12/hip_net_rr.h, the native HIP rr stages): the engine
 // records only its front (parameters, reset, exposure, encoder 0) and its back (the output stage for D/E; decoder 0's

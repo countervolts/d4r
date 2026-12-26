@@ -49,7 +49,7 @@ bool r2TextureLinear(unsigned stage, uint32_t offset)
     if (stage == R2Post)
         return offset == 32 || offset == 48 || offset == 72 || offset == 80;
     if (stage == R2DownP)
-        return offset == 256;
+        return offset == 256 || offset == 272;
     return false;
 }
 // A stage's descriptor table: slot 0 parameter block (raw SRV), 1 weights (raw SRV), 2 arena (raw UAV), then the
@@ -162,6 +162,7 @@ struct R2Model
     std::vector<Binding> exp2B{R, T, UR, UR, T, UT};
     Pipeline exposureOne;
     Pipeline post1x, down1x;
+    Pipeline downPLayer; // R2DownP with the particle layer's own opacity and motion (downp_layer.dxil)
     Pipeline postTurns, downTurns;   // the two output passes in turns, without a barrier (rows64.hlsli)
     bool particles = false, gather = false;
     // RDNA 3: encoder 0's gather for the HIP network's encoder 0 (hip/enc0g.dxil), whose window records are shorter than
@@ -417,6 +418,8 @@ struct R2Model
             post1x.create(device, directory + "/post_1x.dxil", stages[R2Post].layout);
         if (std::filesystem::exists(directory + "/down_1x.dxil"))
             down1x.create(device, directory + "/down_1x.dxil", stages[R2Down].layout);
+        if (particles && std::filesystem::exists(directory + "/downp_layer.dxil"))
+            downPLayer.create(device, directory + "/downp_layer.dxil", stages[R2DownP].layout);
         if (std::filesystem::exists(directory + "/post_turns.dxil") && std::filesystem::exists(directory + "/down_turns.dxil"))
         {
             postTurns.create(device, directory + "/post_turns.dxil", stages[R2Post].layout, 2);
@@ -597,7 +600,8 @@ struct R2Engine
     std::vector<Rect> src, dst;
     std::vector<uint64_t> downPAt;
     std::vector<std::vector<uint8_t>> downPBlocks;
-    std::array<ComPtr<ID3D12Resource>, 2> pb;
+    std::array<ComPtr<ID3D12Resource>, 2> pb, po; // the particle layer's history and its opacity's, made on first use
+    bool layerFresh = false;                      // one of them has no frame in it yet
     std::array<ComPtr<ID3D12Resource>, 2> feat, hist, e, mv;
     ComPtr<ID3D12Resource> rec, ka, kb, kc, half, quarter, zero;
     std::map<std::string, ComPtr<ID3D12Resource>> spare;
@@ -923,6 +927,15 @@ struct R2Engine
                 return in.colorBeforeParticles.resource ? G(in.colorBeforeParticles) : Slot{};
             if (!surface && offset == 256)
                 return T(pb[par ^ 1]);
+            // the layer's own opacity, its history and the layer's own motion
+            if (!surface && offset == 224)
+                return in.particleOpacity.resource ? G(in.particleOpacity) : Slot{};
+            if (!surface && offset == 240)
+                return in.particleMotion.resource ? G(in.particleMotion) : Slot{};
+            if (surface && offset == 280)
+                return in.particleOpacity.resource ? T(po[par]) : Slot{};
+            if (!surface && offset == 272)
+                return in.particleOpacity.resource ? T(po[par ^ 1]) : Slot{};
             return {};
         }
         else if (stage == R2Pooled)
@@ -1459,11 +1472,12 @@ struct R2Engine
             return a.resource == b.resource && a.format == b.format;
         };
         auto list = [](const RFrameImages &i) {
-            return std::array<FrameTexture, 15>{i.color,        i.motion,           i.depth,     i.normals,
+            return std::array<FrameTexture, 17>{i.color,        i.motion,           i.depth,     i.normals,
                                                 i.roughness,    i.diffuseAlbedo,    i.specularAlbedo,
                                                 i.specularHitDistance, i.disocclusionMask, i.subsurfaceGuide,
                                                 i.colorBeforeParticles, i.specularMotion, i.depthOfFieldGuide,
-                                                i.colorBeforeTransparency, i.responsivityMask};
+                                                i.colorBeforeTransparency, i.responsivityMask,
+                                                i.particleOpacity, i.particleMotion};
         };
         auto inputs = list(images);
         for (auto &t : inputs)
@@ -1473,10 +1487,18 @@ struct R2Engine
         if (images.colorBeforeParticles.resource && !model.particles)
             throw std::runtime_error(
                 "this preset F model has no particle-layer downsample stage (downp)");
-        if (images.colorBeforeParticles.resource)
-            for (auto &t : pb)
-                if (!t)
-                    t = tex(ew, eh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        const bool layer = images.colorBeforeParticles.resource != nullptr;
+        // (a package without the shader for them composites the layer by its own alpha)
+        const bool layerOpacity = layer && model.downPLayer && images.particleOpacity.resource;
+        const bool layerMotion = layer && model.downPLayer && images.particleMotion.resource;
+        for (auto *history : {layer ? &pb : nullptr, layerOpacity ? &po : nullptr})
+            if (history)
+                for (auto &t : *history)
+                    if (!t)
+                    {
+                        t = tex(ew, eh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                        layerFresh = true;
+                    }
         auto found = std::find_if(bindings.begin(), bindings.end(), [&](const Bindings &b) {
             auto old = list(b.images);
             for (size_t i = 0; i < old.size(); ++i)
@@ -1587,7 +1609,16 @@ struct R2Engine
                 putF(w, 124, settings.jitter[1]);
                 putF(w, 288, settings.jitter[0] * (few / fr));
                 putF(w, 292, settings.jitter[1] * (feh / fh));
-                put32(w, 196, wb == &downBlocks[i] ? (rst ? 1u : 0u) : (rst ? 0x010101u : 0x010000u));
+                if (wb == &downBlocks[i])
+                {
+                    put32(w, 196, rst ? 1u : 0u);
+                    continue;
+                }
+                // bytes 196 and 197: no history, of the frame and of the layer; 198 to 200: the layer, its opacity, its motion
+                put32(w, 196, (rst ? 1u : 0u) | (rst || layerFresh ? 0x100u : 0u) | 0x10000u | (layerOpacity ? 0x1000000u : 0u));
+                w[200] = layerMotion ? 1u : 0u;
+                putF(w, 296, settings.motionScale[0]);
+                putF(w, 300, settings.motionScale[1]);
             }
         }
         exposure.reset = rst ? 1u : 0u;
@@ -1761,6 +1792,7 @@ struct R2Engine
         };
         const uint32_t cur = frame & 1u;
         const bool particles = b.images.colorBeforeParticles.resource != nullptr;
+        const bool layerInputs = model.downPLayer && (b.images.particleOpacity.resource || b.images.particleMotion.resource);
         const size_t tiles = src.size(), groups = (tiles + tileGroup - 1) / tileGroup;
         // Adjacent output groups use alternating tile slots: a previous down pass can run beside the next post pass.
         // On g == groups, dispatch R2Pooled first so half's UAV->SRV transition merges with the final uav(arena) barrier
@@ -1792,7 +1824,7 @@ struct R2Engine
             if (g > 0)
                 for (size_t i = (g - 1) * tileGroup; i < std::min(tiles, g * tileGroup); ++i)
                     dispatch(list,
-                             particles ? model.stages[R2DownP].pipeline
+                             particles ? (layerInputs ? model.downPLayer : model.stages[R2DownP].pipeline)
                                        : (postScale1x ? model.down1x : model.stages[R2Down].pipeline),
                              particles ? b.downP[i][cur] : b.down[i], (dst[i].x1 - dst[i].x0 + 15) / 16,
                              (dst[i].y1 - dst[i].y0 + 15) / 16, false);
@@ -1916,6 +1948,8 @@ struct R2Engine
         b.fence = fence;
         b.value = value;
         writeStageDumps(fence, value); // TMP
+        if (b.images.colorBeforeParticles.resource)
+            layerFresh = false;
         if (recordingParam != SIZE_MAX)
         {
             auto &p = paramCopies[recordingParam];

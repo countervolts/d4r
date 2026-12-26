@@ -19,3 +19,14 @@ class RrParticleLayerTests(unittest.TestCase):
                 self.assertTrue(bound['256'].startswith('T(pb[par ^ 1]'))
                 encoder = source[:source.index('stage == R2Dec0B')]
                 self.assertRegex(encoder, r'case 368:\s*return T\(feat\[par\]\);')
+
+    def test_the_layers_own_opacity_and_motion(self):
+        source = (ROOT / 'engine/d3d12/runtime_rr2_d3d12.inc').read_text()
+        stage = source[source.index('stage == R2DownP)\n        {'):source.index('stage == R2Pooled)\n')]
+        textures = dict(re.findall(r'if \(!surface && offset == (\d+)\)\s*return ([^;]+);', stage))
+        surfaces = dict(re.findall(r'if \(surface && offset == (\d+)\)\s*return ([^;]+);', stage))
+        self.assertTrue(textures['224'].startswith('in.particleOpacity.resource ? G('))
+        self.assertTrue(textures['240'].startswith('in.particleMotion.resource ? G('))
+        self.assertIn('T(po[par ^ 1])', textures['272'])
+        self.assertIn('T(po[par])', surfaces['280'])
+        self.assertIn('return offset == 256 || offset == 272;', source)          # both histories are read between texels
