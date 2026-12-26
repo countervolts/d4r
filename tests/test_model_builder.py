@@ -212,7 +212,8 @@ class ModelBuildTests(unittest.TestCase):
             self.assertLess(ran.index('3.log'), ran.index('1b.log'))
 
     def test_windows_builder_stops_the_others_when_a_model_fails(self):
-        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {'D4R_MODEL_JOBS': '2'}), \
+        # (Windows can hold a stopped step's log open a moment longer than the step)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t, mock.patch.dict(os.environ, {'D4R_MODEL_JOBS': '2'}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
             folder = Path(t)
             b = self.lanes_builder(folder)
