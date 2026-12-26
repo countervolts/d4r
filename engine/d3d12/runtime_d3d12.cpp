@@ -237,8 +237,10 @@ struct Heap {
 struct Model::Impl {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Resource> weights, lut, upload;
-    // layer_k_stream.hlsl's layers: their weights in the order of use, in a buffer of their own that the shaders could write
-    // (they never do: AMD's compiler keeps the loads of such a buffer where they are, between barriers)
+    // the network with every rounding of NVIDIA's kernels (<layer>_x64*.dxil, compile_k.py exact_layers) instead of the fast one
+    bool exact = false;
+    // layer_k_stream.hlsl's and layer_k_x64.hlsl's layers: their weights in the order of use, in a buffer of their own that the
+    // shaders could write (they never do: AMD's compiler keeps the loads of such a buffer where they are, between barriers)
     ComPtr<ID3D12Resource> stream;
     std::vector<char> streamData;
     std::array<bool, KLayers> streamed{};
@@ -258,6 +260,17 @@ struct Model::Impl {
     bool hasChain = false;
     bool hasSplit = false;
     Pipeline input, output, outputRgb10, tok;
+    // input_k64.hlsl with fewer texels a row of its shared memory (compile_k.py INPUT_ROWS), for the ratios of render to output at
+    // which a group's 32 pixels, a neighbour at either side and one of rounding need no more
+    static constexpr std::array<unsigned, 2> InputRows{20, 24};
+    std::array<Pipeline, InputRows.size()> inputRows;
+    bool strict = false;        // the package has them, with output_k64.hlsl: stages with NVIDIA's roundings
+    const Pipeline& inputStage(const InputParams& p) const {
+        const float texels = 31.f * std::max(p.out2rnd[0], p.out2rnd[1]) + 3.01f;
+        for (size_t i = 0; i < InputRows.size(); ++i)
+            if (inputRows[i].state && texels <= float(InputRows[i])) return inputRows[i];
+        return input;
+    }
     // a compact-head package's output stages for the 40 head values an external network writes (output_k*_h40)
     Pipeline outputH40, outputRgb10H40;
     std::array<Pipeline, 2> exposure;
@@ -351,9 +364,14 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     }
     // the layers in several dispatches: a gfx12 package's (layer_k_t_split.hlsl) on RDNA 4, a portable package's
     // (layer_k_groups.hlsl) on the other GPUs. Those have not been run on RDNA 4, which keeps the portable whole layers
-    const bool allowSplit = gfx12Wmma != portable && (!std::getenv("D4R_K_NO_SPLIT") || std::strcmp(std::getenv("D4R_K_NO_SPLIT"), "1") != 0);
-    if (m.dxilNetwork && fileExists(directory + "/weights_stream_d3d12.bin")) {
-        m.streamData = readFile(directory + "/weights_stream_d3d12.bin");
+    const auto on = [](const char* name) { const char* v = std::getenv(name); return v && !std::strcmp(v, "1"); };
+    const bool allowSplit = gfx12Wmma != portable && !on("D4R_K_NO_SPLIT");
+    m.exact = allowSplit && !portable && m.compactHead && fileExists(directory + "/weights_x64_d3d12.bin") &&
+              (!on("D4R_ENGINE_K_FAST") || on("D4R_PREFER_ACCURACY"));
+    const std::string set = m.exact ? "_x64" : "";      // of the network's files
+    const std::string streamPath = directory + (m.exact ? "/weights_x64_d3d12.bin" : "/weights_stream_d3d12.bin");
+    if (m.dxilNetwork && fileExists(streamPath)) {
+        m.streamData = readFile(streamPath);
         uint32_t layers = 0;
         if (m.streamData.size() <= 16 || std::memcmp(m.streamData.data(), "D4RWST01", 8) || !m.layerCbv || !m.rawLayerTokens || m.srvLayerInputs)
             throw std::runtime_error("incompatible D3D12 weight stream");
@@ -368,31 +386,34 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     }
     // an unusable network's pipelines are not even created (only an external network runs with this model)
     for (unsigned i = 0; m.dxilNetwork && i < KLayers; ++i) {
-        const std::string layer = KLayerNames[i];
-        const std::string splitMeta = directory + "/" + KLayerNames[i] + "_split.bin";
+        const std::string layer = KLayerNames[i] + set;
+        const std::string splitMeta = directory + "/" + layer + "_split.bin";
         if (allowSplit && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs && fileExists(splitMeta)) {
             const auto sb = readFile(splitMeta);
             if (sb.size() == 24) {
                 std::memcpy(m.split[i].z.data(), sb.data(), 24);
                 bool ok = true;
+                auto table = layerSplitBindings(m.layerCbv);
+                if (m.streamed[i]) table[1] = {Bind::RwRaw};
                 for (unsigned p = 0; p < 6; ++p) {
                     if (m.split[i].z[p] == 0) continue;
-                    const std::string sname = std::string(KLayerNames[i]) + "_s" + std::to_string(p);
+                    const std::string sname = layer + "_s" + std::to_string(p);
                     if (!fileExists(directory + "/" + sname + ".dxil")) { ok = false; break; }
                     // a driver that does not take a phase: the whole layer, below
-                    try { m.split[i].phase[p].create(device, shader(sname), layerSplitBindings(m.layerCbv), true, m.layerCbv, sname.c_str()); }
+                    try { m.split[i].phase[p].create(device, shader(sname), table, true, m.layerCbv, sname.c_str()); }
                     catch (const std::exception&) { ok = false; break; }
                 }
                 if (ok) { m.split[i].active = true; m.hasSplit = true; }
             }
         }
         // A portable package's whole layer is only the fallback of its split one, and AMD's compiler takes long for the deep
-        // ones (offline for gfx1101: enc4, dec5 and dec4 27 s of the 47 s for all layers, whole and split)
-        if (portable && m.split[i].active) continue;
+        // ones (offline for gfx1101: enc4, dec5 and dec4 27 s of the 47 s for all layers, whole and split). A split layer with
+        // its weights in the stream has no whole one
+        if ((portable || m.streamed[i]) && m.split[i].active) continue;
         auto whole = layerBindings(m.layerCbv, m.srvLayerInputs, i == KLayers - 1 && m.dec0TokOut, m.rawLayerTokens);
         if (m.streamed[i]) whole[1] = {Bind::RwRaw};
-        try { m.network[i].create(device, shader(layer), std::move(whole), true, m.layerCbv, KLayerNames[i]); }
-        catch (const std::exception& e) { throw std::runtime_error(std::string(KLayerNames[i]) + " (AMD WMMA): " + e.what()); }
+        try { m.network[i].create(device, shader(layer), std::move(whole), true, m.layerCbv, layer.c_str()); }
+        catch (const std::exception& e) { throw std::runtime_error(layer + " (AMD WMMA): " + e.what()); }
         const char* chainEnv = std::getenv("D4R_ENGINE_K_CHAIN");      // 0: a barrier before every layer
         if (!(chainEnv && !std::strcmp(chainEnv, "0")) && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs && !m.split[i].active &&
             fileExists(directory + "/" + layer + "_chain.dxil")) {
@@ -404,6 +425,12 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     }
     for (unsigned i = 1; i < KLayers; ++i) m.hasChain = m.hasChain || m.chained(i);
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, "input_k");
+    for (size_t i = 0; i < m.InputRows.size(); ++i) {
+        const std::string name = "input_k_r" + std::to_string(m.InputRows[i]);
+        if (fileExists(directory + "/" + name + ".dxil"))
+            m.inputRows[i].create(device, shader(name), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, name.c_str());
+    }
+    m.strict = m.inputRows[0].state && m.inputRows[1].state;
     unsigned linear = 0;
     if (const char* v = std::getenv("D4R_ENGINE_K_LINEAR_LIGHTING")) linear = unsigned(std::strtoul(v, nullptr, 10));
     auto isLdrDir = [](const std::string& dir) {
@@ -479,6 +506,8 @@ unsigned Model::linearLighting() const { return impl->linearLighting; }
 bool Model::dxilNetwork() const { return impl->dxilNetwork; }
 bool Model::portableRelu() const { return impl->portableRelu; }
 bool Model::compactHead() const { return impl->compactHead; }
+bool Model::exact() const { return impl->exact; }
+bool Model::strict() const { return impl->strict; }
 bool Model::externalHead() const { return (!impl->compactHead && !impl->dec0TokOut) || bool(impl->outputH40); }
 void Model::recordUpload(ID3D12GraphicsCommandList* list) {
     auto& m = *impl;
@@ -522,6 +551,7 @@ struct Engine::Impl {
     // with chained layers a buffer per layer boundary (else the two of `main` in turn), and the windows' flags
     std::array<ComPtr<ID3D12Resource>, KLayers - 1> between;
     ComPtr<ID3D12Resource> flags;
+    bool strict = false;
     std::array<uint32_t, KLayers> flagsAt{};
     uint32_t epoch = 0;
     ID3D12Resource* activation(unsigned i) const {      // layer i's input, layer i - 1's output
@@ -682,6 +712,13 @@ void Engine::Impl::writeBindings(Bindings& b) {
     auto out = b.output.resource ? b.output.resource : final.Get();
     const DXGI_FORMAT outFormat = b.output.resource ? (b.output.format != DXGI_FORMAT_UNKNOWN ? b.output.format : readFormat(b.output.resource->GetDesc().Format))
                                                     : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // the exposure texture is read only in game mode; the colour stands in otherwise. A game without one (FrameSettings::unitExposure)
+    // gets a null view, which reads as 0, and that counts as an exposure of 1
+    const auto exposureView = [&](UINT slot) {
+        if (t.exposure.resource) textureView(slot, t.exposure.resource, textureFormat(t.exposure));
+        else if (model.strict) textureView(slot, nullptr, DXGI_FORMAT_R32_FLOAT);
+        else textureView(slot, t.color.resource, color);
+    };
     if (model.hasExposure) {
         const auto e0 = exposure0Bindings(), e1 = exposure1Bindings();
         bufferView(base + ExposureSlot0 + 0, params.Get(), e0[0], ExposureOffset, sizeof(ExposureParams));
@@ -692,9 +729,7 @@ void Engine::Impl::writeBindings(Bindings& b) {
         bufferView(base + ExposureSlot1 + 2, exposureState.Get(), e1[2]);
         bufferView(base + ExposureSlot1 + 3, params.Get(), e1[3], InputOffset, sizeof(InputParams));
         bufferView(base + ExposureSlot1 + 4, params.Get(), e1[4], OutputOffset, sizeof(OutputParams));
-        // the exposure texture is read only in game mode; the colour stands in otherwise
-        if (t.exposure.resource) textureView(base + ExposureSlot1 + 5, t.exposure.resource, textureFormat(t.exposure));
-        else textureView(base + ExposureSlot1 + 5, t.color.resource, color);
+        exposureView(base + ExposureSlot1 + 5);
     }
     if (model.hasExpOne) {
         const auto e2 = exposure2Bindings();
@@ -704,8 +739,7 @@ void Engine::Impl::writeBindings(Bindings& b) {
         bufferView(base + ExposureOneSlot + 3, exposureState.Get(), e2[3]);
         bufferView(base + ExposureOneSlot + 4, params.Get(), e2[4], InputOffset, sizeof(InputParams));
         bufferView(base + ExposureOneSlot + 5, params.Get(), e2[5], OutputOffset, sizeof(OutputParams));
-        if (t.exposure.resource) textureView(base + ExposureOneSlot + 6, t.exposure.resource, textureFormat(t.exposure));
-        else textureView(base + ExposureOneSlot + 6, t.color.resource, color);
+        exposureView(base + ExposureOneSlot + 6);
     }
     const auto in = inputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes), ou = outputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes);
     for (unsigned i = 0; i < 2; ++i) {
@@ -756,6 +790,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
         throw std::runtime_error("the K package's DXIL network was built for RDNA 4 only and would corrupt the frame on "
                                  "this GPU: rebuild the engine models on this GPU (install.cmd)");
     }
+    e.strict = e.model.strict && !external;     // (an external network's head goes through output_k.comp)
     if (const char* trim = std::getenv("D4R_ENGINE_K_TRIM")) e.trim = std::strcmp(trim, "0") != 0;
     const auto base = shape.layers[0];
     e.params = buffer(d, ParamsBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -792,19 +827,21 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             e.splitScratch = buffer(d, need, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         }
     }
+    // Stages with NVIDIA's roundings have its whole blocks of 16 pixels too: the output stage writes them, and the history is
+    // sampled up to their edge. The others' histories cover the output itself
+    const UINT block = e.strict ? 16 : 1, hw = (shape.outputWidth + block - 1) / block * block, hh = (shape.outputHeight + block - 1) / block * block;
     for (auto& h : e.history) {
-        h.color = texture(d, shape.outputWidth, shape.outputHeight, e.colorFormat());
+        h.color = texture(d, hw, hh, e.colorFormat());
         if (e.model.historyPlanes) {
-            h.cg = texture(d, shape.outputWidth, shape.outputHeight, DXGI_FORMAT_R16_FLOAT);
-            h.alpha = texture(d, shape.outputWidth, shape.outputHeight, DXGI_FORMAT_R16_FLOAT);
+            h.cg = texture(d, hw, hh, DXGI_FORMAT_R16_FLOAT);
+            h.alpha = texture(d, hw, hh, DXGI_FORMAT_R16_FLOAT);
         }
-        h.luma = texture(d, e.model.hiresR16G16 ? shape.outputWidth : shape.outputWidth * 2, shape.outputHeight * 2,
+        h.luma = texture(d, e.model.hiresR16G16 ? hw : hw * 2, hh * 2,
                          e.model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_TYPELESS);
         h.feature = texture(d, base.w, base.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
     if (e.model.hasExposure) {
-        const UINT64 blocks = UINT64((shape.outputWidth / 2 + 31) / 32) * ((shape.outputHeight / 2 + 31) / 32);
-        e.exposureSums = buffer(d, (blocks + 4) * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        e.exposureSums = buffer(d, (2 * exposureBlocks(shape.outputWidth, shape.outputHeight) + 4) * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         e.exposureState = buffer(d, 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (e.model.hasExpOne)
             e.expParams = buffer(d, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -834,10 +871,11 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             e.bufferView(s + 5, i < 5 ? e.skip[i].Get() : e.dummy.Get(), lb[5]);
         }
         if (e.model.split[i].active) {
-            const auto sb = layerSplitBindings(e.model.layerCbv);
+            auto sb = layerSplitBindings(e.model.layerCbv);
+            if (e.model.streamed[i]) sb[1] = {Bind::RwRaw};
             const UINT sp = Impl::SplitBase + i * Impl::SplitSlots;
             if (!e.model.layerCbv) e.bufferView(sp + 0, e.params.Get(), sb[0], e.model.layerParamOffset(i), sizeof(KLayerParams));
-            e.bufferView(sp + 1, e.model.weights.Get(), sb[1]);
+            e.bufferView(sp + 1, weights, sb[1]);
             e.bufferView(sp + 2, e.activation(i), sb[2]);
             e.bufferView(sp + 3, i >= 6 ? e.skip[10 - i].Get() : e.dummy.Get(), sb[3]);
             e.bufferView(sp + 4, e.activation(i + 1), sb[4]);
@@ -940,7 +978,7 @@ void Engine::setFrame(const FrameTextures& textures, const InputParams& input, c
     ExposureParams exposureParams{};
     if (exposure) {
         if (!e.model.hasExposure) throw std::runtime_error("the model has no exposure shaders (recompile it with compile_k.py)");
-        if (exposure->game && (!e.model.data.hasGameExposure || !textures.exposure.resource))
+        if (exposure->game && (!e.model.data.hasGameExposure || (!textures.exposure.resource && !e.model.strict)))
             throw std::runtime_error("game exposure needs recompiled K shaders and an exposure texture");
         exposureParams = makeKExposureParams(e.shape, *exposure);
     }
@@ -948,10 +986,10 @@ void Engine::setFrame(const FrameTextures& textures, const InputParams& input, c
     validateKFrame(e.shape, e.model.data, input, output, windows, finalOutput.resource != nullptr);
     if (windows) e.shape.layers = *windows;
     e.input = input; e.output = output;
-    // makeKFrameParams sets the history uv over the 16-padded history of the Vulkan backend (as NGX's); this
-    // backend's histories cover the output itself
-    for (unsigned axis = 0; axis < 2; ++axis)
-        e.input.invHist[axis] = e.output.invOut[axis] = 1.f / float(axis ? e.shape.outputHeight : e.shape.outputWidth);
+    // makeKFrameParams sets the history uv over the 16-padded history of the Vulkan backend (as NGX's)
+    if (!e.strict)
+        for (unsigned axis = 0; axis < 2; ++axis)
+            e.input.invHist[axis] = e.output.invOut[axis] = 1.f / float(axis ? e.shape.outputHeight : e.shape.outputWidth);
     if (!e.model.data.hasRatioTables) e.output.flags &= ~FrameFlagTableMask;
     e.exposureOn = exposure != nullptr;
     if (exposure) e.exposure = exposureParams;
@@ -1101,7 +1139,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         }
     }
     const auto lb = e.shape.layers[0];
-    e.dispatch(list, e.model.input, base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
+    e.dispatch(list, e.model.inputStage(e.input), base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
                e.model.cbvParams ? InputOffset : UINT64_MAX);
     mark(3);
     if (e.model.layerCbv && !e.model.srvParamsHead) {
@@ -1120,7 +1158,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             return at * 2 / 256;        // binary16 values -> blocks of 256 bytes
         };
         const UINT from = first(4), to = first(7), stream = UINT(e.model.stream->GetDesc().Width / 256);        // enc4, dec5, dec4
-        if (to > from) e.dispatch(list, e.model.warm, 4 * Impl::LayerSlots, (to - from + 63) / 64, 1, UINT64_MAX, 1, from);
+        if (to > from && !e.model.streamed[4]) e.dispatch(list, e.model.warm, 4 * Impl::LayerSlots, (to - from + 63) / 64, 1, UINT64_MAX, 1, from);
         e.dispatch(list, e.model.warmStream, 3 * Impl::LayerSlots, (stream + 63) / 64, 1);
     };
     if (e.model.srvLayerInputs) {
@@ -1161,7 +1199,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
                 for (unsigned p = 0; p < 6; ++p) {
                     const UINT gz = e.model.split[i].z[p];
                     if (gz == 0) continue;
-                    if (!first) uavBarrier(list, e.splitScratch.Get());
+                    if (!first) uavBarrier(list, e.model.streamed[i] ? nullptr : e.splitScratch.Get());     // (those merge their skip tokens)
                     e.dispatch(list, e.model.split[i].phase[p], sp, groups[i][0], groups[i][1], UINT64_MAX, gz);
                     first = false;
                 }
@@ -1296,7 +1334,7 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     }
     mark(2);
     const auto lb = e.shape.layers[0];
-    e.dispatch(list, e.model.input, base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
+    e.dispatch(list, e.model.inputStage(e.input), base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
                e.model.cbvParams ? InputOffset : UINT64_MAX);
     uavBarrier(list, e.externalTokens);
     list->ResourceBarrier(UINT(exit.size()), exit.data());

@@ -190,7 +190,7 @@ static void load_engine_dx_model(std::unique_ptr<d4r::dx::Model>& model, const c
         // GPUs (issue #75)
         const bool gfx12 = rdna4_installed();
         model = std::make_unique<d4r::dx::Model>(g.device, directory, gfx12);
-        logf("engine backend (D3D12): model %s loaded%s%s", directory.c_str(),
+        logf("engine backend (D3D12): model %s loaded%s%s%s", directory.c_str(), model->exact() ? " (exact)" : "",
              model->linearLighting() == 100 ? ", linear lighting full" :
              model->linearLighting() == 50  ? ", linear lighting half" : "",
              !model->dxilNetwork() ? "; its DXIL network was built for RDNA 4 only (rebuild the engine models on this "
@@ -1699,7 +1699,7 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
     const bool displayMotion = (feature.flags & 0x2) == 0;
     const bool autoExposure = (feature.flags & 0x40) != 0;
     const bool gameExposure = !ldr && !autoExposure;
-    if (const char* reason = engine_k_refusal(*model, p, ldr, displayMotion, autoExposure, (feature.flags & 0x8) != 0))
+    if (const char* reason = engine_k_refusal(*model, p, ldr, displayMotion, autoExposure, (feature.flags & 0x8) != 0, model->strict()))
         return refuse(reason);
     if (output == color || output == motion || output == depth)
         return refuse("input/output texture aliasing is not supported");
@@ -1733,7 +1733,7 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         {output, &game.output, p.outputBaseX, p.outputBaseY, feature.outWidth, feature.outHeight, outputState, "output"},
         {exposure, &game.exposure, 0, 0, 1, 1, inputState, "exposure"},
     };
-    for (size_t index = 0; index < (gameExposure ? 5u : 4u); ++index) // sources[4] (exposure): game exposure only
+    for (size_t index = 0; index < (gameExposure && exposure != nullptr ? 5u : 4u); ++index) // sources[4] (exposure): the game's own only
     {
         const Source& source = sources[index];
         if (source.resource == nullptr)
@@ -1758,6 +1758,18 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
 #endif
     game.settings = engine_k_settings(feature, p, ldr, displayMotion, autoExposure,
                                       feature.engineDx == nullptr || feature.engineHistoryLost);
+    if (model->strict())
+    {
+        // NGX's numbers to the last bit. The motion's scale is a quotient, by render * (1 / output), or with display-resolution
+        // vectors by output * (1 / output) (0.99999994 at 933)
+        const float toRender = float(displayMotion ? feature.outWidth : p.renderWidth) * (1.0f / float(feature.outWidth));
+        const float toRenderY = float(displayMotion ? feature.outHeight : p.renderHeight) * (1.0f / float(feature.outHeight));
+        game.settings.motionScale[0] = p.mvScaleX / toRender;
+        game.settings.motionScale[1] = p.mvScaleY / toRenderY;
+        jittered_motion_offset(feature, p, feature.engineJitter, game.settings.motionOffset);
+        game.settings.quality = feature.quality;
+        game.settings.unitExposure = gameExposure && exposure == nullptr;
+    }
     try
     {
 #ifdef D4R_ENGINE_D3DHIP

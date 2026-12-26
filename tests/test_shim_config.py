@@ -84,7 +84,7 @@ int main() {
             ini.write_text('[Engine]\nExperimentalVkHip=invalid\n')
             self.assertEqual(subprocess.run(command,env=env,capture_output=True).returncode,2)
 
-    def test_m_and_l_are_exact_unless_asked_for_speed(self):
+    def test_models_are_exact_unless_asked_for_speed(self):
         for name in ('packaging/d4r.ini', 'config/d4r.ini.default'):
             config = configparser.ConfigParser(inline_comment_prefixes=(';',))
             config.read(ROOT / name)
@@ -106,7 +106,8 @@ int main() {
         # the engine: only on request, and never with PreferAccuracy
         runtime = (ROOT / 'engine/runtime_m.inc').read_text()
         self.assertIn('m.fast = m.wave64 && set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY");', runtime)
-        self.assertIn('portable_set("D4R_ENGINE_M_FAST", speed == "fast" ? "1" : "0");', shim_source(ROOT))
+        self.assertIn('for (const char* fast : {"D4R_ENGINE_M_FAST", "D4R_ENGINE_K_FAST"})\n            portable_set(fast, speed == "fast" ? "1" : "0");',
+                      shim_source(ROOT))
 
     def test_profile_log_interval_validation_and_environment_precedence(self):
         with tempfile.TemporaryDirectory() as temporary:

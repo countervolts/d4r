@@ -2,6 +2,7 @@
 // schedule, the frame parameters, the dispatch sizes, and the model package's files. The Vulkan runtime
 // (runtime.h) and the D3D12 runtime (d3d12/runtime_d3d12.h) both build on it.
 #pragma once
+#include "exposure_grid.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -51,6 +52,7 @@ struct FrameSettings {
     // Motion vectors at output resolution (one texel per output pixel, in output pixels); needs Model::hasDisplayMotion.
     bool displayMotion = false;
     bool autoExposure = false; // GameUpscaler only: measure the exposure instead of using the three fields above; exclusive with GameFrame::exposure
+    bool unitExposure = false; // GameUpscaler with `strict` only: an HDR game without either, whose exposure NGX takes as 1
     // GameUpscaler with autoExposure: the game's exposure scale and the factor it pre-multiplied the colour by.
     // Values other than 1 need Model::hasRegularDepth (the same shader revision).
     float exposureScale = 1, preExposure = 1;
@@ -59,10 +61,14 @@ struct FrameSettings {
     // caller can declare by clearing both (the stages then run pipelines without the conversion code; the
     // automatic exposure measures the same colour). The D3D12 backend's shaders read the textures as they are.
     bool canonicalColor = true, canonicalMotion = true;
+    // Every number as NGX gives it to its kernels, to the last bit, and its exposure and window schedules after a reset: for stages
+    // with NVIDIA's roundings (d3d12/input_k64.hlsl, dx::Model::strict()). The other backends keep the numbers they were checked with.
+    bool strict = false;
+    int quality = 2;            // with `strict`: NGX's quality mode (PerfQualityValue), which the exposure's grid depends on
 };
 struct FrameParams { InputParams input; OutputParams output; };
 
-// Automatic K exposure: key / geometric mean of luma on an output/2 grid sampled across the colour rectangle,
+// Automatic K exposure: key / geometric mean of luma on an output/2 grid (or NGX's, `quality`) sampled across the colour rectangle,
 // kept as a half float inside the Engine. When passed to setFrame, the frame's exposure fields (expo, expoIn,
 // expoRatio) are written on the GPU and the values in InputParams/OutputParams are ignored. NGX measures on
 // every second evaluation, starting with the first; a frame that does not measure keeps the last value.
@@ -77,14 +83,16 @@ struct ExposureControl {
     bool reset = false;         // the history was produced with no earlier exposure: previous = current
     // The game supplies the exposure in FrameImages::exposure instead of measuring it (measure is then unused).
     bool game = false;
+    int quality = -1;           // NGX's quality mode, for the grid it takes in that mode (exposure_grid.h); -1: half the output
 };
-Shape makeKShape(uint32_t outputWidth, uint32_t outputHeight);
+// (stages that read and write whole blocks of the history take outputs down to 32)
+Shape makeKShape(uint32_t outputWidth, uint32_t outputHeight, uint32_t smallest = 256);
 // NGX keeps sixteen reconstruction tables on a uniform grid of the upscaling ratio (0.5 + index * 3/28) and
 // uses the nearest even one for the geometric mean of the two axes' ratios, at most index 14 (ratio 2).
 uint32_t kReconstructionTable(uint32_t outputWidth, uint32_t outputHeight, uint32_t renderWidth, uint32_t renderHeight);
 FrameParams makeKFrameParams(const Shape& shape, const FrameSettings& settings);
-// NGX's window schedule: the bottleneck layer's shift follows an eight-frame cycle, counted from the feature's
-// first evaluation, and every shallower layer follows from the one below it as (2 * shift + 4) mod 8, which
+// NGX's window schedule: the bottleneck layer's shift follows an eight-frame cycle, counted from the last reset (in planKGameFrame
+// only with `strict`), and every shallower layer follows from the one below it as (2 * shift + 4) mod 8, which
 // leaves the three outer layers on each side at (4,4).
 std::array<LayerShape, KLayers> makeKWindows(const Shape& shape, uint32_t frameIndex);
 // ---------------------------------------------------------------- shared by the backends
@@ -152,6 +160,8 @@ KCase loadKCase(const std::string& file);
 // borrowed textures' rectangles), the exposure control and the frame's windows. A borrowed (direct) texture is read
 // at its rectangle's origin; a converted one starts at (0,0). `evaluation` is the adapter's frame counter: the window
 // schedule follows it (it advances every frame, and a reset does not restart it), so it is incremented here only.
+// With FrameSettings::strict the window schedule follows `sinceReset`, which a reset restarts as NGX does, and a reset does not
+// make the automatic exposure measure: that happens on every second evaluation, as NGX's.
 struct KGameRect { bool direct = false; uint32_t x = 0, y = 0; };
 struct KGamePlan {
     FrameParams params;
@@ -160,5 +170,6 @@ struct KGamePlan {
     std::array<LayerShape, KLayers> windows;
 };
 KGamePlan planKGameFrame(const Shape& shape, const FrameSettings& settings, bool hasDirectOrigins, KGameRect color,
-                         KGameRect motion, KGameRect depth, KGameRect output, bool gameExposure, uint32_t& evaluation);
+                         KGameRect motion, KGameRect depth, KGameRect output, bool gameExposure, uint32_t& evaluation,
+                         uint32_t* sinceReset = nullptr);
 } // namespace d4r

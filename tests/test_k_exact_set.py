@@ -1,0 +1,135 @@
+"""Preset K's exact set for a 64-lane wave (RDNA 4 on Windows): its stages, its weight file and its input stage's sizes."""
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / 'engine'
+sys.path[:0] = [str(ENGINE)]
+import compile_k  # noqa: E402
+from test_model import minimal_index  # noqa: E402
+
+RUNTIME = (ENGINE / 'd3d12/runtime_d3d12.cpp').read_text(encoding='utf-8')
+INPUT, SHARED = ((ENGINE / f'd3d12/{name}').read_text(encoding='utf-8') for name in ('input_k64.hlsl', 'layer_k_x64.hlsli'))
+
+
+def model():
+    """K's tensors one after the other, each value of them another number"""
+    index, at = minimal_index(), 0
+    for e in index.values():
+        c, x, one = e['C'], e['X'], {}
+        sizes = dict(g1=c, bo=c, g2=c, b2=c, qkv=32 * c, table=4096, wo=32 * c, w1=32 * c, b1=32, w2=32 * c, merge_w=4 * c * x,
+                     merge_b=x, expand_w=x * 4 * c, expand_b=4 * c, embed_w=16 * c, embed_b=c, head_w=48 * c, head_b=48)
+        for key, size in sizes.items():
+            if key in e:
+                many = e[key] if isinstance(e[key], list) else [0]
+                one[key] = [at + i * size for i in range(len(many))]
+                at += len(many) * size
+                if not isinstance(e[key], list): one[key] = one[key][0]
+        e.update(one)
+    return index, np.arange(at, dtype='<u4')
+
+
+class StageTests(unittest.TestCase):
+    def test_every_stage_the_runtime_asks_for(self):
+        index = minimal_index()
+        split = {name: len(compile_k.exact_parts(index[name])) for name, waves in compile_k.EXACT_WAVES.items() if not waves}
+        expected = [f'{name}_x64{v}' for name in index if name not in split for v in ('', '_chain')] + \
+            [f'{name}_x64_s{n}' for name, parts in split.items() for n in range(parts)]
+        stages = compile_k.exact_layers(index, dict.fromkeys(index, []))
+        self.assertEqual(sorted(stem for stem, _, _ in stages), sorted(expected))
+        for stem, source, flags in stages:
+            self.assertTrue((ENGINE / 'd3d12' / source).exists(), source)
+            self.assertEqual('-DK_CHAIN=1' in flags, stem.endswith('_chain'), stem)
+        self.assertIn('const std::string set = m.exact ? "_x64" : "";', RUNTIME)
+        # the split layers have no whole one: D4R_K_NO_SPLIT=1 takes the fast network, which has
+        self.assertIn('m.exact = allowSplit && ', RUNTIME)
+
+    def test_other_builds_have_none(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_k.shader_pool, 'run') as run:
+            stale = [Path(tmp) / name for name in ('enc0_x64.dxil', 'enc0_x64_chain.dxil', 'enc4_x64_s0.dxil', 'enc4_x64_split.bin', 'weights_x64_d3d12.bin')]
+            kept = Path(tmp) / 'enc0.dxil'
+            for file in [*stale, kept]: file.write_bytes(b'')
+            compile_k.compile_exact_layers(Path(tmp), None, 'dxc')
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], [kept.name])
+            run.assert_not_called()
+
+    def test_speed_and_accuracy(self):
+        self.assertIn('(!on("D4R_ENGINE_K_FAST") || on("D4R_PREFER_ACCURACY"));', RUNTIME)
+
+
+class WeightTests(unittest.TestCase):
+    def setUp(self):
+        self.index, values = model()
+        # exact_stream moves binary16 bits: the low and the high half of every value's number in two runs
+        files, flags = zip(*(compile_k.exact_stream(self.index, ((values >> s) & 0xffff).astype('<u2').tobytes()) for s in (0, 16)))
+        self.assertEqual(flags[0], flags[1])
+        self.assertEqual(files[0][:16], b'D4RWST01' + bytes((255, 7, 0, 0)) + bytes(4))
+        low, high = (np.frombuffer(f, '<u2', offset=16).astype(np.uint32) for f in files)
+        self.stream, self.count = low | high << 16, len(values)
+        self.at = {name: {k: int(v[:-1]) for k, v in re.findall(r'-D(S_\w+)=(\w+)', ' '.join(f))} for name, f in flags[0].items()}
+
+    def test_every_value_is_there(self):
+        used = np.zeros(self.count, bool)
+        used[self.stream] = True
+        for name, e in self.index.items():      # not: a constant attention's queries and keys, two of the head's ten values
+            for h in range(e['H'] if e['posattn'] else 0):
+                for o in e['qkv'][3 * h:3 * h + 2]: self.assertFalse(used[o:o + 32 * e['C']].any()); used[o:o + 32 * e['C']] = True
+        e, unused = self.index['dec0'], [10 * part + value for part in range(4) for value in (2, 8)] + list(range(40, 48))
+        for w in (used[e['head_w']:][:32 * 48].reshape(32, 48), used[e['head_b']:][:48].reshape(1, 48)):
+            self.assertFalse(w[:, unused].any())
+            w[:, unused] = True
+        self.assertTrue(used.all())
+
+    def test_tensors_start_at_whole_tiles(self):
+        for name, at in self.at.items():
+            self.assertTrue(at and all(o % 512 == 0 and o < 2 * len(self.stream) for o in at.values()), name)
+
+    def test_order_of_the_channels(self):
+        """layer_k_x64.hlsli's SLOT and the file have the same: a lane's channel in a tile, and so NVIDIA's order of a sum"""
+        macro = re.search(r'#else\n#define SLOT\(i\) (.*)\n#endif', SHARED).group(1)
+        slot = [eval(re.sub(r'(?<=\d)u\b', '', re.sub(r'0x([0-9A-F]+)u', r'0x\1', macro)), {'i': i}) for i in range(16)]
+        self.assertEqual(sorted(slot), list(range(16)))
+        for name, e in self.index.items():
+            order = list(range(16)) if name in compile_k.EXACT_NATURAL else slot
+            bias = self.stream[self.at[name]['S_BO'] // 2:][:e['C']] - e['bo']
+            self.assertEqual(bias.tolist(), [16 * t + s for t in range(e['C'] // 16) for s in order], name)
+
+
+class InputStageTests(unittest.TestCase):
+    """input_k64.hlsl reads the texels under a group's 32 x 32 pixels into shared memory with ROW texels a row"""
+    def test_every_size_is_built(self):
+        rows = [int(v) for v in re.search(r'InputRows\{([\d, ]+)\}', RUNTIME).group(1).split(',')]
+        self.assertEqual({r: f'_r{r}' for r in rows} | {36: ''}, compile_k.INPUT_ROWS)
+        self.assertEqual(rows, sorted(rows))        # (the runtime takes the first that is large enough)
+        self.assertIn('#define ROW 36', INPUT)
+
+    def test_a_group_s_texels_fit(self):
+        self.assertIn('const float4 ends = nearest(float4(g0 + 0.5, g0 + 31.5), p.out2rnd.xyxy, p.rndOffs.xyxy);', INPUT)
+        self.assertIn('const int2 size = int2(ends.zw - ends.xy) + 3;', INPUT)
+        a, b = map(np.float32, re.search(r'const float texels = ([\d.]+)f \* std::max\(p.out2rnd\[0\], p.out2rnd\[1\]\) \+ ([\d.]+)f;', RUNTIME).groups())
+        f = np.float32
+        least = f(np.uint32(0x3EFFFFFF).view(np.float32))
+        def nearest(at, scale, offset):         # (one or two roundings: the driver may fuse)
+            x = (f(at * scale) + f(-0.5)) + offset
+            return np.trunc(x + np.where(x < 0, -least, least))
+        rows, checked = sorted(compile_k.INPUT_ROWS), 0
+        for output in [*range(256, 1100, 28), 1080, 1440, 1600, 2160, 2560, 3440, 3840, 5120, 7680]:
+            g0 = np.arange(0, output, 32, dtype=np.float32)[:, None]
+            jitter = np.linspace(-0.5, 0.5, 33, dtype=np.float32)[None, :]
+            for render in {*range(-(-output // 3), output + 1, max(output // 97, 1)), output // 2, output * 2 // 3, output}:
+                scale = f(render) * f(f(1) / f(output))
+                needed = int((nearest(g0 + f(31.5), scale, jitter) - nearest(g0 + f(0.5), scale, jitter)).max()) + 3
+                room = next(r for r in rows if r == 36 or a * scale + b <= r)
+                self.assertLessEqual(needed, room, (render, output))
+                checked += 1
+        self.assertGreater(checked, 1000)
+
+
+if __name__ == '__main__':
+    unittest.main()

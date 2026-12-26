@@ -1,11 +1,16 @@
-// Preset K's output stage on AMD's D3D12 driver for RDNA 4: ../output_k64.comp, with the bindings, head (the compact one)
-// and history formats of ../output_k.comp's D3D12 build, so the runtime swaps the shader only. See output_k64.comp for what
-// it does differently from output_k.comp; here besides:
+// Preset K's output stage with every rounding that NVIDIA's code has, on 64-lane waves of AMD's D3D12 driver for RDNA 4: the
+// arithmetic of ../output_k.comp's accuracy build, the bindings, head (the compact one) and history formats of its D3D12 build.
 //   - a wave is 8 x 8 pixels in Morton order: four neighbouring lanes are 2 x 2 pixels, which is what the texture units
 //     take at once and what the "bright" exchange needs
-//   - all arithmetic is f32 but the filter's positions, which are rounded to binary16 (nearest even) through AGS: a 64-lane
-//     wave runs f32 on both vector units, and AMD's application profiles do not touch it (output_k.comp D4R_FILTER_F32)
+//   - NVIDIA filters the current frame in binary16. Single binary16 operations issue on both vector units of a 64-lane wave as
+//     f32 ones do, and exp2 of a binary16 value is exactly rounded for all that the filter takes. Conversions from f32 truncate
+//     in D3D12, so they go through AGS (h4), which rounds to the nearest
+//   - the driver fuses and reorders plain sums and products: MUL and ADD keep a rounding
+#define ROUNDED 1
 #include "w64.hlsli"
+#define MUL(a, b) mad(a, b, asfloat(opaqueZero))
+#define ADD(a, b) mad(a, opaqueOne, b)
+#define SUB(a, b) mad(b, -opaqueOne, a)
 #ifndef LDR
 #define LDR 0
 #endif
@@ -26,8 +31,8 @@ Texture2D<float4> histTex : register(t2);       SamplerState histS : register(s2
 Texture2D<float2> hiresTex : register(t3);      SamplerState hiresS : register(s3);
 Texture2D<float4> motionTex : register(t4);
 Texture2D<float4> depthTex : register(t5);
-RWTexture2D<float4> histOut : register(u6);
-RWTexture2D<float2> hiresOut : register(u7);
+RWTexture2D<float2> histOut : register(u6);
+RWTexture2D<half2> hiresOut : register(u7);
 #if OUTPUT_RGB10
 RWTexture2D<unorm float4> finalOut : register(u9);
 #else
@@ -37,17 +42,17 @@ ByteAddressBuffer head_b : register(t10);
 StructuredBuffer<uint4> lut_e : register(t11);
 Texture2D<float4> histCgTex : register(t12);    SamplerState histCgS : register(s12);
 Texture2D<float4> histATex : register(t13);     SamplerState histAS : register(s13);
-RWTexture2D<float4> histCgOut : register(u14);
-RWTexture2D<float4> histAOut : register(u15);
+RWTexture2D<float> histCgOut : register(u14);
+RWTexture2D<float> histAOut : register(u15);
 static Params p;
 
 #define ROW 24
-#ifndef TIE
-#define TIE 1e-4
-#endif
-groupshared uint2 tileC[576];      // binary16: compressed Y, Co | Cg, alpha of the footprint, ROW texels per row
-groupshared float tileD[576];
-groupshared float tileY[576];
+// The footprint of the current frame, ROW texels per row: binary16 compressed Y, Co | Cg, alpha; from TILE on once more with rows
+// and columns exchanged (Y, Co alone), so that the taps of a row of the filter lie side by side in either direction
+#define TILE (ROW * ROW)
+groupshared uint2 tileC[2 * TILE];
+groupshared float tileD[TILE];
+groupshared uint4 unbounded;             // a wave's component: whether one of its texels is infinite
 
 static const float KNEE = asfloat(0x3F7FBE88u), INF = asfloat(0x7F800000u);      // KNEE: the compressed luma of 1000
 #if LDR
@@ -58,113 +63,216 @@ float4 linExpand(float4 v) { const float4 c = saturate(v); return c / (1.02 - c)
 float4 linCompress(float4 L) { return (1.02 * L) / (1.0 + L); }
 #else
 // L * compressK(L): Reinhard below 1000, logarithmic above; a wave without any luma that high takes the first alone
+float4 rcp4(float4 v) { return 1.0 / v; }
+float4 compressLog(float4 L) { return MUL(ADD(MUL(MUL(log2(mad(L, 9.0, 1.0)), asfloat(0x3F317218u)), asfloat(0x3DE38E39u)), asfloat(0xBC4FAE29u)), 1.0 / L); }
+float4 expandLog(float4 v) { return MUL(SUB(exp2(MUL(MUL(ADD(v, asfloat(0x3C4FAE29u)), 9.0), asfloat(0x3FB8AA3Bu))), 1.0), 1.0 / MUL(v, 9.0)); }
 float4 compressK4(float4 L)
 {
-    [branch] if (WaveActiveAllTrue(all(L < 1000.0))) return 1.0 / (L + 1.0);
-    return select(L < 1000.0, 1.0 / (L + 1.0), (log2(mad(L, 9.0, 1.0)) * 0.077016353607177734 + asfloat(0xBC4FAE29u)) / L);
-}
-float compressK(float L)
-{
-    [branch] if (WaveActiveAllTrue(L < 1000.0)) return 1.0 / (L + 1.0);
-    return L < 1000.0 ? 1.0 / (L + 1.0) : (log2(mad(L, 9.0, 1.0)) * 0.077016353607177734 + asfloat(0xBC4FAE29u)) / L;
+    [branch] if (WaveActiveAllTrue(all(L < 1000.0))) return rcp4(L + 1.0);
+    return select(L < 1000.0, rcp4(L + 1.0), compressLog(L));
 }
 float4 expandK4(float4 v)
 {
-    [branch] if (WaveActiveAllTrue(all(v < KNEE))) return 1.0 / (1.0 - v);
-    return select(v < KNEE, 1.0 / (1.0 - v), (exp2((v + asfloat(0x3C4FAE29u)) * 12.984255313873291) - 1.0) / (9.0 * v));
+    [branch] if (WaveActiveAllTrue(all(v < KNEE))) return rcp4(1.0 - v);
+    return select(v < KNEE, rcp4(1.0 - v), expandLog(v));
 }
-float expandK(float v)
-{
-    [branch] if (WaveActiveAllTrue(v < KNEE)) return 1.0 / (1.0 - v);
-    return v < KNEE ? 1.0 / (1.0 - v) : (exp2((v + asfloat(0x3C4FAE29u)) * 12.984255313873291) - 1.0) / (9.0 * v);
-}
-float4 compress4(float4 L) { return L * compressK4(L); }
-float4 expand4(float4 v) { return v * expandK4(v); }
+float expandK(float v) { return expandK4(v.xxxx).x; }
+float4 compress4(float4 L) { return MUL(L, compressK4(L)); }
+float4 expand4(float4 v) { return MUL(v, expandK4(v)); }
 #define linExpand expand4
 #define linCompress compress4
 #endif
-// what an R16 store gets: the store's own conversion truncates on this driver, so the values are rounded here
-#ifndef STORE_ROUND
-#define STORE_ROUND 1
-#endif
-#if STORE_ROUND
-float2 STORE16(float2 v) { return unhalf(h4(float4(v, 0.0, 0.0)).x); }
-#else
-#define STORE16(v) (v)
-#endif
-float2 roundHalfAway(float2 x) { return trunc(x + sign(x) * 0.5); }
-int2 clampOrigin(int2 v, int2 origin, int2 hi) { return min(max(v, 0) + origin, hi); }
-// the filter of one axis around a fraction t: sharpened Catmull-Rom taps, the middle two mixed with a bilinear pair
-float4 axis(float t)
+// to the nearest, halves away from zero (0x3EFFFFFF: the float below 0.5, which itself has to become 0)
+float2 roundHalfAway(float2 x) { return trunc(x + asfloat((asuint(x) & 0x80000000u) | 0x3EFFFFFFu)); }
+int2 clampOrigin(int2 v, int2 origin, int2 hi) { return clamp(v + origin, origin, hi); }
+// The filter of one axis around a fraction t: Catmull-Rom taps, whose sharpened part is added to a bilinear pair, in the
+// reference's six terms with their roundings
+struct Axis { float mid, split; float4 s; };
+Axis axis(float t)
 {
-    const float t2 = t * t, t3 = t2 * t;
-    const float w0 = mad(t + t3, -0.5, t2), w1 = mad(t3, 1.5, mad(t2, -2.5, 1.0)), w3 = 0.5 * (t3 - t2);
-    const float mid = w1 / (1.0 - w0 - w3);
-    const float a0 = p.sharp * w0, a1 = mad(w1 - mid, p.sharp, mid), a3 = p.sharp * w3;
-    return float4(a0, a1, 1.0 - a0 - a1 - a3, a3);
+    const float t2 = MUL(t, t), t3 = MUL(t2, t);
+    const float w0 = SUB(t2, MUL(ADD(t, t3), 0.5)), w1 = ADD(SUB(MUL(t3, 1.5), MUL(t2, 2.5)), 1.0), w3 = MUL(SUB(t3, t2), 0.5);
+    const float w2 = SUB(SUB(SUB(1.0, w0), w1), w3);
+    Axis a;
+    a.mid = MUL(w1, 1.0 / ADD(w1, w2)); a.split = SUB(1.0, a.mid);
+    a.s = float4(MUL(p.sharp, w0), MUL(p.sharp, SUB(w1, a.mid)), MUL(p.sharp, SUB(w2, a.split)), MUL(p.sharp, w3));
+    return a;
 }
-float pass4(float a, float b, float c, float d, float4 w) { return mad(d, w.w, mad(c, w.z, mad(b, w.y, a * w.x))); }
-uint TI(int y, int x) { return (uint(y) & 63u) * uint(ROW) + uint(x); }
-float4 texelC(uint i) { const uint2 v = tileC[i]; return float4(unhalf(v.x), unhalf(v.y)); }
-uint2 workgroup(uint2 group)       // the order output_k.comp's D3D12 build runs the 16 x 16 blocks in (D4R_OUT_SWZ_W 32)
+// (the sharpened taps are saturated: s0 ... s3 are a ... d in [0, 1])
+float pass6(float b, float c, float s0, float s1, float s2, float s3, Axis w)
 {
-    const uint2 n = (uint2(p.outSize) + 15u) >> 4;
-    const uint idx = group.y * n.x + group.x, fullW = n.x & ~31u, fullN = fullW * n.y;
-    if (idx < fullN)
+    return mad(s3, w.s.w, mad(s2, w.s.z, mad(s1, w.s.y, mad(s0, w.s.x, mad(b, w.mid, MUL(c, w.split))))));
+}
+uint TI(int y, int x) { return (uint(y) & 63u) * uint(ROW) + uint(x); }
+half4 halves4(uint2 v) { return half4(halves(v.x), halves(v.y)); }
+uint pack2(half2 v) { const uint16_t2 b = asuint16(v); return uint(b.x) | (uint(b.y) << 16); }
+half4 texelC(uint i) { return halves4(tileC[i]); }
+// A conversion takes the product or sum before it in one instruction with one rounding; the reference rounds that to f32 first
+float2 once(float2 v) { return max(v, -65504.0); }
+float4 once(float4 v) { return max(v, -65504.0); }
+half2 round16(float2 v) { return halves(h4(float4(once(v), 0.0, 0.0)).x); }
+half4 round16(float4 v) { return halves4(h4(once(v))); }
+// a binary16 result to f32: the driver takes a multiply-add whose result is only widened in f32, without its rounding
+float4 wide(half4 v) { return mad(float4(v), opaqueOne, 0.0); }
+float wide(half v) { return mad(float(v), opaqueOne, 0.0); }
+// The filter's kernel in a pixel's own directions: exponents e0 A^2 + e1 B^2 + e2 A B of the distances, rows of three taps along B
+// whose centre moves by slope from row to row. posA, posB: the sub-pixels' two positions each, in one word
+struct Kernel { half e0, e1, e2, slope, a0, along; uint posA, posB; float tile; };
+struct Sums { uint2 w, y; half4 eMax; uint4 yMax; };     // two sub-pixels a word: AMD's packed instructions
+uint2 both(half v) { return pack2(v.xx).xx; }
+uint2 spread(uint w) { const half2 h = halves(w); return uint2(pack2(h.xx), pack2(h.yy)); }
+// One row of taps
+void taps(Kernel k, inout Sums f, uint r, bool every)
+{
+    const half row = k.a0 + half(r);
+    half along = k.along;
+    [unroll] for (uint n = 0u; n < r; ++n) along = mad(along, asfloat16(uint16_t(0x3C00u + opaqueZero)), k.slope);     // (three sums, not a product)
+    const half bs = round(along) - half(1.0);
+    const uint dA = sub16(uint2(both(row).x, 0u), uint2(k.posA, 0u)).x;
+    const uint2 across = spread(mulr16(uint2(dA, 0u), uint2(both(k.e2).x, 0u)).x);
+    const uint2 square = spread(mulr16(uint2(mul16(uint2(dA, 0u), uint2(dA, 0u)).x, 0u), uint2(both(k.e0).x, 0u)).x);
+    const uint start = sub16(uint2(both(bs).x, 0u), uint2(k.posB, 0u)).x, ti = uint(mad(float(row), float(ROW), float(bs) + k.tile));
+    const uint2 lin0 = add16(mul16(uint2(start, start), across), square), e1w = both(k.e1);
+    uint db = start; uint2 lin = lin0;
+    [unroll] for (uint j = 0u; j < 3u; ++j)
     {
-        const uint stripeN = 32u * n.y, stripe = idx / stripeN, rem = idx - stripe * stripeN, wy = rem >> 5;
-        return uint2(stripe * 32u + (rem & 31u), (stripe & 1u) != 0u ? n.y - 1u - wy : wy);
+        if (j > 0u) { db = add16(uint2(db, 0u), uint2(0x3C003C00u, 0u)).x; lin = add16(lin, across); }
+        const uint db2 = mul16(uint2(db, 0u), uint2(db, 0u)).x;
+        const uint2 Ew = add16(mul16(uint2(db2, db2), e1w), lin);
+        const half4 E = halves4(Ew);
+        const uint y = tileC[ti + j].x;
+        const bool centre = j == 1u && (r == 1u || r == 2u);         // (always needed)
+        [branch] if (centre || every || WaveActiveAnyTrue(max(max(E.x, E.y), max(E.z, E.w)) > half(-25.0)))
+        {
+            const half4 w = exp2(E);
+            const uint2 ww = uint2(pack2(w.xy), pack2(w.zw)), yw = both(halves(y).x);
+            f.y = add16(mul16(ww, yw), f.y); f.w = add16(f.w, ww);
+        }
+        f.yMax = select(E >= f.eMax, y.xxxx, f.yMax); f.eMax = max(f.eMax, E);
     }
-    const uint remW = n.x - fullW, rem = idx - fullN, wy = rem / remW;
-    return uint2(fullW + (rem - wy * remW), wy);
+}
+// Row 0 after the later ones, where it has no weight but may hold a strongest tap: of two equal taps the later counts
+void lateRow(Kernel k, inout Sums f)
+{
+    const half bs = round(k.along) - half(1.0);
+    const half2 dA = k.a0 - halves(k.posA), across = mad(dA, (half2)k.e2, (half2)asfloat16(uint16_t(opaqueZero))), square = (dA * dA) * k.e0;
+    const half2 db0 = bs - halves(k.posB);
+    const uint ti = uint(mad(float(k.a0), float(ROW), float(bs) + k.tile));
+    half4 lin[3];
+    lin[0] = mad(db0.xyxy, across.xxyy, square.xxyy); lin[1] = lin[0] + across.xxyy; lin[2] = lin[1] + across.xxyy;
+    [unroll] for (int j = 2; j >= 0; --j)
+    {
+        const half2 db = db0 + half(j);
+        const half4 E = mad((db * db).xyxy, (half4)k.e1, lin[j]);
+        f.yMax = select(E > f.eMax, tileC[ti + uint(j)].xxxx, f.yMax); f.eMax = max(f.eMax, E);
+    }
+}
+void blend(float4 Hq, float3 hc, float4 lum, float3 now, float4 bl, float alphaC, out float4 N, out float Nm, out float3 C)
+{
+    N = mad(bl, lum - Hq, Hq);
+    [branch] if (LIN_BLEND > 0.0)
+    {
+        // that share of the blend and of the resolve below in linear light
+        const float4 HL = linExpand(Hq), FL = linExpand(lum);
+        float4 NL = max(mad(bl, FL - HL, HL), 0.0);
+        const float4 Nl = linCompress(NL);
+        if (LIN_BLEND < 1.0) NL = lerp(linExpand(N), NL, LIN_BLEND);
+        N = lerp(N, Nl, LIN_BLEND);
+        Nm = lerp(0.25 * (N.x + N.y + N.z + N.w), linCompress(0.25 * (NL.x + NL.y + NL.z + NL.w)).x, LIN_BLEND);
+    }
+    else Nm = 0.25 * ADD(ADD(ADD(N.x, N.y), N.z), N.w);
+    C = mad(hc, 1.0 - alphaC, MUL(now, alphaC));
+}
+
+// The luma history's filter at the four sub-pixels: 5 x 5 stored values around them, 2 x 2 results in the rows' order. The first
+// pass takes its taps saturated, which only a luminance above 1000 (stored above 1) needs
+float4 passes(float T[5][5], Axis cx, Axis cy, bool clamped)
+{
+    float R[5][2], Rs[5][2], lo[3][2], hi[3][2];
+    { [unroll] for (uint r = 0; r < 5; ++r) [unroll] for (uint c = 0; c < 2; ++c)
+    {
+        R[r][c] = clamped ? pass6(T[r][c + 1], T[r][c + 2], saturate(T[r][c]), saturate(T[r][c + 1]), saturate(T[r][c + 2]), saturate(T[r][c + 3]), cx)
+                          : pass6(T[r][c + 1], T[r][c + 2], T[r][c], T[r][c + 1], T[r][c + 2], T[r][c + 3], cx);
+        Rs[r][c] = saturate(R[r][c]);
+    } }
+    { [unroll] for (uint r = 0; r < 3; ++r) [unroll] for (uint c = 0; c < 2; ++c)
+    {
+        lo[r][c] = min(T[r + 1][c + 1], T[r + 1][c + 2]); hi[r][c] = max(T[r + 1][c + 1], T[r + 1][c + 2]);
+    } }
+    float4 H;
+    [unroll] for (uint s = 0; s < 4; ++s)
+    {
+        const uint sy = s >> 1, c = s & 1;
+        const float v = pass6(R[sy + 1][c], R[sy + 2][c], Rs[sy][c], Rs[sy + 1][c], Rs[sy + 2][c], Rs[sy + 3][c], cy);
+        H[s] = max(min(v, max(hi[sy][c], hi[sy + 1][c])), min(lo[sy][c], lo[sy + 1][c]));
+    }
+    return H;
 }
 
 [WaveSize(64)] [numthreads(256, 1, 1)]
 void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
+    lanes(group.xy);
     p = p_buf.Load<Params>(0);
-    const uint2 wg = workgroup(group.xy);
-    // Morton order in the wave's 8 x 8 pixels; the group's four waves are its quadrants
-    const uint2 at8 = uint2((index & 1u) | ((index >> 1) & 2u) | ((index >> 2) & 4u), ((index >> 1) & 1u) | ((index >> 2) & 2u) | ((index >> 3) & 4u));
-    const int2 pix = int2(wg * 16u + at8 + 8u * uint2((index >> 6) & 1u, index >> 7));
+    const float2 block = float2(group.xy * 16u);
+    // the group's four waves are its quadrants of 8 x 8 pixels; four neighbouring lanes are 2 x 2 pixels
+    const uint quadrant = WaveReadLaneFirst(index >> 6);
+    const uint2 corner = group.xy * 16u + uint2((quadrant & 1u) * 8u, (quadrant >> 1) * 8u);
+    const int2 pix = int2(corner + uint2((index & 1u) | ((index >> 1) & 6u), ((index >> 1) & 1u) | ((index >> 3) & 6u)));
     const float2 pc = float2(pix) + 0.5;
     const bool displayMv = (p.flags & 4u) != 0u;
 
     // ------------------------------------------------------------ 1. the block's footprint of the current frame
-    const int2 t0 = int2(roundHalfAway((float2(wg * 16u) + 0.5) * p.out2rnd + p.rndOffs) - 4.0);
-    const int2 t1 = int2(roundHalfAway((float2(wg * 16u + 15u) + 0.5) * p.out2rnd + p.rndOffs) + 4.0);
-    const int tw = t1.x - t0.x + 1, th = t1.y - t0.y + 1;
+    const int2 t0 = int2(roundHalfAway((block + 0.5) * p.out2rnd + p.rndOffs) - 4.0);          // (the reference's first texel)
+    // The rows of taps reach 2 texels from a pixel, shifted by up to 1 texel a row, and a tap to either side (the tables' slopes are
+    // within [-1, 1]; 1/16 covers the roundings): 225 texels at a ratio of 2, one for each lane
+    const int2 g0 = int2(ceil((block + 0.5) * p.out2rnd + p.rndOffs - 2.5625)) - 1, g1 = int2(floor((block + 15.5) * p.out2rnd + p.rndOffs + 2.5625)) + 1;
+    const int tw = g1.x - g0.x + 1, th = g1.y - g0.y + 1;
     const float rtw = 1.0 / float(tw);
+    unbounded[quadrant] = 0u;
     [loop] for (int i = int(index); i < tw * th; i += 256)
     {
-        const uint qy = uint((float(i) + 0.5) * rtw) & 31u;          // i / tw, i % tw
-        const int2 t = int2(i - int(qy * (uint(tw) & 63u)), int(qy)), g = t + t0;
+        const uint qy = uint(mad(float(i), rtw, 0.5 * rtw)) & 31u;   // i / tw, i % tw
+        const int2 t = int2(i - int(qy * (uint(tw) & 63u)), int(qy)) + g0 - t0;
         const uint at = TI(t.y, t.x);
-        const float4 c = colorTex.Load(int3(clampOrigin(g, p.colOrigin, p.colMax), 0));
+        const float4 c = colorTex.Load(int3(clampOrigin(t + t0, p.colOrigin, p.colMax), 0));
         const float3 rgb = max(c.rgb, 0.0);
-        const float half_ = 0.25 * (rgb.r + rgb.b), L = p.expo * mad(rgb.g, 0.5, half_);
+        const float r4 = 0.25 * rgb.r;
+        const float L = MUL(p.expo, mad(rgb.b, 0.25, mad(rgb.g, 0.5, r4)));
+        const float co = MUL(p.expo, mad(rgb.b, -0.5, 0.5 * rgb.r)), cg = MUL(p.expo, mad(rgb.b, -0.25, mad(rgb.g, 0.5, -r4)));
 #if LDR
-        const float k = p.expo, y = L;
+        uint2 stored = h4(float4(L, co, cg, c.a));
+        const bool high = WaveActiveAnyTrue(!(L < INF));
 #else
-        const float kl = 1.0 / (L + 1.0) , kh = L < 1000.0 ? kl : (log2(mad(L, 9.0, 1.0)) * 0.077016353607177734 + asfloat(0xBC4FAE29u)) / L;
-        const float k = p.expo * kh, y = L * kh;
+        float k = 1.0 / (L + 1.0);
+        const bool high = WaveActiveAnyTrue(!(L < 1000.0));
+        [branch] if (high) k = L < 1000.0 ? k : compressLog(L.xxxx).x;
+        uint2 stored = h4(once(float4(L * k, co * k, cg * k, c.a)));
 #endif
-        tileC[at] = h4(float4(y, 0.5 * k * (rgb.r - rgb.b), k * mad(rgb.g, 0.5, -half_), c.a));
-        tileY[at] = y;
+        [branch] if (high)
+        {
+            const bool infinite = !(L < INF);
+#if !LDR
+            stored = infinite ? uint2(0x7E007E00u, (stored.y & 0xFFFF0000u) | 0x7E00u) : stored;        // (compressed: not a number)
+#endif
+            [branch] if (WaveActiveAnyTrue(infinite)) unbounded[quadrant] = 1u;
+        }
+        tileC[at] = stored; tileC[TILE + TI(t.x, t.y)].x = stored.x;
         // larger = nearer: regular depth is negated
         [branch] if (!displayMv)
         {
-            const float depth = depthTex.Load(int3(clampOrigin(g, p.depOrigin, p.depMax), 0)).r;
+            const float depth = depthTex.Load(int3(clampOrigin(t + t0, p.depOrigin, p.depMax), 0)).r;
             tileD[at] = (p.flags & 2u) != 0u ? -depth : depth;
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
     // ------------------------------------------------------------ the network's outputs for this pixel's 2x2 sub-block
-    const uint2 tku = uint2(pix) >> 1;
-    const uint2 hw = head_b.Load2((((tku.y >> 1) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tku.x >> 1)) * 32u + ((tku.y & 1u) * 2u + (tku.x & 1u)) * 8u);
-    const float x = clamp(0.5 * f16tof32(hw.y), -3.0, 3.0), x2 = x * x;
-    const float sig = saturate(mad((x * (x2 + 27.0)) / mad(x2, 9.0, 27.0), 0.5, 0.5));
+    const uint2 token = corner >> 2;
+    const uint headRow = (uint(p.tokW) & 0x3fffu) * 32u;             // bytes per row of tokens
+    const uint2 hw = head_b.Load2((token.y & 0x7ffu) * headRow + token.x * 32u + ((index & 4u) << 1) + (index & 16u) + ((index & 8u) << 2) + ((index >> 5) & 1u) * headRow);
+    const float x = clamp(0.5 * f16tof32(hw.y), -3.0, 3.0), x2 = MUL(x, x);
+    const float sig = saturate(mad(MUL(MUL(x, ADD(x2, 27.0)), 1.0 / mad(x2, 9.0, 27.0)), 0.5, 0.5));
 
     // ------------------------------------------------------------ 2. motion: the nearest diagonal depth neighbour's
     int2 mvAt = pix;
@@ -173,36 +281,41 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const int2 ni = int2(roundHalfAway(pc * p.near2rnd + p.rndOffs));
         const uint di = TI(ni.y - t0.y, ni.x - t0.x);
         const float d0 = tileD[di], dmm = tileD[di - ROW - 1], dpp = tileD[di + ROW + 1], dpm = tileD[di - ROW + 1], dmp = tileD[di + ROW - 1];
-        // the offset in f32, for selects on both vector units
-        float2 dsel = 0.0; float m = d0;
-        dsel = dmm > m ? float2(-1.0, -1.0) : dsel; m = max(m, dmm);
-        dsel = dpm > m ? float2(1.0, -1.0) : dsel; m = max(m, dpm);
-        dsel = dmp > m ? float2(-1.0, 1.0) : dsel; m = max(m, dmp);
-        dsel = dpp > m ? float2(1.0, 1.0) : dsel;
-        dsel = d0 + 0.001 * abs(d0) < 0.5 * max(dmm + dpp, dpm + dmp) ? dsel : float2(0.0, 0.0);
-        mvAt = ni + int2(dsel);
+        // the nearest of the diagonal neighbours, the first of equal ones, where the surface bends towards them. (One of the two
+        // factors is 0: the reference fuses the product with regular depth, and rounds it with inverted depth.)
+        const bool regular = (p.flags & 2u) != 0u;
+        const float edge = mad(d0, regular ? 0.001 : 0.0, mad(max(dmm + dpp, dpm + dmp), 0.5, -MUL(d0, regular ? 0.0 : 0.001)));
+        const float most = max(max(dmm, dpm), max(dmp, dpp));
+        const bool mm = dmm == most, up = mm || dpm == most, left = up ? mm : dmp == most, away = d0 < edge + min(most - edge, 0.0);
+        mvAt = ni + (away ? int2(left ? -1 : 1, up ? -1 : 1) : int2(0, 0));
     }
     const float2 mv = motionTex.Load(int3(clampOrigin(mvAt, p.mvOrigin, p.mvMax), 0)).xy;
-    const float2 q = pc + p.mvScale * (mv + p.mvOffs);                 // where this pixel was, in output pixels
-    const float2 qv = q * p.invOutValid;
-    bool noHist = (p.flags & 1u) != 0u || any(saturate(qv) != qv);
+    const float2 q = mad(p.mvScale, mv + p.mvOffs, pc);                 // where this pixel was, in output pixels
     const float2 huv = q * p.invOut;
-    const float4 hist = float4(histTex.SampleLevel(histS, huv, 0.0).rg, histCgTex.SampleLevel(histCgS, huv, 0.0).r, histATex.SampleLevel(histAS, huv, 0.0).r);
+    float3 hc = float3(histTex.SampleLevel(histS, huv, 0.0).rg, histCgTex.SampleLevel(histCgS, huv, 0.0).r);
+    float ha = histATex.SampleLevel(histAS, huv, 0.0).r, s1 = sig;
 
     // ------------------------------------------------------------ 3. the luma history at the four sub-pixels
     float4 Hq;
     {
-        const float2 h = q * 2.0 - 0.5, base = floor(h - 0.5) + 0.5, fr = h - base;
-        const float4 cx = axis(fr.x), cy = axis(fr.y);
+        const float2 h = mad(q - 0.5, 2.0, 0.5), base = floor(h - 0.5) + 0.5, fr = h - base;
+        const Axis cx = axis(saturate(fr.x)), cy = axis(saturate(fr.y));
         // 5x5 sub-pixels from the first at b; a texel holds two in a row (x even, odd)
-        const float2 b = base - 1.5;
-        const float qx = floor(b.x * 0.5);
-        const bool odd = b.x - 2.0 * qx > 0.5;
-        float T[5][5];
-        const float2 last = float2(2 * p.outSize - 5);
-        [branch] if (WaveActiveAllTrue(b.x >= 0.0 && b.y >= 0.0 && b.x <= last.x && b.y <= last.y))
+        const float2 b = base - 1.5, last = float2(p.outSize * 2 - 5);
+        // Nearly every wave lies inside of the picture and has no luma of 0.99 or more there, where the storage changes its encoding
+        // and the compression its formula
+#if LDR
+        const float limit = 0.99;
+#else
+        const float limit = min(0.99, 999.0 / (999.0 + p.expoRatio));
+#endif
+        bool plain = (p.flags & 1u) == 0u && p.expoRatio < INF && WaveActiveAllTrue(b.x >= 0.0 && b.y >= 0.0 && b.x <= last.x && b.y <= last.y);
+        [branch] if (plain)
         {
+            const float qx = floor(b.x * 0.5);
+            const bool odd = b.x - 2.0 * qx > 0.5;
             const float2 ts = float2(p.invOut.x, 0.5 * p.invOut.y);
+            float T[5][5];
             [unroll] for (uint r = 0; r < 4; r += 2)
             {
                 const float v = ts.y * (b.y + 1.0 + float(r));
@@ -215,182 +328,150 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             const int3 at = int3(int(qx), int(b.y) + 4, 0);
             const float2 f0 = hiresTex.Load(at), f1 = hiresTex.Load(at + int3(1, 0, 0)), f2 = hiresTex.Load(at + int3(2, 0, 0));
             T[4][0] = odd ? f0.y : f0.x; T[4][1] = odd ? f1.x : f0.y; T[4][2] = odd ? f1.y : f1.x; T[4][3] = odd ? f2.x : f1.y; T[4][4] = odd ? f2.y : f2.x;
+            float most = 0.0;
+            { [unroll] for (uint r = 0; r < 5; ++r) [unroll] for (uint c = 0; c < 5; ++c) most = max(most, T[r][c]); }
+            plain = WaveActiveAllTrue(most < limit);
+            [branch] if (plain)
+            {
+                Hq = passes(T, cx, cy, false);
+#if !LDR
+                // The history was compressed with last frame's exposure: v -> compress(ratio * expand(v))
+                const float4 L = MUL(MUL(Hq, 1.0 / (1.0 - Hq)), p.expoRatio);
+                Hq = MUL(L, 1.0 / (L + 1.0));
+#endif
+            }
         }
-        else
+        [branch] if (!plain)
         {
-            const int2 hi = 2 * p.outSize - 1, ib = int2(b);
+            // the history covers whole blocks; a motion vector that is not a number takes its first texel, as sampling there does
+            const int2 hi = ((p.outSize + 15) >> 4) * 32 - 1, ib = int2(max(b, -8.0));
+            float T[5][5];
             [unroll] for (int r = 0; r < 5; ++r) [unroll] for (int c = 0; c < 5; ++c)
             {
                 const int2 s = clamp(ib + int2(c, r), 0, hi);
                 const float2 v = hiresTex.Load(int3(s.x >> 1, s.y, 0));
-                T[r][c] = (s.x & 1) != 0 ? v.y : v.x;
+                const float t = (s.x & 1) != 0 ? v.y : v.x;
+                T[r][c] = t < 0.99 ? t : mad(SUB(t, 0.99), 0.001, 0.99);        // (what the storage does to [0.99, 1))
             }
-        }
-        // stored luma of 0.99 and above is an encoding of [0.99, 1)
-        float gm = 0.0;
-        { [unroll] for (uint r = 0; r < 5; ++r) [unroll] for (uint c = 0; c < 5; ++c) gm = max(gm, T[r][c]); }
-        [branch] if (WaveActiveAnyTrue(gm >= 0.99))
-        {
-            [unroll] for (uint r = 0; r < 5; ++r) [unroll] for (uint c = 0; c < 5; ++c) T[r][c] = min(T[r][c], mad(T[r][c], 0.001, 0.98901));
-        }
-        float R[5][2], lo[3][2], hi[3][2];
-        { [unroll] for (uint r = 0; r < 5; ++r) [unroll] for (uint c = 0; c < 2; ++c) R[r][c] = pass4(T[r][c], T[r][c + 1], T[r][c + 2], T[r][c + 3], cx); }
-        { [unroll] for (uint r = 0; r < 3; ++r) [unroll] for (uint c = 0; c < 2; ++c)
-        {
-            lo[r][c] = min(T[r + 1][c + 1], T[r + 1][c + 2]); hi[r][c] = max(T[r + 1][c + 1], T[r + 1][c + 2]);
-        } }
-        [unroll] for (uint s = 0; s < 4; ++s)
-        {
-            const uint sy = s >> 1, c = s & 1;
-            const float v = pass4(R[sy][c], R[sy + 1][c], R[sy + 2][c], R[sy + 3][c], cy);
-            Hq[s] = max(min(v, max(hi[sy][c], hi[sy + 1][c])), min(lo[sy][c], lo[sy + 1][c]));
-        }
+            Hq = passes(T, cx, cy, true);
 #if !LDR
-        // The history was compressed with last frame's exposure: v -> compress(ratio * expand(v)).
-        [branch] if (p.expoRatio != 1.0)
-        {
-            const float4 den = mad(Hq, p.expoRatio - 1.0, 1.0);
-            // (below 1000 before and after)
-            [branch] if (WaveActiveAllTrue(all(Hq * max(p.expoRatio, 1.0) < KNEE * den) && all(Hq < KNEE))) Hq = Hq * p.expoRatio / den;
-            else Hq = compress4(p.expoRatio * expand4(Hq));
-        }
+            Hq = compress4(MUL(expand4(Hq), p.expoRatio));
 #endif
+            const float2 qv = q * p.invOutValid;
+            const bool none = (p.flags & 1u) != 0u || any(qv < 0.0) || any(qv > 1.0) || !(abs(Hq.x + Hq.y + Hq.z + Hq.w + hc.x + hc.y + hc.z + ha) < INF);
+            Hq = none ? float4(0.0, 0.0, 0.0, 0.0) : Hq; hc = none ? float3(0.0, 0.0, 0.0) : hc; ha = none ? 1.0 : ha; s1 = none ? 1.0 : s1;
+        }
     }
-    noHist = noHist || !(abs(hist.r + hist.g + hist.b + Hq.x + Hq.y + Hq.z + Hq.w + sig) < INF);
-    const float s1 = noHist ? 1.0 : sig, ha = noHist ? 1.0 : hist.a;
-    const float f343 = mad(s1, 1.0 - ha, ha), ss = s1 * s1, f344 = mad(ha, 1.0 - ss, ss);
-    Hq = noHist ? float4(0.0, 0.0, 0.0, 0.0) : Hq;
-    const float3 hc = noHist ? float3(0.0, 0.0, 0.0) : hist.rgb;
+    const float f343 = mad(s1, 1.0 - ha, ha), ss = MUL(s1, s1), f344 = mad(ha, 1.0 - ss, ss);
 
-    // ------------------------------------------------------------ the current colour, bilinear from the tile
-    // the positions of the pixel and of its sub-pixels in the tile, in binary16
-    const float2 sq0 = mad(float2(pix * 2) + 0.5, p.sub2rnd, p.rndOffs) - float2(t0), sq1 = mad(float2(pix * 2 + 1) + 0.5, p.sub2rnd, p.rndOffs) - float2(t0);
-    const uint2 uh = h4(float4(pc * p.out2rnd + p.rndOffs - float2(t0), 0.0, 0.0)), sh = h4(float4(sq0, sq1));
-    const float2 u = unhalf(uh.x), sp0 = unhalf(sh.x), sp1 = unhalf(sh.y);
-    const float2 uf0 = floor(u), uf = u - uf0, ug = 1.0 - uf;
+    // ------------------------------------------------------------ the current colour, bilinear from the tile, in binary16
+    // the positions of the pixel and of its sub-pixels in the tile
+    const float2 origin = float2(t0);
+    const half2 u = round16(mad(pc, p.out2rnd, p.rndOffs) - origin);
+    const float2 near0 = mad(mad(pc, 2.0, -0.5), p.sub2rnd, p.rndOffs) - origin, near1 = mad(mad(pc, 2.0, 0.5), p.sub2rnd, p.rndOffs) - origin;
+    const uint2 sub = h4(once(float4(near0.x, near1.x, near0.y, near1.y)));     // x of both columns, y of both rows
+    const half2 uf0 = floor(u), uf = u - uf0, ug = half(1.0) - uf;
     const uint ci = TI(int(uf0.y), int(uf0.x));
-    float4 cur = texelC(ci) * (ug.x * ug.y);
-    cur = mad(texelC(ci + 1u), uf.x * ug.y, cur);
-    cur = mad(texelC(ci + ROW), ug.x * uf.y, cur);
-    cur = mad(texelC(ci + ROW + 1u), uf.x * uf.y, cur);
+    half4 cur = texelC(ci) * (ug.x * ug.y);
+    cur = mad(texelC(ci + 1u), (half4)(uf.x * ug.y), cur);
+    cur = mad(texelC(ci + ROW), (half4)(ug.x * uf.y), cur);
+    cur = mad(texelC(ci + ROW + 1u), (half4)(uf.x * uf.y), cur);
     // "bright" anywhere in the 2x2 pixels
-    float lit = max(cur.x, QuadReadAcrossX(cur.x));
+    float lit = wide(cur.x);
+    lit = max(lit, QuadReadAcrossX(lit));
     lit = max(lit, QuadReadAcrossY(lit));
 
-    // ------------------------------------------------------------ 4. the network's kernel on the current luma
-    const float2 hm = unhalf(hw.x), m = hm / (1.0 + abs(hm));
-    const uint2 mi = uint2(clamp(round(m * p.lutScale) + 8.0, 0.0, 15.0));
+    // ------------------------------------------------------------ 4. the network's kernel on the current luma, in binary16
+    const half zero = asfloat16(uint16_t(opaqueZero));          // (keeps a product's rounding where a sum follows)
+    const half2 hm = halves(hw.x), hd = half(1.0) + abs(hm);
+    const half2 m = round16(float2(hm) * (1.0 / float2(hd))) * half(p.lutScale);
+    const uint2 mi = uint2(clamp(float2(round(m)) + 8.0, 0.0, 15.0));
     const uint fl = (lit > 0.8 ? 1024u : 0u) + ((sig < 0.25 && f343 < 0.25) ? 512u : 0u) + (p.alphaThr > f343 ? 256u : 0u);
     const uint4 le = lut_e[(((p.flags >> 8) & 15u) << 11) + fl + mi.x * 16u + mi.y];
-    const float e0 = f16tof32(le.x), e1 = f16tof32(le.x >> 16), e2 = f16tof32(le.y), slope = f16tof32(le.y >> 16);
-    const float e5 = f16tof32(le.z >> 16), e6 = f16tof32(le.w);
+    Kernel k;
+    k.e0 = halves(le.x).x; k.e1 = halves(le.x).y; k.e2 = halves(le.y).x; k.slope = halves(le.y).y;
+    const half slope = k.slope, e5 = halves(le.z).y, e6 = halves(le.w).x;
     const bool alongX = (le.z & 0xffffu) == 0u;                      // rows of taps step in y, taps within a row in x
+    k.tile = alongX ? 0.0 : float(TILE);
     // the sub-pixels as (A0 B0, A0 B1, A1 B0, A1 B1), A across the rows of taps and B along them
-    const float2 posA = alongX ? float2(sp0.y, sp1.y) : float2(sp0.x, sp1.x), posB = alongX ? float2(sp0.x, sp1.x) : float2(sp0.y, sp1.y);
-    const float cA = alongX ? u.y : u.x, cB = alongX ? u.x : u.y;
-    // the taps' places in the tile, in f32 (whole numbers)
-    const float stepB = alongX ? 1.0 : float(ROW), stepA = alongX ? float(ROW) : 1.0;
-    const float a0 = floor(cA) - 1.0;
-    float4 sumW = 0.0, sumY = 0.0;
+    k.posA = alongX ? sub.y : sub.x; k.posB = alongX ? sub.x : sub.y;
+    const half2 posA = halves(k.posA), posB = halves(k.posB);
+    const half cA = alongX ? u.y : u.x, cB = alongX ? u.x : u.y;
+    k.a0 = floor(cA) - half(1.0);
+    k.along = cB + mad(k.a0 - cA, slope, zero);
+    // No exponent of a row exceeds dA^2 (e0 - e2^2 / (4 e1)), the most that its parabola reaches between the taps; 1.5% of e0
+    // cover the roundings. A row without a weight (2^-25 is 0 in binary16) and without a sub-pixel's strongest tap is left out
+    const float ridge = mad(wide(k.e2) * wide(k.e2), -0.25 / wide(k.e1), 0.985 * wide(k.e0));
+    // (but a texel that is not a number counts whatever its weight)
+    const bool every = WaveReadLaneFirst(any(unbounded != 0u));
+    const float d0 = float(posA.x) - float(k.a0), d3 = float(k.a0) + 3.0 - float(posA.y);
+    const float most0 = d0 * d0 * ridge, most3 = d3 * d3 * ridge;
+    Sums f;
+    f.w = 0u; f.y = 0u; f.eMax = (half4)-60000.0; f.yMax = 0u;
+    const bool first = every || !WaveActiveAllTrue(most0 < -25.0);
+    [branch] if (first) taps(k, f, 0, every);
+    taps(k, f, 1, every); taps(k, f, 2, every);
+    const float weakest = float(min(min(f.eMax.x, f.eMax.y), min(f.eMax.z, f.eMax.w)));
+    [branch] if (every || !WaveActiveAllTrue(most3 < min(-25.0, weakest))) taps(k, f, 3, every);
+    [branch] if (!first && !WaveActiveAllTrue(most0 < weakest)) lateRow(k, f);
     // Where every exponent is below -12 the filter is the luma of its strongest tap, the later of two equal ones
-    float4 eMax = -60000.0, yMax = 0.0;
-    // (Skipping the outer two rows where a compact kernel gives them no weight costs more than it saves: 99% of the groups
-    // have a pixel that needs them.)
-    // Where the kernel falls by 2^-24 and more from one tap of a row to the next (all but one wave in 3000), a row's middle
-    // tap and the nearer of its outer two are the whole row: the third is below an f32's last bit beside them. The outer
-    // tap's exponent is the middle one's and the parabola's step.
-    // (TIE: of two equally strong taps the later one counts, so the one before the middle loses a tie and the one after it wins.)
-    [branch] if (WaveActiveAllTrue(e1 < -24.0))
-    {
-        [unroll] for (int r = 0; r < 4; ++r)
-        {
-            const float row = a0 + float(r), mid = round(mad(row - cA, slope, cB));
-            const float2 dA = row - posA, db = mid - posB, cross_ = dA * e2, square = dA * dA * e0, fall = e1 * db;
-            const uint ti = uint(mad(row, stepA, mid * stepB)), dt = alongX ? 1u : uint(ROW);
-            const float y0 = tileY[ti - dt], y1 = tileY[ti], y2 = tileY[ti + dt];
-            const float4 u = fall.xyxy + cross_.xxyy, step_ = u + (fall + TIE).xyxy;
-            const float4 E1 = mad(u, db.xyxy, square.xxyy), E2 = E1 + (e1 + abs(step_));
-            const float4 yo = select(step_ >= 0.0, y2.xxxx, y0.xxxx), w1 = exp2(E1), w2 = exp2(E2);
-            const bool4 s1_ = E1 >= eMax; eMax = max(eMax, E1); yMax = select(s1_, y1.xxxx, yMax);
-            const bool4 s2_ = E2 >= eMax; eMax = max(eMax, E2); yMax = select(s2_, yo, yMax);
-            sumW += w1 + w2; sumY = mad(w2, yo, mad(w1, y1, sumY));
-        }
-    }
-    else
-    [unroll] for (int r = 0; r < 4; ++r)
-    {
-        const float row = a0 + float(r);
-        const float bs = round(mad(row - cA, slope, cB)) - 1.0;
-        const float2 dA = row - posA, cross_ = dA * e2, square = dA * dA * e0;
-        const uint ti = uint(mad(row, stepA, bs * stepB));
-        const float2 b0 = bs - posB;
-        [unroll] for (int j = 0; j < 3; ++j)
-        {
-            const float2 db = b0 + float(j);
-            const float4 E = mad(mad(e1, db.xyxy, cross_.xxyy), db.xyxy, square.xxyy);
-            const float4 w = exp2(E);
-            const float y = tileY[ti + uint(j) * (alongX ? 1u : uint(ROW))];
-            const bool4 stronger = E >= eMax;
-            eMax = max(eMax, E); yMax = select(stronger, y.xxxx, yMax);
-            sumW += w; sumY = mad(w, y, sumY);
-        }
-    }
-    float4 F = select(eMax < -12.0, yMax, sumY / sumW), conf;
+    const half4 yMax = half4(halves(f.yMax.x).x, halves(f.yMax.y).x, halves(f.yMax.z).x, halves(f.yMax.w).x);
+    half4 F = select(f.eMax < half(-12.0), yMax, round16(wide(halves4(f.y)) * (1.0 / wide(halves4(f.w))))), conf;
+    [branch] if (every) F = select(and(f.eMax >= half(-12.0), (asuint16(halves4(f.y)) & uint16_t(0x7C00)) == uint16_t(0x7C00)), asfloat16(uint16_t(0x7E00)), F);
     // ------------------------------------------------------------ 5. blend
     {
-        const float2 dA = round(posA) - posA;
-        const float4 ln = mad(dA.xxyy, slope, posB.xyxy), dB = abs(round(ln) - ln);
-        const float kA = alongX ? p.kB : p.kA, kB = alongX ? p.kA : p.kB;
-        const float2 sA = mad(saturate(mad(abs(dA), kA, 4.5)), e5, e6);
-        conf = saturate(mad(dB, kB, 4.5)) * sA.xxyy;
+        const half2 dA = round(posA) - posA;
+        const half4 ln = mad(dA.xxyy, (half4)slope, posB.xyxy), dB = abs(round(ln) - ln);
+        const half2 k2 = round16(float2(p.kA, p.kB));
+        const half kA = alongX ? k2.y : k2.x, kB = alongX ? k2.x : k2.y;
+        const half2 sA = mad(saturate(mad(abs(dA), (half2)kA, (half2)4.5)), (half2)e5, (half2)e6);
+        conf = mad(saturate(mad(dB, (half4)kB, (half4)4.5)), sA.xxyy, (half4)zero);
     }
-    { const float2 f = alongX ? F.yz : F.zy, c = alongX ? conf.yz : conf.zy; F.yz = f; conf.yz = c; }
-    const float hv = f343, hv2 = mad(hv, 0.9, 0.1);
-    const float lo = (hv - p.c184) * p.c186, hi = (hv2 - p.c184) * p.c186;
-    const float avg = 0.25 * (conf.x + conf.y + conf.z + conf.w);
-    const float alphaC = saturate(mad(avg, hv2 - hi, hi));
-    const float4 bl = saturate(mad(conf, hv - lo, lo));
-    const bool bad = !(abs(cur.x + F.x + F.y + F.z + F.w) < INF);
-    cur.xyz = bad ? float3(0.0, 0.0, 0.0) : cur.xyz; F = bad ? float4(0.0, 0.0, 0.0, 0.0) : F;
-    float4 N = mad(bl, F - Hq, Hq);
-    float Nm;
-    [branch] if (LIN_BLEND > 0.0)
+    { const half2 f2 = alongX ? F.yz : F.zy, c = alongX ? conf.yz : conf.zy; F.yz = f2; conf.yz = c; }
+    const half2 c18 = round16(float2(p.c184, p.c186));
+    const half hv = round16(float2(f343, 0.0)).x, hv2 = half(0.1) + mad(half(0.9), hv, zero);
+    const half lo = mad(hv - c18.x, c18.y, zero), hi = mad(hv2 - c18.x, c18.y, zero);
+    const half one = asfloat16(uint16_t(0x3C00u + opaqueZero));  // (keeps the order of a sum)
+    const half avg = half(0.25) * mad(mad(conf.x, one, conf.z), one, mad(conf.y, one, conf.w));
+    const float alphaC = wide(saturate(mad(avg, hv2 - hi, hi)));
+    const float4 bl = wide(saturate(mad(conf, (half4)(hv - lo), (half4)lo))), now4 = wide(cur);
+    float3 now = now4.xyz, C; float4 lum = float4(F), N; float Nm;
+    blend(Hq, hc, lum, now, bl, alphaC, N, Nm, C);
+    // a value that is not finite: the current frame counts as black there
+    [branch] if (WaveActiveAnyTrue(!(abs(Nm + C.x + C.y + C.z) < INF)))
     {
-        // that share of the blend and of the resolve below in linear light
-        const float4 HL = linExpand(Hq), FL = linExpand(F);
-        float4 NL = max(mad(bl, FL - HL, HL), 0.0);
-        const float4 Nl = linCompress(NL);
-        if (LIN_BLEND < 1.0) NL = lerp(linExpand(N), NL, LIN_BLEND);
-        N = lerp(N, Nl, LIN_BLEND);
-        Nm = lerp(0.25 * (N.x + N.y + N.z + N.w), linCompress(0.25 * (NL.x + NL.y + NL.z + NL.w)).x, LIN_BLEND);
+        const bool bad = !(abs(now.x + now.y + now.z + lum.x + lum.y + lum.z + lum.w) < INF);
+        now = bad ? float3(0.0, 0.0, 0.0) : now; lum = bad ? float4(0.0, 0.0, 0.0, 0.0) : lum;
+        blend(Hq, hc, lum, now, bl, alphaC, N, Nm, C);
+        const bool still = !(abs(Nm + C.x + C.y + C.z) < INF);
+        N = still ? float4(0.0, 0.0, 0.0, 0.0) : N; Nm = still ? 0.0 : Nm; C = still ? float3(0.0, 0.0, 0.0) : C;
     }
-    else Nm = 0.25 * (N.x + N.y + N.z + N.w);
+#if LDR
+    float gain = 1.0;
+#else
+    float gain = 1.0 / (1.0 - Nm);
+#endif
+    float4 enc = N;
+    [branch] if (WaveActiveAnyTrue(max(max(N.x, N.y), max(N.z, N.w)) >= 0.99))
     {
-        const float4 enc = max(N, mad(N, 1000.0, -989.01));          // (the inverse of the decoding above)
-        hiresOut[uint2(pix.x, pix.y * 2)] = STORE16(enc.xy);
-        hiresOut[uint2(pix.x, pix.y * 2 + 1)] = STORE16(enc.zw);
+        enc = max(N, mad(SUB(N, 0.99), 1000.0, 0.99));                      // (the inverse of the decoding above)
+        gain = expandK(Nm);
     }
-    const float3 C = mad(hc, 1.0 - alphaC, alphaC * cur.xyz);
-    const float2 chroma = C.yz * (Nm / max(C.x, 1e-5));
+    const uint2 encoded = h4(enc);
+    hiresOut[uint2(pix.x, pix.y * 2)] = halves(encoded.x);
+    hiresOut[uint2(pix.x, pix.y * 2 + 1)] = halves(encoded.y);
+    const float2 chroma = MUL(MUL(C.yz, 1.0 / max(C.x, 1e-5)), Nm);
     {
         // chroma limited so that the RGB it stands for stays non-negative
         const float Y = max(Nm, 0.0);
         const float lim = max(max(Y, 1e-5 - chroma.y), max(chroma.y - chroma.x, chroma.x + chroma.y) + 1e-5);
         const float2 c = chroma * (lim > Y ? Y / lim : 1.0);
         const float a = saturate(max(f344 / (f344 + 1.0), p.minAlpha));
-#if HIST_ROUND
-        histOut[uint2(pix)] = float4(STORE16(float2(Y, c.x)), 0.0, 0.0);
-        const float2 ca = STORE16(float2(c.y, a));
-#else
-        histOut[uint2(pix)] = float4(Y, c.x, 0.0, 0.0);
-        const float2 ca = float2(c.y, a);
-#endif
-        histCgOut[uint2(pix)] = ca.x; histAOut[uint2(pix)] = ca.y;
+        histOut[uint2(pix)] = float2(Y, c.x); histCgOut[uint2(pix)] = c.y; histAOut[uint2(pix)] = a;      // (truncated, as in the reference)
     }
     [branch] if (all(pix < p.outSize))
     {
-        const float3 ycc = float3(Nm, chroma) * (expandK(Nm) * (1.0 / p.expo));
-        const float t = ycc.x - ycc.z;
-        finalOut[uint2(p.outOrigin + pix)] = float4(t + ycc.y, ycc.x + ycc.z, t - ycc.y, cur.a);
+        const float3 ycc = MUL(MUL(float3(Nm, chroma), gain), 1.0 / p.expo);
+        finalOut[uint2(p.outOrigin + pix)] = float4(SUB(ADD(ycc.x, ycc.y), ycc.z), ADD(ycc.z, ycc.x), SUB(SUB(ycc.x, ycc.y), ycc.z), now4.a);
     }
 }

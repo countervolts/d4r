@@ -2546,10 +2546,11 @@ inline EngineBackendR g_engineR;
 bool engine_rr_vkhip_capable(int slot, const d4r::RModel& model);
 inline const char g_rrLetter[7] = {'D', 'E', 'F', 'A', 'B', 'C', 'F'};
 // NGX's K configuration against what a K model package supports (either engine's Model): the refusal, or null.
+// exposureOptional: the engine takes an HDR frame without an exposure texture (FrameSettings::unitExposure).
 // NVSDK_NGX_DLSS_Feature_Flags: IsHDR 1, MVLowRes 2, MVJittered 4, DepthInverted 8, AutoExposure 0x40.
 template <class KModel>
 static const char* engine_k_refusal(const KModel& model, const FrameParams& p, bool ldr, bool displayMotion,
-                                    bool autoExposure, bool depthInverted)
+                                    bool autoExposure, bool depthInverted, bool exposureOptional = false)
 {
     if (displayMotion && !model.hasDisplayMotion())
         return "display-resolution motion needs a model compiled by the current compile_k.py";
@@ -2559,11 +2560,11 @@ static const char* engine_k_refusal(const KModel& model, const FrameParams& p, b
     // byte-identical with them set (harness D4R_HARNESS_INDICATOR_INVERT=1), so neither engine path reads them.
     // Two exposure sources. AutoExposure (0x40) measures the frame's luma scaled by 1 / pre-exposure and multiplies
     // the result by the exposure scale. Without it the game's ExposureTexture is the exposure: texel x scale /
-    // pre-exposure (read directly, not measured).
+    // pre-exposure (read directly, not measured), and without a texture 1 x scale / pre-exposure.
     const bool gameExposure = !ldr && !autoExposure;
     if (!ldr && autoExposure && !model.hasAutoExposure())
         return "automatic exposure needs a model with exposure shaders";
-    if (gameExposure && (!p.hasExposure || !model.hasGameExposure()))
+    if (gameExposure && ((!p.hasExposure && !exposureOptional) || !model.hasGameExposure()))
         return "exposure without AutoExposure needs an exposure texture and a model compiled by the current compile_k.py";
     if (!ldr && !(std::isfinite(p.exposureScale) && p.exposureScale > 0.0f))
         return "the exposure scale is not a positive number";

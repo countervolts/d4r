@@ -612,6 +612,7 @@ class Builder:
             self.python(f'ptx-{name}.log', self.kit / 'kernels' / 'tools' / 'extract_dlss_ptx.py', self.dll, w / 'ptx')
         elif name == 'k':
             self.python('k-extract.log', engine / 'extract_k.py', w / 'replay', w / 'model')
+            self.python('k-exact-extract.log', engine / 'extract_k.py', w / 'replay', w / 'model-exact', '--unfold-gains')
             self.python('k-lut.log', engine / 'prepare_k.py', w, w / 'case', '--lut-only')
 
     def sr(self, name):
@@ -631,6 +632,7 @@ class Builder:
                 if (accuracy / 'dltss_pwin_enc0_layer.hsaco').is_file():
                     hip += ['--hip-accuracy', accuracy]
             self.python(f'{name}.log', engine / 'compile_k.py', w / 'model', w / 'case' / 'lut.bin', out, '--dxil', 'yes', *hip,
+                        '--exact', w / 'model-exact',       # (RDNA 4's D3D12 stages with NVIDIA's roundings)
                         # the D3D12 layers for this GPU's WMMA layout: RDNA 4's kernels corrupt the frame on RDNA 3 (issue #75)
                         *(['--gpu-arch', self.arch] if self.arch else []), *ldr)
         else:

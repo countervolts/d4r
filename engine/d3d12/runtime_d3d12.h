@@ -83,6 +83,12 @@ public:
     // embedding there: a dot grid and stripes, smears behind moving objects.
     bool portableRelu() const;
     bool compactHead() const;
+    // The network with every rounding of NVIDIA's kernels runs (<layer>_x64*.dxil, RDNA 4): where the package has it, unless
+    // D4R_ENGINE_K_FAST=1 ([DLSS] Speed = fast) asks for the fast one. D4R_PREFER_ACCURACY=1 keeps the exact one.
+    bool exact() const;
+    // The two stages around the network have NVIDIA's roundings (input_k64.hlsl, output_k64.hlsl; Windows packages for RDNA 4): an
+    // engine without an external network wants FrameSettings::strict with them, and every other one the other backends' numbers.
+    bool strict() const;
     bool externalHead() const;   // an external network's 40-value head can run with it (always, or output_k*_h40)
     // The package's DXIL files that are missing ("" when complete).
     static std::string missingShaders(const std::string& directory);

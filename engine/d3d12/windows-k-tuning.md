@@ -1,5 +1,63 @@
 # Native Windows preset K backend
 
+## NVIDIA's own arithmetic for a 64-lane wave (RDNA 4, 2026-12-26)
+
+On RDNA 4 with AMD's driver, `Speed = exact` (the default) gives NVIDIA's picture to the last bit. The stages are
+`input_k64.hlsl`, `layer_k_x64.hlsl` (with `layer_k_x64_tail.hlsl` for the three deep layers), `output_k64.hlsl` and
+`exposure_k_exact.hlsl`, built by `compile_k.py --exact` as `input_k*.dxil`, `*_x64*.dxil`, `output_k*.dxil` and
+`exposure_k2.dxil`. `Speed = fast` (`D4R_ENGINE_K_FAST=1`) has the same stages around the binary16 network from before. RDNA 3,
+vkd3d-proton, an external (HIP) network and packages without `input_k_r*.dxil` keep their shaders and the numbers these were
+checked with (`Model::strict()`).
+
+RX 9070 XT at AMD's default clocks, driver 32.0.32031, Performance mode, GPU milliseconds of `EvaluateFeature` in a game's
+command list, behind other work (`d3d12_dlss_harness.exe` with `D4R_HARNESS_GPU_TIMING`, `D4R_HARNESS_THRASH_MB=1024` and
+`D4R_HARNESS_THRASH_REPEAT=16`; without so much of it the card stays in a state 1.5 times slower). NVIDIA's are from its DLSS
+programming guide:
+
+| | 1080p | 1440p | 4K |
+|---|---:|---:|---:|
+| before | 0.65 | 0.98 | 1.92 |
+| **exact** | **0.59** | **0.92** | **1.92** |
+| `Speed = fast` | 0.49 | 0.78 | 1.61 |
+| RTX 5070 | 0.64 | 1.02 | 2.11 |
+| RTX 5080 | 0.46 | 0.68 | 1.31 |
+
+**Picture.** 140 random sequences that nothing had been checked with before (outputs of 139x149 to 2560x1920, half of them odd, ratios
+of 1 to 3, HDR and LDR, all three sources of the exposure, render- and display-resolution motion, jittered vectors, rectangles,
+resets, changing render sizes, NaN and infinities): 139 are NVIDIA's (its kernels through ZLUDA) pixel for pixel, and the last one
+has minus infinity in an inverted depth buffer, which no depth buffer holds. On 40 others the network from before was 54 dB from NVIDIA's (35 at worst)
+and refused 19; `Speed = fast` is 66 dB from it and refuses none.
+
+**What NGX's numbers are**
+- The ratios are products with a rounded reciprocal: render * (1 / output), the input stage's history scale
+  (1 / output) * (output / padded), and with display-resolution vectors output * (1 / output), which is 0.99999994 at 933. The
+  motion's scale is `MV.Scale` over them.
+- Jittered vectors: the change of the jitter is cut to binary16, divided by `MV.Scale` and cut again.
+- The exposure is measured on every second evaluation, whether one resets the history or not, on a grid that depends on the quality
+  mode (`../exposure_grid.h`), and the order of its additions decides the last bit (`exposure_sum.hlsli`). A frame with neither
+  `AutoExposure` nor a texture has an exposure of 1.
+- The windows' eight-frame cycle starts again with a reset.
+- The histories have whole blocks of 16 pixels, and are read up to their edge.
+- Not copied: NVIDIA's kernels add the corner of the motion vectors' rectangle twice, which reads the wrong vectors.
+
+**What the arithmetic takes** (the driver's side is in `windows-m-tuning.md`)
+- A sum of sixteen products depends on its order. The channels and tokens of a tile lie in the order in which NVIDIA's code adds them,
+  in the weights and in the buffers between the layers.
+- The reconstruction filters in binary16 as NVIDIA's does. Its conversions go through AGS, which rounds; D3D12's own truncate.
+- `clamp`, `min` and `max` drop a NaN, `floor` and a comparison do not: the order of the two decides what a broken texel does.
+
+**Where the time went**
+- Weights in the order of their use, in one buffer, asked for a few tiles ahead (`layer_k_stream.hlsl` has the idea).
+- The eight outer layers wait for the blocks they read instead of for each other (`flow.hlsli`). The three deep ones have too few
+  windows to fill the GPU: they are two or three dispatches of several groups a window.
+- The input stage reads the texels under a group once, into rows only as long as the frame's ratio needs: 52 us with 20 texels a
+  row, 75 with 36 (1280x720 -> 2560x1440).
+
+Tried without gain: FP8 weights, a rounding in one instruction, shorter activation functions, 64-lane groups for the
+reconstruction, packed bilinear colour.
+
+## First version (2026-10-22)
+
 2026-10-22, RX 9070 XT. D3D12 is a native alternative to K's Vulkan kernels.
 There is one packaged D3D12 implementation; no numerical profile selection is
 required. Its kernels use:

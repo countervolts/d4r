@@ -14,7 +14,8 @@ struct GameTexture {
 };
 struct GameFrame {
     GameTexture color, depth, motion, output;
-    // Optional 1x1 exposure (texel 0 is read): the game's value replaces measurement. Exclusive with settings.autoExposure.
+    // Optional 1x1 exposure (texel 0 is read): the game's value replaces measurement. Exclusive with settings.autoExposure;
+    // settings.unitExposure stands for none.
     GameTexture exposure;
     FrameSettings settings;
 };

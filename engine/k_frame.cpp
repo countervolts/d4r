@@ -125,7 +125,11 @@ ExposureParams makeKExposureParams(const Shape& shape, const ExposureControl& ex
         !(exposure.exposureScale > 0) || !(exposure.preExposure > 0) || !std::isfinite(exposure.exposureScale) ||
         !std::isfinite(exposure.preExposure))
         throw std::runtime_error("unsupported exposure rectangle or scale");
-    const uint32_t sw = shape.outputWidth / 2, sh = shape.outputHeight / 2;
+    uint32_t sw = shape.outputWidth / 2, sh = shape.outputHeight / 2;
+    if (exposure.quality >= 0) {
+        const auto grid = exposureGrid(uint32_t(exposure.size[0]), uint32_t(exposure.size[1]), shape.outputWidth, shape.outputHeight, exposure.quality);
+        sw = grid[0]; sh = grid[1];
+    }
     const uint32_t bx = (sw + 31) / 32, by = (sh + 31) / 32;
     return {{exposure.origin[0], exposure.origin[1]}, {exposure.size[0], exposure.size[1]},
             1.f / (float(sw) * float(sh)), exposure.scale / exposure.preExposure, exposure.key,
@@ -166,7 +170,7 @@ void validateKFrame(const Shape& shape, const KModelData& model, const InputPara
 void validateKShape(const Shape& shape) {
     auto base = shape.layers[0];
     if (base.w < 256 || base.h < 256 || base.w % 32 || base.h % 32 || uint64_t(base.w) * 4 < shape.outputWidth || uint64_t(base.h) * 4 < shape.outputHeight ||
-        uint32_t(base.w) > shape.outputWidth || uint32_t(base.h) > shape.outputHeight)
+        uint32_t(base.w) > std::max(shape.outputWidth, 256u) || uint32_t(base.h) > std::max(shape.outputHeight, 256u))
         throw std::runtime_error("K token grid must be a multiple of 32, at least 256x256, and cover the output");
     for (unsigned i = 0; i < KLayers; ++i) {
         auto layer = shape.layers[i]; unsigned scale = i <= 5 ? i : 10 - i;
@@ -227,9 +231,9 @@ std::array<std::array<uint32_t, 2>, KLayers> kLayerGroups(const Shape& shape, bo
     return groups;
 }
 
-Shape makeKShape(uint32_t width, uint32_t height) {
-    if (width < 256 || height < 256 || width > 8192 || height > 8192)
-        throw std::runtime_error("standard K output dimensions must be 256..8192");
+Shape makeKShape(uint32_t width, uint32_t height, uint32_t smallest) {
+    if (width < smallest || height < smallest || width > 8192 || height > 8192)
+        throw std::runtime_error("standard K output dimensions must be " + std::to_string(smallest) + "..8192");
     Shape shape{}; shape.outputWidth = width; shape.outputHeight = height;
     uint32_t tw = std::max(256u, ((width + 3) / 4 + 31) / 32 * 32);
     uint32_t th = std::max(256u, ((height + 3) / 4 + 31) / 32 * 32);
@@ -277,12 +281,15 @@ FrameParams makeKFrameParams(const Shape& shape, const FrameSettings& settings) 
         // NGX's f32 associations: render * (1 / output) (one ulp below render / output at 720/1080), the motion scale
         // as its reciprocal, and the history uv over the 16-padded history (on-screen tests use the output itself)
         const float out2rnd = render * (1.f / output), padded = float((uint32_t(output) + 15) / 16 * 16);
-        in.out2rnd[axis] = out.out2rnd[axis] = out.near2rnd[axis] = out2rnd;
+        // The nearest motion vector's texel: NGX has the ratio of display-resolution motion rounded as well, 0.99999994 at 933
+        const float motion2rnd = !settings.displayMotion ? out2rnd : settings.strict ? output * (1.f / output) : 1.f;
+        in.out2rnd[axis] = out.out2rnd[axis] = out2rnd; out.near2rnd[axis] = settings.strict ? motion2rnd : out2rnd;
         out.sub2rnd[axis] = .5f * out2rnd; out.out2tok[axis] = .5f;
         in.rndOffs[axis] = settings.jitter[axis]; out.rndOffs[axis] = settings.jitter[axis] - .5f;
-        in.mvScale[axis] = out.mvScale[axis] = settings.motionScale[0] == 0 && settings.motionScale[1] == 0 ? (settings.displayMotion ? 1.f : 1.f / out2rnd) : settings.motionScale[axis];
+        in.mvScale[axis] = out.mvScale[axis] = settings.motionScale[0] == 0 && settings.motionScale[1] == 0 ? 1.f / motion2rnd : settings.motionScale[axis];
         in.mvOffs[axis] = out.mvOffs[axis] = settings.motionOffset[axis];
         in.invHist[axis] = out.invOut[axis] = 1.f / padded;
+        if (settings.strict) in.invHist[axis] = (1.f / output) * (output / padded);     // (one ulp less than that at 1050 -> 1056)
         in.invValid[axis] = out.invOutValid[axis] = 1.f / output;
         in.tok2uv[axis] = 1.f / (tokens * 4.f);
         in.colSize[axis] = in.depSize[axis] = out.colMax[axis] = out.depMax[axis] = int32_t(render) - 1;
@@ -300,7 +307,7 @@ template<class T> T structure(const std::string& file) {
 } // namespace
 
 KGamePlan planKGameFrame(const Shape& shape, const FrameSettings& settings, bool hasDirectOrigins, KGameRect color,
-                         KGameRect motion, KGameRect depth, KGameRect output, bool gameExposure, uint32_t& evaluation) {
+                         KGameRect motion, KGameRect depth, KGameRect output, bool gameExposure, uint32_t& evaluation, uint32_t* sinceReset) {
     const uint32_t w = settings.renderWidth, h = settings.renderHeight;
     if (gameExposure && settings.autoExposure) throw std::runtime_error("game exposure and automatic exposure are exclusive");
     KGamePlan plan;
@@ -327,11 +334,14 @@ KGamePlan planKGameFrame(const Shape& shape, const FrameSettings& settings, bool
     exposure.size[0] = int32_t(w); exposure.size[1] = int32_t(h);
     if (color.direct) { exposure.origin[0] = int32_t(color.x); exposure.origin[1] = int32_t(color.y); }
     exposure.game = gameExposure;
-    exposure.measure = !gameExposure && (evaluation % 2 == 0 || settings.reset);
+    exposure.measure = !gameExposure && (evaluation % 2 == 0 || (settings.reset && !settings.strict));
+    if (settings.strict) exposure.quality = settings.quality;
     exposure.reset = settings.reset;
     exposure.exposureScale = settings.exposureScale; exposure.preExposure = settings.preExposure;
     plan.exposureOn = settings.autoExposure || gameExposure;
-    plan.windows = makeKWindows(shape, evaluation++);
+    const uint32_t frame = evaluation++;
+    if (settings.strict && sinceReset && settings.reset) *sinceReset = 0;
+    plan.windows = makeKWindows(shape, settings.strict && sinceReset ? (*sinceReset)++ : frame);
     return plan;
 }
 

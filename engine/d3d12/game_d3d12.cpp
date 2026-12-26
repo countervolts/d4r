@@ -79,7 +79,7 @@ struct GameUpscaler::Impl {
     Shape shape;
     Engine engine;
     uint32_t maxWidth, maxHeight;
-    uint32_t frames = 0;
+    uint32_t frames = 0, sinceReset = 0;
     bool external = false;
     std::vector<D3D12_RESOURCE_BARRIER> exit;   // recordFront's: the textures' states, restored by recordBack
     // D4R_K_DIRECT_INPUTS=0: the game's colour, motion and depth, copied into the engine's own textures when the
@@ -95,7 +95,7 @@ struct GameUpscaler::Impl {
     std::vector<D3D12_RESOURCE_BARRIER> before, after;    // this frame's copies: into the copy states and back
     std::vector<std::pair<ID3D12Resource*, ID3D12Resource*>> copies;
     Impl(Model& m, uint32_t ow, uint32_t oh, uint32_t rw, uint32_t rh, const ExternalNetworkDx* network)
-        : model(m), shape(makeKShape(ow, oh)), engine(m, shape, network), maxWidth(rw), maxHeight(rh),
+        : model(m), shape(makeKShape(ow, oh, m.strict() && !network ? 32 : 256)), engine(m, shape, network), maxWidth(rw), maxHeight(rh),
           external(network != nullptr) {
         const char* v = std::getenv("D4R_K_DIRECT_INPUTS");
         direct = !(v && *v == '0');
@@ -163,11 +163,13 @@ void GameUpscaler::Impl::prepare(const GameFrame& frame, std::vector<D3D12_RESOU
     if (frame.output.resource == frame.color.resource || frame.output.resource == frame.motion.resource ||
         frame.output.resource == frame.depth.resource)
         throw std::runtime_error("input/output texture aliasing is not supported");
-    const bool gameExposure = frame.exposure.resource != nullptr;
+    const bool gameExposure = frame.exposure.resource != nullptr || frame.settings.unitExposure;
+    FrameSettings settings = frame.settings;
+    settings.strict = g.model.strict() && !g.external;
     // every texture is read where it is, so every rectangle is direct
-    auto plan = planKGameFrame(g.shape, frame.settings, g.model.hasDirectOrigins(), {true, frame.color.x, frame.color.y},
+    auto plan = planKGameFrame(g.shape, settings, g.model.hasDirectOrigins(), {true, frame.color.x, frame.color.y},
                                {true, frame.motion.x, frame.motion.y}, {true, frame.depth.x, frame.depth.y},
-                               {true, frame.output.x, frame.output.y}, gameExposure, g.frames);
+                               {true, frame.output.x, frame.output.y}, gameExposure, g.frames, &g.sinceReset);
     // the game's states to the engine's and back (a resource listed twice, such as colour and exposure, once)
     std::vector<ID3D12Resource*> seen;
     auto transition = [](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {

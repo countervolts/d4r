@@ -341,10 +341,11 @@ void load_portable_config()
         else if (linear == "full" || linear == "1" || linear == "on" || linear == "true" || linear == "100")
             portable_set("D4R_ENGINE_K_LINEAR_LIGHTING", "100");
     }
-    // [DLSS] Speed: exact (default) | fast: presets M and L on the engine on RDNA4 (runtime_m.inc `fast`). PreferAccuracy
-    // keeps them exact.
+    // [DLSS] Speed: exact (default) | fast: presets M and L on the engine on RDNA4 (runtime_m.inc `fast`), K and M on its
+    // D3D12 backend. PreferAccuracy keeps them exact.
     if (const std::string speed = ascii_lower(ini_value(ini, "dlss", "Speed")); speed.empty() || speed == "default" || speed == "exact" || speed == "fast")
-        portable_set("D4R_ENGINE_M_FAST", speed == "fast" ? "1" : "0");
+        for (const char* fast : {"D4R_ENGINE_M_FAST", "D4R_ENGINE_K_FAST"})
+            portable_set(fast, speed == "fast" ? "1" : "0");
     else
         g_portable.notes.push_back("d4r.ini: [DLSS] Speed must be exact or fast, not '" + speed + "'");
     if (ini_flag(ini, "optiscaler", "FollowPresets", 1) == 0)
