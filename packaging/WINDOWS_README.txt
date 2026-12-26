@@ -77,12 +77,16 @@ d4r\d4r.ini holds d4r's settings for this game (each game has its own copy):
 
 Performance
 -----------
-GPU time of one frame on d4r's D3D12 engine, Radeon RX 9070 XT, AMD's Windows driver, measured with d4r's
-D3D12 runners on the same test frames as the Linux figures (median of five trials):
+GPU time of one frame on d4r's D3D12 engine, Radeon RX 9070 XT at its default clocks, AMD's Windows driver,
+render size half the output (Performance mode):
 
-  Output                 K        M        L      RR D     RR E     RR F
-  2560x1440           1.49 ms  1.00 ms  2.34 ms  4.13 ms  4.19 ms  4.09 ms
-  3840x2160           2.89 ms  2.10 ms  5.08 ms  8.81 ms  8.98 ms  8.99 ms
+  Output                 K        M        L      RR F
+  1920x1080           0.59 ms  0.75 ms  1.86 ms  1.28 ms
+  2560x1440           0.92 ms  1.30 ms  3.20 ms  2.18 ms
+  3840x2160           1.92 ms  2.85 ms  6.83 ms  5.07 ms
+
+On RDNA4, K and M compute what NVIDIA's own kernels do, to the last bit. [DLSS] Speed = fast in d4r.ini saves 15 to
+20 % of their time by leaving out some of the roundings, a difference that cannot be seen.
 
 Every DLSS frame is shown in the frame it belongs to, so there is no added latency.
 

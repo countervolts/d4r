@@ -471,8 +471,8 @@ Limits of this first integration, all untested in a real game:
 - Regular depth (K): 47–49 dB against the CUDA backend on the moving-box harness scene, the same as inverted depth; the wrong
   convention gives about 41 dB. Output subrectangles (K and M) are passed to the adapters, whose regression test
   covers nonzero output origins; they have not been run through the harness.
-- NGX's eight-frame window cycle is counted from the feature's first evaluation; whether NGX restarts it on a
-  reset was not checked.
+- NGX's eight-frame window cycle (K) is counted from the feature's first evaluation. NGX restarts it on a reset; of the
+  engine's networks only the D3D12 one with NVIDIA's roundings (RDNA 4, `FrameSettings::strict`) does.
 
 Lazy-fallback verification: eleven moving/jittered Vulkan frames remain byte-identical to eager feature creation,
 with no `NVSDK_NGX_CUDA_CreateFeature` call. Releasing a recorded-but-discarded evaluation and a newly created,

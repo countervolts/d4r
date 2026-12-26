@@ -294,7 +294,9 @@ Nine of eleven pan tests stayed exact over 8 frames. In one that did not (pan `0
 
 ### Ignored game inputs
 
-The D3D12 path does not forward `TransparencyMask` or `DLSS.Input.Bias.Current.Color.Mask`: the shim sets both to null on the CUDA backend, and the engine has no input for them. A game that supplies them gets DLSS without those hints. The Vulkan frontend refuses such frames instead. This is from reading the code; the test harness does not pass masks.
+The D3D12 path does not forward `TransparencyMask` or `DLSS.Input.Bias.Current.Color.Mask`: the shim sets both to null on the CUDA backend, and the engine has no input for them. The Vulkan frontend refuses such frames instead. This is from reading the code; the test harness does not pass masks.
+
+Nothing is lost with the transformer presets. NVIDIA's own kernels for K, L, M and J give the same picture in every pixel with and without either mask, or any of the 33 other names in `nvngx_dlss.dll` that could be an optional image (6 frames each, 400x226 to 800x452, 2026-12-26). The older presets E and F do read the bias colour mask.
 
 `Sharpness` and the exposure scale in LDR mode were tested too. NVIDIA's kernels ignore both on these presets (24 of 24 frames identical with and without them), so not passing them on changes nothing.
 

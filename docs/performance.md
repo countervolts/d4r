@@ -6,7 +6,25 @@ Unless stated otherwise, the frame rates and kernel timings on this page were me
 
 ## Windows, native D3D12
 
-RDNA3, DLSS 4 (K), 2560x1440 output.
+### RDNA4 on Windows
+
+RX 9070 XT at AMD's default clocks, driver 32.0.32031, since 2026-12-26. GPU median of one `EvaluateFeature` in a game's command list, behind other work, in ms; Performance mode (render size half the output). K and M have the arithmetic of NVIDIA's kernels to the last bit by default (`[DLSS] Speed = exact`); F is as close to those as they are to themselves on another machine. NVIDIA's figures are those of its DLSS programming guide. How it was measured, and what the picture was compared with: [K](../engine/d3d12/windows-k-tuning.md), [M](../engine/d3d12/windows-m-tuning.md), [F](../engine/d3d12/windows-rr-tuning.md).
+
+| Output | K before | **K** | K, `Speed = fast` | M before (HIP) | **M** | M, `Speed = fast` | RR F before | **RR F** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1920x1080 | 0.65 | **0.59** | 0.49 | 1.01 | **0.75** | 0.63 | 1.34 | **1.28** |
+| 2560x1440 | 0.98 | **0.92** | 0.78 | 1.66 | **1.30** | 1.05 | 2.28 | **2.18** |
+| 3840x2160 | 1.92 | **1.92** | 1.61 | 3.47 | **2.85** | 2.32 | 5.12 | **5.07** |
+
+| Output | K, RTX 5070 | K, RTX 5080 | M, RTX 5070 | M, RTX 5080 | RR F, RTX 5070 |
+|---|---:|---:|---:|---:|---:|
+| 1920x1080 | 0.64 | 0.46 | 0.75 | 0.49 | 1.59 |
+| 2560x1440 | 1.02 | 0.68 | 1.33 | 0.80 | 2.72 |
+| 3840x2160 | 2.11 | 1.31 | 2.98 | 1.74 | 5.84 |
+
+### RDNA3 on Windows
+
+DLSS 4 (K), 2560x1440 output.
 
 | Mode | Input | FPS | K GPU mean | K GPU median |
 |---|---|---:|---:|---:|
