@@ -1412,8 +1412,10 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
     auto *model = native_engine_rr(feature.preset);
     if (!model)
         return refuse("a matching native D/E/F model is missing");
-    if ((feature.flags & 3) != 3 || (feature.flags & 4))
-        return refuse("requires HDR and unjittered render-resolution motion");
+    // Preset F's kernels take the colour as HDR whatever flag 1 says, and jittered vectors (flag 4) with the change of the jitter
+    const bool anyColor = model->preset() == 6 && !model->gfx11();
+    if ((feature.flags & 2) == 0 || (!anyColor && ((feature.flags & 1) == 0 || (feature.flags & 4) != 0)))
+        return refuse(anyColor ? "requires render-resolution motion" : "requires HDR and unjittered render-resolution motion");
     // Below 4/3 scaling (DLAA and near-native) the ordinary post kernel's 12x21 cache does not cover the output tile: a
     // model without the wider one (post_1x.dxil, for NGX's rr2_post_kernel_3_2) refuses instead of recording garbage.
     if (model->preset() == 6 && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight) &&
