@@ -1,7 +1,8 @@
 // d4r-m-engine MODEL RW RH OW OH OUTPUT_PREFIX|- REPEATS -- COLOR MOTION DEPTH JX JY ...
 // Preset M (or K: a package with d3d12_layer_cbv.bin, through GameUpscaler) through the engine the shim uses (runtime_m_d3d12.cpp), on replay_m_d3d12.cpp's raw frames: the frames once as a
-// sequence (each output written unless the prefix is -), then REPEATS times more for the stages' median GPU times.
-// D4R_BENCH_EXPOSURE=1: preset K measures the exposure. D4R_BENCH_OUTPUT=rgb10|e5|rgba8: the output's format (the frames are
+// sequence (each output written unless the prefix is -), then REPEATS times more, without a reset, for the stages' median GPU times.
+// D4R_BENCH_BUSY=1: a timed frame of M follows an untimed one without a gap.
+// D4R_BENCH_IDLE=MS: a pause before every frame, in which the GPU's clocks drop, and the time of each frame of the sequence. D4R_BENCH_EXPOSURE=1: preset K measures the exposure. D4R_BENCH_OUTPUT=rgb10|e5|rgba8: the output's format (the frames are
 // written as raw texels of it).
 #include "game_d3d12.h"
 #include "runtime_m_d3d12.h"
@@ -79,6 +80,8 @@ int main(int argc, char** argv) try {
                                      outputName == "rgba8" ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
     const UINT outputTexel = outputFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
     const bool measure = std::getenv("D4R_BENCH_EXPOSURE") != nullptr;
+    const bool busy = std::getenv("D4R_BENCH_BUSY") != nullptr;
+    const DWORD idle = std::getenv("D4R_BENCH_IDLE") ? DWORD(std::atoi(std::getenv("D4R_BENCH_IDLE"))) : 0;
     auto output = d.texture(ow, oh, outputFormat);
     d.use(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); d.submit();
     ComPtr<ID3D12QueryHeap> queries; D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, marks, 0};
@@ -87,25 +90,28 @@ int main(int argc, char** argv) try {
     d4r::dx::FrameProfiler profiler{[](ID3D12GraphicsCommandList* l, uint32_t i, void* u) { l->EndQuery(static_cast<ID3D12QueryHeap*>(u), D3D12_QUERY_TYPE_TIMESTAMP, i); }, queries.Get()};
     std::vector<std::vector<double>> times(marks);
     for (int run = 0; run <= repeats; ++run) for (int f = 0; f < frames; ++f) {
-        d4r::dx::MFrameSettings s; s.jitter[0] = in[f].jitter[0]; s.jitter[1] = in[f].jitter[1]; s.reset = f == 0;
+        d4r::dx::MFrameSettings s; s.jitter[0] = in[f].jitter[0]; s.jitter[1] = in[f].jitter[1]; s.reset = !run && f == 0;
         d4r::dx::FrameTextures t{}; t.color = {in[f].color.get(), DXGI_FORMAT_R16G16B16A16_FLOAT}; t.motion = {in[f].motion.get(), DXGI_FORMAT_R16G16_FLOAT}; t.depth = {in[f].depth.get(), DXGI_FORMAT_R32_FLOAT};
         if (k) {
-            d4r::dx::GameFrame g{}; g.settings = d4r::FrameSettings{rw, rh}; g.settings.reset = f == 0;
+            d4r::dx::GameFrame g{}; g.settings = d4r::FrameSettings{rw, rh}; g.settings.reset = !run && f == 0;
             for (int a = 0; a < 2; ++a) g.settings.jitter[a] = in[f].jitter[a];
-            g.settings.motionScale[0] = float(ow) / float(rw); g.settings.motionScale[1] = float(oh) / float(rh);
             const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             g.color = {in[f].color.get(), srv, t.color.format}; g.motion = {in[f].motion.get(), srv, t.motion.format}; g.depth = {in[f].depth.get(), srv, t.depth.format};
             g.output = {output.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, outputFormat};
             g.settings.autoExposure = measure;
             engineK->record(d.list.Get(), g, profiler);
         } else {
+        // (behind another frame of the same list the GPU's clocks are up, as in a game)
+        if (run && busy) { engine->setFrame(t, s, {output.get(), outputFormat}); engine->recordFrame(d.list.Get(), {}); engine->submitted(d.fence.Get(), d.fenceValue + 1); }
         engine->setFrame(t, s, {output.get(), outputFormat});
         engine->recordFrame(d.list.Get(), profiler);
         }
         d.list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, marks, stamps.get(), 0);
         if (k) engineK->submitted(d.fence.Get(), d.fenceValue + 1); else engine->submitted(d.fence.Get(), d.fenceValue + 1);
+        if (idle) Sleep(idle);
         d.submit();
         UINT64* v; CK(stamps.r->Map(0, nullptr, reinterpret_cast<void**>(&v)));
+        if (idle && !run) std::printf("%.0f ", double(v[marks - 1] - v[0]) * 1e6 / hz);
         if (run) { for (UINT m = 1; m < marks; ++m) times[m].push_back(double(v[m] - v[m - 1]) * 1e6 / hz); times[0].push_back(double(v[marks - 1] - v[0]) * 1e6 / hz); }
         stamps.r->Unmap(0, nullptr);
         if (!run && prefix != "-") { std::vector<char> data; copy(d, output.get(), output.state, data, false, outputTexel); std::ofstream(prefix + "-" + std::to_string(f) + ".rgba16f", std::ios::binary).write(data.data(), std::streamsize(data.size())); }
