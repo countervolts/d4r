@@ -97,7 +97,10 @@ Not copied, because NVIDIA's own picture breaks there: an infinite colour or col
 infinity or -1, infinite guides. Nor the motion of a texel just outside the picture, where a jitter of more than 2/9 texel (at 3/2
 scaling) puts the output filter's outermost pixels: NGX's D3D12 path reads zero there, not the nearest texel, and the outermost line
 of the picture takes its history from the wrong place in those frames. (That line alone is mostly 28 to 46 dB from an RTX 5070 Ti; with zero
-here too, 40 to 57.) A changed render size resets the history at once here, one frame later there.
+here too, 40 to 57.) Nor the output filter's cache below 31/21 = 1.476 scaling: its 12 columns are one too few for a group that begins
+between two texels, and NVIDIA's kernel then takes the next row's first texel, which leaves thin vertical lines. Here the last row's
+read went past the cache's end as well and gave random pixels, which the history spread (1706x960 to 2275x1281: no two runs alike). The
+filter with 16 columns (`post_1x.dxil`) runs there now. A changed render size resets the history at once here, one frame later there.
 
 With a particle layer (`DLSSD.ColorBeforeParticles`) the downsampler is a program for 64-lane waves too (`rr2_down64.hlsl -DLAYER=1`) and
 runs in turns with the output filter. It reads each texel of the layer once for a group's 16 x 16 pixels (NVIDIA's kernel reads nine for a

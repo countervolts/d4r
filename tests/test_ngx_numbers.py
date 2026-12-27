@@ -304,6 +304,23 @@ int main() {
             with self.assertRaises(ValueError):
                 compile_rr_dxil.within_render_size('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + other + '}\n')
 
+    def test_the_output_filter_s_cache_holds_every_texel_it_reads(self):
+        """a group's 16 pixels take 12 columns of the cache; the sizes that need more have the wide filter"""
+        a, b = map(int, re.search(r'column13 = (\d+)ull \* rw > (\d+)ull \* iw && 16ull \* rw % iw != 0;', RR).groups())
+        self.assertIn('postWide = postScale1x || (model.post1x && (column13 || 3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh));', RR)
+        needed = set()
+        for rw in range(700, 2600, 53):
+            for ow in range(rw * 4 // 3 // 2 * 2 + 2, 2 * rw, 34):     # (from 4/3 on; below, the wide filter runs anyway)
+                iw = ow * 3 // 2
+                start = np.arange(0, iw, 16, dtype=np.int64)
+                # the last pixel's last column, less the window's first, at a jitter of just under half a texel
+                last = ((2 * start + 31) * rw - 1) // (2 * iw) + 4 - start * rw // iw
+                if last.max() > 11:
+                    needed.add((rw, ow))
+                    self.assertTrue(a * rw > b * iw and 16 * rw % iw != 0, (rw, ow))
+        self.assertGreater(len(needed), 100)
+        self.assertFalse(a * 1706 > b * 3840)        # 3/2 scaling keeps the usual one
+
     def test_every_guide_is_reported_as_read(self):
         evaluate = definition_body(SHIM, 'static bool engine_evaluate_d3d12_rr(')
         read = sorted(re.findall(r'spare\("([\w.]+)"\)', evaluate))

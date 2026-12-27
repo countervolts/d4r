@@ -1039,7 +1039,10 @@ struct R2Engine
                 }
             }
         }
-        postWide = postScale1x || (model.post1x && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh));
+        // The usual cache holds 12 input columns for a group's 16 pixels. Above 14/31 texel a pixel (scaling below 1.476) a group
+        // that starts between two texels needs a 13th one: it would read the next row's first texel, or past the cache's end.
+        const bool column13 = 31ull * rw > 14ull * iw && 16ull * rw % iw != 0;
+        postWide = postScale1x || (model.post1x && (column13 || 3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh));
         cw = (iw + odd) / 2;
         ch = (ih + odd) / 2;
         qw = (cw + 1) / 2;
