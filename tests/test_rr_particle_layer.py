@@ -29,4 +29,5 @@ class RrParticleLayerTests(unittest.TestCase):
         self.assertTrue(textures['240'].startswith('in.particleMotion.resource ? G('))
         self.assertIn('T(po[par ^ 1])', textures['272'])
         self.assertIn('T(po[par])', surfaces['280'])
-        self.assertIn('return offset == 256 || offset == 272;', source)          # both histories are read between texels
+        # the layer, its opacity and both histories are read between texels
+        self.assertIn('return offset == 208 || offset == 224 || offset == 256 || offset == 272;', source)

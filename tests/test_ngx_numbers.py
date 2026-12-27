@@ -288,17 +288,21 @@ int main() {
     def test_rdna3_keeps_its_camera(self):
         self.assertRegex(RR, r'if \(model\.gfx11\)\s+putCameraGfx11\(p, settings, rst\);\s+else\s+putCamera\(p, 644, settings, rst, fr, fh, prevView, prevClip\);')
 
-    def test_the_particle_layer_is_read_by_hand(self):
+    def test_the_particle_layer_is_filtered(self):
         import compile_rr_dxil
+        linear = re.search(r'stage == R2DownP\)\s+return ([^;]+);', definition_body(RR, 'bool r2TextureLinear(')).group(1)
+        self.assertEqual(re.findall(r'offset == (\d+)', linear), ['208', '224', '256', '272'])
+        vulkan = (ENGINE / 'runtime_rr2.inc').read_text(encoding='utf-8')
+        self.assertIn('G(in.colorBeforeParticles, true, in.colorBeforeParticlesLayout)', vulkan)
         read = 'x = textureLod(T208, vec2(a, b), c);\n'
         opacity = read.replace('208', '224')
-        text = compile_rr_dxil.nearest_by_hand('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + 2 * read + opacity + '}\n')
-        self.assertEqual(text.count('= nearest208(vec2(a, b));'), 2)
-        self.assertEqual(text.count('= nearest224(vec2(a, b));'), 1)
-        self.assertEqual(text.count(f'floor(uv * vec2(n) + {1 / 512!r})'), 2)      # rounded to 1/256 of a texel
+        text = compile_rr_dxil.within_render_size('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + 2 * read + opacity + '}\n')
+        self.assertEqual(text.count('= layer208(vec2(a, b));'), 2)
+        self.assertEqual(text.count('= layer224(vec2(a, b));'), 1)
+        self.assertEqual(text.count('min(uv * used, used - 0.5) / whole'), 2)
         for other in (read + opacity, 2 * read, 3 * read + opacity):
             with self.assertRaises(ValueError):
-                compile_rr_dxil.nearest_by_hand('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + other + '}\n')
+                compile_rr_dxil.within_render_size('uint PARAM32(uint o) { return 0u; }\nvoid main() {\n' + other + '}\n')
 
     def test_every_guide_is_reported_as_read(self):
         evaluate = definition_body(SHIM, 'static bool engine_evaluate_d3d12_rr(')

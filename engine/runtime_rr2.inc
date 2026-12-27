@@ -515,7 +515,7 @@ struct R2Engine {
             // pixel and reads the particle layer's previous frame (texture 256) there. NGX binds that surface here
             if (!surface && offset == 80) return T(feat[par]);
             if (surface && offset == 264) return T(pb[par]);
-            if (!surface && offset == 208) return in.colorBeforeParticles ? G(in.colorBeforeParticles, false, in.colorBeforeParticlesLayout) : Resource{};
+            if (!surface && offset == 208) return in.colorBeforeParticles ? G(in.colorBeforeParticles, true, in.colorBeforeParticlesLayout) : Resource{};
             if (!surface && offset == 256) return T(pb[par ^ 1], true);
         } else if (stage == R2Pooled) {
             return surface ? T(quarter) : T(half);

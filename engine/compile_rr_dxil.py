@@ -333,17 +333,16 @@ static uint2 flowWindow;
 """)
 
 
-def nearest_by_hand(glsl_text):
-    """The particle layer and its opacity (the downsampler's textures 208 and 224) are the point sampled images read at a position between texels.
-    NVIDIA's kernel gets a position rounded to 1/256 of a texel; AMD's texture unit cuts it off instead, so a position just
-    short of the next texel (render 987, output 1452: 276.999) gave the texel before, a seam in the picture. Both cover
-    the render size (arguments 96 and 100, less one)."""
-    text,found=re.subn(r'textureLod\(T(208|224), (vec2\(\w+, \w+\)), \w+\)',r'nearest\1(\2)',glsl_text)
+def within_render_size(glsl_text):
+    """The particle layer and its opacity (the downsampler's textures 208 and 224) are read between texels, at positions that are
+    parts of the render size (arguments 96 and 100, less one). A game's picture can be larger, with the frame in its first texels:
+    Unreal Engine pads its targets."""
+    text,found=re.subn(r'textureLod\(T(208|224), (vec2\(\w+, \w+\)), \w+\)',r'layer\1(\2)',glsl_text)
     after=re.search(r'^uint PARAM32\(uint o\).*\n',text,re.M)
     if found!=3 or not after:raise ValueError('the downsampler with a particle layer reads its textures 208 and 224 in another way than expected')
     return text[:after.end()]+''.join(
-        f'vec4 nearest{t}(vec2 uv) {{ const ivec2 n = ivec2(PARAM32(96u), PARAM32(100u)) + 1; '
-        f'return texelFetch(T{t}, clamp(ivec2(floor(uv * vec2(n) + 0.001953125)), ivec2(0), n - 1), 0); }}\n' for t in (208,224))+text[after.end():]
+        f'vec4 layer{t}(vec2 uv) {{ const vec2 used = vec2(ivec2(PARAM32(96u), PARAM32(100u)) + 1), whole = vec2(textureSize(T{t}, 0)); '
+        f'return textureLod(T{t}, used.x == whole.x && used.y == whole.y ? uv : min(uv * used, used - 0.5) / whole, 0.0); }}\n' for t in (208,224))+text[after.end():]
 
 
 def build_f(model, output, lines, compiler):
@@ -475,7 +474,7 @@ def build_f(model, output, lines, compiler):
         # word after it, which the runtime appends (and the sidecar declares).
         guard=args+4 if phased else args
         source=source_of(shader,name)
-        if is_win and name=='downp' and not f_exact:source=nearest_by_hand(source)
+        if is_win and name=='downp' and not f_exact:source=within_render_size(source)
         blob=(model/weight).read_bytes() if weight!='-' else b''
         tiled=tiled_weights(source,blob)
         if tiled and len(blob)%256:raise ValueError('unaligned F weight tiles')

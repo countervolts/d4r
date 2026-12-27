@@ -276,7 +276,7 @@ try
     }
     std::array<Image, 11> images;
     for (size_t i = 0; i < images.size(); ++i)
-        images[i].create(d, rw, rh, formats[i], channels[i], false, i == 0);
+        images[i].create(d, rw, rh, formats[i], channels[i], false, i == 0 || i == 10); // colour and particles, as NGX
     Image output;
     output.create(d, ow, oh, 16, 4, true);
     ptr("Output", &output.object);

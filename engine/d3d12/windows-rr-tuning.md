@@ -84,13 +84,20 @@ What was different, all of it for RDNA 4 only (`!RModel::gfx11()`); a model for 
   One that cannot be read, or is smaller than the render size, is left out and logged. F reads no other optional input.
 - **The camera** in NGX's single-precision order (`../rr_camera.h`), to the last bit: what is left of its products where nothing
   moves reaches the reflections' history. A reset keeps the previous frame's jitter.
-- **The particle layer** is sampled at positions between texels. NVIDIA rounds them to 1/256 of a texel, AMD's texture unit cuts
-  them off, which gave the texel before at some ratios: a seam (`compile_rr_dxil.py nearest_by_hand`).
+- **The particle layer** and its opacity (the downsampler's textures 208 and 224) are read between texels with a linear filter,
+  as NGX's D3D12 path does. They were read at the nearest texel, and so were they in the CUDA reference, where the caller makes
+  the texture objects. It left jagged outlines around sparks, smoke and fences, most of all in the frames after a cut. Against an
+  RTX 5070 Ti (Cyberpunk 2077, 1706x960 to 2560x1440, 6 sequences of 48 frames, mean PSNR, tone-mapped): 51.7 dB before, 53.3
+  now, and 41.2 before, 51.8 now in the frame where it showed most. Of a picture larger than the render size only the first
+  texels are read (`compile_rr_dxil.py within_render_size`; RDNA 3's program still takes the whole of it for the frame).
 - **Values out of range.** NVIDIA's conversions to FP8 saturate. The network's do not here (that costs 5 to 24 %), and one infinite
   texel blackened the picture. The input stage limits what it reads to where NVIDIA's result no longer changes instead.
 
 Not copied, because NVIDIA's own picture breaks there: an infinite colour or colour before transparency, a disocclusion mask of NaN,
-infinity or -1, infinite guides. A changed render size resets the history at once here, one frame later there.
+infinity or -1, infinite guides. Nor the motion of a texel just outside the picture, where a jitter of more than 2/9 texel (at 3/2
+scaling) puts the output filter's outermost pixels: NGX's D3D12 path reads zero there, not the nearest texel, and the outermost line
+of the picture takes its history from the wrong place in those frames. (That line alone is mostly 28 to 46 dB from an RTX 5070 Ti; with zero
+here too, 40 to 57.) A changed render size resets the history at once here, one frame later there.
 
 ## Preset F: throughput-first results
 
