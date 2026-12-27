@@ -31,3 +31,16 @@ class RrParticleLayerTests(unittest.TestCase):
         self.assertIn('T(po[par])', surfaces['280'])
         # the layer, its opacity and both histories are read between texels
         self.assertIn('return offset == 208 || offset == 224 || offset == 256 || offset == 272;', source)
+
+    def test_the_wave64_downsampler_takes_the_stage_s_places(self):
+        """rr2_down64.hlsl's registers with a layer are the places of the stage's bindings: parameters, weights, arena, then its
+        textures, surfaces and buffers in the order of the model's line"""
+        builder = (ROOT / 'engine/compile_rr_dxil.py').read_text()
+        lists = re.search(r"native_layer=.*?==\[\s*'([^']+)','([^']+)','([^']+)'\]", builder, re.S).groups()
+        places = [int(b.split(':')[0]) for l in lists for b in l.split(',')]
+        shader = (ROOT / 'engine/d3d12/rr2_down64.hlsl').read_text()
+        layer = shader[shader.index('#if LAYER'):shader.index('#else')]
+        registers = {name: int(n) for name, n in re.findall(r'(\w+) : register\([tu](\d+)\)', layer)}
+        self.assertEqual({n: places[r - 3] for n, r in registers.items()},
+                         {'MOTION': 80, 'LAYER_IN': 208, 'LAYER_OLD': 256, 'S40': 40, 'LAYER_OUT': 264, 'values': 72})
+        self.assertIn(f'register(s{3 + places.index(256)})', layer)

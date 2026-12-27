@@ -164,6 +164,7 @@ struct R2Model
     Pipeline post1x, down1x;
     Pipeline downPLayer; // R2DownP with the particle layer's own opacity and motion (downp_layer.dxil)
     Pipeline postTurns, downTurns;   // the two output passes in turns, without a barrier (rows64.hlsli)
+    Pipeline downPTurns;             // the same with a particle layer (R2DownP)
     bool particles = false, gather = false;
     // RDNA 3: encoder 0's gather for the HIP network's encoder 0 (hip/enc0g.dxil), whose window records are shorter than
     // the DXIL one's. They fit where the longer ones go, so the arena is laid out for those and either encoder 0 can run
@@ -424,6 +425,8 @@ struct R2Model
         {
             postTurns.create(device, directory + "/post_turns.dxil", stages[R2Post].layout, 2);
             downTurns.create(device, directory + "/down_turns.dxil", stages[R2Down].layout, 2);
+            if (particles && std::filesystem::exists(directory + "/downp_turns.dxil"))
+                downPTurns.create(device, directory + "/downp_turns.dxil", stages[R2DownP].layout, 2);
         }
     }
 };
@@ -752,16 +755,23 @@ struct R2Engine
         b.UAV.pResource = resource;
         barriers.push_back(b);
     }
-    // turn: only the rows of workgroups from the first of them on (rows64.hlsli)
-    void dispatch(ID3D12GraphicsCommandList *list, const Pipeline &p, UINT first, UINT x, UINT y, bool barrier = true, const UINT *turn = nullptr)
+    // the states a dispatch needs its resources in: with the next flush
+    void prepare(const Pipeline &p, UINT first)
     {
-        auto &slots = tables.at(first);
+        const auto &slots = tables.at(first);
         const auto &kinds = *p.bindings;
         for (size_t i = 0; i < slots.size(); ++i)
             if (slots[i].resource && !slots[i].game)
                 use(slots[i].resource, kinds[i].kind == Kind::Raw || kinds[i].kind == Kind::Tex
                                            ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                            : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    // turn: only the rows of workgroups from the first of them on (rows64.hlsli)
+    void dispatch(ID3D12GraphicsCommandList *list, const Pipeline &p, UINT first, UINT x, UINT y, bool barrier = true, const UINT *turn = nullptr)
+    {
+        auto &slots = tables.at(first);
+        const auto &kinds = *p.bindings;
+        prepare(p, first);
         flush(list);
         list->SetComputeRootSignature(p.root.Get());
         list->SetPipelineState(p.state.Get());
@@ -1801,8 +1811,12 @@ struct R2Engine
         // Adjacent output groups use alternating tile slots: a previous down pass can run beside the next post pass.
         // On g == groups, dispatch R2Pooled first so half's UAV->SRV transition merges with the final uav(arena) barrier
         // and overlaps R2Pooled cleanly with the final R2Down/R2DownP tiles.
-        if (turns && !particles)
+        if (turns && (!particles || (model.downPTurns && !layerInputs)))
         {
+            const Pipeline &down = particles ? model.downPTurns : model.downTurns;
+            const UINT downTable = particles ? b.downP[0][cur] : b.down[0];
+            // before the first band: a picture that changed its state between two bands would make them wait for each other
+            prepare(down, downTable);
             // a band: 6 rows of 32 filtered pixels, then the 8 rows of 16 output pixels of the band before. The last ones run
             // beside the pooling pass, after a barrier, which that needs
             const UINT postRows = (maxH + 31) / 32, downRows = (oh + 15) / 16, bands = (postRows + 5) / 6;
@@ -1815,11 +1829,11 @@ struct R2Engine
             {
                 rows(model.postTurns, b.post[0][cur], (maxW + 15) / 16, 6 * band, 6, postRows);
                 if (band)
-                    rows(model.downTurns, b.down[0], (ow + 15) / 16, 8 * (band - 1), 8, downRows);
+                    rows(down, downTable, (ow + 15) / 16, 8 * (band - 1), 8, downRows);
             }
             uav(arena.Get());
             dispatch(list, model.stages[R2Pooled].pipeline, b.pooled, (qw + 15) / 16, (qh + 15) / 16, false);
-            rows(model.downTurns, b.down[0], (ow + 15) / 16, 8 * (bands - 1), downRows, downRows);
+            rows(down, downTable, (ow + 15) / 16, 8 * (bands - 1), downRows, downRows);
         }
         else for (size_t g = 0; g <= groups; ++g)
         {

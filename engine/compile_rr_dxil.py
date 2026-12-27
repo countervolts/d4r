@@ -425,6 +425,9 @@ def build_f(model, output, lines, compiler):
     # the bindings that rr2_post64.hlsl and rr2_down64.hlsl are written for
     native_output={s for s,b in (('post',['24,32,40,48,56,64,72','96:rgba16f,120:rgb10_a2','16,256,264']),
                                  ('down',['-','40:rgba16f,56:r16f','72,168,176'])) if wave64 and s in stages and stages[s][6:9]==b}
+    # and with a particle layer (-DLAYER=1), whose opacity and motion of its own only the translated program reads (downp_layer.dxil)
+    native_layer=native_output=={'post','down'} and stages.get('downp',[])[6:9]==[
+        '80,208,224,240,256,272,320,328,336,352,368','40:rgba16f,56:r16f,264:rgba16f,280:rgba16f,376:r16f','72,168,176']
     enc0_embed_offsets = None
     enc0_embed_active = False
     enc0_h = model/'native-work'/'enc0'/'rr2_stage.h'
@@ -561,7 +564,10 @@ def build_f(model, output, lines, compiler):
         if is_win and name in ags_scalar_stages and not (f_exact and f_exact_unopt):
             stage_extra.append('-DD4R_RNE16_AGS_SCALAR=1')
         stage_opt = '-O3' if (is_win and not (f_exact and f_exact_unopt) and name in _F_O3_STAGES) else None
-        compile_dxil(hlsl, output, compiler, wave, extra_defs=stage_extra, opt=stage_opt)
+        if name=='downp' and native_layer:
+            compile_wave64('rr2_down64.hlsl',output,compiler,hlsl.stem,['-DLAYER=1'])
+            if os.environ.get('D4R_RR2_CHAIN','1')!='0':compile_wave64('rr2_down64.hlsl',output,compiler,'downp_turns',['-DROWS_FLOW=1','-DLAYER=1'])
+        else:compile_dxil(hlsl, output, compiler, wave, extra_defs=stage_extra, opt=stage_opt)
         if is_win and name in CHAIN_STAGES and os.environ.get('D4R_RR2_CHAIN','1')!='0':
             at=(max(args+8,112)+15)//16*16
             chain_hlsl=output/(Path(shader).stem+'_chain.hlsl')
@@ -620,7 +626,7 @@ def build_f(model, output, lines, compiler):
              'gfx12 safe_quant_none' if safe_quant_none else
              'gfx12 relaxed')
     (output/'rr-d3d12.json').write_text(json.dumps({'preset':6,'format':'D4RR0002','arithmetic':arith,
-        'builder':'compile_rr_dxil.py','shader_model':'6.6','stages':list(stages),'wave64':sorted(folded|native_output),
+        'builder':'compile_rr_dxil.py','shader_model':'6.6','stages':list(stages),'wave64':sorted(folded|native_output|({'downp'} if native_layer else set())),
         'phases':{k:{'shaders':v[2:6],'heads':int(v[6]),'branches':int(v[7]),'words':int(v[8])} for k,v in phases.items()},'exposure':exposure},indent=2)+'\n')
     print(f'RR F: {written} stages, {len(phases)} four-phase stages',flush=True)
 
