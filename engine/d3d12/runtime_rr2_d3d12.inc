@@ -49,7 +49,7 @@ bool r2TextureLinear(unsigned stage, uint32_t offset)
     if (stage == R2Post)
         return offset == 32 || offset == 48 || offset == 72 || offset == 80;
     if (stage == R2DownP)
-        return offset == 256 || offset == 272;
+        return offset == 208 || offset == 224 || offset == 256 || offset == 272;
     return false;
 }
 // A stage's descriptor table: slot 0 parameter block (raw SRV), 1 weights (raw SRV), 2 arena (raw UAV), then the
