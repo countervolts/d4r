@@ -122,7 +122,7 @@ struct Sums { uint2 w, y; half4 eMax; uint4 yMax; };     // two sub-pixels a wor
 uint2 both(half v) { return pack2(v.xx).xx; }
 uint2 spread(uint w) { const half2 h = halves(w); return uint2(pack2(h.xx), pack2(h.yy)); }
 // One row of taps
-void taps(Kernel k, inout Sums f, uint r, bool every)
+void taps(Kernel k, inout Sums f, uint r)
 {
     const half row = k.a0 + half(r);
     half along = k.along;
@@ -141,13 +141,9 @@ void taps(Kernel k, inout Sums f, uint r, bool every)
         const uint2 Ew = add16(mul16(uint2(db2, db2), e1w), lin);
         const half4 E = halves4(Ew);
         const uint y = tileC[ti + j].x;
-        const bool centre = j == 1u && (r == 1u || r == 2u);         // (always needed)
-        [branch] if (centre || every || WaveActiveAnyTrue(max(max(E.x, E.y), max(E.z, E.w)) > half(-25.0)))
-        {
-            const half4 w = exp2(E);
-            const uint2 ww = uint2(pack2(w.xy), pack2(w.zw)), yw = both(halves(y).x);
-            f.y = add16(mul16(ww, yw), f.y); f.w = add16(f.w, ww);
-        }
+        const half4 w = exp2(E);         // (0 for -25 and less: testing that costs more than it saves)
+        const uint2 ww = uint2(pack2(w.xy), pack2(w.zw)), yw = both(halves(y).x);
+        f.y = add16(mul16(ww, yw), f.y); f.w = add16(f.w, ww);
         f.yMax = select(E >= f.eMax, y.xxxx, f.yMax); f.eMax = max(f.eMax, E);
     }
 }
@@ -409,10 +405,10 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     Sums f;
     f.w = 0u; f.y = 0u; f.eMax = (half4)-60000.0; f.yMax = 0u;
     const bool first = every || !WaveActiveAllTrue(most0 < -25.0);
-    [branch] if (first) taps(k, f, 0, every);
-    taps(k, f, 1, every); taps(k, f, 2, every);
+    [branch] if (first) taps(k, f, 0);
+    taps(k, f, 1); taps(k, f, 2);
     const float weakest = float(min(min(f.eMax.x, f.eMax.y), min(f.eMax.z, f.eMax.w)));
-    [branch] if (every || !WaveActiveAllTrue(most3 < min(-25.0, weakest))) taps(k, f, 3, every);
+    [branch] if (every || !WaveActiveAllTrue(most3 < min(-25.0, weakest))) taps(k, f, 3);
     [branch] if (!first && !WaveActiveAllTrue(most0 < weakest)) lateRow(k, f);
     // Where every exponent is below -12 the filter is the luma of its strongest tap, the later of two equal ones
     const half4 yMax = half4(halves(f.yMax.x).x, halves(f.yMax.y).x, halves(f.yMax.z).x, halves(f.yMax.w).x);

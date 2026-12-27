@@ -52,6 +52,8 @@ and refused 19; `Speed = fast` is 66 dB from it and refuses none.
   windows to fill the GPU: they are two or three dispatches of several groups a window.
 - The input stage reads the texels under a group once, into rows only as long as the frame's ratio needs: 52 us with 20 texels a
   row, 75 with 36 (1280x720 -> 2560x1440).
+- The reconstruction adds every tap of a row it runs. Asking the wave whether any of a tap's four weights is above zero cost more
+  than the taps it left out: 0.7 to 1.0 % of the frame, exact and fast (Cyberpunk 2077, 1706x960 -> 2560x1440), same picture.
 
 Tried without gain: FP8 weights, a rounding in one instruction, shorter activation functions, 64-lane groups for the
 reconstruction, packed bilinear colour.
