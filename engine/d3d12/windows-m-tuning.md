@@ -29,6 +29,11 @@ returns its codes up to three f32 ulps from the others, and the network's feedba
 sequences), as it does any difference. `Speed = fast` is 48 dB from NVIDIA's there (43 at worst), the stages from before 49 (35 at
 worst; they refused 22 of the 40).
 
+**Merged steps (2026-12-27).** The network's activation now takes the product of each of its two sums unrounded, as an RTX card does:
+NVIDIA's compiler merges them (`fma.rn.f16`), ZLUDA does not. So the network is no longer ZLUDA's to the last bit; the comparison
+above is from before. Against an RTX 5070 Ti (Cyberpunk 2077, 1706x960 -> 2560x1440, 4 sequences of 48 frames, mean PSNR,
+tone-mapped) 56.3 dB before, 56.5 now, not visible, and 1.5 % less time (2.02 -> 1.99 ms).
+
 **What NVIDIA's parameters are**
 - The reconstruction is 1.5 times the output, rounded up, its half-resolution image rounded up again, and the downsample takes
   an odd output as the next even one (`../m_sizes.h`).
