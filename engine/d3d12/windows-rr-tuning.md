@@ -99,6 +99,12 @@ scaling) puts the output filter's outermost pixels: NGX's D3D12 path reads zero 
 of the picture takes its history from the wrong place in those frames. (That line alone is mostly 28 to 46 dB from an RTX 5070 Ti; with zero
 here too, 40 to 57.) A changed render size resets the history at once here, one frame later there.
 
+With a particle layer (`DLSSD.ColorBeforeParticles`) the downsampler is a program for 64-lane waves too (`rr2_down64.hlsl -DLAYER=1`) and
+runs in turns with the output filter. It reads each texel of the layer once for a group's 16 x 16 pixels (NVIDIA's kernel reads nine for a
+pixel) and none where a group has no particles. Against the translated program the largest difference is 0.4 of 255. Cyberpunk 2077,
+1706x960 to 2560x1440: the whole frame 3.55 ms before, 3.49 now. A game that gives the layer's own opacity or motion keeps the
+translated one (`downp_layer.dxil`).
+
 ## Preset F: throughput-first results
 
 F batches FP8 encodes and binary16 RNE conversions, removes redundant codec

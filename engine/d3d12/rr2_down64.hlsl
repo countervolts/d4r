@@ -10,10 +10,35 @@ RWByteAddressBuffer arena : register(u2);
 #define ROWS_BUFFER arena
 #include "rows64.hlsli"
 #endif
-RWTexture2D<float4> S40 : register(u3);   // rgba16f
-RWByteAddressBuffer values : register(u5);
+#ifndef LAYER
+#define LAYER 0             // 1: a game with a particle layer (DLSSD.ColorBeforeParticles), which is laid over the picture here
+#endif
 #define PI2(o) int2(params.Load2(o))
 #define PU(o) params.Load(o)
+#if LAYER
+Texture2D<float4> MOTION : register(t3);        // the picture's motion, at the render size
+Texture2D<float4> LAYER_IN : register(t4);      // the layer, its opacity in w
+Texture2D<float4> LAYER_OLD : register(t7);     // what the frame before made of it, at the output's size
+SamplerState sLINEAR : register(s7);
+RWTexture2D<float4> S40 : register(u14);        // rgba16f
+RWTexture2D<float4> LAYER_OUT : register(u16);  // rgba16f
+RWByteAddressBuffer values : register(u19);
+#define PF(o) asfloat(params.Load(o))
+#define PF2(o) asfloat(params.Load2(o))
+// The layer's texels under a block and one more on every side, each read once: 13 x 13 at 3/2 scaling, 19 x 19 at most
+#define SIDE 19
+groupshared uint2 texels[SIDE * SIDE];
+int2 away(float2 v) { return int2(trunc(v + asfloat((asuint(v) & 0x80000000u) | 0x3F000000u))); }     // to the nearest, a half away from zero
+int2 texelOf(int2 p) { return away(PF2(120) + mad(float2(p) + 0.5, PF2(104), -0.5)); }                // of the render size, under an output pixel
+half4 texel(int x, int y)
+{
+    const uint2 v = texels[y * SIDE + x];
+    return asfloat16(uint16_t4(uint16_t(v.x & 0xffffu), uint16_t(v.x >> 16), uint16_t(v.y & 0xffffu), uint16_t(v.y >> 16)));
+}
+#else
+RWTexture2D<float4> S40 : register(u3);   // rgba16f
+RWByteAddressBuffer values : register(u5);
+#endif
 groupshared float rows[32 * 16 * 3];
 
 float3 rgb(uint rg, uint b) { return float3(f16tof32(rg), f16tof32(rg >> 16), f16tof32(b)); }
@@ -89,6 +114,25 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
         const uint at = item * 12u;
         [unroll] for (uint q = 0u; q < 4u; ++q) { rows[at + 3u * q] = v[q].x; rows[at + 3u * q + 1u] = v[q].y; rows[at + 3u * q + 2u] = v[q].z; }
     }
+#if LAYER
+    const int2 low = texelOf(block) - 1, side = min(texelOf(block + 15) + 2 - low, SIDE);
+    {
+        const int2 at0 = PI2(216), end = PI2(96);
+        [unroll] for (int part = 0; part < 6; ++part)
+        {
+            const int2 from = int2(part >= 3 ? 16 : 0, 8 * (part % 3));
+            [branch] if (all(from < side))
+            {
+                const int2 cell = from + lid;
+                [branch] if (all(cell < side))
+                {
+                    const float4 v = LAYER_IN.Load(int3(at0 + clamp(low + cell, 0, end), 0));
+                    texels[cell.y * SIDE + cell.x] = uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16));
+                }
+            }
+        }
+    }
+#endif
     GroupMemoryBarrierWithGroupSync();
     const int2 pix = block + int2(lid.x, 2 * lid.y);
     if (any(pix >= dst1)) return;
@@ -109,11 +153,67 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
         v[1] = clamp(taps(t[2], t[3], t[4], t[5], t[6]), min(t[6], lo), max(t[6], hi));
     }
     // the curve's inverse, (10^(v / 0.36) - 1) / 100, and the exposure
-    const float K = 3.3219280948873622 / 0.36, inv = 0.01 / asfloat(values.Load(0));
+    const float K = 3.3219280948873622 / 0.36;
+#if LAYER
+    // The layer: its own picture blended with the one of the frame before, which is moved with the picture and kept within the
+    // range of the 3 x 3 texels around the pixel; then the picture under what the layer lets through. All at the exposure
+    const float2 exposure = asfloat(values.Load2(PU(72) & ~3u));
+    const float back = 1.0 / exposure.x, share = PF(204);
+    const int2 c0 = texelOf(pix) - low, c1 = texelOf(pix + int2(0, 1)) - low;
+    half4 lo[4], hi[4];
+    { [unroll] for (int j = 0; j < 4; ++j)
+    {
+        const int y = min(c0.y - 1 + j, side.y - 1);
+        const half4 a = texel(c0.x - 1, y), b = texel(c0.x, y), c = texel(c0.x + 1, y);
+        lo[j] = min(min(a, b), c); hi[j] = max(max(a, b), c);
+    } }
+    const half4 loMid = min(lo[1], lo[2]), hiMid = max(hi[1], hi[2]);
+    // most blocks without particles are empty: nothing to read or blend there
+    const bool some = WaveActiveAnyTrue(any(max(hiMid, max(hi[0], hi[3])) > half(0.0)) || any(min(loMid, min(lo[0], lo[3])) < half(0.0)));
+    const bool moved = any(params.Load2(80) != 0u), history = (PU(196) & 0xffffu) == 0u;
+    const float2 size = 1.0 / float2(PI2(8)), jitter = PF2(288);
+    // the layer's picture may be larger than the part in use, which begins at its origin: Unreal Engine pads its targets
+    uint2 whole;
+    LAYER_IN.GetDimensions(whole.x, whole.y);
+    const uint2 used = uint2(PI2(96) + 1);
+    [unroll] for (int r = 0; r < 2; ++r)
+    {
+        const int2 p = pix + int2(0, r);
+        float3 lin = mad(exp2(clamp(v[r], 1e-4, 3.0) * K), 0.01, -0.01);
+        float4 over = 0.0;
+        [branch] if (some)
+        {
+            const float2 q = float2(p), qc = q + 0.5, qj = jitter + q;
+            const float a = all(abs(float2(away(qj)) - qj) < 0.5) ? share : share * share;
+            float2 at = size * (jitter + qc);
+            if (any(whole != used)) at = min(at * float2(used), float2(used) - 0.5) / float2(whole);
+            const float4 now = LAYER_IN.SampleLevel(sLINEAR, at, 0.0) * float4(exposure.xxx, 1.0);
+            float4 old = now;
+            [branch] if (history)
+            {
+                float2 motion = 0.0;
+                [branch] if (moved) motion = PF2(112) * MOTION.Load(int3(PI2(88) + clamp(r == 0 ? c0 + low : c1 + low, 0, PI2(96)), 0)).xy;
+                old = LAYER_OLD.SampleLevel(sLINEAR, size * (motion + qc), 0.0) * float4((1.0 / max(exposure.y, 0.005) * exposure.x).xxx, 1.0);
+                const bool next = c1.y > c0.y;
+                const float4 a0 = float4(r == 0 || !next ? min(loMid, lo[0]) : min(loMid, lo[3])), b0 = float4(r == 0 || !next ? max(hiMid, hi[0]) : max(hiMid, hi[3]));
+                old = clamp(old, a0 * float4(exposure.xxx, 1.0), max(b0 * float4(exposure.xxx, 1.0), 1.17549435e-38));
+            }
+            over = mad(a, now, old * (1.0 - a));
+            lin = mad(lin, 1.0 - over.w, over.rgb);
+        }
+        if (p.y < dst1.y)
+        {
+            LAYER_OUT[p] = over;
+            S40[PI2(48) + p] = float4(lin * back, 1.0);
+        }
+    }
+#else
+    const float inv = 0.01 / asfloat(values.Load(0));
     [unroll] for (int r = 0; r < 2; ++r)
     {
         const float3 lin = mad(exp2(clamp(v[r], 1e-4, 3.0) * K), inv, -inv);
         // (the store truncates to binary16, as the formatted one of NVIDIA's kernel does)
         if (pix.y + r < dst1.y) S40[PI2(48) + pix + int2(0, r)] = float4(lin, 1.0);
     }
+#endif
 }
