@@ -155,18 +155,16 @@ uint2 softmax16(uint2 s)
 }
 half2 halves(uint w) { return asfloat16(uint16_t2(uint16_t(w & 0xffffu), uint16_t(w >> 16))); }
 // The activation of an f32 sum whose last rounding is still to come, in FP8: x (0.5 + y (0.412109375 - 0.0810546875 |y|)),
-// y = clamp(x, -2, 2), every operation rounded. |y| / 2 and the second factor (0.5 + x / 4 beyond +-2) are saturations, which
-// cost nothing. (Single binary16 operations issue on both vector units too)
+// y = clamp(x, -2, 2). The two sums take their product unrounded, as in the machine code that NVIDIA's compiler makes of its kernels
+// for an RTX card; ZLUDA rounds it. |y| / 2 and the second factor (0.5 + x / 4 beyond +-2) are saturations, which cost nothing.
+// (Single binary16 operations issue on both vector units too)
 #define ACTIVATIONS(N) void activations(float4 sum[N], out uint r[N]) \
 { \
-    const half zero = asfloat16(uint16_t(opaqueZero));          /* (keeps the driver from fusing a product with the sum behind it) */ \
     half4 x[N], a[N], y[N]; \
     FOR(i0, N) { const uint2 w = h4(sum[i0]); x[i0] = half4(halves(w.x), halves(w.y)); } \
     FOR(i1, N) a[i1] = saturate(abs(x[i1]) * half(0.5)); \
-    FOR(i2, N) y[i2] = mad(a[i2], (half4)half(0.162109375), (half4)zero); \
-    FOR(i3, N) y[i3] = half(0.412109375) - y[i3]; \
-    FOR(i4, N) y[i4] = mad(x[i4], y[i4], (half4)zero); \
-    FOR(i5, N) y[i5] = saturate(half(0.5) + y[i5]); \
+    FOR(i2, N) y[i2] = mad(a[i2], (half4)half(-0.162109375), (half4)half(0.412109375)); \
+    FOR(i4, N) y[i4] = saturate(mad(x[i4], y[i4], (half4)half(0.5))); \
     FOR(i6, N) y[i6] = x[i6] * y[i6]; \
     FOR(i7, N) r[i7] = q8(mad(float4(y[i7]), opaqueOne, 0.0)); \
 }
