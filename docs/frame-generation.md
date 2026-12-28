@@ -89,8 +89,12 @@ skips it): it translates the kernels, copies `nvngx_dlssg.dll` beside the DLSS-G
 `Backend = dlssg` in `d4r.ini`. `d4r.asi` registers the host with OptiScaler as the `d4r` DLSS-G
 provider, so `NvngxPath` stays as it is. If no frame generation was picked in OptiScaler.ini, it sets
 `FGNvngxReplacement=d4r`, `FGInput=Upscaler`, `FGOutput=DLSSG`, `Enabled=true` and `SpoofHAGS=true`.
-If one was, it stays: to switch, pick the FG output **DLSSG** and **d4r** as the FG Nvngx replacement
-in OptiScaler's menu, save the INI and restart the game. Do not run `d4r-features.py --fg` by hand
+With the output DLSSG OptiScaler switches a game's own DLSS-G off, so a game that ships Streamline's
+`sl.dlss_g.dll` gets `FGInput=nvngxfg`, `FGOutput=nofg` and `Enabled=false` instead, and its own Frame
+Generation setting is the switch (not tested in a game yet). A later run moves the values d4r set to
+the route the game needs and leaves the ones you changed. If a frame generation was picked, it stays:
+to switch, pick the FG output **DLSSG** (for a game with its own DLSS-G the FG input **DLSSG via
+Nvngx**) and **d4r** as the FG Nvngx replacement in OptiScaler's menu, save the INI and restart the game. Do not run `d4r-features.py --fg` by hand
 there: without the installer's options it sets up the proxy release's route.
 
 Use **Save INI** normally. Later setup runs and updates leave saved upscaler, FG, spoofing and

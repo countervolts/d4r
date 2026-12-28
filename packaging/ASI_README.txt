@@ -48,7 +48,13 @@ What install.cmd does:
 - on RDNA3 and RDNA4, offers DLSS Frame Generation. If you say yes and have not picked another
   frame generation, it also sets [FrameGen] FGNvngxReplacement=d4r, FGInput=Upscaler,
   FGOutput=DLSSG and Enabled=true, [Spoofing] SpoofHAGS=true, and [fakenvapi] ForceReflex=2 and
-  LowLatencyOutput=4, and adds NVIDIA's Streamline DLLs to OptiScaler\streamline;
+  LowLatencyOutput=4, and adds NVIDIA's Streamline DLLs to OptiScaler\streamline.
+  You turn it on in OptiScaler's menu (Insert).
+  In a game with its own DLSS Frame Generation (it has a sl.dlss_g.dll) you turn it on in the game's
+  settings instead. There the keys are FGInput=nvngxfg, FGOutput=nofg and Enabled=false, ForceReflex=0,
+  LowLatencyOutput=2 and LatencyFlex1Mode=2, and [Spoofing] SpoofedDeviceId=0x2C05 and
+  SpoofedGPUName=NVIDIA GeForce RTX 5070 Ti (with OptiScaler's own RTX 4090 games offer 2x only).
+  An install from before this gets them when you run install.cmd again. Not tested in a game yet;
 - offers OptiPatcher, another OptiScaler plugin, which helps some games offer DLSS.
 
 Values you chose yourself stay. If you picked another upscaler, choose "d4r" in OptiScaler's menu.
@@ -108,7 +114,8 @@ What install.sh does:
   it (about 263 MB, once). If you have not picked another frame generation, it also sets [FrameGen]
   FGNvngxReplacement=d4r, FGInput=Upscaler, FGOutput=DLSSG and Enabled=true, and [Spoofing]
   SpoofHAGS=true, and adds NVIDIA's Streamline DLLs to OptiScaler/streamline. Streamline files of
-  your own stay;
+  your own stay. In a game with its own DLSS Frame Generation (it has a sl.dlss_g.dll) it sets
+  FGInput=nvngxfg, FGOutput=nofg and Enabled=false instead, and you turn it on in the game's settings;
 - on RDNA3 and RDNA4, offers AMD's FSR Ray Regeneration, a second denoiser for Ray Reconstruction;
 - offers OptiPatcher, another OptiScaler plugin, which helps some games offer DLSS.
 

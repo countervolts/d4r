@@ -6,6 +6,12 @@
 #       linux    like default, Linux only. Where an earlier Windows install set it, the next one sets it back
 #       fg       after DLSS Frame Generation was set up, like default. All but FGNvngxReplacement only while no frame
 #                generation is picked (FGInput and FGOutput missing, auto or nofg). The fakenvapi ones: Windows only
+#       native   like fg, in its place, for a game with its own DLSS-G (sl.dlss_g.dll). Spoofed*: Windows only too
+# fg and native: a value d4r set follows a change of route, one the user changed since stays.
+# native: with the output DLSSG OptiScaler switches the game's own DLSS-G off. nvngxfg leaves it on and hands its NGX
+# calls to FGNvngxReplacement; the game's own setting is the switch. The other values are the full Windows release's for
+# such games (OPTISCALER_GAME and SPOOFED_GPU in packaging/windows/fg_install.py, which say why). LatencyFlex1Mode is
+# LatencyFlexMode's name since 2026-12-14; OptiScaler's menu deletes the old one.
 # LoadAsiPlugins: nightlies before 2026-12-20 take auto as false.
 # HookOriginalNvngxOnly: OptiScaler otherwise answers d4r's own load of NVIDIA's _nvngx.dll (the CUDA route) itself.
 # Not on Windows: with it OptiScaler ignores the game's load of nvngx from the game folder, the game asks the registry
@@ -27,3 +33,11 @@ fg      FrameGen.Enabled=true
 fg      Spoofing.SpoofHAGS=true
 fg      fakenvapi.ForceReflex=2
 fg      fakenvapi.LowLatencyOutput=4
+native  FrameGen.FGInput=nvngxfg
+native  FrameGen.FGOutput=nofg
+native  FrameGen.Enabled=false
+native  Spoofing.SpoofedDeviceId=0x2C05
+native  Spoofing.SpoofedGPUName=NVIDIA GeForce RTX 5070 Ti
+native  fakenvapi.ForceReflex=0
+native  fakenvapi.LowLatencyOutput=2
+native  fakenvapi.LatencyFlex1Mode=2

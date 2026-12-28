@@ -361,7 +361,11 @@ s = importlib.util.spec_from_file_location("f", sys.argv[1]); f = importlib.util
 f.set_d4r_ini(Path(sys.argv[2]), "off")' "$feat" "$RUNTIME" || true
       echo 'DLSS Frame Generation: kernels up to date; left off as d4r/d4r.ini says (Backend = dlssg turns it on).'
     elif (( PLUGIN )); then
-      echo 'DLSS Frame Generation: ready. Select DLSS in the game, then turn on frame generation in OptiScaler'"'"'s menu (Insert).'
+      if grep -q 'OptiScaler generates the frames' <<<"$out"; then
+        echo 'DLSS Frame Generation: ready. Select DLSS in the game, then turn on frame generation in OptiScaler'"'"'s menu (Insert).'
+      else
+        echo 'DLSS Frame Generation: ready. This game has its own: select DLSS and turn it on in the game'"'"'s settings.'
+      fi
       ! grep '^Kept your own' <<<"$out" || true
       ! grep '^Proton prefix not found' <<<"$out" || true
       echo "  $RUNTIME/d4r.ini [FrameGeneration]: Model = auto (Lite on RDNA3, full on RDNA4) / full / lite, Backend = off."

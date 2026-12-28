@@ -49,6 +49,8 @@ NvngxPath=auto
 [Spoofing]
 Dxgi=auto
 SpoofHAGS=auto
+SpoofedDeviceId=auto
+SpoofedGPUName=auto
 
 [Plugins]
 ; default is plugins under OptiDllPath
@@ -58,6 +60,7 @@ LoadAsiPlugins=auto
 
 [fakenvapi]
 UseFakenvapi=auto
+LatencyFlex1Mode=auto
 ForceReflex=auto
 LowLatencyOutput=auto
 
@@ -74,6 +77,14 @@ LINUX_KEYS = {**BASE_KEYS, 'HookOriginalNvngxOnly=auto': 'HookOriginalNvngxOnly=
 FG_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r', 'FGInput=auto': 'FGInput=Upscaler',
            'FGOutput=auto': 'FGOutput=DLSSG', '\nEnabled=auto': '\nEnabled=true', 'SpoofHAGS=auto': 'SpoofHAGS=true',
            'ForceReflex=auto': 'ForceReflex=2', 'LowLatencyOutput=auto': 'LowLatencyOutput=4'}
+# a game with its own DLSS-G
+NATIVE_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r', 'FGInput=auto': 'FGInput=nvngxfg',
+               'FGOutput=auto': 'FGOutput=nofg', '\nEnabled=auto': '\nEnabled=false', 'SpoofHAGS=auto': 'SpoofHAGS=true',
+               'SpoofedDeviceId=auto': 'SpoofedDeviceId=0x2C05',
+               'SpoofedGPUName=auto': 'SpoofedGPUName=NVIDIA GeForce RTX 5070 Ti', 'ForceReflex=auto': 'ForceReflex=0',
+               'LowLatencyOutput=auto': 'LowLatencyOutput=2', 'LatencyFlex1Mode=auto': 'LatencyFlex1Mode=2'}
+WINDOWS_ONLY = ('ForceReflex', 'LowLatencyOutput', 'LatencyFlex1Mode', 'Spoofed')
+UNREAL = 'Engine/Plugins/Runtime/Nvidia/StreamlineCore/Binaries/ThirdParty/Win64'
 
 
 def replaced(text, pairs):
@@ -530,12 +541,12 @@ $games | ForEach-Object {{ "GAME $_" }}
 
 @unittest.skipUnless(WINDOWS, 'Windows PowerShell installer')
 class FrameGenerationTests(PluginCase):
-    def keys(self, game, package, group):
-        script = write(self.tmp / 'keys.ps1', "param($Helper, $Ini, $Runtime, $Group)\n$ErrorActionPreference = 'Stop'\n"
+    def keys(self, game, package, *groups):
+        script = write(self.tmp / 'keys.ps1', "param($Helper, $Ini, $Runtime, $Groups)\n$ErrorActionPreference = 'Stop'\n"
                        "function Fail([string]$m) { Write-Host $m; exit 1 }\nfunction Interactive { $false }\n"
-                       ". $Helper\nSet-PluginKeys $Ini $Runtime $Group\n")
+                       ". $Helper\nforeach ($group in $Groups -split ',') { Set-PluginKeys $Ini $Runtime $group }\n")
         runtime = package / 'd4r'
-        return self.run_script(script, runtime / 'optiscaler_plugin.ps1', game / 'OptiScaler.ini', runtime, group)
+        return self.run_script(script, runtime / 'optiscaler_plugin.ps1', game / 'OptiScaler.ini', runtime, ','.join(groups))
 
     def test_frame_generation_keys(self):
         for number, (changes, expected, told) in enumerate((
@@ -573,6 +584,115 @@ class FrameGenerationTests(PluginCase):
         self.run_script(d4r / 'uninstall.ps1', '-Yes')
         self.assertEqual(self.ini(game).decode(), INI)
         self.assertFalse(streamline.exists())
+
+    def test_own_dlssg_keys(self):
+        """the ini before; what the user or OptiScaler's menu did after a first run with FIRST; the ini after a native run"""
+        menu = {'FGInput=nvngxfg': 'FGInput=NvngxFG', 'FGOutput=nofg': 'FGOutput=auto', 'ForceReflex=0': 'ForceReflex=auto',
+                '0x2C05': '0x2c05'}   # saved: its own defaults become auto
+        old, native = replaced(INI, FG_KEYS), replaced(INI, NATIVE_KEYS)
+        off = {'FGInput=Upscaler': 'FGInput=auto', 'FGOutput=DLSSG': 'FGOutput=auto'}
+        for number, (first, changes, expected, told) in enumerate((
+                (None, {}, native, False),
+                (None, {'FGInput=auto': 'FGInput=nofg', 'FGOutput=auto': 'FGOutput=nofg'}, native, False),
+                (None, {'FGInput=auto': 'FGInput=fsrfg', 'FGOutput=auto': 'FGOutput=xefg'}, None, True),
+                (None, {'FGInput=auto': 'FGInput=NvngxFG'}, native.replace('nvngxfg', 'NvngxFG'), False),
+                (None, {'SpoofedDeviceId=auto': 'SpoofedDeviceId=0x2684', 'ForceReflex=auto': 'ForceReflex=1'},
+                 native.replace('0x2C05', '0x2684').replace('ForceReflex=0', 'ForceReflex=1'), False),
+                ('fg', {}, native, False),   # an install from before the native route
+                ('fg', {'ForceReflex=2': 'ForceReflex=1', 'LowLatencyOutput=4': 'LowLatencyOutput=auto'},
+                 native.replace('ForceReflex=0', 'ForceReflex=1').replace('LowLatencyOutput=2', 'LowLatencyOutput=auto'), False),
+                ('fg', {'FGOutput=DLSSG': 'FGOutput=FSRFG'}, replaced(old, {'FGOutput=DLSSG': 'FGOutput=FSRFG'}), True),
+                ('fg', off, replaced(old, off), True),
+                ('fg', {'FGInput=Upscaler': 'FGInput=NvngxFG', 'FGOutput=DLSSG': 'FGOutput=auto'},
+                 replaced(native, {'FGInput=nvngxfg': 'FGInput=NvngxFG', 'FGOutput=nofg': 'FGOutput=auto'}), False),
+                ('native', menu, replaced(native, menu), False),
+                ('native', {'LowLatencyOutput=2': 'LowLatencyOutput=auto'},
+                 replaced(native, {'LowLatencyOutput=2': 'LowLatencyOutput=auto'}), False))):
+            with self.subTest(first=first, changes=changes):
+                game = self.game(f'own{number}')
+                package = self.package(self.tmp / f'package{number}')
+                if first:
+                    self.keys(game, package, first)
+                changed = replaced(self.ini(game).decode(), changes)
+                write(game / 'OptiScaler.ini', changed)
+                if expected is None:
+                    expected = replaced(changed, {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r'})
+                out = self.keys(game, package, 'native', 'native')   # again: nothing new
+                self.assertEqual(self.ini(game).decode(), expected)
+                self.assertEqual(out.count('DLSSG via Nvngx'), 2 * told)
+                self.assertTrue(out.rstrip().endswith('nothing to change for frame generation.'), out)
+
+    def test_own_dlssg_gone_again(self):
+        menu = {'FGOutput=nofg': 'FGOutput=auto', 'ForceReflex=0': 'ForceReflex=auto'}
+        for number, changes in enumerate(({}, menu)):
+            with self.subTest(changes=changes):
+                game = self.game(f'gone{number}')
+                package = self.package(self.tmp / f'package{number}')
+                self.keys(game, package, 'native')
+                write(game / 'OptiScaler.ini', replaced(self.ini(game).decode(), changes))
+                self.keys(game, package, 'fg')
+                self.assertEqual(self.ini(game).decode(), replaced(INI, FG_KEYS))
+
+    def test_both_installers_write_the_same(self):
+        for number, (own, first, changes) in enumerate((
+                (False, False, {}), (True, False, {}), (True, True, {}), (True, True, {'FGOutput=DLSSG': 'FGOutput=XeFG'}),
+                (True, True, {'SpoofHAGS=true': 'SpoofHAGS=false'}), (True, True, {'FGInput=Upscaler': 'FGInput=auto'}))):
+            with self.subTest(own=own, first=first, changes=changes):
+                results = []
+                for name in ('ps', 'py'):
+                    game = self.game(f'{name}{number}/Title/Project/Binaries/Win64')
+                    plugins = self.package(game / 'OptiScaler/plugins', {f'd4r/{n}': (ROOT / 'packaging' / n).read_bytes()
+                                                                        for n in ('d4r_asi_install.py', 'd4r-features.py')})
+                    write(game / 'OptiScaler/streamline/sl.dlss_g.dll', b'')   # OptiScaler's, not the game's
+                    (game.parents[2] / 'Engine').mkdir()
+
+                    def run(native):
+                        if name == 'ps':
+                            return self.keys(game, plugins, 'native' if native else 'fg')
+                        result = subprocess.run([sys.executable, '-B', str(plugins / 'd4r/d4r_asi_install.py'), '--fg', str(plugins)],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    if first:
+                        run(False)
+                    write(game / 'OptiScaler.ini', replaced(self.ini(game).decode(), changes))
+                    if own:
+                        write(game.parents[2] / UNREAL / 'sl.dlss_g.dll', b'')
+                    run(own)
+                    results.append([l for l in self.ini(game).decode().splitlines() if not l.startswith(WINDOWS_ONLY)])
+                self.assertEqual(*results)
+                self.assertIn('FGNvngxReplacement=d4r', results[0])
+
+    def test_whole_install(self):
+        """install.ps1 with fg_install.py, a stand-in for the kernel translation and this Python"""
+        names = FrameGenerationSetupTests.NAMES
+        for name in names:
+            write(self.cache / 'nvidia/dlssg' / name, b'new ' + name.encode())
+        text = self.installer().decode()
+        for name in names:
+            text, count = re.subn(rf"('{re.escape(name)}' = )'[0-9a-f]{{64}}'", rf"\1'{sha(b'new ' + name.encode())}'", text)
+            self.assertEqual(count, 1, name)
+        text = text.replace('function Get-Python {', f"function Get-Python {{ return '{sys.executable}'", 1)
+        files = {f'd4r/{name}': b'fixture' for name in FrameGenerationSetupTests.FILES}
+        files.update({'d4r/fg/dlssg/tools/dlssg_setup.py': b'', 'install.ps1': text.encode(),
+                      'd4r/tools/fg_install.py': (ROOT / 'packaging/windows/fg_install.py').read_bytes()})
+        package = self.package(self.tmp / 'package', files)
+        for name, exe, dlls in (('flat', 'Flat/bin/x64', 'Flat/bin/x64'), ('unreal', 'Title/Project/Binaries/Win64', f'Title/{UNREAL}'),
+                                ('none', 'Other/bin/x64', None)):
+            with self.subTest(name):
+                game = self.game(exe)
+                if dlls:
+                    for dll in ('sl.dlss_g.dll', 'nvngx_dlssg.dll', 'sl.interposer.dll'):
+                        write(self.tmp / dlls / dll, b'')
+                before = tree(game)
+                expected = replaced(replaced(INI, BASE_KEYS), NATIVE_KEYS if dlls else FG_KEYS)
+                for _ in range(2):
+                    out = self.run_script(package / 'install.ps1', '-Yes', '-NoEngine', '-NoFsrRr', '-NoOptiPatcher', '-Game', game,
+                                          env={'D4R_GPU_ARCH': 'gfx1201'})
+                    self.assertEqual(self.ini(game).decode(), expected)
+                    self.assertEqual('has its own DLSS Frame Generation' in out, bool(dlls))
+                    self.assertNotIn('not set up', out)
+                self.run_script(game / 'OptiScaler/plugins/d4r/uninstall.ps1', '-Yes')
+                self.assertEqual({k: v for k, v in tree(game).items() if 'backup' not in k}, before)
 
 
 @unittest.skipUnless(WINDOWS, 'Windows PowerShell installer')
@@ -656,6 +776,8 @@ Write-Host "home=[$env:PYTHONHOME] path=[$env:PYTHONPATH] user=[$env:PYTHONNOUSE
 class FrameGenerationSetupTests(unittest.TestCase):
     """packaging/windows/fg_install.py with a stand-in for the kernel translation"""
     NAMES = ('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll')
+    FILES = ('fg/dlssg/nvngx.dll_dlssg_host.dll', 'fg/dlssg/nvxrt-scan.exe', 'fg/dlssg/bin/spirv-val.exe',
+             'tools/models/bin/glslangValidator.exe', 'nvngx.dll')
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -663,8 +785,7 @@ class FrameGenerationSetupTests(unittest.TestCase):
         self.tmp = Path(temporary.name).resolve()
 
     def runtime(self, folder):
-        for name in ('fg/dlssg/nvngx.dll_dlssg_host.dll', 'fg/dlssg/nvxrt-scan.exe', 'fg/dlssg/bin/spirv-val.exe',
-                     'tools/models/bin/glslangValidator.exe', 'nvngx.dll'):
+        for name in self.FILES:
             write(folder / name, b'fixture')
         write(folder / 'fg/dlssg/tools/dlssg_setup.py', '')
         write(folder / 'd4r.ini', (ROOT / 'packaging/d4r.ini').read_bytes())
@@ -673,12 +794,12 @@ class FrameGenerationSetupTests(unittest.TestCase):
         write(self.tmp / 'full.dll', b'full')
         return folder
 
-    def run_setup(self, runtime, *args):
+    def run_setup(self, runtime, *args, code=0):
         environment = {**os.environ, 'D4R_GPU_ARCH': 'gfx1101', 'LOCALAPPDATA': str(self.tmp / 'local')}
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'packaging/windows/fg_install.py'), str(runtime), '--full',
                                  str(self.tmp / 'full.dll'), '--lite', str(self.tmp / 'sl/nvngx_dlssg.dll'), '--streamline',
                                  str(self.tmp / 'sl'), *args], env=environment, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout
 
     def test_plugin_mode(self):
@@ -689,14 +810,20 @@ class FrameGenerationSetupTests(unittest.TestCase):
         write(streamline / 'sl.common.dll', b"the user's")
         write(streamline / 'sl.pcl.dll', b"an older d4r's")
         write(runtime / 'installed-files.sha256', sha(b"an older d4r's") + '  OptiScaler/streamline/sl.pcl.dll\n')
-        out = self.run_setup(runtime, '--plugin', '--opti-dir', str(game / 'OptiScaler'))
+        plugin = ('--plugin', '--opti-dir', str(game / 'OptiScaler'), '--game', str(game))
+        out = self.run_setup(runtime, *plugin)
         self.assertIn('kept your own', out)
+        self.assertIn("in OptiScaler's menu", out)
         self.assertEqual((game / 'OptiScaler.ini').read_bytes().decode(), INI)   # install.ps1's part
         self.assertFalse((runtime / 'd4r_dlssg_next.dll').exists())
         self.assertEqual({p.name: p.read_bytes() for p in streamline.iterdir()},
                          {**{n: b'new ' + n.encode() for n in self.NAMES}, 'sl.common.dll': b"the user's"})
         self.assertEqual((runtime / 'fg/dlssg/full/nvngx_dlssg.dll').read_bytes(), b'full')
         self.assertIn('Backend=dlssg', (runtime / 'd4r.ini').read_text(encoding='utf-8'))
+        # the exit code tells install.ps1 that the game has its own DLSS-G
+        write(game / 'sl.dlss_g.dll', b'')
+        self.assertIn('has its own DLSS Frame Generation', self.run_setup(runtime, *plugin, code=4))
+        self.assertEqual((game / 'OptiScaler.ini').read_bytes().decode(), INI)
 
     def test_proxy_mode_is_unchanged(self):
         game = self.tmp / 'game'

@@ -202,15 +202,20 @@ feature_file() {
   [ ! -d "$feature_path" ] || feature_path="$feature_path/$2"
   [ -f "$feature_path" ] && ok "$2 (optional feature)" || bad "$2 (selected optional feature; check its library override)"
 }
-if [ "$fg_enabled" = true ]; then
+plugin_dlssg() {
+  [ "$plugin" = no ] || { [ -f "$D4R/fg/dlssg/nvngx_dlssg.dll" ] && ok 'DLSS Frame Generation (d4r/fg/dlssg)' ||
+    bad "$D4R/fg/dlssg/nvngx_dlssg.dll (run install.sh again)"; }
+}
+if [ "$fg_input" = nvngxfg ]; then   # the game's own DLSS-G: no FGOutput, and the game is the switch
+  plugin_dlssg
+elif [ "$fg_enabled" = true ]; then
   case "$fg_input" in ''|auto|nofg) misconfigured 'FG is enabled but no FGInput is selected' ;; esac
   case "$fg_output" in
     xefg) feature_file xefgpath libxess_fg.dll; feature_file xellpath libxell.dll
           note 'XeFG requires borderless SDR/HDR10, Reflex markers and FG activation after restart' ;;
     fsrfg) feature_file ffxdx12fgpath amd_fidelityfx_framegeneration_dx12.dll
            if [ -n "$use_fake" ]; then feature_file ffxdx12path amd_fidelityfx_loader_dx12.dll; fi ;;
-    dlssg) [ "$plugin" = no ] || { [ -f "$D4R/fg/dlssg/nvngx_dlssg.dll" ] && ok 'DLSS Frame Generation (d4r/fg/dlssg)' ||
-             bad "$D4R/fg/dlssg/nvngx_dlssg.dll (run install.sh again)"; } ;;
+    dlssg) plugin_dlssg ;;
     ''|auto|nofg) misconfigured 'FG is enabled but no FGOutput is selected' ;;
     *) note "custom FG output: $fg_output (not checked)" ;;
   esac

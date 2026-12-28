@@ -271,10 +271,12 @@ def find_dlssg(game):
 STREAMLINE_DLLS = ('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll')
 
 
-def game_streamline(game):
-    """the game ships Streamline's DLSS-G plugin (sl.dlss_g.dll): it drives DLSS-G itself"""
+def game_streamline(game, opti_dir=None):
+    """the game ships Streamline's DLSS-G plugin (sl.dlss_g.dll): it drives DLSS-G itself. OPTI_DIR/streamline, wherever
+    it is, holds OptiScaler's"""
+    theirs = opti_dir and opti_dir.resolve() / 'streamline'
     for root in search_roots(game):
-        if any('d4r' not in x.relative_to(root).parts and 'optiscaler' not in str(x).lower()
+        if any('d4r' not in x.relative_to(root).parts and 'optiscaler' not in str(x).lower() and x.parent.resolve() != theirs
                for x in root.rglob('sl.dlss_g.dll')):
             return True
     return False
@@ -467,7 +469,7 @@ def main():
                              'release; nothing changed. install.sh in that folder sets up DLSS Frame Generation (OptiScaler '
                              'nightlies, not 0.9); other frame generation is chosen in OptiScaler\'s menu.')
         if args.fg == 'dlssg':
-            optifg = args.streamline is not None and not args.plugin and not game_streamline(args.game.resolve())
+            optifg = (args.plugin or args.streamline is not None) and not game_streamline(args.game.resolve(), args.opti_dir)
             dll, arch, cache = setup_dlssg(args.game.resolve(), runtime.resolve(), args.dll, args.exact, args.lite,
                                            args.force, args.plugin)
             if args.plugin:
