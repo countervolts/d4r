@@ -377,6 +377,7 @@ struct Exec {
     VkDeviceSize boff[6] = {};
     size_t imgSize = 32, smpSize = 16;
     uint32_t* info = nullptr;
+    std::vector<uint32_t> infoCpu;   // the same words, for dxInfo: reading info back (video memory) took 6 ms a time
     VkDeviceAddress infoAddr = 0, flagAddr = 0;
 
     ID3D12DescriptorHeap* scratchHeap = nullptr;   // companion SRV/UAV descriptors
@@ -960,6 +961,7 @@ bool initDevice(ID3D12Device* d3d)
     if (!hostBuffer(kInfoBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ptr, g.infoAddr)) return false;
     g.info = (uint32_t*)ptr;
     memset(g.info, 0, kInfoBytes);
+    g.infoCpu.assign(kInfoBytes / 4, 0);
     VkDeviceSize ia[2] = {g.infoAddr, kInfoBytes};
     writeDescriptor(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ia, 3, 0);
     if (!hostBuffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, ptr, g.flagAddr)) return false;
@@ -1096,7 +1098,8 @@ uint32_t viewSlot(D3D12_CPU_DESCRIPTOR_HANDLE h, bool uav)
     uint32_t cls = formatClass(vf) | formatRaw(vf) << 8;
     memcpy(g.dmap + g.boff[uav ? 1 : 0] + (size_t)slot * g.imgSize, (const void*)h.ptr, g.imgSize);
     if (g.dxViewsCpu) memcpy(g.dxViewsCpu + (size_t)((uav ? 65536u : 0u) + slot) * g.dxViewInc, (const void*)h.ptr, g.dxViewInc);
-    g.info[kMaxSamplers * 4 + (uav ? 0 : kMaxImages) + slot] = cls;
+    const uint32_t at = kMaxSamplers * 4 + (uav ? 0 : kMaxImages) + slot;
+    g.info[at] = g.infoCpu[at] = cls;
     g.infoGen++;
     std::vector<uint8_t> other;
     DXGI_FORMAT ofmt = DXGI_FORMAT_UNKNOWN;
@@ -1105,7 +1108,8 @@ uint32_t viewSlot(D3D12_CPU_DESCRIPTOR_HANDLE h, bool uav)
         memcpy(g.dmap + g.boff[uav ? 0 : 1] + (size_t)slot * g.imgSize, other.data(), g.imgSize);
         if (g.dxViewsCpu) memcpy(g.dxViewsCpu + (size_t)((uav ? 0u : 65536u) + slot) * g.dxViewInc, other.data(), g.imgSize);
         VkFormat of = vkFormat(ofmt);
-        g.info[kMaxSamplers * 4 + (uav ? kMaxImages : 0) + slot] = formatClass(of) | formatRaw(of) << 8;
+        const uint32_t oat = kMaxSamplers * 4 + (uav ? kMaxImages : 0) + slot;
+        g.info[oat] = g.infoCpu[oat] = formatClass(of) | formatRaw(of) << 8;
     }
     g.viewSlots[key] = slot;
     D3D12_RESOURCE_DESC rd = known && v.res ? v.res->GetDesc() : D3D12_RESOURCE_DESC{};
@@ -1152,10 +1156,9 @@ uint32_t samplerSlot(D3D12_CPU_DESCRIPTOR_HANDLE h)
         VkBorderColor border = sd.BorderColor[3] == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
                                : sd.BorderColor[0] == 0 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
                                                         : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-        e[0] = minf | (magf << 4);
-        e[1] = (uint32_t)u;
-        e[2] = (uint32_t)v;
-        e[3] = (uint32_t)border;
+        const uint32_t words[4] = {minf | (magf << 4), (uint32_t)u, (uint32_t)v, (uint32_t)border};
+        memcpy(e, words, sizeof words);
+        memcpy(g.infoCpu.data() + 4 * slot, words, sizeof words);
     }
     VkSampler c = nearestCompanion(u, v);
     writeDescriptor(VK_DESCRIPTOR_TYPE_SAMPLER, &c, 4, slot);
@@ -3348,7 +3351,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     if (!t) t = c->list.load();
     c->dirty.store(true);   // the next Vulkan launch starts a batch after this D3D12 work
     if (g.dxInfoGen != g.infoGen) {
-        memcpy(g.dxInfoMap, g.info, kInfoBytes);
+        memcpy(g.dxInfoMap, g.infoCpu.data(), kInfoBytes);
         g.dxInfoGen = g.infoGen;
     }
     using Copy = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
@@ -3582,7 +3585,7 @@ bool dxShadowFor(const ViewRec& v, uint32_t realSlot)
     g.d3d->CreateUnorderedAccessView(g_cmp.shadow, nullptr, v.hasDesc ? &v.uavDesc : nullptr, h);
     uint32_t* cls = g.info + kMaxSamplers * 4;
     if (cls[kShadowSlot] != cls[realSlot]) {
-        cls[kShadowSlot] = cls[realSlot];
+        cls[kShadowSlot] = g.infoCpu[kMaxSamplers * 4 + kShadowSlot] = cls[realSlot];
         g.infoGen++;
     }
     return true;
