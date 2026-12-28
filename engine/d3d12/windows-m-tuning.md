@@ -92,7 +92,7 @@ Without the other work:
 | `Speed = fast` | 0.92 | 1.41 | 2.24 | 3.14 |
 
 **Picture.** Against the 32-lane exact stages, sequences of 48 frames, 1440p output: 60 to 62 dB (`Speed = fast`: 60 to 62). In the
-harness's scene 46 dB (LDR 44), as far as the HIP layers are from them. L was not compared with NVIDIA's kernels again. What differs:
+harness's scene 46 dB (LDR 44), as far as the HIP layers are from them. What differs:
 - the network's merged steps (see above). Built with the earlier activation, the network's layers return the same bytes;
 - the 32-lane shaders write a fused multiply-add in the reconstruction's pixel position and in the position of the recurrent
   feature, and the driver rounds its product first. Here it stays fused, as in the GLSL source;
@@ -102,6 +102,16 @@ harness's scene 46 dB (LDR 44), as far as the HIP layers are from them. L was no
 
 With the earlier activation and all the rest as it is, the pictures are 61 to 63 dB from the 32-lane stages' (the harness's scene:
 67 to 77).
+
+Against the pictures of an RTX 5070 Ti (DLSS 310.9.16) for two recorded Cyberpunk 2077 sequences, 48 frames each,
+1706x960 -> 2560x1440, mean PSNR of the tone-mapped pictures in dB:
+
+| | first | second |
+|---|---:|---:|
+| HIP layers, before | 61.98 | 60.21 |
+| 32-lane exact stages, before | 61.99 | 60.20 |
+| **exact** | **62.10** | **60.43** |
+| `Speed = fast` | 61.79 | 60.05 |
 
 ## First version (2026-10-23)
 

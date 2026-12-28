@@ -8,7 +8,7 @@ Unless stated otherwise, the frame rates and kernel timings on this page were me
 
 ### RDNA4 on Windows
 
-RX 9070 XT at AMD's default clocks, driver 32.0.32031, since 2026-12-26. GPU median of one `EvaluateFeature` in a game's command list, behind other work, in ms; Performance mode (render size half the output). K and M have the arithmetic of NVIDIA's kernels to the last bit by default (`[DLSS] Speed = exact`); F is as close to those as they are to themselves on another machine; L (since 2026-12-28) is 60 dB from its earlier stages with the same roundings. NVIDIA's figures are those of its DLSS programming guide. How it was measured, and what the picture was compared with: [K](../engine/d3d12/windows-k-tuning.md), [M](../engine/d3d12/windows-m-tuning.md), [F](../engine/d3d12/windows-rr-tuning.md).
+RX 9070 XT at AMD's default clocks, driver 32.0.32031, since 2026-12-26. GPU median of one `EvaluateFeature` in a game's command list, behind other work, in ms; Performance mode (render size half the output). K and M have the arithmetic of NVIDIA's kernels to the last bit by default (`[DLSS] Speed = exact`); F is as close to those as they are to themselves on another machine; L (since 2026-12-28) has the same roundings and is 60 to 62 dB from an RTX 5070 Ti's pictures, as its earlier stages were. NVIDIA's figures are those of its DLSS programming guide. How it was measured, and what the picture was compared with: [K](../engine/d3d12/windows-k-tuning.md), [M](../engine/d3d12/windows-m-tuning.md), [F](../engine/d3d12/windows-rr-tuning.md).
 
 | Output | K before | **K** | K, `Speed = fast` | M before (HIP) | **M** | M, `Speed = fast` | RR F before | **RR F** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
