@@ -108,6 +108,89 @@ class ModelBuildTests(unittest.TestCase):
             layer.write_bytes(b'second build')
             self.assertNotEqual(baseline, cache_key(0))
 
+    def linux_builder(self, *args, **env):
+        clean = {k: v for k, v in os.environ.items() if k not in ('D4R_GPU_ARCH', 'D4R_MODEL_JOBS')}
+        return subprocess.check_output(bash(str(ROOT / 'packaging/build_engine_models.sh'), *args), text=True,
+                                       env={**clean, **env}).split()
+
+    def test_linux_builder_picks_what_the_driver_can_choose(self):
+        fp8, gfx11 = {'rr-d', 'rr-e', 'rr-f', 'rr-f-fast'}, {'rr-d-gfx11', 'rr-e-gfx11', 'rr-f-gfx11', 'rr-f-gfx11-fast'}
+        gfx10 = {'rr-f-gfx10', 'rr-f-gfx10-fast'}
+        # RDNA4 without VK_EXT_shader_float8 (an older Mesa) loads RDNA3's models
+        for arch, expected in (('gfx1033', gfx10), ('gfx1101', gfx11), ('gfx1151', gfx11), ('gfx1201', fp8 | gfx11),
+                               ('gfx900', fp8 | gfx11 | gfx10)):
+            with self.subTest(arch=arch):
+                listed = self.linux_builder('--list-rr-models', D4R_GPU_ARCH=arch)
+                self.assertEqual(set(listed), expected)
+                self.assertEqual(len(listed), len(expected))
+                self.assertLessEqual(expected, set(model_tools.MODELS))
+
+    def test_linux_builder_fits_the_memory(self):
+        text = (ROOT / 'packaging/build_engine_models.sh').read_text()
+        function = text[text.index('rr_jobs() {'):text.index('stub_network() {')]
+        def jobs(*args, **env):
+            clean = {k: v for k, v in os.environ.items() if k != 'D4R_MODEL_JOBS'}
+            return int(subprocess.check_output(bash('-euc', f'{function}\nrr_jobs {" ".join(map(str, args))}'),
+                                               env={**clean, **env}))
+        self.assertEqual(jobs(4, 24000, 32000, 32), 4)     # never more than there are models
+        self.assertEqual(jobs(8, 24000, 32000, 8), 4)      # half the CPUs
+        self.assertEqual(jobs(8, 4000, 16000, 32), 4)      # (4000 - 1600 kept free) / 600 each
+        self.assertEqual(jobs(8, 1000, 8000, 32), 1)       # always one
+        self.assertEqual(jobs(8, 0, 0, 32), 1)
+        self.assertEqual(jobs(8, 1000, 8000, 2, D4R_MODEL_JOBS='3'), 3)
+        self.assertGreaterEqual(jobs(8), 1)                # this machine's own numbers
+
+    def run_rr_builds(self, arch, jobs, fail=''):
+        """the builder's Ray Reconstruction part with compilers that only sleep: (result, models placed, most at once)"""
+        text = (ROOT / 'packaging/build_engine_models.sh').read_text()
+        body = text[text.index('  read -ra rr_list'):text.index('  rm -rf -- "$RUNTIME/engine/rr-f-gfx10-fastest"')]
+        lists = text[text.index('rr_models() {'):text.index('stub_network() {')]
+        flags = ''.join(f'{n}=(X=1)\n' for n in ('RR_ENV_CLEAR', 'RR_DE_ARITH', 'RR_F_FP8_FLAGS', 'RR_F_GFX11_FLAGS',
+                        'RR_F_GFX10_FLAGS', 'RR_F_FAST_FLAGS', 'RR_F_GFX11_FAST_FLAGS', 'RR_F_GFX10_FAST_FLAGS'))
+        with tempfile.TemporaryDirectory() as t:
+            stubs = f'''set -euo pipefail
+WORK=$1; RUNTIME=$1; KIT=$1; DLL=$1/dll; MODEL_TOOLS=none; mkdir "$WORK/now"
+gpu_arch() {{ echo {arch}; }}
+fail() {{ echo "$*" >&2; exit 1; }}
+model_files() {{ :; }}
+run() {{ : > "$WORK/now/$1"; ls "$WORK/now" | wc -l >> "$WORK/count"; sleep .2; rm "$WORK/now/$1"; [[ $1 != "{fail}.log" ]] || fail "failed: $1"; }}
+place() {{ echo "$1" >> "$WORK/placed"; }}
+'''
+            result = subprocess.run(bash('-c', stubs + flags + lists + body, '_', t), capture_output=True, text=True,
+                                    timeout=30, env={**os.environ, 'D4R_MODEL_JOBS': str(jobs)})
+            read = lambda name: (Path(t) / name).read_text().split() if (Path(t) / name).exists() else []
+            return result, read('placed'), max(map(int, read('count')))
+
+    def test_linux_builder_runs_models_side_by_side(self):
+        for arch, count in (('gfx1101', 4), ('gfx1033', 2), ('gfx1201', 8)):
+            with self.subTest(arch=arch):
+                result, placed, most = self.run_rr_builds(arch, 8)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sorted(placed), sorted(self.linux_builder('--list-rr-models', D4R_GPU_ARCH=arch)))
+                self.assertGreater(most, 1)
+                self.assertLessEqual(most, count)
+        result, placed, most = self.run_rr_builds('gfx1101', 1)
+        self.assertEqual((result.returncode, len(placed), most), (0, 4, 1))
+
+    def test_linux_builder_fails_when_one_model_fails(self):
+        for name in ('rr-f-gfx11', 'rr-e-gfx11'):   # the first and the last one
+            result, placed, _ = self.run_rr_builds('gfx1101', 2, fail=name)
+            self.assertNotEqual(result.returncode, 0, name)
+            self.assertIn(f'failed: {name}.log', result.stderr)
+            self.assertNotIn(name, placed)
+
+    def test_installer_drops_other_gpus_ray_reconstruction_models(self):
+        text = (ROOT / 'install.sh').read_text()
+        function = text[text.index('drop_other_rr() {'):text.index('# One build serves every game')]
+        with tempfile.TemporaryDirectory() as t:
+            engine = Path(t) / 'engine'
+            for name in ('rr-f', 'rr-f-gfx10', 'rr-f-gfx11', 'rr-d-gfx11', 'k', 'rr-a'):
+                (engine / name).mkdir(parents=True)
+                (engine / name / 'rr.txt').write_text('x')
+            (engine / 'rr-e').mkdir()   # not a model: left alone
+            subprocess.run(bash('-euc', f'RUNTIME=$1; models=(rr-f-gfx11 rr-d-gfx11 k)\n{function}\ndrop_other_rr', '_', t), check=True)
+            self.assertEqual({p.name for p in engine.iterdir()}, {'rr-f-gfx11', 'rr-d-gfx11', 'k', 'rr-a', 'rr-e'})
+
     def test_rdna4_packages_native_layers_for_k_only(self):
         """RDNA4's Vulkan network renders M and L exactly as NVIDIA does; the native layers do not."""
         text = (ROOT / 'packaging/build_engine_models.sh').read_text()

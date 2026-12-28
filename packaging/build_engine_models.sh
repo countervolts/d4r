@@ -5,8 +5,11 @@
 # usage: bash d4r/tools/build-engine-models.sh [--rr-only | --sr-only] [--exact] [D4R_FOLDER]
 #        bash d4r/tools/build-engine-models.sh --find-proton      prints the Proton it would use (or nothing)
 #        bash d4r/tools/build-engine-models.sh --list-sr-models   prints the Super Resolution models it builds here
+#        bash d4r/tools/build-engine-models.sh --list-rr-models   prints the Ray Reconstruction models it builds here
 #        bash d4r/tools/build-engine-models.sh --gpu-arch         prints the GPU target (gfx1201; for install.sh's cache)
-#   Ray Reconstruction  engine/rr-d, rr-e, rr-f (+ -gfx11, rr-f-fast, rr-f-gfx11-fast, rr-f-gfx10, rr-f-gfx10-fast)   from d4r/nvngx_dlssd.dll 310.9.16 alone (about half a minute)
+#   Ray Reconstruction  engine/rr-d, rr-e, rr-f and their variants, those this GPU can load (rr_models), from
+#                       d4r/nvngx_dlssd.dll 310.9.16 alone (half a minute each, as many at once as the memory holds;
+#                       D4R_MODEL_JOBS sets the number)
 #   Super Resolution    engine/e, f, k, k-ldr, l, l-ldr, m, m-ldr
 #                       NVIDIA's DLSS keeps these weights packed in nvngx_dlss.dll; they are read where NGX unpacks
 #                       them: the bundled D3D12 test app renders one frame per model through this d4r folder under
@@ -60,7 +63,7 @@ unset _rr_name
 # Parse the builder options before building the recipes: --exact selects NVIDIA's roundings for every model that has
 # an exact variant, independent of the caller's environment (RR_ENV_CLEAR removes inherited RR compiler variables
 # from every Ray Reconstruction compiler invocation below).
-DO_RR=1 DO_SR=1 FIND_PROTON=0 LIST_SR=0 LIST_ARCH=0 RR_EXACT=0
+DO_RR=1 DO_SR=1 FIND_PROTON=0 LIST_SR=0 LIST_RR=0 LIST_ARCH=0 RR_EXACT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --rr-only) DO_SR=0; shift ;;
@@ -68,8 +71,9 @@ while [[ $# -gt 0 ]]; do
     --exact) RR_EXACT=1; export M_EXACT=1; shift ;;
     --find-proton) FIND_PROTON=1; shift ;;
     --list-sr-models) LIST_SR=1; shift ;;
+    --list-rr-models) LIST_RR=1; shift ;;
     --gpu-arch) LIST_ARCH=1; shift ;;
-    -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) break ;;
   esac
 done
@@ -196,6 +200,34 @@ sr_models() {
   # every GPU: on RDNA2 M and L run on the engine's v_dot2 stages (their network kernels stubbed, stub_network)
   echo e f k k-ldr l l-ldr m m-ldr
 }
+rr_models() {
+  # The Ray Reconstruction models this GPU's driver can choose (d4r_nvngx_shim_native.cpp, rr_model_directory): RDNA2
+  # has no cooperative matrices, RDNA3 no FP8 ones, and RDNA4 has those only with a Mesa that has VK_EXT_shader_float8
+  # (without it, it takes RDNA3's models). Every one when the GPU is not known.
+  local fp8='rr-f rr-f-fast rr-d rr-e' gfx11='rr-f-gfx11 rr-f-gfx11-fast rr-d-gfx11 rr-e-gfx11' gfx10='rr-f-gfx10 rr-f-gfx10-fast'
+  case "$(gpu_arch)" in
+    gfx103*) echo $gfx10 ;;
+    gfx11*) echo $gfx11 ;;
+    gfx12*) echo $fp8 $gfx11 ;;
+    *) echo $fp8 $gfx11 $gfx10 ;;
+  esac
+}
+rr_jobs() {   # rr_jobs COUNT [AVAILABLE_MB TOTAL_MB CPUS]: how many of COUNT models to build at once
+  local count=$1 available=${2:-} total=${3:-} cpus=${4:-$(nproc 2> /dev/null || echo 2)} jobs spare
+  if [[ "${D4R_MODEL_JOBS:-}" =~ ^[1-9][0-9]*$ ]]; then jobs=$D4R_MODEL_JOBS
+  else
+    [[ -n "$available" ]] || available=$(awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo 2> /dev/null)
+    [[ -n "$total" ]] || total=$(awk '$1 == "MemTotal:" { print int($2 / 1024) }' /proc/meminfo 2> /dev/null)
+    # a tenth of the memory (at least 1.5 GB) stays free for the desktop
+    spare=$(( ${total:-0} / 10 )); (( spare > 1500 )) || spare=1500
+    jobs=$(( (${available:-0} - spare) / RR_JOB_MB ))
+    (( jobs <= cpus / 2 )) || jobs=$(( cpus / 2 ))
+  fi
+  (( jobs <= count )) || jobs=$count
+  (( jobs >= 1 )) || jobs=1
+  echo "$jobs"
+}
+RR_JOB_MB=600   # one model's compilers at their peak (four at once took 1.3 GB)
 stub_network() {
   # The L/M test frames only provide their network layers' launches (arguments and weight uploads): on RDNA2 those
   # layers run as empty kernels (model_tools.py stub-ptx), so ZLUDA does not compile them with emulated matrix
@@ -207,6 +239,7 @@ stub_network() {
   esac
 }
 if (( LIST_SR )); then sr_models; exit 0; fi
+if (( LIST_RR )); then rr_models; exit 0; fi
 if (( LIST_ARCH )); then gpu_arch; exit 0; fi
 if (( FIND_PROTON )); then find_proton; [[ -z "$PROTON" ]] || printf '%s\n' "$PROTON"; exit 0; fi
 TOOLS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -231,8 +264,9 @@ WORK="$BUILD_LOGS/work"; mkdir -p "$WORK"
 MODEL_TOOLS="$KIT/model_tools.py"
 [[ -f "$MODEL_TOOLS" ]] || fail "missing $MODEL_TOOLS; update the model builder tools"
 cleanup() {
-  local status=$?
-  kill $(jobs -p) 2> /dev/null || true
+  local status=$? job
+  for job in $(jobs -p); do pkill -TERM -P "$job" 2> /dev/null || true; kill "$job" 2> /dev/null || true; done
+  wait 2> /dev/null || true   # model_tools.py ends the compilers it started
   if (( status == 0 )); then
     while IFS= read -r -d '' log; do
       relative="${log#"$WORK/"}"
@@ -275,50 +309,69 @@ run() {   # run LOG COMMAND...: the command's output in WORK/LOG, shown when it 
 if (( DO_RR )); then
   DLL="$RUNTIME/nvngx_dlssd.dll"
   [[ -f "$DLL" && "$(sha "$DLL")" == "$DLSSD_SHA256" ]] || fail "Ray Reconstruction models need nvngx_dlssd.dll 310.9.16 in $RUNTIME (run install.sh)"
-  echo 'Building the Ray Reconstruction models (presets D, E and F) from nvngx_dlssd.dll...'
-  # Build both portable arithmetic variants; runtime selects by device capabilities. Do not let the build
-  # host (or an inherited developer switch) silently determine what another game/GPU receives from the cache.
-  for p in D E; do
-    for arithmetic in fp8 gfx11; do
-      l=$(tr DE de <<< "$p"); name="rr-$l"; gfx11=0
-      if [[ "$arithmetic" == gfx11 ]]; then name+="-gfx11"; gfx11=1; fi
-      run "$name.log" env "${RR_ENV_CLEAR[@]}" "${RR_DE_ARITH[@]}" D4R_RR_GFX11="$gfx11" D4R_RR_GFX10=0 D4R_RR_ULTRA=0 \
-        bash "$KIT/engine/rr/build_native_model.sh" --dll "$DLL" "$p" "$WORK/$name"
-      extra=()
-      # RDNA 3: the prebuilt HIP network stages (d4r/kernels/rr-hip, run through vkhip), when built for this layout
-      hip_set="$RUNTIME/kernels/rr-hip/$(gpu_arch)/$name"
-      if (( gfx11 )) && [[ -f "$hip_set/rr-hip.txt" ]]; then
-        if cmp -s "$hip_set/rr-hip.txt" <(python3 "$MODEL_TOOLS" rr-hip-signature "$WORK/$name"); then
-          mkdir -p "$WORK/$name/hip"; cp -- "$hip_set"/*.hsaco "$WORK/$name/hip/"; extra=(hip)
-          [[ -f "$WORK/$name/enc0_gather.spv" ]] && extra+=(enc0_gather.spv)
-        else
-          echo "  $name: this model's layout differs from the prebuilt HIP stages; it keeps the Vulkan stages"
-        fi
+  read -ra rr_list <<< "$(rr_models)"
+  jobs=$(rr_jobs "${#rr_list[@]}")
+  echo "Building the Ray Reconstruction models (${rr_list[*]}) from nvngx_dlssd.dll, $jobs at a time..."
+  F_FILES='enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv'
+  build_rr_de() {   # build_rr_de NAME D|E GFX11: presets D and E in one arithmetic
+    local name=$1 extra=() hip_set
+    run "$name.log" env "${RR_ENV_CLEAR[@]}" "${RR_DE_ARITH[@]}" D4R_RR_GFX11="$3" D4R_RR_GFX10=0 D4R_RR_ULTRA=0 \
+      bash "$KIT/engine/rr/build_native_model.sh" --dll "$DLL" "$2" "$WORK/$name"
+    # RDNA 3: the prebuilt HIP network stages (d4r/kernels/rr-hip, run through vkhip), when built for this layout
+    hip_set="$RUNTIME/kernels/rr-hip/$(gpu_arch)/$name"
+    if (( $3 )) && [[ -f "$hip_set/rr-hip.txt" ]]; then
+      if cmp -s "$hip_set/rr-hip.txt" <(python3 "$MODEL_TOOLS" rr-hip-signature "$WORK/$name"); then
+        mkdir -p "$WORK/$name/hip"; cp -- "$hip_set"/*.hsaco "$WORK/$name/hip/"; extra=(hip)
+        [[ ! -f "$WORK/$name/enc0_gather.spv" ]] || extra+=(enc0_gather.spv)
+      else
+        echo "  $name: this model's layout differs from the prebuilt HIP stages; it keeps the Vulkan stages"
       fi
-      place "$name" "$WORK/$name" $(model_files "$WORK/$name") exposure_rr0.spv exposure_rr1.spv "${extra[@]}"
-    done
-  done
+    fi
+    place "$name" "$WORK/$name" $(model_files "$WORK/$name") exposure_rr0.spv exposure_rr1.spv "${extra[@]}"
+  }
+  build_rr() {   # build_rr NAME: one model, whatever the build host's GPU or an inherited developer switch says
+    case "$1" in
+      rr-d) build_rr_de rr-d D 0 ;;
+      rr-e) build_rr_de rr-e E 0 ;;
+      rr-d-gfx11) build_rr_de rr-d-gfx11 D 1 ;;
+      rr-e-gfx11) build_rr_de rr-e-gfx11 E 1 ;;
+      rr-f)
+        run rr-f.log env "${RR_ENV_CLEAR[@]}" "${RR_F_FP8_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f" --ptx-dir "$WORK/ptx-f"
+        place rr-f "$WORK/rr-f" $(model_files "$WORK/rr-f") $F_FILES ;;
+      rr-f-gfx11)
+        run rr-f-gfx11.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX11_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx11" --ptx-dir "$WORK/ptx-f"
+        place rr-f-gfx11 "$WORK/rr-f-gfx11" $(model_files "$WORK/rr-f-gfx11") $F_FILES ;;
+      rr-f-gfx10)   # v_dot2 software cooperative matrices
+        run rr-f-gfx10.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX10_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx10" --ptx-dir "$WORK/ptx-f"
+        place rr-f-gfx10 "$WORK/rr-f-gfx10" $(model_files "$WORK/rr-f-gfx10") $F_FILES ;;
+      # [RayReconstruction] Speed = fast (not bit-exact): the RDNA4 fast profile of F's fp8 model
+      rr-f-fast)
+        run rr-f-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-fast" --ptx-dir "$WORK/ptx-f"
+        place rr-f-fast "$WORK/rr-f-fast" $(model_files "$WORK/rr-f-fast") $F_FILES ;;
+      # F's RDNA3 model in this GPU's own arithmetic (compile_rr2.py D4R_RR_ULTRA=1)
+      rr-f-gfx11-fast)
+        run rr-f-gfx11-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX11_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx11-fast" --ptx-dir "$WORK/ptx-f"
+        place rr-f-gfx11-fast "$WORK/rr-f-gfx11-fast" $(model_files "$WORK/rr-f-gfx11-fast") $F_FILES ;;
+      # RDNA2's Vulkan engine route: the no-prune int8 DP4A fast model (compile_rr2.py D4R_RR_GFX10=1
+      # D4R_RR_GFX10_INT8=1 with the reference QK16/ACC16 stage lists; native D3D12 only knows rr-f-gfx11-fast). No
+      # calibration or prune data is needed; the omitted prune-based fastest preset is not source-reproducible. No
+      # host-dependent post-processing (e.g. spirv-opt) is run on it.
+      rr-f-gfx10-fast)
+        run rr-f-gfx10-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX10_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx10-fast" --ptx-dir "$WORK/ptx-f"
+        place rr-f-gfx10-fast "$WORK/rr-f-gfx10-fast" $(model_files "$WORK/rr-f-gfx10-fast") rdna2.txt $F_FILES ;;
+      *) fail "unknown Ray Reconstruction model $1" ;;
+    esac
+  }
   run ptx-f.log python3 "$KIT/kernels/tools/extract_dlss_ptx.py" "$DLL" "$WORK/ptx-f"
-  for arithmetic in fp8 gfx11 gfx10; do   # F as well: RDNA3 takes rr-f-gfx11, RDNA2 takes rr-f-gfx10 (v_dot2 software CM)
-    name=rr-f
-    if [[ "$arithmetic" == fp8 ]]; then flags=("${RR_F_FP8_FLAGS[@]}")
-    elif [[ "$arithmetic" == gfx11 ]]; then name+=-gfx11; flags=("${RR_F_GFX11_FLAGS[@]}")
-    else name+=-gfx10; flags=("${RR_F_GFX10_FLAGS[@]}"); fi
-    run "$name.log" env "${RR_ENV_CLEAR[@]}" "${flags[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/$name" --ptx-dir "$WORK/ptx-f"
-    place "$name" "$WORK/$name" $(model_files "$WORK/$name") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
+  running=()
+  for name in "${rr_list[@]}"; do
+    if (( ${#running[@]} >= jobs )); then
+      wait "${running[0]}" || exit 1   # run has said why; cleanup ends the others
+      running=("${running[@]:1}")
+    fi
+    build_rr "$name" & running+=($!)
   done
-  # [RayReconstruction] Speed = fast on RDNA4: F's fp8 model with the RDNA4 fast profile (not bit-exact)
-  run rr-f-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-fast" --ptx-dir "$WORK/ptx-f"
-  place rr-f-fast "$WORK/rr-f-fast" $(model_files "$WORK/rr-f-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
-  # [RayReconstruction] Speed = fast: F's RDNA3 model in this GPU's own arithmetic (compile_rr2.py D4R_RR_ULTRA=1, not bit-exact)
-  run rr-f-gfx11-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX11_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx11-fast" --ptx-dir "$WORK/ptx-f"
-  place rr-f-gfx11-fast "$WORK/rr-f-gfx11-fast" $(model_files "$WORK/rr-f-gfx11-fast") enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
-  # [RayReconstruction] Speed = fast on RDNA2's Vulkan engine route: the no-prune int8 DP4A fast model
-  # (compile_rr2.py D4R_RR_GFX10=1 D4R_RR_GFX10_INT8=1 with the reference QK16/ACC16 stage lists; not bit-exact;
-  # native D3D12 only knows rr-f-gfx11-fast). No calibration or prune data is needed; the omitted prune-based
-  # fastest preset is not source-reproducible. No host-dependent post-processing (e.g. spirv-opt) is run on it.
-  run rr-f-gfx10-fast.log env "${RR_ENV_CLEAR[@]}" "${RR_F_GFX10_FAST_FLAGS[@]}" python3 "$KIT/engine/compile_rr2.py" --dll "$DLL" "$WORK/rr-f-gfx10-fast" --ptx-dir "$WORK/ptx-f"
-  place rr-f-gfx10-fast "$WORK/rr-f-gfx10-fast" $(model_files "$WORK/rr-f-gfx10-fast") rdna2.txt enc0-aux.bin exposure_f0.spv exposure_f1.spv exposure_f2.spv
+  for job in "${running[@]}"; do wait "$job" || exit 1; done
   rm -rf -- "$RUNTIME/engine/rr-f-gfx10-fastest" "$RUNTIME/engine/rr-f-gfx11-fastest"   # the trimmed model of 2026-12-16 was dropped: Speed = fastest is fast
 fi
 

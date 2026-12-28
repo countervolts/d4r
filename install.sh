@@ -509,8 +509,14 @@ if [[ ! -f "$BUILDER" ]]; then
   (( DO_DLLS )) || fail "missing $BUILDER (this release has no engine-model builder)"   # --engine-only
   done_msg; exit 0
 fi
-# the builder lists the Super Resolution models it builds (today the same on every GPU)
-models=(rr-d rr-e rr-f rr-f-fast rr-d-gfx11 rr-e-gfx11 rr-f-gfx11 rr-f-gfx11-fast rr-f-gfx10 rr-f-gfx10-fast $(bash "$BUILDER" --list-sr-models))
+# the builder lists the models it builds: Ray Reconstruction's for this GPU, Super Resolution's on every GPU
+models=($(bash "$BUILDER" --list-rr-models) $(bash "$BUILDER" --list-sr-models))
+drop_other_rr() {   # the Ray Reconstruction models of other GPUs, which earlier versions built everywhere
+  local m
+  for m in rr-d rr-e rr-f rr-f-fast rr-d-gfx11 rr-e-gfx11 rr-f-gfx11 rr-f-gfx11-fast rr-f-gfx10 rr-f-gfx10-fast; do
+    [[ " ${models[*]} " == *" $m "* || ! -f "$RUNTIME/engine/$m/rr.txt" ]] || rm -rf -- "${RUNTIME:?}/engine/$m"
+  done
+}
 # One build serves every game with the same DLLs, builder and model set: the key covers them and the accuracy choice.
 key() {   # key EXACT(0|1)
   { echo "exact=$1"
@@ -576,7 +582,12 @@ else
     rm -rf -- "$SHARED"; mv -- "$SHARED.tmp" "$SHARED"
   fi
 fi
-(( ${#failed[@]} )) || printf '%s\n' "$KEY" > "$STAMP"
+if (( ${#failed[@]} == 0 )); then
+  printf '%s\n' "$KEY" > "$STAMP"
+  drop_other_rr
+  arch=$(bash "$BUILDER" --gpu-arch)
+  [[ -z "$arch" ]] || echo "The engine models are for this GPU ($arch). After changing the graphics card, run install.sh again."
+fi
 if grep -qiE '^[[:space:]]*Enabled[[:space:]]*=[[:space:]]*(false|0|no|off)[[:space:]]*$' <(sed -n '/^\[Engine\]/,/^\[/p' "$RUNTIME/d4r.ini"); then
   echo 'Note: d4r/d4r.ini turns the engine off ([Engine] Enabled = false); set it to auto to use these models.'
 fi
