@@ -1399,6 +1399,32 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
     return true;
 }
 
+// A frame Ray Reconstruction cannot run for a reason that may pass: something the game gave this frame, or an exception
+// (`failed`; out of video memory, for one), after which the caller has released the engine. As
+// engine_dx_skip_uncovered: only this frame is skipped, and the next one that runs restarts the history, which also
+// carries over a Reset the game sent with this one. A new engine is only tried after a pause, in which the old one's
+// memory is freed (`why` null: a frame of that pause). True: give the engine up, after kRrGiveUp frames in a row or
+// kRrFailuresGiveUp engines in all.
+static bool engine_dx_rr_skip(Feature& feature, uint32_t frame, const char* why, bool failed)
+{
+    constexpr uint32_t kRrGiveUp = 240, kRrRetryPause = 30, kRrFailuresGiveUp = 64;
+    if (failed)
+    {
+        ++feature.engineFailures;
+        feature.engineRetryAt = frame + kRrRetryPause;
+    }
+    ++feature.engineSkips;
+    if (why != nullptr && (feature.engineSkips >= kRrGiveUp || feature.engineFailures >= kRrFailuresGiveUp))
+        return true;
+    feature.engineHistoryLost = true;
+    // before its first picture the game hears of the failure, as an engine that never runs has always reported it
+    feature.engineFrameSkipped = feature.engineFrames != 0;
+    if (feature.engineSkips == 1 && ++feature.engineSkipRuns <= 8)
+        logf("engine backend (D3D12 RR): feature %u skips frame %u: %s; %s", feature.handle.Id, frame, why,
+             failed ? "a new engine is tried after a pause" : "it goes on with the next frame that can run");
+    return false;
+}
+
 static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList *list, ID3D12Resource *color,
                                      ID3D12Resource *depth, ID3D12Resource *motion, ID3D12Resource *output,
                                      void *parameters, const FrameParams &p, uint32_t frame)
@@ -1408,6 +1434,13 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         logf("engine backend (D3D12 RR): feature %u frame %u refused: %s", feature.handle.Id, frame, why);
         release_engine_dx(feature);
         return false;
+    };
+    // what the feature was created with cannot change (refuse); what comes with a frame can (skip)
+    auto skip = [&](const char *why, bool failed = false) {
+        if (!engine_dx_rr_skip(feature, frame, why, failed))
+            return false;
+        return refuse(("given up after " + std::to_string(feature.engineSkips) + " frames in a row and " +
+                       std::to_string(feature.engineFailures) + " failed engines in all: " + why).c_str());
     };
     auto *model = native_engine_rr(feature.preset);
     if (!model)
@@ -1420,17 +1453,17 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
     // model without the wider one (post_1x.dxil, for NGX's rr2_post_kernel_3_2) refuses instead of recording garbage.
     if (model->preset() == 6 && d4r_rr_needs_post_3_2(feature.outWidth, feature.outHeight, p.renderWidth, p.renderHeight) &&
         !model->hasPost32())
-        return refuse("preset F below 4/3 scaling needs rr2_post_kernel_3_2, which the model lacks (rebuild it with compile_rr_dxil.py)");
+        return skip("preset F below 4/3 scaling needs rr2_post_kernel_3_2, which the model lacks (rebuild it with compile_rr_dxil.py)");
     if (get_resource(parameters, "DLSSD.OutputAlpha"))
-        return refuse("RR output alpha is unsupported");
+        return skip("RR output alpha is unsupported");
     if (!p.auxMatrixSet[0] || !p.auxMatrixSet[1])
-        return refuse("camera matrices missing");
+        return skip("camera matrices missing");
     if (p.colorBaseX || p.colorBaseY || p.depthBaseX || p.depthBaseY || p.mvBaseX || p.mvBaseY || p.outputBaseX ||
         p.outputBaseY)
-        return refuse("nonzero texture origins are unsupported");
+        return skip("nonzero texture origins are unsupported");
     for (auto &origin : p.auxSubrect)
         if (origin[0] || origin[1])
-            return refuse("nonzero guide origins are unsupported");
+            return skip("nonzero guide origins are unsupported");
     d4r::dx::GameFrameR game;
     ID3D12Resource *normals = get_resource(parameters, "GBuffer.Normals");
     ID3D12Resource *roughness = get_resource(parameters, "GBuffer.Roughness");
@@ -1445,7 +1478,7 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
     if (!specular)
         specular = get_resource(parameters, "GBuffer.SpecularAlbedo");
     if (!normals || !roughness || !diffuse || !specular)
-        return refuse("missing required RR guides");
+        return skip("missing required RR guides");
     // Preset F's stages for RDNA 4 read every guide that NVIDIA's do. NGX has one place for the fog's and the subsurface guide; the
     // fog's wins
     const bool every = model->preset() == 6 && !model->gfx11();
@@ -1497,17 +1530,25 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
         if (!source.resource)
             continue;
         *source.texture = {source.resource, source.state, DXGI_FORMAT_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC desc;
+        source.resource->GetDesc(&desc);
         if (source.texture == &game.output)
+        {
+            // the engine would throw for these, and an exception costs the engine
+            if (desc.Width != feature.outWidth || desc.Height != feature.outHeight ||
+                !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                return skip("the output has another size than the feature's or allows no unordered access");
             continue;
+        }
+        if (source.resource == output)
+            return skip("input/output texture aliasing is not supported");
         const char *why = nullptr;
         const bool readable = d4r::dx::gameInputTexture(g.device, *source.texture, &why);
         if (!readable && !source.spare)
-            return refuse(why);
+            return skip(why);
         // An input larger than the render size is read from its origin (Unreal Engine pads its targets: 2295x961 in
         // 2296x964). A smaller one is a per-frame state (a resolution or menu change, issue #71): skip only this frame
         // and restart the history on the next, as the SR path does (#66), instead of ending the feature.
-        D3D12_RESOURCE_DESC desc;
-        source.resource->GetDesc(&desc);
         if (source.spare && (!readable || desc.Width < p.renderWidth || desc.Height < p.renderHeight))
         {
             *source.texture = {};
@@ -1545,6 +1586,8 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
     if (!g_engineDx.hooks)
         return refuse("RR requires submission hooks to retire resources");
     reap_engine_dx();
+    if (frame < feature.engineRetryAt)
+        return skip(nullptr);
     if (feature.engineDx &&
         (feature.engineDx->rrWidth != p.renderWidth || feature.engineDx->rrHeight != p.renderHeight))
     {
@@ -1697,9 +1740,24 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
     }
     catch (const std::exception &e)
     {
-        return refuse(e.what());
+        if (feature.engineDx)
+        {
+            // the game's list may refer to the engine's resources already: they live until it has run
+            EngineDxFeature &state = *feature.engineDx;
+            bool track = false;
+            {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                if (!state.pending)
+                    state.pending = state.cutShort = track = true;
+            }
+            if (track)
+                d4r_submit::track(list, {&state, engine_dx_submitted, engine_dx_discarded});
+            release_engine_dx(feature);
+        }
+        return g.device->GetDeviceRemovedReason() != S_OK ? refuse(e.what()) : skip(e.what(), true);
     }
-    if (feature.engineHistoryLost)
+    feature.engineSkips = 0;
+    if (feature.engineHistoryLost && feature.engineSkipRuns <= 8)
         logf("engine backend (D3D12 RR): feature %u records again at frame %u (history restarted, render %ux%u)",
              feature.handle.Id, frame, p.renderWidth, p.renderHeight);
     feature.engineHistoryLost = false;

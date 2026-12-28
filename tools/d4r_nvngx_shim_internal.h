@@ -1707,8 +1707,18 @@ struct EngineDxFeature
 #endif
     float committedJitter[2]{}, pendingJitter[2]{};
     bool pending = false; // a recording awaits submitted/discarded
+    // an exception ended the recording: the engine does not know it, but the game's list may hold a part of it
+    bool cutShort = false;
+    d4r::dx::ComPtr<ID3D12Fence> cutFence;
+    uint64_t cutValue = 0;
     void submitted(ID3D12Fence* fence, uint64_t value)
     {
+        if (cutShort)
+        {
+            cutFence = fence;
+            cutValue = value;
+            return;
+        }
         if (upscalerRdna3)
         {
             upscalerRdna3->submitted(fence, value);
@@ -1720,6 +1730,7 @@ struct EngineDxFeature
     }
     void discarded()
     {
+        if (cutShort) return;
         if (upscalerRdna3) upscalerRdna3->discarded();
         else if (denoiser) denoiser->discarded();
         else if (upscalerM) upscalerM->discarded();
@@ -1727,6 +1738,7 @@ struct EngineDxFeature
     }
     bool idle() const
     {
+        if (cutFence && cutFence->GetCompletedValue() < cutValue) return false;
         return denoiser ? denoiser->idle() : upscalerRdna3 ? upscalerRdna3->idle() : upscalerM ? upscalerM->idle() : upscaler->idle();
     }
     // D4R_PROFILE: GPU timestamps at the stage boundaries of one evaluation per slot (engine_dx_timing), logged once
@@ -1909,6 +1921,8 @@ struct Feature
     uint32_t engineRectMisses = 0;
     bool engineHistoryLost = false;
     bool engineFrameSkipped = false; // this frame was skipped for an uncovered texture (not a failure of the feature)
+    // game thread: engine_dx_rr_skip's frames in a row and runs of them, engines lost in all, the frame a new one waits for
+    uint32_t engineSkips = 0, engineSkipRuns = 0, engineFailures = 0, engineRetryAt = 0;
     bool engineGuideLeftOut = false; // an optional guide could not be used (logged once)
     uint32_t evaluatedFrames = 0; // worker only
     // D4R_ENGINE: d4r's own inference, recorded into the game's command lists (game thread only). Recorded
