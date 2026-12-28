@@ -1049,8 +1049,8 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
 
 static bool engine_m_d3dhip_package(const std::string& directory, const d4r::dx::MModel& model)
 {
-    // M's sets for a 64-lane wave are faster than the HIP layers, the default one with NVIDIA's own roundings (RX 9070 XT,
-    // 720p -> 1440p: 1.25 against 1.74 ms, [DLSS] Speed = fast 1.02)
+    // The sets for a 64-lane wave are faster than the HIP layers, the default one with NVIDIA's own roundings (RX 9070 XT,
+    // 720p -> 1440p: M 1.25 against 1.74 ms, [DLSS] Speed = fast 1.02; L 1.80 against 2.61, 1.42)
     if (!engine_m_hip_allowed() || model.has64Lanes()) return false;
     const bool presetL = model.isPresetL();
     auto exists = [&](const char* name) {
@@ -1177,7 +1177,7 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
         return refuse("input/output texture aliasing is not supported");
     if (!model->hasOrigins() &&
         (p.colorBaseX || p.colorBaseY || p.depthBaseX || p.depthBaseY || p.mvBaseX || p.mvBaseY || p.outputBaseX || p.outputBaseY))
-        return refuse("texture rectangles with nonzero origins need preset M's stages for RDNA 4");
+        return refuse("texture rectangles with nonzero origins need the model's stages for RDNA 4 (compile_m.py *_x64.dxil)");
     std::call_once(g_engineDx.hooksOnce, [] {
         const char* failure = "";
         g_engineDx.hooks = d4r_submit::install(g.device, &failure);

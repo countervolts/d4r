@@ -269,25 +269,34 @@ def compile_fast_wave64(output, preset_l, ldr):
                              '-o', str(output / (stem + '_w64c.spv'))], stdout=subprocess.DEVNULL)
 
 
-def fast_dxil_stages(ldr):
-    """preset M's fast set for AMD's D3D12 driver (d3d12/*_m64.hlsl): (stem, source, defines) of each <stem>_w64.dxil"""
+def l_dxil_blocks(ldr):
+    """preset L's stages before and behind the network it shares with M (layer_x64.hlsl, layer_m64.hlsl KIND 3 and 4): (stem, defines)"""
+    C, heads, npm, _ = mm.LAYERS['enc0l']
+    flags = [f'-DC={C}', f'-DNH={heads}', f'-DXC={npm}']
+    return [('enc0_l', flags + ['-DKIND=3'] + ldr), ('dec0_l', flags + ['-DKIND=4'])]
+
+
+def fast_dxil_stages(ldr, preset_l=False):
+    """the fast set of preset M or L for AMD's D3D12 driver (d3d12/*_m64.hlsl): (stem, source, defines) of each <stem>_w64.dxil"""
     stages = []
     for name, stem in SHADERS.items():
         C, heads, npm, cin = mm.LAYERS[name]
         flags = [f'-DC={C}', f'-DNH={heads}', f'-DKIND={1 if npm else 2 if cin else 0}', f'-DXC={npm or cin or 16}']
         stages += [(stem, 'layer_m64.hlsl', flags), (stem + '_w64_chain', 'layer_m64.hlsl', flags + ['-DM_CHAIN=1'])]
-    stages += [('enc0_m', 'front_m64.hlsl', ['-DSTAGE=0'] + ldr), ('dec0_m', 'front_m64.hlsl', ['-DSTAGE=1'])]
-    for tier, tile in (('', 10), ('_q', 15), ('_c', 11)):
-        stages.append(('post_m' + tier, 'post_m64.hlsl', [f'-DTILE_W={tile}', f'-DTILE_H={tile}'] + ldr))
+    if preset_l: stages += [(stem, 'layer_m64.hlsl', flags) for stem, flags in l_dxil_blocks(ldr)]
+    else: stages += [('enc0_m', 'front_m64.hlsl', ['-DSTAGE=0'] + ldr), ('dec0_m', 'front_m64.hlsl', ['-DSTAGE=1'])]
+    for tier, tile in (('', 10), ('_q', 15), ('_c', 11)):       # (L's Gaussians reach a texel further)
+        flags = ['-DPRESET_L=1', f'-DTILE_W={tile + 1}', f'-DTILE_H={tile + 1}'] if preset_l else [f'-DTILE_W={tile}', f'-DTILE_H={tile}']
+        stages.append((('post_l' if preset_l else 'post_m') + tier, 'post_m64.hlsl', flags + ldr))
     for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1']), ('_e5', ['-DOUTPUT_E5B9G9R9=1'])):
         stages.append(('down_m' + store, 'down_m64.hlsl', flags + ldr))
     # the reconstruction and the downsample in turns (rows64.hlsli)
-    stages += [(stem + '_w64_turns', source, flags + ['-DROWS_FLOW=1']) for stem, source, flags in stages if stem.startswith(('post_m', 'down_m'))]
+    stages += [(stem + '_w64_turns', source, flags + ['-DROWS_FLOW=1']) for stem, source, flags in stages if stem.startswith(('post_', 'down_m'))]
     return stages
 
 
-def exact_dxil_stages(ldr):
-    """preset M's exact set for AMD's D3D12 driver on RDNA 4 (d3d12/*_x64.hlsl): (file, source, defines)"""
+def exact_dxil_stages(ldr, preset_l=False):
+    """the exact set of preset M or L for AMD's D3D12 driver on RDNA 4 (d3d12/*_x64.hlsl): (file, source, defines)"""
     stages = []
     for name, stem in SHADERS.items():
         C, heads, npm, cin = mm.LAYERS[name]
@@ -295,37 +304,42 @@ def exact_dxil_stages(ldr):
         stages += [(stem + '_x64', 'layer_x64.hlsl', flags), (stem + '_x64_chain', 'layer_x64.hlsl', flags + ['-DM_CHAIN=1'])]
         if name == 'enc3_tube':     # the layers with the fewest blocks: twice as many of half the height
             stages.append((stem + '_x64_half_chain', 'layer_x64.hlsl', flags + ['-DM_CHAIN=1', '-DBLOCK_H=4']))
-    stages.append(('enc0_m_x64', 'front_x64.hlsl', ['-DSTAGE=0'] + ldr))
-    tail = [('dec0_m', 'front_x64.hlsl', ['-DSTAGE=1'] + ldr)]
-    for tier, w, h in (('', 9, 7), ('_q', 15, 9), ('_c', 11, 7)):
-        tail.append(('post_m' + tier, 'post_x64.hlsl', [f'-DTILE_W={w}', f'-DTILE_H={h}'] + ldr))
+    if preset_l:
+        stages += [(stem + '_x64', 'layer_x64.hlsl', flags) for stem, flags in l_dxil_blocks(ldr)]
+        tail = []
+    else:
+        stages.append(('enc0_m_x64', 'front_x64.hlsl', ['-DSTAGE=0'] + ldr))
+        tail = [('dec0_m', 'front_x64.hlsl', ['-DSTAGE=1'] + ldr)]
+    for tier, w, h in (('', 9, 7), ('_q', 15, 9), ('_c', 11, 7)):       # (L's Gaussians reach a texel further)
+        flags = ['-DPRESET_L=1', f'-DTILE_W={w + 1}', f'-DTILE_H={h + 1}'] if preset_l else [f'-DTILE_W={w}', f'-DTILE_H={h}']
+        tail.append((('post_l' if preset_l else 'post_m') + tier, 'post_x64.hlsl', flags + ldr))
     for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1']), ('_e5', ['-DOUTPUT_E5B9G9R9=1'])):
         tail.append(('down_m' + store, 'down_x64.hlsl', flags + ldr))
-    # the last three stages one after the other, and in turns (tail64.hlsli)
+    # the last three stages (L: two) one after the other, and in turns (tail64.hlsli)
     return stages + [(stem + '_x64' + way, source, flags + rows) for stem, source, flags in tail
                      for way, rows in (('', []), ('_turns', ['-DROWS_FLOW=1']))]
 
 
-def compile_exact_dxil(output, ldr, dxc):
-    """RDNA 4 on AMD's D3D12 driver: preset M for a 64-lane wave with every rounding that NVIDIA's kernels have, the same
+def compile_exact_dxil(output, ldr, dxc, preset_l=False):
+    """RDNA 4 on AMD's D3D12 driver: preset M or L for a 64-lane wave with every rounding that NVIDIA's kernels have, the same
     pictures as theirs (d3d12/windows-m-tuning.md). It reads the 32-lane set's weights and stays beside it: runtime_m_d3d12.cpp takes
     it wherever the fast set is not asked for. M_EXACT64_SET=0 leaves it out."""
     for old in output.glob('*_x64*.dxil'): old.unlink()     # (an earlier build's in the same folder: the runtime would take them)
     if not EXACT or os.environ.get('M_EXACT64_SET') == '0': return
-    for stem, source, flags in exact_dxil_stages(ldr):
+    for stem, source, flags in exact_dxil_stages(ldr, preset_l):
         shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'main', '-HV', '2021', '-enable-16bit-types', '-O2',
                          '-I', str(HERE / 'd3d12'), *flags, str(HERE / 'd3d12' / source), '-Fo', str(output / (stem + '.dxil'))])
 
 
-def compile_fast_dxil(output, ldr, dxc):
-    """RDNA4 on AMD's D3D12 driver: preset M's whole evaluation for a 64-lane wave in f32, without NVIDIA's binary16
+def compile_fast_dxil(output, ldr, dxc, preset_l=False):
+    """RDNA4 on AMD's D3D12 driver: preset M's or L's whole evaluation for a 64-lane wave in f32, without NVIDIA's binary16
     roundings between the products, as compile_fast_wave64 on Linux. It reads the other set's weights and stays beside it:
     runtime_m_d3d12.cpp takes it for [DLSS] Speed = fast unless [Kernels] PreferAccuracy is on. M_FAST_SET=0 leaves it out.
-    RX 9070 XT, the exact set and this one: 1061 -> 675 us (960x540 -> 1920x1080), 1781 -> 1044 (1280x720 -> 2560x1440),
+    RX 9070 XT, preset M, the exact set and this one: 1061 -> 675 us (960x540 -> 1920x1080), 1781 -> 1044 (1280x720 -> 2560x1440),
     3981 -> 2303 (1920x1080 -> 3840x2160); 48 dB from the exact set over 100 frames."""
     for old in output.glob('*_w64*.dxil'): old.unlink()     # (an earlier build's in the same folder: the runtime would take them)
     if os.environ.get('M_FAST_SET') == '0': return
-    for stem, source, flags in fast_dxil_stages(ldr):
+    for stem, source, flags in fast_dxil_stages(ldr, preset_l):
         shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'main', '-HV', '2021', '-enable-16bit-types', '-O2',
                          '-I', str(HERE / 'd3d12'), *flags, str(HERE / 'd3d12' / source),
                          '-Fo', str(output / (stem + ('' if '_w64' in stem else '_w64') + '.dxil'))])
@@ -469,9 +483,8 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
         shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
                          '-I', str(HERE), '-I', str(HERE / 'd3d12'), str(HERE / 'd3d12' / 'exposure_m2.hlsl'),
                          '-Fo', str(output / 'exposure_m2.dxil')])
-        if not preset_l:
-            compile_exact_dxil(output, ldr_define, dxc)
-            compile_fast_dxil(output, ldr_define, dxc)
+        compile_exact_dxil(output, ldr_define, dxc, preset_l)
+        compile_fast_dxil(output, ldr_define, dxc, preset_l)
 
 
 def blob_of(directory, ptr_offset=0):

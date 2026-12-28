@@ -95,14 +95,17 @@ struct MModel::Impl {
     bool chained = false;
     // RDNA4's stages for a 64-lane wave in f32, without NVIDIA's binary16 roundings between the products (layer_m64.hlsl,
     // front_m64.hlsl, post_m64.hlsl, down_m64.hlsl; *_w64.dxil): on request, [DLSS] Speed = fast (D4R_ENGINE_M_FAST=1),
-    // where the package has them and [Kernels] PreferAccuracy is off (../runtime_m.inc). Preset M, internal network only: the HIP layers stay out of it.
+    // where the package has them and [Kernels] PreferAccuracy is off (../runtime_m.inc). Internal network only: the HIP layers stay out of it.
+    // Preset L's set is M's network layers and downsample with its own input stage and expansion (layer_m64.hlsl, layer_x64.hlsl
+    // KIND 3 and 4) and reconstruction (post_m64.hlsl, post_x64.hlsl PRESET_L).
     bool fast = false;
     // the same waves with NVIDIA's roundings (*_x64.dxil: layer_x64.hlsl, front_x64.hlsl, post_x64.hlsl, down_x64.hlsl), otherwise
     bool exact64 = false;
-    bool halfF32 = false;       // its half-resolution history in rgba32f (D4R_ENGINE_M_HALF_F32=1), as the reference frames' (ZLUDA) backing is, to compare with them
+    bool texelBuffer() const { return exact64 && !presetL; }    // the render texels go to the reconstruction in a buffer (front_x64.hlsl), not in images
+    bool halfF32 = false;       // its half-resolution history in rgba32f, as L's other stages have it; M's with D4R_ENGINE_M_HALF_F32=1, as the reference frames' (ZLUDA) backing is, to compare with them
     bool lanes64 = false;           // either
     // the smallest render size: NGX takes much smaller ones than 64, and the exact set gives the same picture for them
-    uint32_t leastRender() const { return exact64 ? 1u : 64u; }
+    uint32_t leastRender() const { return texelBuffer() ? 1u : 64u; }
     bool origins = false;           // their stages take the corners of the game's rectangles (packages with the exact set)
     Pipeline tubeW2;
     uint32_t tubeW2Groups = MTubeW2Groups;
@@ -173,16 +176,17 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
                                  std::string("exposure_m0"), std::string("exposure_m1"), std::string(m.presetL ? "enc0_l" : in)})
         if (!std::filesystem::exists(directory + "/" + f + ".dxil"))
             throw std::runtime_error(directory + " has no " + f + ".dxil: build the model with compile_m.py --dxil yes on Windows");
+    const std::string in64 = m.presetL ? "enc0_l" : "enc0_m";
     const auto has = [&](const std::string& suffix) {
-        for (const char* f : {"m_enc1", "m_enc2", "m_tube", "m_dec2", "m_dec1", "enc0_m", "dec0_m", "post_m", "post_m_q", "post_m_c", "down_m",
-                              "down_m_rgb10", "down_m_e5"})
+        for (const std::string& f : {std::string("m_enc1"), std::string("m_enc2"), std::string("m_tube"), std::string("m_dec2"), std::string("m_dec1"),
+                                     in64, std::string(ex), po, po + "_q", po + "_c", std::string("down_m"), std::string("down_m_rgb10"), std::string("down_m_e5")})
             if (!std::filesystem::exists(directory + "/" + f + suffix + ".dxil")) return false;
         return true;
     };
-    m.fast = !m.presetL && set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY") && has("_w64");
+    m.fast = set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY") && has("_w64");
     const char* exactEnv = std::getenv("D4R_ENGINE_M_X64");         // 0: the 32-lane set
-    m.exact64 = !m.presetL && !m.fast && !(exactEnv && !std::strcmp(exactEnv, "0")) && has("_x64");
-    m.halfF32 = m.exact64 && set("D4R_ENGINE_M_HALF_F32");
+    m.exact64 = !m.fast && !(exactEnv && !std::strcmp(exactEnv, "0")) && has("_x64");
+    m.halfF32 = m.exact64 && (m.presetL || set("D4R_ENGINE_M_HALF_F32"));
     m.lanes64 = m.fast || m.exact64;
     m.origins = m.exact64 || (m.fast && has("_x64"));
     if (m.exact64) m.postRow = 8;
@@ -214,7 +218,7 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     m.enc0W = (m.b8.size() + 255) / 256 * 256; m.dec0W = m.enc0W + 128 * 64;
     auto& b8 = m.b8;
     if (!m.presetL) b8.resize(m.dec0W + 64 * 80);
-    if (m.lanes64) {
+    if (m.lanes64 && !m.presetL) {
         // front_m64.hlsl, front_x64.hlsl: 256-byte tiles [n16][k16], tile (k, n) at k NT + n; the embedding's without the rows of
         // the slots that are always zero (../runtime_m.inc tileFront). The exact set rounds after every pixel's slots: 16 of
         // them in a tile of the pixel's own, the last four of all pixels in the fifth
@@ -250,11 +254,12 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     if (const char* g = std::getenv("D4R_ENGINE_M_TUBE_W2_GROUPS")) m.tubeW2Groups = uint32_t(std::strtoul(g, nullptr, 10));
     const char* turnsEnv = std::getenv("D4R_ENGINE_M_TURNS");       // 0: one after the other
     m.turns = m.lanes64 && !(turnsEnv && !std::strcmp(turnsEnv, "0"));
-    for (const char* stage : {"post_m", "post_m_q", "post_m_c", "down_m", "down_m_rgb10", "down_m_e5"})
+    for (const std::string& stage : {po, po + "_q", po + "_c", std::string("down_m"), std::string("down_m_rgb10"), std::string("down_m_e5")})
         m.turns = m.turns && std::filesystem::exists(path(stage + w + "_turns"));
-    m.turns = m.turns && (m.fast || std::filesystem::exists(path(ex + w + "_turns")));
-    m.enc0.create(device, path(in + w), Enc0B);
-    if (m.exact64 && m.turns) m.dec0.create(device, path(ex + w + "_turns"), Dec0XTurnB, MTailWords);
+    m.turns = m.turns && (!m.texelBuffer() || std::filesystem::exists(path(ex + w + "_turns")));
+    if (m.presetL && m.lanes64) m.enc0LX.create(device, path(in64 + w), Enc0LXB);
+    else m.enc0.create(device, path(in + w), Enc0B);
+    if (m.texelBuffer() && m.turns) m.dec0.create(device, path(ex + w + "_turns"), Dec0XTurnB, MTailWords);
     else m.dec0.create(device, path(ex + w), m.presetL ? Dec0LB : m.exact64 ? Dec0XB : Dec0B);
     // the same stages for an external network (the native HIP layers): tokens/head in NGX's plane layout
     const std::string inPlanes = m.presetL ? "enc0_l_planes" : "enc0_m_planes", exPlanes = m.presetL ? "dec0_l_planes" : "dec0_m_planes";
@@ -262,9 +267,9 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
         m.enc0Planes.create(device, path(inPlanes), m.presetL ? LayerB : Enc0B);
         m.dec0Planes.create(device, path(exPlanes), m.presetL ? Dec0LB : Dec0B);
     }
-    if (m.presetL) m.enc0L.create(device, path("enc0_l"), LayerB);
-    if (m.presetL && std::filesystem::exists(path("enc0_lx"))) m.enc0LX.create(device, path("enc0_lx"), Enc0LXB);
-    const auto& postB = m.exact64 ? m.turns ? PostXTurnB : PostXB : m.turns ? PostTurnB : m.lanes64 ? Post64B : PostB;
+    if (m.presetL && !m.lanes64) m.enc0L.create(device, path("enc0_l"), LayerB);
+    if (m.presetL && !m.lanes64 && std::filesystem::exists(path("enc0_lx"))) m.enc0LX.create(device, path("enc0_lx"), Enc0LXB);
+    const auto& postB = m.texelBuffer() ? m.turns ? PostXTurnB : PostXB : m.turns ? PostTurnB : m.lanes64 ? Post64B : PostB;
     const auto& downB = m.turns ? DownTurnB : m.lanes64 ? Down64B : DownB;
     const std::string wt = m.turns ? w + "_turns" : w;
     const UINT words = !m.turns ? 0 : m.exact64 ? MTailWords : 2;
@@ -550,7 +555,7 @@ struct MEngine::Impl {
         barriers.push_back(uav);
     }
     // The exact set's three last stages in turns (tail64.hlsli). A band is 12 rows of 8 reconstruction pixels; before it the
-    // expansion of the band after, behind it the 8 rows of 8 output pixels of the band before.
+    // expansion of the band after, behind it the 8 rows of 8 output pixels of the band before. (L's expansion is not among them.)
     static constexpr uint32_t BandRows = 12;
     uint32_t tailRing[2]{};                 // the rows of the two rings: render texels, the packed picture
     // the expansion's rows that the reconstruction's first `rows` read
@@ -570,7 +575,9 @@ struct MEngine::Impl {
         tailRing[1] = powerOf2(std::min(16 * BandRows + 2, powerOf2(hh)));
     }
     void takeTurns(ID3D12GraphicsCommandList* list, UINT expandTable, const Pipeline& post, UINT postTable, const Pipeline& down, UINT downTable) {
+        const bool expand = model.texelBuffer();
         for (const auto& [p, first] : {std::pair<const Pipeline*, UINT>{&model.dec0, expandTable}, {&post, postTable}, {&down, downTable}}) {
+            if (p == &model.dec0 && !expand) continue;
             const auto& slots = tables[tableAt.at(first)];
             for (UINT i = 0; i < slots.size(); ++i) {
                 const Kind k = (*p->bindings)[i].kind;
@@ -594,12 +601,12 @@ struct MEngine::Impl {
         uint32_t expanded = 0;
         for (UINT k = 0; BandRows * k < postRows + BandRows; ++k) {
             const uint32_t next = BandRows * k < postRows ? texelRowsFor(std::min(BandRows * (k + 2), postRows)) : expanded;
-            rows(model.dec0, expandTable, turn.blocks[0], expanded, next);
+            if (expand) rows(model.dec0, expandTable, turn.blocks[0], expanded, next);
             expanded = std::max(expanded, next);
             rows(post, postTable, turn.blocks[1], BandRows * k, std::min(BandRows * (k + 1), postRows));
             if (k) rows(down, downTable, turn.blocks[2], BandRows * 2 / 3 * (k - 1), std::min(BandRows * 2 / 3 * k, downRows));
         }
-        rows(model.dec0, expandTable, turn.blocks[0], expanded, expandRows);        // (the recurrent feature past the picture)
+        if (expand) rows(model.dec0, expandTable, turn.blocks[0], expanded, expandRows);        // (the recurrent feature past the picture)
         D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         barriers.push_back(uav);
     }
@@ -654,10 +661,10 @@ void MEngine::Impl::writeBindings(Bindings& b) {
                                                      s(layerP, 512 * MLayers), s(m.w8, m.lEnc0[0]), s(m.w16, m.lEnc0[1]), s(featsL),
                                                      s(dummyIn), s(skipL), tokenSlot()});
         std::vector<Slot> reconstruction{s(postP), color, s(mix), s(gates), s(cov), s(hist[prev]), s(mvA[i]), s(mvB), s(mvC), s(hist[i]), s(half[i]), s(packed), motion};
-        if (m.exact64) { reconstruction[2] = s(texels); reconstruction[3] = reconstruction[4] = {}; }
+        if (m.texelBuffer()) { reconstruction[2] = s(texels); reconstruction[3] = reconstruction[4] = {}; }
         if (m.turns) reconstruction.push_back(s(rowsDone));
         put(base + PostSlot + PostSlots * i, *m.post.bindings, std::move(reconstruction));
-        if (m.exact64)
+        if (m.texelBuffer())
             put(base + Dec0XSlot + Dec0Slots * i, *m.dec0.bindings, {s(dec0P), s(mvA[i]), s(feat[prev]), s(feat[i]), s(texels), m.turns ? s(rowsDone) : Slot{}, {},
                                                                      s(dec1Out), s(m.w8, m.dec0W), s(m.w16, m.dec0Off[1]), color, s(postP)});
     }
@@ -702,7 +709,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     if (m.turns) e.rowsDone = e.buf(e.counters() * 4);
     const bool rings = m.turns && m.exact64;
     e.packed = m.lanes64 ? e.buf(UINT64(e.hw) * (rings ? std::min(e.hh, MRingRows) : powerOf2(e.hh)) * 4) : e.tex(e.hw, e.hh, DXGI_FORMAT_R32_UINT);
-    if (m.exact64) e.texels = e.buf(UINT64(renderWidth) * (rings ? std::min(powerOf2(renderHeight), MRingRows) : powerOf2(renderHeight)) * 24);
+    if (m.texelBuffer()) e.texels = e.buf(UINT64(renderWidth) * (rings ? std::min(powerOf2(renderHeight), MRingRows) : powerOf2(renderHeight)) * 24);
     auto tok = [&](unsigned scale, unsigned channels) { return e.buf(UINT64(tw / scale) * (th / scale) * channels + 64); };
     if (!e.external) {
         e.tokens = tok(1, 64); e.skip1 = tok(1, 64); e.merged1 = tok(2, 96); e.skip2 = tok(2, 96); e.merged2 = tok(4, 128);
@@ -718,7 +725,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     // L: the pixel-resolution block output [gh][gw][32] and the feature slots of every 8x8 block of the input stage's
     // grid ((gw + 9) / 8 x (gh + 9) / 8 blocks: shifts of up to two pixels), 32 bytes a pixel
     e.skipL = e.buf(m.presetL ? UINT64(gw) * gh * 32 + 64 : 256);
-    e.featsL = e.buf(m.presetL ? UINT64((gw + 9) / 8) * ((gh + 9) / 8) * 64 * 32 : 256);
+    e.featsL = e.buf(m.presetL && !m.lanes64 ? UINT64((gw + 9) / 8) * ((gh + 9) / 8) * 64 * 32 : 256);
     e.dummyOut2 = e.buf(256);
     for (unsigned i = 0; i < 2; ++i) {
         e.mvA[i] = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16_FLOAT);
@@ -728,8 +735,8 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         e.half[i] = e.tex(sizes.halfW, sizes.halfH, m.fast || (m.exact64 && !m.halfF32) ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R32G32B32A32_FLOAT);
     }
     e.mvB = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16_FLOAT); e.mvC = e.tex(renderWidth, renderHeight, DXGI_FORMAT_R16G16_FLOAT);
-    // (the exact 64-lane set has them in `texels`; the fast set keeps the covariance in the mix image, head_m64.hlsli)
-    const UINT gw8 = m.exact64 ? 8 : renderWidth, gh8 = m.exact64 ? 8 : renderHeight;
+    // (M's exact 64-lane set has them in `texels`; the fast set keeps the covariance in the mix image, head_m64.hlsli)
+    const UINT gw8 = m.texelBuffer() ? 8 : renderWidth, gh8 = m.texelBuffer() ? 8 : renderHeight;
     e.gates = e.tex(gw8, gh8, DXGI_FORMAT_R8G8B8A8_UNORM); e.mix = e.tex(gw8, gh8, DXGI_FORMAT_R8G8B8A8_UNORM);
     e.cov = e.tex(m.fast ? 8 : gw8, m.fast ? 8 : gh8, DXGI_FORMAT_R16G16B16A16_FLOAT);
     e.rest[m.w8.Get()] = e.rest[m.w16.Get()] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -825,8 +832,8 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
     const bool reset = s.reset || e.frame == e.firstFrame;
     e.rw = rw; e.rh = rh;
     // NVIDIA's network runs over the tokens of the creation size whatever the frame's, those past the picture being its mirror
-    // image, and so does the exact set; the others leave them out
-    e.gridW = m.exact64 ? e.maxRw : rw; e.gridH = m.exact64 ? e.maxRh : rh;
+    // image, and so does its exact set; the others leave them out
+    e.gridW = m.texelBuffer() ? e.maxRw : rw; e.gridH = m.texelBuffer() ? e.maxRh : rh;
     e.gw = (e.gridW + 31) / 32 * 32; e.gh = (e.gridH + 31) / 32 * 32;
     e.quality = uint64_t(e.hw) < 3ull * rw || uint64_t(e.hh) < 3ull * rh;
     e.compact = e.quality && 20ull * rw <= 9ull * e.hw && 20ull * rh <= 9ull * e.hh;

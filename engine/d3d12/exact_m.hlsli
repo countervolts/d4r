@@ -1,4 +1,4 @@
-// What preset M's exact 64-lane stages share (front_x64.hlsl, post_x64.hlsl, down_x64.hlsl). AMD's D3D12 driver chooses how to
+// What preset M's and L's exact 64-lane stages share (front_x64.hlsl, post_x64.hlsl, down_x64.hlsl). AMD's D3D12 driver chooses how to
 // contract and reorder plain float arithmetic. Here
 //   - a sum that NVIDIA fuses with a product is a mad, one that it does not is ADD, a mad with a factor of one that the driver
 //     does not know;

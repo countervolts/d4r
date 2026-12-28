@@ -1,4 +1,4 @@
-// Preset M's downsample with NVIDIA's binary16 filter (../down_m.comp) for a 64-lane wave, in down_m64.hlsl's blocks: a workgroup
+// Preset M's and L's downsample with NVIDIA's binary16 filter (../down_m.comp) for a 64-lane wave, in down_m64.hlsl's blocks: a workgroup
 // is 64 x 8 output pixels, an invocation filters four columns of a source row, then two rows of an output column.
 #define ROUNDED 1
 #include "w64.hlsli"

@@ -1,6 +1,8 @@
-// Preset M's reconstruction with NVIDIA's arithmetic (../post_m.comp describes the algorithm and its roundings) for a 64-lane
+// Preset M's and L's reconstruction with NVIDIA's arithmetic (../post_m.comp describes the algorithm and its roundings) for a 64-lane
 // wave, a lane two pixels of a column. The expansion (front_x64.hlsl) has left the render texels in binary16, whose arithmetic
 // goes through AGS's element-wise operations on two pairs at a time (w64.hlsli); ADD and MUL: exact_m.hlsli.
+// PRESET_L: preset L's (../post_m.comp PRESET_L): the Gaussians cover 4 x 4 texels, the previous result is blended in linear light,
+// and the render texels are still the game's colour and the images of the expansion (layer_x64.hlsl KIND 4).
 struct PostParams {
     int2 colOrigin, hiSize, rndSize;
     float2 hi2rnd, rndOffs, invRnd;
@@ -15,6 +17,10 @@ struct PostParams {
 #ifndef DISPLAY_MV
 #define DISPLAY_MV 1
 #endif
+#ifndef PRESET_L
+#define PRESET_L 0
+#endif
+#define TAPS (PRESET_L ? 4u : 3u)
 #ifndef TILE_W          // the render texels that a group of 16 x 8 pixels reaches (runtime_m_d3d12.cpp chooses the variant)
 #define TILE_W 9
 #endif
@@ -27,7 +33,11 @@ struct PostParams {
 ByteAddressBuffer params : register(t0);
 Texture2D<float4> colorTex : register(t1);
 // a render texel: colour and the first weight, the other weights and two gates; the third gate and the exponent's three factors
-#if ROWS_FLOW
+#if PRESET_L
+Texture2D<float4> mixTex : register(t2);
+Texture2D<float4> gateTex : register(t3);
+Texture2D<float4> covTex : register(t4);
+#elif ROWS_FLOW
 globallycoherent RWByteAddressBuffer texels : register(u2);
 #else
 ByteAddressBuffer texels : register(t2);
@@ -52,7 +62,9 @@ globallycoherent RWByteAddressBuffer rowsDone : register(u13);
 #else
 #define PACKED_ROW(y) uint(y)
 #endif
+#if !PRESET_L
 #include "texels64.hlsli"
+#endif
 static PostParams p;
 
 static const uint TEXELS = TILE_W * TILE_H;
@@ -142,7 +154,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
 #else
     const float e1 = p.expo == 0.0 ? 1.0 : p.expo, e2 = p.expoPrev == 0.0 ? 1.0 : p.expoPrev;
 #endif
-    // y0 is even; the odd row takes the even row's three texel rows, as in NVIDIA's kernel, whose distance to them is rounded
+    // y0 is even; the odd row takes the even row's texel rows, as in NVIDIA's kernel, whose distance to them is rounded
     // from its own nearest row
     const int y0 = 2 * gid.y;
     // (the product of two numbers of 16 bits is a fast instruction)
@@ -151,7 +163,9 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
     {
         // the texels' rows, and the downsample's rows that read what this block writes over (down_x64.hlsl `base`)
         const int gone = 8 * int(group.y) - int(turn.packedRows) - 1;
+#if !PRESET_L
         rowsWait(turn.expanded, turn.blocks.x, max(origin.y, 0) >> 3, min(origin.y + TILE_H - 1, last.y) >> 3, li);
+#endif
         if (gone + 7 >= 0) rowsWait(turn.filtered, turn.blocks.z, max(gone - 2, 0) / 12, min((gone + 9) / 12, (2 * p.hiSize.y / 3 - 1) >> 3), li);
         DeviceMemoryBarrierWithGroupSync();
     }
@@ -165,10 +179,22 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
     { FOR(r, 2) v[r] = motionAt(int2(gid.x, y0 + int(r)), float2(posx.x, posy[r])); }
     [unroll] for (uint e = 0u; e < (TEXELS + 63u) / 64u; ++e)
     {
+#if PRESET_L
+        const uint te = min(e * 64u + li, TEXELS - 1u);     // (no branch: conversions run on the whole wave)
+        const uint tq = te * ((2048u + TILE_W - 1u) / TILE_W);
+        const int3 t = int3(clamp(origin + int2(((tq & 2047u) * TILE_W) >> 11, tq >> 11), 0, last), 0);
+        const float3 c = MUL(colorTex.Load(int3(p.colOrigin + t.xy, 0)).rgb, e1);
+        const float4 m = mixTex.Load(t), g = gateTex.Load(t);
+        const uint2 e16 = h4(float4(covTex.Load(t).xyz * float3(-0.721325, -0.721325, -1.44265), g.z));
+        TA[te] = h4(float4(compress(select(or(isnan(c), isinf(c)), 0.0, min(c, COLOUR_MOST))), m.x));
+        TB[te] = h4(float4(m.yz, g.xy));
+        TC[te] = uint2((e16.x >> 16) | (e16.y & 0xffff0000u), (e16.y & 0xffffu) | (e16.x << 16));
+#else
         const uint te = e * 64u + li;
         const uint tq = te * ((2048u + TILE_W - 1u) / TILE_W);      // (te % TILE_W, te / TILE_W)
         const uint at = texelAt(clamp(origin + int2(((tq & 2047u) * TILE_W) >> 11, tq >> 11), 0, last), p.rndSize.x);
         if (te < TEXELS) { const uint4 ab = texels.Load4(16u * at); TA[te] = ab.xy; TB[te] = ab.zw; TC[te] = texels.Load2(texelsC(p.rndSize) + 8u * at); }
+#endif
     }
     [branch] if (opaqueZero != 0u) histOut[gid] = float4(v[0].a + v[0].b + v[0].c, v[1].a + v[1].b + v[1].c);     // (keeps the loads here)
     WAVE_SYNC
@@ -179,14 +205,19 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
     const uint dyb = (d0.x >> 16) | (add16(uint2(d0.y, 0u), uint2(own != cell.y ? ONE | 0x8000u : 0u, 0u)).x << 16);
     const uint xs = low(d0.x);
     const uint2 dx13 = add16(uint2(xs, xs), uint2(ONE * 0x10001u | 0x80008000u, ONE * 0x10001u)), dy13 = add16(uint2(dyb, dyb), uint2(ONE * 0x10001u | 0x80008000u, ONE * 0x10001u));
+#if PRESET_L
+    const uint2 d4 = add16(uint2(xs, dyb), uint2(0x40004000u, 0x40004000u));
+    const uint dx[4] = {dx13.x, xs, dx13.y, d4.x}, dy[4] = {dy13.x, dyb, dy13.y, d4.y};
+#else
     const uint dx[3] = {dx13.x, xs, dx13.y}, dy[3] = {dy13.x, dyb, dy13.y};
+#endif
     const int2 first = int2(cell) - origin - 1;
     const uint k0 = (uint(mad(mad(cell.y, float(TILE_W), cell.x), 8.0, -8.0 * (float(origin.y + 1) * float(TILE_W) + float(origin.x + 1)))) & 0x7f8u) >> 3;
     uint2 s0[2] = {uint2(0u, 0u), uint2(0u, 0u)}, s1[2] = {uint2(0u, 0u), uint2(0u, 0u)}, s2 = uint2(0u, 0u);
     float W[2] = {0.0, 0.0};
-    [unroll] for (uint i = 0u; i < 3u; ++i)
+    [unroll] for (uint i = 0u; i < TAPS; ++i)
     {
-        [unroll] for (uint j = 0u; j < 3u; ++j)
+        [unroll] for (uint j = 0u; j < TAPS; ++j)
         {
             const uint k = k0 + (j * TILE_W + i);
             const uint2 t0 = TA[k], t1 = TB[k], t2 = TC[k];
@@ -203,7 +234,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
             s0[1] = add16(mul16(uint2(w1, w1), t0), s0[1]); s1[1] = add16(mul16(uint2(w1, w1), t1), s1[1]);
             s2 = add16(mul16(uint2(w0, w1), uint2(t2.x, t2.x)), s2);
         }
-        // (never taken: the driver would otherwise load all nine texels first, and ask for the history before it has summed
+        // (never taken: the driver would otherwise load all the texels first, and ask for the history before it has summed
         // them; the registers decide how many waves share a SIMD, and they wait for memory most of the time)
         [branch] if (opaqueZero != 0u) histOut[gid] = asfloat(uint4(s0[0] + s0[1], s1[0] + s1[1] + s2)) + W[0] + W[1];
     }
@@ -235,6 +266,15 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
             if (second[r]) { h2[r] = other; far = max(far, max(n.x, n.y)); sum += n.x + n.y; }
         }
     }
+#if PRESET_L
+    const float r2 = 1.0 / e2;
+#if LDR
+#define LINEAR(v) (v)
+#else
+#define LINEAR(v) MUL(expand(v), r2)
+#endif
+    FOR(r, 2) { h1[r] = LINEAR(h1[r]); h2[r] = LINEAR(h2[r]); }
+#endif
     // Rare, and worked out again from the start, which leaves the registers to more waves: a position that may be outside the
     // picture, or that is no number, which leaves the pixel to this frame
     [branch] if (far > edge || isnan(sum))
@@ -247,16 +287,25 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
             const bool two = shares(c.share).y > 0.0 && !(DISPLAY_MV && p.mvSize.x > 0) && any(c.big != c.small);
             const float2 q = mad(p.mvScale, c.big + p.mvOffs, centre), other = ADD(centre, c.small);
             const bool out1 = outside(q), out2 = two ? outside(other) : out1;
+#if PRESET_L
+            const float3 own = colorTex.Load(int3(p.colOrigin + clamp(int2(floor(pos)), 0, last), 0)).rgb;
+#else
             const float3 own = min(compress(MUL(colorTex.Load(int3(p.colOrigin + clamp(int2(floor(pos)), 0, last), 0)).rgb, e2)), 1e30);
+#endif
             if (out1) h1[r] = own;
             if (out2) h2[r] = own;
             lost[r] = (!out1 && (isnan(q.x) || isnan(q.y))) || (two && !out2 && (isnan(other.x) || isnan(other.y)));
-#if LDR     // (nor can a colour that is not finite stand in without a range compression)
+#if LDR || PRESET_L     // (nor can a colour that is not finite stand in without a range compression)
             if ((out1 || out2) && !all(abs(own) < 1e30)) lost[r] = true;
 #endif
         }
     }
+#if PRESET_L
+#define BLEND(v) (v)
+#else
     const float r2 = 1.0 / e2;
+#define BLEND(v) MUL(expand(v), r2)
+#endif
     const uint sane = asuint(1e30);
     const bool plain = (asuint(r2) & 0x7fffffffu) < sane && (asuint(e1) & 0x7fffffffu) < sane && (asuint(r2 * e1) & 0x7fffffffu) < sane;
     const float3 top = float3(2047.0, 2047.0, 1023.0);
@@ -268,7 +317,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
     {
         const float inv = 1.0 / W[r];
         const float2 c3 = unhalf(s1[r].y), g = inv * float2(c3.y, f16tof32(s2[r] >> 16));
-        const float3 lin = expandColour(inv * float3(unhalf(s0[r].x), f16tof32(s0[r].y))), hist = MUL(expand(mad(h1[r], b12[r].x, b12[r].y * h2[r])), r2) * e1, diff = ADD(lin, -hist);
+        const float3 lin = expandColour(inv * float3(unhalf(s0[r].x), f16tof32(s0[r].y))), hist = BLEND(mad(h1[r], b12[r].x, b12[r].y * h2[r])) * e1, diff = ADD(lin, -hist);
         const float2 gate = mad(saturate(MUL(p.gain * W[r], inv * c3.x)), 1.0 - g, g);
         outA[r] = mad(diff, gate.x, hist);
         float3 outB = mad(diff, gate.y, hist);

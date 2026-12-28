@@ -6,7 +6,7 @@
 // An f32 instruction of a 64-lane wave issues on both of the SIMD's vector units at once, a binary16 or integer one
 // does not: everything beside the products is f32 (../w64_math.glsl).
 #ifndef ROUNDED
-#define ROUNDED 0            // 1: NVIDIA's binary16 roundings (preset M's exact set)
+#define ROUNDED 0            // 1: NVIDIA's binary16 roundings (preset M's and L's exact set)
 #endif
 #define M_EXACT 0
 #define D4R_WMMA_SHARED_WORDS 1

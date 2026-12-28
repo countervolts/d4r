@@ -149,7 +149,8 @@ FP8 package path is separate).
 
 ## Presets M and L through d3dhip: the layer chain (RDNA4, 2026-11-05)
 
-D3D12 M and L take d3dhip by default when the package has HIP layers. The HIP network used to launch M's ten Swin
+D3D12 M and L take d3dhip by default when the package has HIP layers (since then: and no 64-lane stages,
+`engine/d3d12/windows-m-tuning.md`; those are faster). The HIP network used to launch M's ten Swin
 layers (L reuses them) as a graph of ordinary kernels, with a full barrier between consecutive layers. Isolated, that
 graph took 956 us against vkhip's 0.80 ms for the same code objects, so d3dhip M was 3% slower than DXIL at 720p ->
 1440p. vkhip chains the layers instead (`D4R_VKHIP_M_CHAIN`): a block sets a flag once its outputs are written, and a

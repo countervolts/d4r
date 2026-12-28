@@ -81,9 +81,9 @@ GPU time of one frame on d4r's D3D12 engine, Radeon RX 9070 XT at its default cl
 render size half the output (Performance mode):
 
   Output                 K        M        L      RR F
-  1920x1080           0.59 ms  0.75 ms  1.86 ms  1.28 ms
-  2560x1440           0.92 ms  1.30 ms  3.20 ms  2.18 ms
-  3840x2160           1.92 ms  2.85 ms  6.83 ms  5.07 ms
+  1920x1080           0.59 ms  0.75 ms  1.11 ms  1.28 ms
+  2560x1440           0.92 ms  1.30 ms  1.90 ms  2.18 ms
+  3840x2160           1.92 ms  2.85 ms  4.12 ms  5.07 ms
 
 On RDNA4, K and M compute what NVIDIA's own kernels do, to the last bit. [DLSS] Speed = fast in d4r.ini saves 15 to
 20 % of their time by leaving out some of the roundings, a difference that cannot be seen.
