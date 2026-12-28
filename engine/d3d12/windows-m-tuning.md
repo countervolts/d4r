@@ -5,7 +5,8 @@
 On RDNA 4 with AMD's driver, `Speed = exact` (the default) now gives NVIDIA's picture, in less time than the HIP layers it
 replaces. The stages are `front_x64.hlsl` (input and expansion), `layer_x64.hlsl` (network), `post_x64.hlsl` and
 `down_x64.hlsl`, built as `*_x64.dxil` (`compile_m.py exact_dxil_stages`). `Speed = fast` still takes `*_w64.dxil`, without the
-binary16 roundings. Preset L, vkd3d-proton and packages without the new files run the 32-lane stages as before.
+binary16 roundings. vkd3d-proton and packages without the new files run the 32-lane stages as before. Preset L has both sets too,
+since 2026-12-28: [below](#preset-l-for-a-64-lane-wave-2026-12-28).
 
 RX 9070 XT at AMD's default clocks, driver 32.0.32031, Performance mode, GPU milliseconds of `EvaluateFeature` in a game's
 command list, behind other work (`d3d12_dlss_harness.exe` with `D4R_HARNESS_GPU_TIMING`, `D4R_HARNESS_THRASH_MB=1024` and
@@ -67,6 +68,51 @@ packed 16-bit sums in the layers, f32 sums for the reconstruction, other ring an
 Differences of `Speed = fast` that are not roundings: its network leaves out the tokens past the picture, and it refuses render sizes
 under 64.
 
+## Preset L for a 64-lane wave (2026-12-28)
+
+L has both sets as well. Network and downsample are M's shaders with L's weights; its own are the input stage and the expansion
+(`layer_x64.hlsl` and `layer_m64.hlsl` KIND 3 and 4, blocks of 8x8 pixels) and the reconstruction (`post_x64.hlsl`, `post_m64.hlsl`
+`PRESET_L`). The DXIL network is the default where a package has them, as for M; without them L runs on the HIP layers as before.
+
+GPU milliseconds, RX 9070 XT, measured as M's above (behind other work), Performance mode:
+
+| | 1080p | 1440p | 4K |
+|---|---:|---:|---:|
+| HIP layers, before | 1.62 | 2.69 | 5.72 |
+| **exact** | **1.11** | **1.90** | **4.12** |
+| `Speed = fast` | 0.89 | 1.52 | 3.29 |
+
+Without the other work:
+
+| | 960x540 -> 1080p | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+|---|---:|---:|---:|---:|
+| 32-lane exact stages (`D4R_DX_NET=dxil`), before | 1.76 | 3.06 | 4.82 | 6.64 |
+| HIP layers, before | 1.50 | 2.61 | 4.13 | 5.83 |
+| **exact** | **1.04** | **1.80** | **2.87** | **4.03** |
+| `Speed = fast` | 0.92 | 1.41 | 2.24 | 3.14 |
+
+**Picture.** Against the 32-lane exact stages, sequences of 48 frames, 1440p output: 60 to 62 dB (`Speed = fast`: 60 to 62). In the
+harness's scene 46 dB (LDR 44), as far as the HIP layers are from them. What differs:
+- the network's merged steps (see above). Built with the earlier activation, the network's layers return the same bytes;
+- the 32-lane shaders write a fused multiply-add in the reconstruction's pixel position and in the position of the recurrent
+  feature, and the driver rounds its product first. Here it stays fused, as in the GLSL source;
+- the motion images are rounded to binary16; the 32-lane stage's store truncates;
+- the previous colour's conversion differs in its last bit on a few pixels, which flips a dithered FP8 feature now and then (first in
+  the tenth frame; 61 dB when it is the only previous frame's feature). Which operation it is was not found.
+
+With the earlier activation and all the rest as it is, the pictures are 61 to 63 dB from the 32-lane stages' (the harness's scene:
+67 to 77).
+
+Against the pictures of an RTX 5070 Ti (DLSS 310.9.16) for two recorded Cyberpunk 2077 sequences, 48 frames each,
+1706x960 -> 2560x1440, mean PSNR of the tone-mapped pictures in dB:
+
+| | first | second |
+|---|---:|---:|
+| HIP layers, before | 61.98 | 60.21 |
+| 32-lane exact stages, before | 61.99 | 60.20 |
+| **exact** | **62.10** | **60.43** |
+| `Speed = fast` | 61.79 | 60.05 |
+
 ## First version (2026-10-23)
 
 2026-10-23, RX 9070 XT, AMD D3D12 driver 32.0.32015. Replay runner `d4r-m-d3d12` on the Linux handoff's
@@ -114,7 +160,7 @@ Linux (250 W cap) 41 each. Compare timings at a matched thermal state. The Vulka
 the Windows driver even with the Linux package, so no same-machine Vulkan comparison exists. `M_EXACT=1` D3D12 is
 37.9 dB from ZLUDA on the capture, not byte-identical (not investigated here).
 
-## Preset L (2026-10-23)
+## Preset L, first version (2026-10-23)
 
 The same backend runs L's packages (`compile_m.py` on an L capture builds the DXIL too; offsets.bin `D4RL0002`):
 - input stage in two dispatches: `enc0_lf` (enc0_m.comp `L_FEATURES`: the 32 FP8 feature slots of every 8x8 block

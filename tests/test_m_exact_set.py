@@ -1,4 +1,4 @@
-"""Preset M's exact set for a 64-lane wave (RDNA 4 on Windows): its stages, and the waits that replace the barriers.
+"""Preset M's and L's exact set for a 64-lane wave (RDNA 4 on Windows): its stages, and the waits that replace the barriers.
 
 A wait for a block that never runs, or that is dispatched later, ends at its limit: 26 ms and wrong pixels. The conditions
 are taken from the runtime's and the shaders' own text and tried for every kind of size."""
@@ -36,27 +36,52 @@ class StageTests(unittest.TestCase):
     def test_every_stage_the_runtime_asks_for(self):
         import compile_m
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
-        tail = ['dec0_m', 'post_m', 'post_m_q', 'post_m_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-        expected = [f'{s}_x64{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64_half_chain', 'enc0_m_x64'] + \
-            [f'{s}_x64{v}' for s in tail for v in ('', '_turns')]
-        stages = compile_m.exact_dxil_stages(['-DLDR=1'])
+        for preset_l, p, single, own in ((False, 'm', ['enc0_m'], ['dec0_m']), (True, 'l', ['enc0_l', 'dec0_l'], [])):
+            tail = own + [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
+            expected = [f'{s}_x64{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64_half_chain'] + [f'{s}_x64' for s in single] + \
+                [f'{s}_x64{v}' for s in tail for v in ('', '_turns')]
+            self.check(compile_m.exact_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
+
+    def test_every_stage_of_the_fast_set(self):
+        import compile_m
+        layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
+        for preset_l, p in ((False, 'm'), (True, 'l')):
+            tail = [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
+            expected = [f'{s}{v}' for s in layers for v in ('', '_w64_chain')] + [f'enc0_{p}', f'dec0_{p}'] + \
+                [f'{s}{v}' for s in tail for v in ('', '_w64_turns')]
+            self.check(compile_m.fast_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
+
+    def check(self, stages, expected, preset_l):
         self.assertEqual(sorted(stem for stem, _, _ in stages), sorted(expected))
         for stem, source, flags in stages:
             self.assertTrue((ENGINE / 'd3d12' / source).exists(), source)
-            self.assertEqual('-DLDR=1' in flags, not stem.startswith('m_'), stem)
+            if not stem.startswith('dec0_'): self.assertEqual('-DLDR=1' in flags, not stem.startswith('m_'), stem)
             self.assertEqual('-DM_CHAIN=1' in flags, stem.endswith('_chain'), stem)
             self.assertEqual('-DROWS_FLOW=1' in flags, stem.endswith('_turns'), stem)
+            self.assertEqual('-DPRESET_L=1' in flags, preset_l and stem.startswith('post_'), stem)
+
+    def test_l_has_m_s_network(self):
+        import compile_m
+        for stages in (compile_m.exact_dxil_stages, compile_m.fast_dxil_stages):
+            m, l = ([s for s in stages([], preset_l) if s[0].startswith(('m_', 'down_m'))] for preset_l in (False, True))
+            self.assertEqual(m, l)
+        # its own blocks: 32 channels and two heads of pixels, 64 channels of tokens on the other side
+        for source in ('layer_x64.hlsl', 'layer_m64.hlsl'):
+            stages = compile_m.exact_dxil_stages([], True) if source == 'layer_x64.hlsl' else compile_m.fast_dxil_stages([], True)
+            kinds = {f for stem, s, flags in stages if stem.startswith(('enc0_l', 'dec0_l')) for f in flags if s == source}
+            self.assertEqual(kinds, {'-DC=32', '-DNH=2', '-DXC=64', '-DKIND=3', '-DKIND=4'})
 
     def test_other_builds_have_none(self):
         import compile_m
         for exact, variables in ((False, {}), (True, {'M_EXACT64_SET': '0'})):
             with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_m, 'EXACT', exact), \
                     unittest.mock.patch.dict(os.environ, variables), unittest.mock.patch.object(compile_m.shader_pool, 'run') as run:
-                stale = Path(tmp) / 'down_m_x64.dxil'
-                stale.write_bytes(b'')
-                compile_m.compile_exact_dxil(Path(tmp), [], 'dxc')
-                self.assertFalse(stale.exists())
-                run.assert_not_called()
+                for preset_l in (False, True):
+                    stale = Path(tmp) / 'down_m_x64.dxil'
+                    stale.write_bytes(b'')
+                    compile_m.compile_exact_dxil(Path(tmp), [], 'dxc', preset_l)
+                    self.assertFalse(stale.exists())
+                    run.assert_not_called()
 
 
 LAYERS = r"""
@@ -131,6 +156,7 @@ struct Engine {
     Model model; uint32_t rh, gridH, hh, oh; struct { float hi2rnd[2]; } post;
 @RINGS@
     std::vector<Dispatch> order;
+    bool expand = true;             // preset L's expansion is not one of the turns
     void takeTurns(int post, int down) {
         const int expandTable = 0, postTable = 1, downTable = 2;
         @TOTALS@
@@ -174,13 +200,13 @@ bool size(uint32_t oh, uint32_t rh, int tile, uint32_t grid) {
         if (d.stage == 1 && (d.from % 2 || d.to % 2)) return bad("half a pair of rows", 1, d.from);
         for (uint32_t r = d.from; r < d.to; ++r) { if (int(r) >= total[d.stage] || at[d.stage][r] >= 0) return bad("a row twice or too many", d.stage, r); at[d.stage][r] = int(i); }
     }
-    for (int s = 0; s < 3; ++s) for (int r = 0; r < total[s]; ++r) if (at[s][r] < 0) return bad("a row that does not run", s, r);
+    for (int s = !e.expand; s < 3; ++s) for (int r = 0; r < total[s]; ++r) if (at[s][r] < 0) return bad("a row that does not run", s, r);
     turn.texelRows = ring[0] - 1; turn.packedRows = ring[1] - 1;
     // the picture rows that a row of blocks reads: the reconstruction's texels, the downsample's packed pixels
     const auto texels = [&](int row) { const int y = int(e.post.hi2rnd[1] * float(8 * row)) - 2; return int2{max(y, 0), min(y + tile - 1, int(rh) - 1)}; };
     const auto packed = [&](int row) { const int y = 12 * row - 2; return int2{max(y, 0), min(y + 15, int(hh) - 1)}; };
     const auto waited = [&](int stage, int row) { for (const auto& w : waits) if (w.stage == stage && row >= w.first && row <= w.last) return true; return false; };
-    for (int s = 0; s < 3; ++s) for (int r = 0; r < total[s]; ++r) for (float round : {-1e9f, 0.f, 1e9f}) {
+    for (int s = !e.expand; s < 3; ++s) for (int r = 0; r < total[s]; ++r) for (float round : {-1e9f, 0.f, 1e9f}) {
         if (s && round) continue;
         const uint3 group{0, unsigned(r), 0}; const int2 hi{0, int(hh)};
         waits.clear();
@@ -193,7 +219,7 @@ bool size(uint32_t oh, uint32_t rh, int tile, uint32_t grid) {
             if (at[w.stage][k] >= at[s][r]) return bad("a wait for a later row", s, r);
         }
         // what it reads has been written
-        if (s == 1) { const auto t = texels(r); for (int y = t.x; y <= t.y; ++y) if (!waited(0, y / 8)) return bad("reads texels that it does not wait for", s, r); }
+        if (s == 1 && e.expand) { const auto t = texels(r); for (int y = t.x; y <= t.y; ++y) if (!waited(0, y / 8)) return bad("reads texels that it does not wait for", s, r); }
         if (s == 2) { const auto t = packed(r); for (int y = t.x; y <= t.y; ++y) if (!waited(1, y / 8)) return bad("reads pixels that it does not wait for", s, r); }
         // what it writes over has been read
         if (s < 2) {
@@ -209,11 +235,13 @@ bool size(uint32_t oh, uint32_t rh, int tile, uint32_t grid) {
     return true;
 }
 int main() {
+    for (bool expand : {false, true}) { e.expand = expand;
     for (uint32_t oh = 32; oh <= 8192; oh += oh < 400 ? 7 : oh < 2200 ? 29 : 509)       // (odd ones too)
         for (uint32_t rh = max(oh / 4, 1u); rh <= oh; rh += 1 + (oh - oh / 4) / 31)
-            for (int tile : {7, 9}) for (uint32_t grid : {rh, (rh + oh) / 2, oh}) if (!size(oh, rh, tile, grid)) return 1;
+            for (int tile : {7, 8, 9, 10}) for (uint32_t grid : {rh, (rh + oh) / 2, oh}) if (!size(oh, rh, tile, grid)) return 1;
     for (uint32_t oh : {720u, 1080u, 1440u, 1600u, 2160u})        // and every render height of the usual outputs
         for (uint32_t rh = oh / 3; rh <= oh; ++rh) if (!size(oh, rh, 9, rh) || !size(oh, rh, 9, oh)) return 1;
+    }
     std::printf("%ld\n", checked);
 }
 """
@@ -246,7 +274,8 @@ class WaitTests(unittest.TestCase):
                    .replace('@TOTALS@', line(turns, 'const UINT expandRows'))
                    .replace('@ORDER@', between(turns, '        uint32_t expanded = 0;', '        D3D12_RESOURCE_BARRIER'))
                    .replace('@EXPAND_GONE@', line(FRONT, 'const int gone')).replace('@EXPAND_WAIT@', line(FRONT, 'rowsWait('))
-                   .replace('@POST_WAITS@', between(POST, 'const int gone', '        DeviceMemoryBarrier'))
+                   .replace('@POST_WAITS@', between(POST, 'const int gone', '        DeviceMemoryBarrier')
+                            .replace('#if !PRESET_L', 'if (e.expand)').replace('#endif', ''))
                    .replace('@DOWN_WAIT@', line(DOWN, 'rowsWait(')), 1000000)
 
 

@@ -1,4 +1,4 @@
-// The output image of preset M's downsample on D3D12 (down_m64.hlsl, down_x64.hlsl)
+// The output image of preset M's and L's downsample on D3D12 (down_m64.hlsl, down_x64.hlsl)
 #if OUTPUT_E5B9G9R9
 RWTexture2D<uint> outImg : register(u2);        // copied raw into the R9G9B9E5 output (runtime_m_d3d12.cpp)
 // ../output_store.glsl: rounded to nearest; NaN and negative values store zero, overflow the maximum

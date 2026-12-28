@@ -26,7 +26,7 @@ public:
     bool isFast() const;             // the fast set, [DLSS] Speed = fast (*_w64.dxil)
     bool has64Lanes() const;         // that or the exact set for a 64-lane wave (*_x64.dxil): RDNA 4
     bool hasDisplayMotion() const;
-    bool hasOrigins() const;         // MFrameSettings' origins: preset M's sets for a 64-lane wave
+    bool hasOrigins() const;         // MFrameSettings' origins: the sets for a 64-lane wave
     bool hasRgb10Output() const;
 private:
     struct Impl;

@@ -1,7 +1,7 @@
-// Preset M's network on AMD's D3D12 driver with one 64-lane wave per block of 8x8 tokens (four 4x4 windows):
+// Preset M's and L's network on AMD's D3D12 driver with one 64-lane wave per block of 8x8 tokens (four 4x4 windows):
 // ../layer_m64.comp with M_FAST (f32 sums, no binary16 rounding between the products). See there for the algorithm and
-// w64.hlsli for the matrices. KIND 0 plain, 1 encoder with the 2x2 patch merge, 2 decoder with the patch expand and skip;
-// bindings, parameter block and weights: layer_m.hlsl.
+// w64.hlsli for the matrices. KIND 0 plain, 1 encoder with the 2x2 patch merge, 2 decoder with the patch expand and skip,
+// 3 and 4 preset L's stages before and behind that network (layer_x64.hlsl); bindings, parameter block and weights: layer_m.hlsl.
 #ifndef C
 #define C 64
 #endif
@@ -20,10 +20,35 @@
 #ifndef HEAD_STEPS
 #define HEAD_STEPS 1
 #endif
-#if KIND > 2
-#error layer_m64.hlsl: KIND 0 - 2 (preset M's layers)
+#if KIND > 4
+#error layer_m64.hlsl: KIND 0 - 4
 #endif
+#define MERGE (KIND == 1 || KIND == 3)
+#define EXPAND (KIND == 2 || KIND == 4)
+#if KIND == 3
+// the input stage's registers 0 - 13 and its features (gather64); its weights, tokens and main are preset M's and go unused
+#define STAGE 0
+#define w8 featureW8
+#define w16 featureW16
+#define NT featureNT
+#define SM featureSM
+#define main featureMain
+#include "front_m64.hlsl"
+#undef w8
+#undef w16
+#undef NT
+#undef SM
+#undef main
+#else
 #include "w64.hlsli"
+#endif
+#if KIND == 3
+ByteAddressBuffer prm : register(t14);
+ByteAddressBuffer w8 : register(t15);
+ByteAddressBuffer w16 : register(t16);
+RWByteAddressBuffer out0 : register(u19);
+RWByteAddressBuffer out1 : register(u20);
+#else
 ByteAddressBuffer prm : register(t0);
 #ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
 ByteAddressBuffer w8 : register(t1);
@@ -46,11 +71,21 @@ ByteAddressBuffer skb : register(t4);
 RWByteAddressBuffer out0 : register(u5);
 RWByteAddressBuffer out1 : register(u6);
 #endif
+#endif
+#if KIND == 4
+struct HeadParams { int2 size; int tokW; uint reset; float2 rndOffs, rnd2hi, hiSize, histOffs; float sigma, rho; float2 renderInv; };
+ByteAddressBuffer headParams : register(t7);
+RWTexture2D<float4> featOut : register(u8);
+RWTexture2D<float4> gateOut : register(u9);
+RWTexture2D<float4> mixOut : register(u10);
+#include "head_m64.hlsli"
+#endif
 #define HOLD_IN out0
 static const uint UC = uint(C), NT = uint(C) / 16u, UXC = uint(XC), LT = uint(XC) / 16u;
 // Where a weight sits in the layer's pack (test_m.py pack_layer; ../layer_m64.comp): FP8 in bytes, binary16 in values
 static const uint HB = 32u * uint(NH) * UC, MB = 3u * HB, EB = MB + 8u * UC * UC;
 static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 64u * UC;
+static const uint FB = EB + 4u * UC * UXC, FB16 = EB16 + 16u * UXC;     // the embedding's two matrices, and their biases
 #define TILE(rw, base, ks, stride, noff) w8.Load((rw) + ((base) + 256u * ((ks) * (uint(stride) / 16u) + (noff))))
 float4 half4_(uint2 v) { return float4(unhalf(v.x), unhalf(v.y)); }
 float4 vec(uint at) { return min(half4_(w16.Load2(2u * cb + 2u * at)), 1e4); }        // a vector's values cb ... cb + 3 (min: or the driver converts them again for each window)
@@ -66,6 +101,11 @@ float norm(float4 x[NT])
 uint normed(float4 x, float r, float4 g) { return q8(x * (r * g)); }
 #if KIND != 0
 groupshared uint SM[16 * C];        // KIND 2: the expanded tokens; 1: the block's output as 16 merged tokens of 4C channels
+#endif
+#if KIND == 3
+groupshared uint FE[64 * 5];        // the pixels' features, without those that are always zero (gather64)
+#elif KIND == 4
+groupshared uint HO[64 * C / 2];    // the block's output in binary16 pairs, a row of the block after the other
 #endif
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
@@ -96,8 +136,37 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
     float4 RES[4][NT];                          // the residual stream: rows are channels, columns tokens
     uint H1[4][NT];                             // the normalised tokens, the K operand of every product
+#if KIND == 3
+    // ------------------------------------------------------------ the features of the block's pixels, one a lane, and their
+    // embedding: 32 values, 32 hidden ones that are not negative, the block's input
+    float4 X32[4][NT];
+    {
+        p = params.Load<InputParams>(0u);
+        uint o[5];
+        gather64(8 * int2(group.xy) - p.shift + int2(lane & 7u, lane >> 3), o);
+        FOR(i, 5) FE[lane * 5u + i] = o[i];
+    }
+    WAVE_SYNC
+    {
+        uint e1[2][2], e2[NT][2];
+        float4 b1[2], b2[NT];
+        FOR(m, 2) { b1[m] = vecAt(2u * cb, FB16 + 16u * m); FOR(k, 2) e1[m][k] = TILE(RW, FB, k, 32, m); }
+        FOR(n, NT) { b2[n] = vecAt(2u * cb, FB16 + 512u + 16u * n); FOR(k, 2) e2[n][k] = TILE(RW, FB + 1024u, k, C, n); }
+        const uint q = cb >> 2;
+        FOR(w, 4)
+        {
+            // the slots 8 - 31 are two values and two zeros in turn
+            const uint f = (BYR(w) * 8u + BXR(w)) * 5u, u = FE[f + min(q, 2u)], v = FE[f + 3u + (q >> 1)];
+            const uint lo = q < 2u ? u : q == 2u ? u & 0xffffu : u >> 16, hi = (q & 1u) != 0u ? v >> 16 : v & 0xffffu;
+            uint h[2];
+            FOR(m, 2) h[m] = q8sat(max(k32(b1[m], e1[m][0], lo, e1[m][1], hi), 0.0));
+            FOR(n, NT) X32[w][n] = k32(b2[n], e2[n][0], h[0], e2[n][1], h[1]);
+        }
+    }
+#else
     uint X8[4][NT];                             // the block's input as it is stored, one term or two
-#if KIND == 2
+#endif
+#if EXPAND
     uint S8[4][NT];
     // ------------------------------------------------------------ patch expand: x0 = q8(E) + skip
     {
@@ -124,7 +193,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const uint e = ((BYR(w) >> 1) * 4u + (BXR(w) >> 1)) * UC + ((BYR(w) & 1u) * 2u + (BXR(w) & 1u)) * (UC / 4u) + cb / 4u;
         FOR(n, NT) { X8[w][n] = SM[e + 4u * n]; S8[w][n] = skb.Load(at[w] + 16u * n); }
     }
-#else
+#elif KIND != 3
     FOR(w, 4) FOR(n, NT) X8[w][n] = inb.Load(at[w] + 16u * n);
 #endif
     // ------------------------------------------------------------ norm 1
@@ -136,8 +205,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             float4 x[NT];
             FOR(n, NT)
             {
+#if KIND == 3
+                x[n] = X32[w][n];
+#else
                 x[n] = e4(X8[w][n]);
-#if KIND == 2
+#endif
+#if EXPAND
                 x[n] += e4(S8[w][n]);
 #endif
             }
@@ -245,6 +318,33 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             }
         }
     }
+#if KIND == 4
+    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane
+    FOR(w, 4) FOR(n, NT)
+    {
+        const uint2 v = h4(RES[w][n] * (1.0 / ACT_SCALE));
+        const uint o = (BYR(w) * 8u + BXR(w)) * (UC / 2u) + 8u * n + (cb >> 1);
+        HO[o] = v.x; HO[o + 1u] = v.y;
+    }
+    WAVE_SYNC
+    {
+        const HeadParams d = headParams.Load<HeadParams>(0u);
+        const int2 pix = int2(X0, Y0) + int2(lane & 7u, lane >> 3);
+        const float K = 1.442695;
+#define HEAD(c) f16tof32(HO[lane * (UC / 2u) + (c) / 2u] >> (16u * ((c) & 1u)))
+        // (../l_head.glsl: gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9)
+        const float3 gates = 1.0 / (exp2(float3(HEAD(0u), HEAD(1u), HEAD(12u)) * -K) + 1.0), m = float3(HEAD(13u), HEAD(16u), HEAD(17u));
+        const float3 ex = exp2((m - max(max(m.x, m.y), m.z)) * K);
+        const float2 mix2 = ex.xy * (1.0 / (ex.x + ex.y + ex.z)), dev = rsqrt(exp2(float2(HEAD(20u), HEAD(21u)) * -K) + 1.0);
+        const float rho01 = 1.0 / (exp2(HEAD(24u) * (d.rho * -2.0 * K)) + 1.0);
+        const float4 feature = mad(1.0 / (exp2(float4(HEAD(4u), HEAD(5u), HEAD(8u), HEAD(9u)) * (2.0 * K)) + 1.0), -2.0, 1.0);
+        [branch] if (pix.x >= 0 && pix.y >= 0 && pix.x < d.size.x && pix.y < d.size.y)
+        {
+            STORE_HEAD(pix, gates, mix2, dev, rho01)
+            featOut[pix] = feature;
+        }
+    }
+#else
     // ------------------------------------------------------------ the block output, FP8
     FOR(w, 4)
     {
@@ -256,12 +356,13 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             FOR(n, NT) y[n] = pinned(y[n]);
             if (inside[w]) FOR(n, NT) out0.Store(at[w] + 16u * n, y[n]);
         }
-#if KIND == 1
+#if MERGE
         const uint g = ((BYR(w) >> 1) * 4u + (BXR(w) >> 1)) * UC + ((BYR(w) & 1u) * 2u + (BXR(w) & 1u)) * (UC / 4u) + cb / 4u;
         FOR(n, NT) SM[g + 4u * n] = y[n];
 #endif
     }
-#if KIND == 1
+#endif
+#if MERGE
     // ------------------------------------------------------------ patch merge: 2x2 tokens (4C) -> XC, half resolution
     WAVE_SYNC
     {

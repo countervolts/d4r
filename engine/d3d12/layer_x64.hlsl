@@ -1,7 +1,8 @@
-// layer_m64.hlsl with every rounding that NVIDIA's code has: preset M's network with one 64-lane wave per block of 8x8 tokens
+// layer_m64.hlsl with every rounding that NVIDIA's code has: preset M's and L's network with one 64-lane wave per block of 8x8 tokens
 // (four 4x4 windows), the same bits as NVIDIA's. See there for the algorithm and w64.hlsli for the arithmetic. KIND 0 plain,
-// 1 encoder with the 2x2 patch merge, 2 decoder with the patch expand and skip; bindings, parameter block and weights:
-// layer_m.hlsl.
+// 1 encoder with the 2x2 patch merge, 2 decoder with the patch expand and skip; 3 and 4 are preset L's stages before and behind
+// that network, blocks of 8x8 pixels: 3 an encoder of the pixels' features (front_x64.hlsl's) after an embedding, 4 a decoder
+// with the reconstruction's inputs of a pixel in place of its output. Bindings, parameter block and weights: layer_m.hlsl.
 #define ROUNDED 1
 #ifndef C
 #define C 64
@@ -24,11 +25,34 @@
 #ifndef BLOCK_H
 #define BLOCK_H 8            // rows of tokens in a wave's block: 8 (four windows), or 4 (two) for twice as many waves of half the length
 #endif
-#if KIND > 2 || (BLOCK_H != 8 && KIND != 0)
-#error layer_x64.hlsl: KIND 0 - 2 (preset M's layers), two windows a wave only without a merge or an expansion
+#if KIND > 4 || (BLOCK_H != 8 && KIND != 0)
+#error layer_x64.hlsl: KIND 0 - 4, two windows a wave only without a merge or an expansion
 #endif
+#define MERGE (KIND == 1 || KIND == 3)
+#define EXPAND (KIND == 2 || KIND == 4)
 #define WN (uint(BLOCK_H) / 2u)
+#if KIND == 3
+// the input stage's registers 0 - 13 and its gather(); its weights, tokens and main are preset M's and go unused
+#define STAGE 0
+#define w8 featureW8
+#define w16 featureW16
+#define SM featureSM
+#define main featureMain
+#include "front_x64.hlsl"
+#undef w8
+#undef w16
+#undef SM
+#undef main
+#else
 #include "w64.hlsli"
+#endif
+#if KIND == 3
+ByteAddressBuffer prm : register(t14);
+ByteAddressBuffer w8 : register(t15);
+ByteAddressBuffer w16 : register(t16);
+RWByteAddressBuffer out0 : register(u19);
+RWByteAddressBuffer out1 : register(u20);
+#else
 ByteAddressBuffer prm : register(t0);
 #ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
 ByteAddressBuffer w8 : register(t1);
@@ -52,11 +76,22 @@ ByteAddressBuffer skb : register(t4);
 RWByteAddressBuffer out0 : register(u5);
 RWByteAddressBuffer out1 : register(u6);
 #endif
+#endif
+#if KIND == 4
+#include "exact_m.hlsli"
+struct HeadParams { int2 size; int tokW; uint reset; float2 rndOffs, rnd2hi, hiSize, histOffs; float sigma, rho; float2 renderInv; };
+ByteAddressBuffer headParams : register(t7);
+RWTexture2D<float4> featOut : register(u8);     // rgba8 snorm
+RWTexture2D<float4> gateOut : register(u9);     // rgba8
+RWTexture2D<float4> mixOut : register(u10);     // rgba8
+RWTexture2D<float4> covOut : register(u11);     // rgba16f
+#endif
 #define HOLD_IN out0
 static const uint UC = uint(C), NT = uint(C) / 16u, UXC = uint(XC), LT = uint(XC) / 16u;
 // Where a weight sits in the layer's pack (test_m.py pack_layer; ../layer_m64.comp): FP8 in bytes, binary16 in values
 static const uint HB = 32u * uint(NH) * UC, MB = 3u * HB, EB = MB + 8u * UC * UC;
 static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 64u * UC;
+static const uint FB = EB + 4u * UC * UXC, FB16 = EB16 + 16u * UXC;     // the embedding's two matrices, and their biases
 #define TILE(rw, base, ks, stride, noff) w8.Load((rw) + ((base) + 256u * ((ks) * (uint(stride) / 16u) + (noff))))
 float4 half4_(uint2 v) { return float4(unhalf(v.x), unhalf(v.y)); }
 float4 vec(uint at) { return min(half4_(w16.Load2(2u * cb + 2u * at)), 1e4); }        // a vector's values cb ... cb + 3 (min: or the driver converts them again for each window)
@@ -97,6 +132,23 @@ uint normed(uint2 x, uint r, uint2 g) { return q8(f32(mul16(x, mulr16(g, uint2(r
 #if KIND != 0
 groupshared uint SM[16 * C];        // KIND 2: the expanded tokens; 1: the block's output as 16 merged tokens of 4C channels
 #endif
+#if KIND == 3
+groupshared uint FE[64 * 5];        // the pixels' features, without those that are always zero (gather)
+#elif KIND == 4
+groupshared uint HO[64 * C / 2];    // the block's output in binary16 pairs, a row of the block after the other
+// NVIDIA's f32 activations of the head (../l_head.glsl): a sigmoid rounded to binary16; a tanh, a polynomial below 0.6
+float4 sigmoid(float4 v) { return f32(h4(1.0 / (exp2(v * -1.442695) + 1.0))); }
+float4 tanhL(float4 t)
+{
+    const float4 m = abs(t), s = MUL(t, t);
+    const float4 big = select(m >= 9.0109138, 1.0, mad(1.0 / (exp2(m * 2.88539) + 1.0), -2.0, 1.0));
+    const float4 near = mad(mad(mad(mad(mad(0.01573968306183815, s, -0.05230396240949631), s, 0.13315297663211823), s, -0.33332768082618713), s, 0.0), t, t);
+    return select(m >= 0.6, select(t < 0.0, -big, big), near);
+}
+// values as 8-bit images keep them, rounded half away from zero
+float3 unorm8(float3 v) { return floor(ADD(MUL(saturate(v), 255.0), 0.5)) * (1.0 / 255.0); }
+float4 snorm8(float4 v) { return sign(v) * floor(ADD(MUL(min(abs(v), 1.0), 127.0), 0.5)) * (1.0 / 127.0); }
+#endif
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
@@ -129,8 +181,38 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // the driver copies the four values of a matrix out of its registers and back at every turn of the loops
     float4 RES[WN][NT];
     uint H1[WN][NT];                            // the normalised tokens, the K operand of every product
+#if KIND == 3
+    // ------------------------------------------------------------ the features of the block's pixels, one a lane, and their
+    // embedding: 32 values, 32 hidden ones that are not negative, the block's input
+    uint2 X16[WN][NT];
+    {
+        p = params.Load<InputParams>(0u);
+        const uint px = lane & 7u, py = lane >> 3;
+        uint o[5];
+        gather(8 * int2(group.xy) - p.shift + int2(px, py), py, o);
+        FOR(i, 5) FE[lane * 5u + i] = o[i];
+    }
+    WAVE_SYNC
+    {
+        uint e1[2][2], e2[NT][2];
+        float4 b1[2], b2[NT];
+        FOR(m, 2) { b1[m] = vecAt(2u * cb, FB16 + 16u * m); FOR(k, 2) e1[m][k] = TILE(RW, FB, k, 32, m); }
+        FOR(n, NT) { b2[n] = vecAt(2u * cb, FB16 + 512u + 16u * n); FOR(k, 2) e2[n][k] = TILE(RW, FB + 1024u, k, C, n); }
+        const uint q = cb >> 2;
+        FOR(w, WN)
+        {
+            // the slots 8 - 31 are two values and two zeros in turn
+            const uint f = (BYR(w) * 8u + BXR(w)) * 5u, u = FE[f + min(q, 2u)], v = FE[f + 3u + (q >> 1)];
+            const uint lo = q < 2u ? u : q == 2u ? u & 0xffffu : u >> 16, hi = (q & 1u) != 0u ? v >> 16 : v & 0xffffu;
+            uint h[2];
+            FOR(m, 2) h[m] = q8sat(max(r16(k32(b1[m], e1[m][0], lo, e1[m][1], hi)), 0.0));
+            FOR(n, NT) X16[w][n] = h4(k32(b2[n], e2[n][0], h[0], e2[n][1], h[1]));
+        }
+    }
+#else
     uint X8[WN][NT];                            // the block's input as it is stored, one term or two
-#if KIND == 2
+#endif
+#if EXPAND
     uint S8[WN][NT];
     // ------------------------------------------------------------ patch expand: x0 = q8(E) + skip
     {
@@ -159,7 +241,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const uint e = ((BYR(w) >> 1) * 4u + (BXR(w) >> 1)) * UC + ((BYR(w) & 1u) * 2u + (BXR(w) & 1u)) * (UC / 4u) + cb / 4u;
         FOR(n, NT) { X8[w][n] = SM[e + 4u * n]; S8[w][n] = skb.Load(at[w] + 16u * n); }
     }
-#else
+#elif KIND != 3
     FOR(w, WN) FOR(n, NT) X8[w][n] = inb.Load(at[w] + 16u * n);
 #endif
     // ------------------------------------------------------------ norm 1
@@ -168,12 +250,14 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         FOR(n, NT) { gain[n] = raw(16u * n); off[n] = raw(UC + 16u * n); }
         uint2 x[WN][NT];
         uint r[WN];
-#if KIND == 2
+#if EXPAND
         FOR(w, WN) FOR(n, NT) x[w][n] = h4(e4(X8[w][n]) + e4(S8[w][n]));
+#elif KIND == 3
+        FOR(w, WN) FOR(n, NT) x[w][n] = X16[w][n];
 #else
         FOR(w, WN) FOR(n, NT) x[w][n] = pack16(e4(X8[w][n]));
 #endif
-        norms(x, KIND != 2, r);
+        norms(x, KIND < 2, r);
         FOR(w1, WN) FOR(n, NT) { RES[w1][n] = sum32(x[w1][n], off[n]); H1[w1][n] = normed(x[w1][n], r[w1], gain[n]); }
     }
     // ------------------------------------------------------------ attention, one head at a time: the queries of the four
@@ -298,6 +382,34 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             }
         }
     }
+#if KIND == 4
+    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane
+    FOR(w, WN) FOR(n, NT)
+    {
+        const uint2 v = h4(RES[w][n]);
+        const uint o = (BYR(w) * 8u + BXR(w)) * (UC / 2u) + 8u * n + (cb >> 1);
+        HO[o] = v.x; HO[o + 1u] = v.y;
+    }
+    WAVE_SYNC
+    {
+        const HeadParams d = headParams.Load<HeadParams>(0u);
+        const int2 pix = int2(X0, Y0) + int2(lane & 7u, lane >> 3);
+#define HEAD(c) f16tof32(HO[lane * (UC / 2u) + (c) / 2u] >> (16u * ((c) & 1u)))
+        // (../l_head.glsl: gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9)
+        const float4 s = sigmoid(float4(HEAD(0u), HEAD(1u), HEAD(12u), clamp(HEAD(20u), -20.0, 20.0)));
+        const float a = MUL(d.sigma, s.w), b = MUL(d.sigma, sigmoid(clamp(HEAD(21u), -20.0, 20.0).xxxx).x);
+        const float3 m = float3(HEAD(13u), HEAD(16u), HEAD(17u)), ex = exp2(ADD(m, -max(max(m.x, m.y), m.z)) * 1.442695);
+        const float4 feature = tanhL(float4(HEAD(4u), HEAD(5u), HEAD(8u), HEAD(9u)));
+        const float corr = tanhL(MUL(HEAD(24u), d.rho).xxxx).x;
+        [branch] if (pix.x >= 0 && pix.y >= 0 && pix.x < d.size.x && pix.y < d.size.y)
+        {
+            gateOut[pix] = float4(unorm8(s.xyz), 0.0);
+            mixOut[pix] = float4(unorm8(ex * (1.0 / ADD(ex.z, ADD(ex.x, ex.y)))), 0.0);
+            covOut[pix] = float4(a * a, b * b, MUL(a, b) * corr, 0.0);
+            featOut[pix] = snorm8(feature);
+        }
+    }
+#else
     // ------------------------------------------------------------ the block output, FP8
     FOR(w, WN)
     {
@@ -309,12 +421,13 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             FOR(n, NT) y[n] = pinned(y[n]);
             if (inside[w]) FOR(n, NT) out0.Store(at[w] + 16u * n, y[n]);
         }
-#if KIND == 1
+#if MERGE
         const uint g = ((BYR(w) >> 1) * 4u + (BXR(w) >> 1)) * UC + ((BYR(w) & 1u) * 2u + (BXR(w) & 1u)) * (UC / 4u) + cb / 4u;
         FOR(n, NT) SM[g + 4u * n] = y[n];
 #endif
     }
-#if KIND == 1
+#endif
+#if MERGE
     // ------------------------------------------------------------ patch merge: 2x2 tokens (4C) -> XC, half resolution
     WAVE_SYNC
     {

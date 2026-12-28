@@ -1926,7 +1926,7 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
             (createOutWidth % 2 != 0 || createOutHeight % 2 != 0 || createWidth < 64 || createHeight < 64))
         {
             const d4r::dx::MModel* const model = native_engine_m(ldrFeature, feature->preset == 12);
-            if (model == nullptr || !model->has64Lanes())
+            if (model == nullptr || model->isPresetL() || !model->has64Lanes())
             {
                 logf("native D3D12: %ux%u -> %ux%u is no size for preset %c; the feature runs K", createWidth, createHeight,
                      createOutWidth, createOutHeight, feature->preset == 12 ? 'L' : 'M');

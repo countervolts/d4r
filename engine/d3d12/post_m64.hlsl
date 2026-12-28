@@ -1,8 +1,9 @@
-// ../post_m64.comp for AMD's D3D12 driver: preset M's reconstruction for a 64-lane wave, a lane two pixels of a column.
+// ../post_m64.comp for AMD's D3D12 driver: preset M's and L's reconstruction for a 64-lane wave, a lane two pixels of a column.
 // That file describes the method. Against it:
 //   - the driver truncates f32 to binary16 in casts: a texel's values get half a place first, and its weight is truncated
 //     before it is added to the weights' sum, so that sum and colours have the same weights. The history's store truncates
 //     as well, and must: so does the exact set's, and rounded to nearest the picture settles 0.7% brighter in 100 frames;
+//   - PRESET_L is preset L's, as there;
 //   - the picture goes to a buffer (PostParams.hiSize.x words a row), as on Vulkan, where the exact set has an image.
 struct PostParams {
     int2 colOrigin, hiSize, rndSize;
@@ -18,6 +19,10 @@ struct PostParams {
 #ifndef DISPLAY_MV
 #define DISPLAY_MV 1
 #endif
+#ifndef PRESET_L
+#define PRESET_L 0
+#endif
+#define TAPS (PRESET_L ? 4u : 3u)       // texels each way under a pixel's Gaussians
 #ifndef LDR
 #define LDR 0
 #endif
@@ -126,7 +131,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    // y0 is even; the odd row takes the even row's three texel rows, as in NVIDIA's kernel
+    // y0 is even; the odd row takes the even row's texel rows, as in NVIDIA's kernel
     const int y0 = 2 * gid.y;
     const float2 posx = mad(float2(gid.x, y0) + 0.5, p.hi2rnd, p.rndOffs);
     const float posy[2] = {posx.y, mad(float(y0) + 1.5, p.hi2rnd.y, p.rndOffs.y)};
@@ -136,10 +141,10 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
     const uint k0 = uint(first.y * TILE_W + first.x) & 0xffu;
     float16_t4 s0[2] = {(float16_t4)0, (float16_t4)0}, s1[2] = {(float16_t4)0, (float16_t4)0};
     float W[2] = {0.0, 0.0};
-    [unroll] for (uint i = 0u; i < 3u; ++i)
+    [unroll] for (uint i = 0u; i < TAPS; ++i)
     {
         const float dx = d0.x + (float(i) - 1.0), sq = dx * dx;
-        [unroll] for (uint j = 0u; j < 3u; ++j)
+        [unroll] for (uint j = 0u; j < TAPS; ++j)
         {
             const uint k = k0 + (j * TILE_W + i);
             const float16_t4 t0 = halves(TA[k]), t1 = halves(TB[k]);
@@ -202,23 +207,33 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         const bool second = b2 > 0.0 && !displayMv && any(big != small);
         float3 h1 = history(q1, invSize), h2 = h1;
         [branch] if (second) h2 = history(q2, invSize);
+#if PRESET_L        // L blends in linear light
+        float seen = h1.z + h2.z;
+        h1 = unpack(h1); h2 = unpack(h2);
+#endif
         [branch] if (out1 || (second && out2))
         {
             float3 own = mapped(e2 * colorTex.Load(int3(p.colOrigin + clamp(near, 0, last), 0)).rgb);
-#if !LDR
+#if !LDR && !PRESET_L
             own = pack(max(own, 1e-4));
 #endif
             if (out1) h1 = own;
             if (second ? out2 : out1) h2 = own;
         }
         const float3 kept = mad(h2 - h1, b2, h1);
+#if PRESET_L
+        float3 hist = kept;
+        seen += kept.z;
+#else
+        const float seen = kept.z;
         float3 hist = unpack(kept);
+#endif
 #if !LDR
         hist = mad(hist, ratio, 1.0 - ratio);
 #endif
         const float3 lin = unpack(cur);
-        // this frame's colour where a motion vector is not a number. unpack makes a number of it, hence kept
-        if (!(abs(hist.x + hist.y + kept.z) < INF)) hist = lin;
+        // this frame's colour where a motion vector is not a number. unpack makes a number of it, hence seen
+        if (!(abs(hist.x + hist.y + seen) < INF)) hist = lin;
         const float g0 = saturate(p.gain * a1.y);
         const float2 gg = a1.zw * inv, gate = mad(g0, 1.0 - gg, gg);
         const float3 diff = lin - hist, outA = mad(diff, gate.x, hist), outB = mad(diff, gate.y, hist);

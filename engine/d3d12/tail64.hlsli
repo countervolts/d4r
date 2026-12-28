@@ -1,4 +1,4 @@
-// The last three stages of preset M's exact 64-lane set in turns on AMD's D3D12 driver, a few rows of blocks each and without a
+// The last three stages of preset M's and L's exact 64-lane set in turns on AMD's D3D12 driver, a few rows of blocks each and without a
 // barrier between them (runtime_m_d3d12.cpp takeTurns): the expansion writes render texels, the reconstruction reads them and
 // writes the packed picture, the downsample reads that. Both go through rings of a few hundred rows, which are written again
 // while they are still in the caches: as whole images they are 125 MB at 3840x2160 that go out to the memory and partly back.
