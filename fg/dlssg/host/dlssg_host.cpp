@@ -143,6 +143,10 @@ struct FgHandle
     NgxHandle* inner;
     int uiInputs = -1; // which of HUDLess / UI / UIAlpha the caller passed (bit mask); -1 before the first evaluate
     unsigned frames = ~0u; // DLSSG.MultiFrameCount of the last evaluate (generated frames per real frame)
+    bool stale = false;    // a real frame DLSS-G did not get through: its history misses that one (evalFg)
+    bool lost = false;     // no more frames are generated for the current real frame; the evaluates return lostResult
+    bool restart = false;  // the current real frame's evaluates run with DLSSG.Reset
+    NgxResult lostResult = 0;
 };
 std::map<const void*, FgHandle*> g_handles; // keyed by the public handle pointer
 
@@ -1296,6 +1300,94 @@ struct EvalFixup {
     }
 };
 
+// A frame that was not generated (DLSS-G refused the evaluate, or a kernel did not run) must not be shown: its texture
+// holds an older frame or half of one. Streamline drops a generated frame when DLSSG.OutputDisableInterpolation, a buffer
+// of the caller's, holds 1; DLSS-G writes it in the same list, so this comes after it. A caller without that buffer
+// (OptiScaler's flip meter) shows the texture, and nothing says that every caller reads the flag: the texture gets the
+// real frame as well. The inputs are in the states DLSS-G takes them in: the back buffer NON_PIXEL_SHADER_RESOURCE, the
+// outputs UNORDERED_ACCESS.
+// False: neither was possible.
+static bool showRealFrame(ID3D12GraphicsCommandList* cl, void* params)
+{
+    if (!cl || !params) return false;
+    bool safe = false;
+    auto barrier = [](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        return b;
+    };
+    const auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    ID3D12Resource* flag = nullptr;
+    ID3D12GraphicsCommandList2* cl2 = nullptr;
+    if (!failed(ms::getD3D12(params, "DLSSG.OutputDisableInterpolation", &flag)) && flag &&
+        flag->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        SUCCEEDED(cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void**)&cl2))) {
+        D3D12_RESOURCE_BARRIER b = barrier(flag, kWrite, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->ResourceBarrier(1, &b);
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER one{flag->GetGPUVirtualAddress(), 1};
+        cl2->WriteBufferImmediate(1, &one, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        cl->ResourceBarrier(1, &b);
+        cl2->Release();
+        safe = true;
+    }
+    ID3D12Resource* back = nullptr;
+    if (failed(ms::getD3D12(params, "DLSSG.Backbuffer", &back)) || !back) return safe;
+    const D3D12_RESOURCE_DESC from = back->GetDesc();
+    // DLSS-G's rectangles: base and size, the whole texture when they are not set
+    auto rect = [&](const std::string& what, const D3D12_RESOURCE_DESC& d) {
+        unsigned x = 0, y = 0, w = 0, h = 0;
+        ms::getU(params, (what + "SubrectBaseX").c_str(), &x);
+        ms::getU(params, (what + "SubrectBaseY").c_str(), &y);
+        ms::getU(params, (what + "SubrectWidth").c_str(), &w);
+        ms::getU(params, (what + "SubrectHeight").c_str(), &h);
+        x = std::min<unsigned>(x, (unsigned)d.Width), y = std::min<unsigned>(y, d.Height);
+        w = std::min<unsigned>(w ? w : ~0u, (unsigned)d.Width - x), h = std::min<unsigned>(h ? h : ~0u, d.Height - y);
+        return D3D12_BOX{x, y, 0, x + w, y + h, 1};
+    };
+    unsigned own = 0;   // (OptiScaler's flip meter sets BackbufferSubrect* only, see EvalFixup)
+    ms::getU(params, "DLSSG.InputBackbufferSubrectWidth", &own);
+    const D3D12_BOX source = rect(own ? "DLSSG.InputBackbuffer" : "DLSSG.Backbuffer", from);
+    // a copy takes formats of one family (typeless, unorm, srgb)
+    auto family = [](DXGI_FORMAT f) {
+        switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+        default: return f;
+        }
+    };
+    for (const char* output : {"DLSSG.OutputInterpolated", "DLSSG.OutputReal"}) {
+        ID3D12Resource* to = nullptr;
+        if (failed(ms::getD3D12(params, output, &to)) || !to || to == back) continue;
+        const D3D12_RESOURCE_DESC d = to->GetDesc();
+        if (d.Dimension != from.Dimension || family(d.Format) != family(from.Format) || d.SampleDesc.Count != from.SampleDesc.Count) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) logf("%s (format %u) cannot take the back buffer (format %u): only the flag is written",
+                                           output, (unsigned)d.Format, (unsigned)from.Format);
+            continue;
+        }
+        const D3D12_BOX target = rect(output, d);
+        D3D12_BOX box = source;
+        box.right = std::min(box.right, box.left + (target.right - target.left));
+        box.bottom = std::min(box.bottom, box.top + (target.bottom - target.top));
+        if (box.left >= box.right || box.top >= box.bottom) continue;
+        D3D12_RESOURCE_BARRIER b[2] = {barrier(back, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                       barrier(to, kWrite, D3D12_RESOURCE_STATE_COPY_DEST)};
+        cl->ResourceBarrier(2, b);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = to; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = back; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        cl->CopyTextureRegion(&dst, target.left, target.top, 0, &src, &box);
+        for (auto& t : b) std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        cl->ResourceBarrier(2, b);
+        safe |= !strcmp(output, "DLSSG.OutputInterpolated");
+    }
+    return safe;
+}
+
 static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params, void* cb)
 {
     using T = NgxResult (*)(void*, const NgxHandle*, void*, void*);
@@ -1364,12 +1456,44 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
         if (!bf) ms::getU(params, "DLSSG.BackbufferFormat", &bf);
         cux::noteEvalColorFormats(bf, hf);
     }
-    NgxResult r;
-    {
-        EvalFixup fixup(params, cl);
-        cux::FgScope scope(g_cubin ? list : nullptr);
-        r = f ? f(list, h->inner, params, cb) : kFail;
+    // After a frame that was not generated the rest of its real frame is not either (the later indices use what the first
+    // one computed), and the next one starts DLSS-G's history anew: without that it interpolates from the last real
+    // frame it saw, with motion vectors that reach back only one. DLSS-G shows the real frame for a reset itself.
+    if (idx <= 1) {
+        h->lost = false;
+        h->restart = h->stale;
+        h->stale = false;
     }
+    NgxResult r = h->lostResult;
+    if (!h->lost) {
+        unsigned reset = 0;
+        if (params && h->restart) {
+            ms::getU(params, "DLSSG.Reset", &reset);
+            ms::setU(params, "DLSSG.Reset", 1);
+        }
+        {
+            EvalFixup fixup(params, cl);
+            cux::FgScope scope(g_cubin ? list : nullptr);
+            r = f ? f(list, h->inner, params, cb) : kFail;
+        }
+        if (params && h->restart) ms::setU(params, "DLSSG.Reset", reset);
+        const bool skipped = g_cubin && cux::launchSkipped();
+        if (failed(r) || skipped) {
+            static std::atomic<unsigned> told{0};
+            if (told++ < 8)
+                logf("Evaluate(FG) #%llu (%u/%u): not generated (%s): the real frame is shown", (unsigned long long)n, idx, mfc,
+                     failed(r) ? "DLSS-G failed" : "a kernel did not run");
+            if (const char* kernel = skipped ? cux::unusableKernel() : nullptr) {
+                static std::atomic<bool> off{false};
+                if (!off.exchange(true))
+                    logf("Generated frames stay off: DLSS-G needs the kernel %s, which has no usable translation in KernelCache "
+                         "(another nvngx_dlssg.dll than the one set up, or an incomplete cache; set up frame generation again)", kernel);
+            }
+            h->lost = h->stale = true;
+            h->lostResult = r;
+        }
+    }
+    if (h->lost && !showRealFrame(cl, params) && !failed(r)) r = kFail;
     if (timed) {
         std::lock_guard<std::mutex> l(g_lock);
         g_timer.after(cl, n, idx, mfc);

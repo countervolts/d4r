@@ -5,6 +5,7 @@
 //
 // usage: d3d12_dlssg.exe HOST_DLL OUT_DIR [--w W --h H --rw RW --rh RH --frames N --mfc K --bench --direct|--compute]
 //        [--replay DIR [--replay-ui N] [--replay-repeat N] [--replay-pipe N]] [--lite] [--copyout]
+//        [--check [--fail-at F] [--frame-ms T]]
 //   writes OUT_DIR\f<N>_g<k>.ppm (generated), f<N>_real.ppm, f<N>_gt<k>.ppm (ground truth) for the last frame
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #include <windows.h>
@@ -543,7 +544,8 @@ int main(int argc, char** argv)
     freopen((out + "\\harness.log").c_str(), "w", stderr);
     setvbuf(stderr, nullptr, _IONBF, 0);
     uint32_t W = 2560, H = 1440, RW = 1280, RH = 720, frames = 8, mfc = 1;
-    bool bench = false, compute = false, pipe = false, copyout = false, lite = false, outreal = false, flagbuf = false;
+    bool bench = false, compute = false, pipe = false, copyout = false, lite = false, outreal = false, flagbuf = false, check = false;
+    uint32_t fail_at = ~0u, frame_ms = 0;
     std::string replay_dir;
     unsigned replay_repeat = 1;
     for (int i = 3; i < argc; i++) {
@@ -560,6 +562,9 @@ int main(int argc, char** argv)
         else if (a == "--copyout") copyout = true; // after each evaluate copy the output into a back-buffer-like texture
         else if (a == "--outreal") outreal = true; // OutputReal at index 1, as Streamline sets it (DLSS-G copies the real frame)
         else if (a == "--flagbuf") flagbuf = true; // OutputDisableInterpolation: a 16-byte buffer of the caller's, as Streamline's
+        else if (a == "--check") check = true;     // every frame: each output's hash, whether it is the real frame, the evaluates' CPU time
+        else if (a == "--fail-at") fail_at = std::stoul(nxt());   // this frame's evaluates get no depth: DLSS-G refuses them
+        else if (a == "--frame-ms") frame_ms = std::stoul(nxt()); // a pause after every frame, as in a game
         else if (a == "--replay") replay_dir = nxt();
         else if (a == "--replay-repeat") replay_repeat = std::stoul(nxt());
         else if (a == "--replay-ui") g_replay_ui = std::stoul(nxt());
@@ -711,8 +716,9 @@ int main(int argc, char** argv)
     if (lite) ms::setU(p, "DLSSG.LiteCandidateBlendingEnabled", 1);
     if (g_replay_ui) ms::setU(p, "DLSSG.UserInterfaceRecompositionEnabled", g_replay_ui);
     NgxHandle* h = nullptr;
+    DWORD create0 = GetTickCount();
     r = Create(cl, 11, p, &h);
-    fprintf(stderr, "CreateFeature -> 0x%x handle %p\n", r, (void*)h);
+    fprintf(stderr, "CreateFeature -> 0x%x handle %p (%lu ms)\n", r, (void*)h, GetTickCount() - create0);
     if (failed(r) || !h) return 1;
     submit_wait();
 
@@ -872,10 +878,11 @@ int main(int argc, char** argv)
             flagState(cl, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         cl->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        double worst_eval = 0;
         for (uint32_t k = 1; k <= mfc; k++) {
             ms::setPtr(p, "DLSSG.Backbuffer", back.res);
             ms::setPtr(p, "DLSSG.HUDLess", hudless.res);
-            ms::setPtr(p, "DLSSG.Depth", depth.res);
+            ms::setPtr(p, "DLSSG.Depth", f == fail_at ? nullptr : depth.res);
             ms::setPtr(p, "DLSSG.MVecs", mvec.res);
             ms::setPtr(p, "DLSSG.OutputInterpolated", outs[k - 1].res);
             if (outreal) ms::setPtr(p, "DLSSG.OutputReal", k == 1 ? realOut.res : nullptr);
@@ -914,7 +921,12 @@ int main(int argc, char** argv)
             ms::setU(p, "DLSSG.InputBackbufferSubrectHeight", H);
             ms::setU(p, "DLSSG.OutputInterpolatedSubrectWidth", W);
             ms::setU(p, "DLSSG.OutputInterpolatedSubrectHeight", H);
+            LARGE_INTEGER c0, c1, cf;
+            QueryPerformanceFrequency(&cf);
+            QueryPerformanceCounter(&c0);
             r = Eval(cl, h, p, nullptr);
+            QueryPerformanceCounter(&c1);
+            worst_eval = std::max(worst_eval, (double)(c1.QuadPart - c0.QuadPart) * 1000.0 / cf.QuadPart);
             if (failed(r)) fprintf(stderr, "Evaluate(frame %u, %u/%u) -> 0x%x\n", f, k, mfc, r);
             cl->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, k);
         }
@@ -924,7 +936,7 @@ int main(int argc, char** argv)
             flagState(cl, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
         bool dump = !bench && f + 1 == frames;
-        if (dump)
+        if (dump || check)
             for (uint32_t k = 0; k < mfc; k++) {
                 transition(cl, outs[k], D3D12_RESOURCE_STATE_COPY_SOURCE);
                 D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
@@ -972,6 +984,27 @@ int main(int argc, char** argv)
         }
         if (!bench || f + 1 == frames)
             fprintf(stderr, "frame %u: GPU evaluates %.3f ms [per evaluate:%s] (submit+wait %lu ms)\n", f, tot, per.c_str(), cpu);
+        if (check) {
+            std::string t;
+            for (uint32_t k = 0; k < mfc; k++) {
+                uint64_t hash = 1469598103934665603ull;
+                bool real = true;
+                for (uint32_t y = 0; y < H; y++) {
+                    const uint8_t* row = rm + 4096 + outs[0].total * k + outs[k].fp.Offset + (size_t)y * outs[k].fp.Footprint.RowPitch;
+                    for (uint32_t x = 0; x < W; x++) {
+                        uint32_t v;
+                        memcpy(&v, row + 4 * (size_t)x, 4);
+                        hash = (hash ^ v) * 1099511628211ull;
+                    }
+                    real = real && !memcmp(row, rgba.data() + (size_t)y * W * 4, (size_t)W * 4);
+                }
+                char b[64];
+                snprintf(b, sizeof b, " g%u %016llx%s", k + 1, (unsigned long long)hash, real ? " (the real frame)" : "");
+                t += b;
+            }
+            fprintf(stderr, "check frame %u: longest evaluate %.1f ms CPU;%s\n", f, worst_eval, t.c_str());
+        }
+        if (frame_ms) Sleep(frame_ms);
         if (dump) {
             for (uint32_t k = 0; k < mfc; k++)
                 write_ppm(out + "\\f" + std::to_string(f) + "_g" + std::to_string(k + 1) + ".ppm",

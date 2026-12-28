@@ -52,6 +52,10 @@ struct FgScope {
     void* list;
     bool outer;
 };
+// Whether a kernel launch of this thread's last evaluate did not run (its scope clears it): the output is not a frame
+bool launchSkipped();
+// The kernel it was, when it cannot run in this session (no translation in the cache, or no pipeline); else null
+const char* unusableKernel();
 // Before nvngx_dlssg.dll creates a frame generation feature: its buffers start a pointer heap of their own (the DXIL
 // route then finds all of one launch's buffers in one heap while the previous feature is still alive)
 void newFeature();
