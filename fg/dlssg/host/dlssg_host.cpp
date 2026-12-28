@@ -41,6 +41,7 @@
 #include <string>
 #include <vector>
 
+#include "camera_fix.h"
 #include "cubin_d3d12.h"
 #include "../../../tools/windows/driver_profile.h"
 
@@ -1212,6 +1213,9 @@ static Dumper g_dump;
 // DLSS-G has recorded, as the caller owns the parameter block and the resources' states:
 // - DLSSG.ClipToPrevClip / PrevClipToClip / ClipToLensClip passed as all zeros (some OptiScaler/Streamline paths) break
 //   DLSS-G's reprojection (heavy ghosting and warping): an identity matrix stands in.
+// - DLSSG.CameraViewToClip / ClipToCameraView passed as zeros or not finite, and a CameraAspectRatio that is no number
+//   (OptiScaler with some games' FSR frame generation, camera_fix.h): both are built from the near and far plane, the
+//   field of view and the back buffer's size.
 // - OptiScaler's FlipMeterFG_Dx12 (AMD frame pacing) calls NGX directly with DLSSG.IsRecording = 1: its depth, motion
 //   and HUD-less inputs are still in COPY_DEST, and it fills only BackbufferSubrect*, not InputBackbufferSubrect*. A
 //   state the barrier tracker has seen is used instead of COPY_DEST (a mismatched transition hangs the GPU, as in #72).
@@ -1224,6 +1228,9 @@ struct EvalFixup {
     void* p = nullptr;
     ID3D12GraphicsCommandList* cl = nullptr;
     void* savedMatrix[kMatrices] = {};
+    void* savedView[2] = {};
+    float viewToClip[16], clipToView[16], savedAspect = 0.0f;
+    bool aspectFixed = false;
     D3D12_RESOURCE_BARRIER barriers[kInputs] = {};
     UINT transitions = 0;
 
@@ -1235,6 +1242,44 @@ struct EvalFixup {
         for (int i = 0; i < 16; ++i)
             if (f[i] != 0.0f) return false;
         return true;
+    }
+
+    void fixCamera()
+    {
+        static constexpr const char *kView = "DLSSG.CameraViewToClip", *kInverse = "DLSSG.ClipToCameraView",
+                                    *kAspect = "DLSSG.CameraAspectRatio";
+        float aspect = 0.0f;
+        if (!failed(ms::getF(p, kAspect, &aspect)) && !(std::isfinite(aspect) && aspect > 0.0f)) {
+            ID3D12Resource* back = nullptr;
+            if (!failed(ms::getD3D12(p, "DLSSG.Backbuffer", &back)) && back) {
+                const D3D12_RESOURCE_DESC d = back->GetDesc();
+                savedAspect = aspect;
+                aspectFixed = true;
+                aspect = float(d.Width) / float(d.Height);
+                ms::setF(p, kAspect, aspect);
+            }
+        }
+        void *view = nullptr, *inverse = nullptr;
+        if (failed(ms::getPtr(p, kView, &view)) || !view || failed(ms::getPtr(p, kInverse, &inverse)) || !inverse) return;
+        if (camfix::usable(static_cast<const float*>(view)) && camfix::usable(static_cast<const float*>(inverse))) return;
+        float nearPlane = 0.0f, farPlane = 0.0f, fov = 0.0f;
+        unsigned inverted = 0;
+        ms::getF(p, "DLSSG.CameraNear", &nearPlane);
+        ms::getF(p, "DLSSG.CameraFar", &farPlane);
+        ms::getF(p, "DLSSG.CameraFOV", &fov);
+        ms::getU(p, "DLSSG.DepthInverted", &inverted);
+        const bool built = camfix::projection(nearPlane, farPlane, fov, aspect, inverted != 0, viewToClip, clipToView);
+        if (built) {
+            savedView[0] = view;
+            savedView[1] = inverse;
+            ms::setPtr(p, kView, viewToClip);
+            ms::setPtr(p, kInverse, clipToView);
+        }
+        static std::atomic<bool> logged[2] = {};
+        if (!logged[built].exchange(true))
+            logf("Evaluate(FG): the caller gave no camera projection; %s (near %g, far %g, fov %g, aspect %g, inverted "
+                 "depth %u; logged once)", built ? "built one" : "its values are not enough to build one", nearPlane, farPlane,
+                 fov, aspect, inverted);
     }
 
     EvalFixup(void* params, ID3D12GraphicsCommandList* list) : p(params), cl(list)
@@ -1250,6 +1295,7 @@ struct EvalFixup {
             if (!loggedMatrix.exchange(true))
                 logf("Evaluate(FG): %s is all zeros; an identity matrix stands in (logged once)", kMatrixKeys[i]);
         }
+        fixCamera();
         unsigned recording = 0;
         if (!g_flipMeterBridge || !cl || failed(ms::getU(p, "DLSSG.IsRecording", &recording)) || recording != 1) return;
         static const char* inputs[kInputs] = {"DLSSG.Depth", "DLSSG.MVecs", "DLSSG.HUDLess"};
@@ -1303,6 +1349,11 @@ struct EvalFixup {
         }
         for (int i = 0; i < kMatrices; ++i)
             if (savedMatrix[i]) ms::setPtr(p, kMatrixKeys[i], savedMatrix[i]);
+        if (savedView[0]) {
+            ms::setPtr(p, "DLSSG.CameraViewToClip", savedView[0]);
+            ms::setPtr(p, "DLSSG.ClipToCameraView", savedView[1]);
+        }
+        if (aspectFixed) ms::setF(p, "DLSSG.CameraAspectRatio", savedAspect);
     }
 };
 
