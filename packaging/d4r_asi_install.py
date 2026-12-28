@@ -25,7 +25,9 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -72,7 +74,7 @@ def fail(message):
 def no_optiscaler(why):
     fail(f'{why}\nThis package is a plugin for OptiScaler and does not contain it. Put a current OptiScaler nightly in '
          f'the game first:\n  {OPTI_NIGHTLY_URL}\nExtract it next to the game\'s .exe and run its setup_linux.sh. Then '
-         'run this installer again.')
+         'run this installer again. Or let it do that: bash install.sh --with-optiscaler --game "/path/to/the game"')
 
 
 # --- paths ------------------------------------------------------------------------------------------------------------
@@ -296,9 +298,8 @@ def scan(roots, depth, seconds=15.0):
             level = sorted(below)
 
 
-def game_in(answer: str):
-    """The folder with OptiScaler.ini for a path the user gave: the game's folder, a folder above it, or a file in it.
-    Prints why when there is none, and returns None."""
+def folder_of(answer: str):
+    """The folder for a path the user gave, a file in it included: (folder or None, the path as text)"""
     text = answer.strip().strip('"\'')
     if text.startswith('file://'):   # dragged from a file manager
         from urllib.parse import unquote, urlparse
@@ -308,10 +309,16 @@ def game_in(answer: str):
         path = Path(os.path.abspath(os.path.expanduser(re.sub(r'\\(.)', r'\1', text))))
     if path.is_file():
         path = path.parent
-    if not path.is_dir():
+    return (path.resolve() if path.is_dir() else None), text
+
+
+def game_in(answer: str):
+    """The folder with OptiScaler.ini for a path the user gave: the game's folder, a folder above it, or a file in it.
+    Prints why when there is none, and returns None."""
+    path, text = folder_of(answer)
+    if path is None:
         print(f'  There is no folder {text}')
         return None
-    path = path.resolve()
     found = sorted(scan([path], 6))
     if len(found) == 1:
         return found[0]
@@ -324,6 +331,118 @@ def game_in(answer: str):
     else:
         print(f'  There is no OptiScaler in {path} (no OptiScaler.ini).')
     return None
+
+
+# --- OptiScaler itself, for a game without it -------------------------------------------------------------------------
+
+def exe_folder(path: Path):
+    """Where OptiScaler goes in the game folder PATH: beside Unreal's *-Shipping.exe, else PATH when it has an .exe"""
+    unreal, level = set(), [path]
+    for _ in range(6):
+        below = []
+        for d in level:
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            if any(re.fullmatch(r'.*-(win64|wingdk)-shipping\.exe', e.name.lower()) for e in entries):
+                unreal.add(d)
+            below += [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False) and e.name.lower() != 'engine']
+        level = below
+    if unreal:
+        return unreal.pop() if len(unreal) == 1 else None
+    return path if any(f.suffix.lower() == '.exe' and f.is_file() for f in path.iterdir()) else None
+
+
+def fetch_optiscaler(release) -> Path:
+    """the pinned archive, from the cache or downloaded, with its SHA-256 checked"""
+    cache = Path(os.environ.get('D4R_CACHE_DIR') or
+                 Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'd4r') / 'optiscaler'
+    archive = cache / release['url'].rsplit('/', 1)[1]
+    if archive.is_file() and sha256(archive) == release['sha256']:
+        return archive
+    if not shutil.which('curl'):
+        fail('Missing curl. Install it and run this script again. Nothing was changed.')
+    cache.mkdir(parents=True, exist_ok=True)
+    partial = archive.with_name(archive.name + '.part')
+    print(f"Downloading OptiScaler {release['tag']}...", flush=True)
+    try:
+        done = subprocess.run(['curl', '--fail', '--location', '--show-error', '--retry', '3', '--connect-timeout', '30',
+                               '--progress-bar', '--proto', '=https', '--proto-redir', '=https', '--output', str(partial),
+                               release['url']])
+        if done.returncode or not partial.is_file():
+            fail('OptiScaler could not be downloaded. Nothing was changed.')
+        if sha256(partial) != release['sha256']:
+            fail('The downloaded OptiScaler does not have the expected SHA-256. Nothing was changed.')
+        os.replace(partial, archive)
+    finally:
+        partial.unlink(missing_ok=True)
+    return archive
+
+
+def add_optiscaler(package: Path, game: Path):
+    """The stock OptiScaler d4r was tested with (d4r/optiscaler-release.json) into GAME, as dxgi.dll. Never over a file
+    that is there; a failed copy is taken back."""
+    release = json.loads((package / 'd4r/optiscaler-release.json').read_text())
+    for name in ('dxgi.dll', 'OptiScaler', 'OptiScaler.ini'):
+        if os.path.lexists(child(game, name)):
+            fail(f'{child(game, name)} already exists, and OptiScaler would replace it. If you do not need it, move it away '
+                 'and run this again; otherwise set OptiScaler up yourself with another name. Nothing was changed.')
+    seven = next((tool for tool in map(shutil.which, ('7zz', '7z', '7za')) if tool), None)
+    if not seven:
+        fail('Missing 7-Zip. Install 7zip (or p7zip) and run this script again. Nothing was changed.')
+    archive = fetch_optiscaler(release)
+    with tempfile.TemporaryDirectory(prefix='d4r-optiscaler-') as temporary:
+        source = Path(temporary)
+        done = subprocess.run([seven, 'x', '-y', f'-o{source}', str(archive)], stdout=subprocess.DEVNULL)
+        wrong = [name for name, digest in release['files'].items()
+                 if not (source / name).is_file() or sha256(source / name) != digest]
+        if done.returncode or wrong:
+            fail(f"OptiScaler's archive could not be unpacked{': ' + wrong[0] if wrong else ''}. Nothing was changed.")
+        made = []
+        try:
+            for name in release['files']:
+                # its licences go into its own folder, not beside the game's files
+                target = game / ('dxgi.dll' if name == 'OptiScaler.dll' else
+                                 f'OptiScaler/{name}' if name.startswith('Licenses/') else name)
+                folder, new = target.parent, []
+                while not folder.exists():
+                    new.append(folder)
+                    folder = folder.parent
+                target.parent.mkdir(parents=True, exist_ok=True)
+                made += reversed(new)
+                made.append(target)
+                shutil.copyfile(source / name, target)
+                os.chmod(target, 0o644)
+        except BaseException:
+            for path in reversed(made):
+                path.rmdir() if path.is_dir() else path.unlink(missing_ok=True)
+            raise
+    print(f"Added OptiScaler {release['tag']} to {game}. d4r's uninstall.sh leaves it there; to remove it as well, delete\n"
+          'dxgi.dll, OptiScaler.ini and the OptiScaler folder afterwards.')
+
+
+def offer_optiscaler(package: Path, answer: str, wanted: bool, yes: bool):
+    """For the folder ANSWER of a game without OptiScaler: adds it when asked to, and returns the game's folder"""
+    path = folder_of(answer)[0]
+    if path is None or find_optiscaler(path) or next(scan([path], 6), None):
+        return None
+    if not wanted and (yes or not (sys.stdin.isatty() and sys.stdout.isatty())):
+        return None
+    game = exe_folder(path)
+    if not game:
+        print(f"  To add OptiScaler there as well, give the folder that holds the game's .exe (Unreal games: "
+              'GAME/Binaries/Win64).')
+        return None
+    if not wanted:
+        try:
+            reply = input(f'Download OptiScaler and add it to {game}? [Y/n] ').strip().lower()
+        except EOFError:
+            return None
+        if reply and not reply.startswith('y'):
+            return None
+    add_optiscaler(package, game)
+    return game
 
 
 def game_roots():
@@ -396,7 +515,7 @@ def pick_game(answer: str, games):
     return game_in(answer)
 
 
-def ask_game(yes: bool, there_text='   (has d4r: updates it)'):
+def ask_game(yes: bool, there_text='   (has d4r: updates it)', package=None, wanted=False):
     if yes or not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
     print('Looking for games with OptiScaler...')
@@ -417,6 +536,8 @@ def ask_game(yes: bool, there_text='   (has d4r: updates it)'):
         if not answer:
             return None
         game = pick_game(answer, games)
+        if not game and package:
+            game = offer_optiscaler(package, answer, wanted, yes)
         if game:
             return game
 
@@ -606,20 +727,22 @@ def result(path, *folders):
         Path(path).write_text(''.join(f'{folder}\n' for folder in folders), encoding='utf-8')
 
 
-def find_target(package: Path, game_path, yes, what):
+def find_target(package: Path, game_path, yes, what, add=False, wanted=False):
     if game_path:
         game = game_in(game_path)
+        if not game and add:
+            game = offer_optiscaler(package, game_path, wanted, yes)
         if not game:
             no_optiscaler(f'no OptiScaler to {what} in {game_path}.')
         return game
-    game = game_above(package) or ask_game(yes)
+    game = game_above(package) or ask_game(yes, package=package if add else None, wanted=wanted)
     if not game:
         no_optiscaler(f'no OptiScaler.ini found in or above {package}. Name the game\'s folder: '
                       'bash install.sh --game "/path/to/the game"')
     return game
 
 
-def place(package: Path, game_path, yes, result_file):
+def place(package: Path, game_path, yes, result_file, wanted=False):
     source = package / 'd4r'
     files = read_package_list(source)
     absent = [name for name in files if not (package / name).is_file()]
@@ -627,7 +750,7 @@ def place(package: Path, game_path, yes, result_file):
         fail('this package is not complete (' + (
             f"{len(absent)} of {len(files)} files missing: {', '.join(absent[:5])}{', ...' if len(absent) > 5 else ''}"
             if absent else 'd4r/package-files.sha256 is missing') + '). Extract the whole zip again.')
-    game = find_target(package, game_path, yes, 'add d4r to')
+    game = find_target(package, game_path, yes, 'add d4r to', add=True, wanted=wanted)
     ini = Ini(child(game, 'OptiScaler.ini'))
     # OptiScaler 0.9 has no Plugin API: there the plugin runs from where the user put it, which [Plugins] Path names then
     legacy = not is_optiscaler_v10(ini.data().decode('latin-1')) and package != game and inside(package, game)
@@ -944,12 +1067,13 @@ def main():
     parser.add_argument('--game')
     parser.add_argument('--ini')
     parser.add_argument('--yes', action='store_true', help='no questions')
+    parser.add_argument('--with-optiscaler', action='store_true', help='--place: add OptiScaler to a game without it')
     parser.add_argument('--result', help='--place, --locate: the file for the folders')
     args = parser.parse_args()
     folder = args.folder.resolve()
     try:
         if args.place:
-            place(folder, args.game, args.yes, args.result)
+            place(folder, args.game, args.yes, args.result, args.with_optiscaler)
         elif args.locate:
             locate(folder, args.game, args.yes, args.result)
         else:

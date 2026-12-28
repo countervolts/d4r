@@ -127,7 +127,7 @@ fi
 OPTI_BUILD="${D4R_OPTISCALER_BUILD:-$("$ROOT/scripts/build_optiscaler_linux.sh")}"
 python3 "$ROOT/scripts/stage_optiscaler.py" --patched "$OPTI_BUILD" --boot "$ROOT/build/d4r_boot.dll" "$OPTI" "$STAGE"
 else
-  cp "$ROOT/packaging/d4r_asi_install.py" "$ROOT/packaging/plugin.settings" "$STAGE/d4r/"
+  cp "$ROOT/packaging/d4r_asi_install.py" "$ROOT/packaging/plugin.settings" "$ROOT/packaging/optiscaler-release.json" "$STAGE/d4r/"
   # The in-process NVIDIA identity: nothing imports it here, d4r.asi loads it when OptiScaler loads its plugins
   cp "$ROOT/build/d4r_boot.dll" "$STAGE/d4r/d4r_boot.dll"
   # Same NGX exports and implementation, delivered through the ASI loader.

@@ -45,6 +45,7 @@ usage() {
     'The ASI package (d4r.asi) can be anywhere: it finds the games that have OptiScaler and asks which one.' \
     'Run it from a terminal and it asks what to do. The options answer those questions in advance:' \
     '  --game DIR        ASI package: the game'"'"'s folder (the one with OptiScaler.ini, or one above it)' \
+    '  --with-optiscaler ASI package, with --game: download OptiScaler (~55 MB) for a game that does not have it' \
     '  --yes             accept every default (also the behaviour without a terminal)' \
     '  --no-engine       only the NVIDIA DLLs, no engine models (they are built by default)' \
     '  --engine-only     only the engine models (the DLLs are already installed)' \
@@ -80,13 +81,14 @@ need_python() {
   [[ "$PYTHON_STATE" == ready ]]
 }
 NO_PYTHON="d4r's own Python could not be set up"
-DO_DLLS=1 DO_ENGINE=1 EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1 DO_OPTIPATCHER=1 GAME_ARG=''
+DO_DLLS=1 DO_ENGINE=1 EXACT=ask REBUILD=0 YES=0 DO_FG=1 DO_FSR_RR=1 DO_OPTIPATCHER=1 GAME_ARG='' WITH_OPTI=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     -y|--yes) YES=1; shift ;;
     --game) [[ -n "${2:-}" ]] || { usage >&2; exit 2; }; GAME_ARG=$2; shift 2 ;;
     --game=*) GAME_ARG=${1#*=}; shift ;;
+    --with-optiscaler) WITH_OPTI=1; shift ;;
     --no-engine) DO_ENGINE=0; shift ;;
     --engine-only) DO_DLLS=0; DO_ENGINE=1; shift ;;
     --exact) EXACT=1; shift ;;
@@ -113,12 +115,14 @@ if [[ -f "$ROOT/d4r.asi" && -z "${D4R_OPTISCALER_INI:-}" ]]; then
   need_python || fail "$NO_PYTHON (see above). Nothing was changed."
   PLACED=$(mktemp)
   python3 "$RUNTIME/d4r_asi_install.py" --place "$ROOT" --result "$PLACED" ${GAME_ARG:+--game "$GAME_ARG"} \
-    $( (( YES == 0 )) || echo --yes) || { rm -f -- "$PLACED"; exit 1; }
+    $( (( YES == 0 )) || echo --yes) $( (( WITH_OPTI == 0 )) || echo --with-optiscaler) || { rm -f -- "$PLACED"; exit 1; }
   { IFS= read -r GAME; IFS= read -r ROOT; IFS= read -r OPTI; } < "$PLACED"
   rm -f -- "$PLACED"
   RUNTIME="$ROOT/d4r" PLUGIN=1
 elif [[ -n "$GAME_ARG" && -f "$ROOT/d4r.asi" ]]; then
   fail "--game and D4R_OPTISCALER_INI ($D4R_OPTISCALER_INI) both say where OptiScaler is. Use one: unset D4R_OPTISCALER_INI, or leave out --game."
+elif (( WITH_OPTI )) && [[ ! -f "$ROOT/d4r.asi" ]]; then
+  fail '--with-optiscaler is for the ASI package (d4r.asi): this release brings its own OptiScaler.'
 elif [[ -n "$GAME_ARG" ]]; then
   fail '--game is for the ASI package (d4r.asi). Extract this release into the game folder and run install.sh there.'
 elif [[ -f "$ROOT/d4r.asi" ]]; then

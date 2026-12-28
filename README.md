@@ -16,15 +16,31 @@ d4r runs NVIDIA's official DLSS Super Resolution and experimental Ray Reconstruc
 
 The zips contain no NVIDIA files; the installers download the official ones from NVIDIA and verify their SHA-256 hashes.
 
-**Linux (Proton)**
+There are two packages. The **plugin** (`-asi` zip) adds d4r to a stock OptiScaler nightly and is the one to try first: OptiScaler stays yours to update. The **full release** brings its own OptiScaler; use it if the plugin does not work in your game. It gets fixes, but new features go to the plugin.
+
+**Linux (Proton), plugin**
+
+1. Extract `d4r-<version>-asi.zip` anywhere.
+2. Run `bash install.sh` there and pick the game, or give its folder (needs curl, sha256sum and 7-Zip; no Python, sudo or ROCm). If the game has no OptiScaler, it offers to download the version d4r was tested with.
+3. Pick a Proton version in Steam (tested: GE-Proton11-17). No launch options needed.
+
+Full guide: [ASI guide](packaging/ASI_README.txt).
+
+**Windows, plugin**
+
+1. Put a current [OptiScaler nightly](https://github.com/optiscaler/OptiScaler-nightly/releases) in the game and run its `setup_windows.bat`.
+2. Extract `d4r-<version>-windows-asi.zip` anywhere, run `install.cmd` and pick the game.
+3. Launch the game and select DLSS.
+
+**Linux (Proton), full release**
 
 1. Extract `d4r-<version>.zip` next to the game's main `.exe`.
 2. Run `bash install.sh` there (needs curl, sha256sum and 7-Zip; no Python, sudo or ROCm).
 3. Pick a Proton version in Steam (tested: GE-Proton11-3). No launch options needed.
 
-When updating, replace `dxgi.dll`, `d4r_boot.dll`, `d3d12.dll`, `d3d12core.dll` and `d4r/nvngx.dll` together. Full guide: [D4R_README.txt](packaging/D4R_README.txt). Already using an OptiScaler nightly? Take the `-asi` zip instead: extract it anywhere, run `bash install.sh` and pick the game; it adds d4r as a plugin ([ASI guide](packaging/ASI_README.txt)).
+When updating, replace `dxgi.dll`, `d4r_boot.dll`, `d3d12.dll`, `d3d12core.dll` and `d4r/nvngx.dll` together. Full guide: [D4R_README.txt](packaging/D4R_README.txt).
 
-**Windows**
+**Windows, full release**
 
 1. Extract the Windows zip next to the game's main `.exe` (move any existing `dxgi.dll`/`OptiScaler.ini` out first).
 2. Run `install.cmd` (`install.bat` in the HIP/ZLUDA build).

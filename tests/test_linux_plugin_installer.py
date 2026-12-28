@@ -8,6 +8,8 @@ d4r/d4r-python.sh that runs this one, and the python3 in PATH, the system's, onl
 The real one is tested where its archives are in ~/.cache/d4r-python (package_release.sh puts them there). That OptiScaler really loads the plugin is
 not tested here.
 """
+import io
+import json
 import mmap
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -299,6 +302,72 @@ class InstallTests(PluginCase):
                 game = self.game(name, **options)
                 before = tree(game)
                 self.assertIn(message, self.install(package, '--game', game, *QUIET, ok=False))
+                self.assertEqual(tree(game), before)
+
+    def optiscaler(self, **changed):
+        """a small OptiScaler archive in the cache and its d4r/optiscaler-release.json; 7zz is a stand-in that runs tar"""
+        files = {'OptiScaler.dll': STOCK, 'OptiScaler.ini': INI.encode(), 'OptiScaler/libxess.dll': b'MZ xess',
+                 'OptiScaler/custom/README.txt': b'custom', 'Licenses/XeSS_LICENSE.txt': b'licence'}
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode='w') as archive:
+            for name, data in {**files, 'setup_linux.sh': b'exit 1', **changed}.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        write(self.cache / 'optiscaler/OptiScaler_test.7z', packed.getvalue())
+        write(self.tmp / 'bin/7zz', '#!/bin/sh\nexec tar -xf "$4" -C "${3#-o}"\n').chmod(0o755)
+        release = {'tag': 'nightly-test', 'url': 'https://localhost/OptiScaler_test.7z', 'sha256': sha(packed.getvalue()),
+                   'files': {n: sha(d) for n, d in files.items()}}
+        return {'d4r/optiscaler-release.json': json.dumps(release).encode()}
+
+    def test_adds_optiscaler_when_asked(self):
+        package = self.package(extra=self.optiscaler())
+        game = self.tmp / 'unreal game'
+        exe = game / 'Name/Binaries/Win64'
+        write(exe / 'Name-Win64-Shipping.exe', b'MZ game')
+        write(game / 'Name.exe', b'MZ launcher')
+        write(game / 'Engine/Binaries/Win64/Crash-Win64-Shipping.exe', b'MZ')
+        before = tree(game)
+        self.assertIn('--with-optiscaler', self.install(package, '--game', game, *QUIET, ok=False))   # never by itself
+        self.assertEqual(tree(game), before)
+        self.install(package, '--game', game, '--with-optiscaler', *QUIET)
+        self.assertEqual((exe / 'dxgi.dll').read_bytes(), STOCK)
+        self.assertEqual((exe / 'OptiScaler/Licenses/XeSS_LICENSE.txt').read_bytes(), b'licence')
+        self.assertTrue((exe / 'OptiScaler/plugins/d4r.asi').is_file())
+        self.assertIn('Dx12Upscaler=D4R', self.ini(exe))
+        for name in ('Licenses', 'setup_linux.sh', 'OptiScaler.dll'):
+            self.assertFalse((exe / name).exists(), name)
+        self.install(package, '--game', game, '--with-optiscaler', *QUIET)   # it has one now: an update
+        self.uninstall(exe / 'OptiScaler/plugins/d4r')
+        self.assertEqual((exe / 'dxgi.dll').read_bytes(), STOCK)
+        self.assertEqual(self.ini(exe), INI)
+
+    def test_asks_before_adding_optiscaler(self):
+        package = self.package(extra=self.optiscaler())
+        game = self.tmp / 'plain game'
+        write(game / 'Game.exe', b'MZ game')
+        command = ('bash', package / 'install.sh', '--game', game, *QUIET[1:])
+        before = tree(game)
+        self.assertNotEqual(self.on_terminal(['n'], *command)[0], 0)
+        self.assertEqual(tree(game), before)
+        status, out = self.on_terminal(['y'], *command)
+        self.assertEqual(status, 0, out)
+        self.assertTrue((game / 'OptiScaler/plugins/d4r.asi').is_file())
+
+    def test_adding_optiscaler_changes_nothing_when_it_cannot(self):
+        cases = {'another dxgi': ({'dxgi.dll': b'MZ reshade'}, {}, 'already exists'),
+                 'a folder of that name': ({'OptiScaler/mine.txt': b'mine'}, {}, 'already exists'),
+                 'no exe': ({'Game.exe': None}, {}, "holds the game's .exe"),
+                 'other files': ({}, {'OptiScaler/libxess.dll': b'other'}, 'could not be unpacked')}
+        for name, (files, changed, message) in cases.items():
+            with self.subTest(name):
+                package = self.package(extra=self.optiscaler(**changed))
+                game = self.tmp / name
+                for file, data in {'Game.exe': b'MZ game', 'data.pak': b'pak', **files}.items():
+                    if data is not None:
+                        write(game / file, data)
+                before = tree(game)
+                self.assertIn(message, self.install(package, '--game', game, '--with-optiscaler', *QUIET, ok=False))
                 self.assertEqual(tree(game), before)
 
     def test_incomplete_package(self):

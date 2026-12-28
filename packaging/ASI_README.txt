@@ -1,9 +1,10 @@
 d4r ASI add-on: d4r as a plugin for OptiScaler
 ==============================================
 
-d4r runs NVIDIA's DLSS on AMD Radeon GPUs. This package is for people who already use
-OptiScaler: it adds d4r to it as a plugin (d4r.asi) and does not contain, replace or change
-OptiScaler itself. If you do not use OptiScaler, take d4r's full release instead.
+d4r runs NVIDIA's DLSS on AMD Radeon GPUs. This package adds d4r to OptiScaler as a plugin
+(d4r.asi). It does not contain, replace or change OptiScaler itself. On Linux the installer can
+download OptiScaler for a game that does not have it. If the plugin does not work in your game,
+take d4r's full release instead.
 
 There are two packages: d4r-<version>-windows-asi.zip for Windows and d4r-<version>-asi.zip for
 Linux (Proton). Use the one for your system; their d4r folders are not the same.
@@ -93,6 +94,9 @@ Install:
    OptiScaler: type the game's number, or the folder that holds OptiScaler.ini. One extracted zip
    does for all your games: run it again for the next one.
    Without questions: bash install.sh --yes --game "/path/to/My Game"
+   No OptiScaler in the game yet? Give the game's folder (--game, or at the question): the installer
+   offers to download the OptiScaler nightly d4r was tested with (about 55 MB, once) and adds it as
+   dxgi.dll. It never replaces a file that is there. With --yes, add --with-optiscaler.
 3. Start the game and choose DLSS in its settings. OptiScaler's menu (Insert) has a d4r tab.
    d4r needs no Steam launch options. Old PROTON_FORCE_NVAPI=1 DXVK_NVAPI_GPU_ARCH=AD100 ones do
    no harm and can go.
