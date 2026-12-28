@@ -35,6 +35,10 @@ static bool load_hip_net()
     }
     if (!g_portable.dir.empty() && file_exists(g_portable.dir + L"\\d4r_hip_net.dll"))
         path = g_portable.dir + L"\\d4r_hip_net.dll";
+    else if (!g_portable.sharedDir.empty() && file_exists(g_portable.sharedDir + L"\\d4r_hip_net.dll"))
+        path = g_portable.sharedDir + L"\\d4r_hip_net.dll";
+    else if (!g_portable.sharedDir.empty() && file_exists(g_portable.sharedDir + L"\\runtime\\d4r_hip_net.dll"))
+        path = g_portable.sharedDir + L"\\runtime\\d4r_hip_net.dll";
     HMODULE module = path.empty() ? nullptr : LoadLibraryW(path.c_str());
     const DWORD pathError = GetLastError();
     if (module == nullptr)
@@ -108,18 +112,24 @@ static std::string engine_model_directory(const char* variable, const wchar_t* f
                 return wideToAcp(sibling);
         }
     }
-    // 3. Shared user cache fallback: %LOCALAPPDATA%\d4r\engine-models\<newest>\<model>
-    // Lets a standalone d4r.asi in any game's OptiScaler v10 plugins\ folder use the user's built K/M/L/RR models.
+    // 3. Shared user cache fallback: <sharedDir>\engine-models\<newest>\<model> (or %LOCALAPPDATA%\d4r\engine-models)
+    // Lets a clean 2-file d4r.asi + d4r.ini drop-in use the universal built K/M/L/RR models with no duplication.
     const wchar_t* sub = folder;
     if (_wcsnicmp(sub, L"\\engine\\", 8) == 0)
         sub += 8;
     else if (sub[0] == L'\\' || sub[0] == L'/')
         ++sub;
-    wchar_t local[MAX_PATH] = {};
-    const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    if (localLen > 0 && localLen < MAX_PATH && *sub != L'\0')
+    std::wstring cacheBase = g_portable.sharedDir;
+    if (cacheBase.empty())
     {
-        const std::wstring root = std::wstring(local, localLen) + L"\\d4r\\engine-models";
+        wchar_t local[MAX_PATH] = {};
+        const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+        if (localLen > 0 && localLen < MAX_PATH)
+            cacheBase = std::wstring(local, localLen) + L"\\d4r";
+    }
+    if (!cacheBase.empty() && *sub != L'\0')
+    {
+        const std::wstring root = cacheBase + L"\\engine-models";
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE)
@@ -804,9 +814,15 @@ static bool engine_dx_split_ready();
 static void engine_dx_hip_fence(EngineDxFeature& state);
 static void engine_dx_hip_network(void* owner, ID3D12CommandQueue* queue);
 // M's and L's HIP layers exist in the fast arithmetic only, so PreferAccuracy keeps the DXIL network.
+static bool rdna4_installed();
 static bool engine_m_hip_allowed()
 {
-    return env_uint("D4R_PREFER_ACCURACY", 0) == 0 && env_uint("D4R_D3DHIP_M", 1) != 0 && env_string("D4R_DX_NET") != "dxil";
+    if (env_uint("D4R_PREFER_ACCURACY", 0) != 0 || env_string("D4R_DX_NET") == "dxil")
+        return false;
+    // 0 = never, 1 = force on any GPU, 2 (default) = auto (RDNA 3 only; RDNA 4 keeps pure DXIL and avoids
+    // command-list splits / d4r_hip_net.dll interaction, matching D4R_D3DHIP_K=2).
+    const unsigned mode = env_uint("D4R_D3DHIP_M", 2);
+    return mode == 1 || (mode == 2 && !rdna4_installed());
 }
 #endif
 

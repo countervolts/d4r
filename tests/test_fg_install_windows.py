@@ -70,7 +70,7 @@ class FgInstallTests(unittest.TestCase):
         rows = re.findall(r'(?m)^(fg|native)\s+(\w+)\.(\w+)=(.*)$', (ROOT / 'packaging/plugin.settings').read_text(encoding='utf-8'))
         plugin = {(s, k): v for when in ('fg', 'native') for w, s, k, v in rows if w == when}
         # d4r.asi is OptiScaler's provider, not its NGX library
-        self.assertEqual((plugin.pop(('FrameGen', 'FGInput')), plugin.pop(('FrameGen', 'FGNvngxReplacement'))), ('nvngxfg', 'd4r'))
+        self.assertEqual((plugin.pop(('FrameGen', 'FGInput')), plugin.pop(('FrameGen', 'FGNvngxReplacement'))), ('nvngxfg', 'D4R'))
         plugin['fakenvapi', 'LatencyFlexMode'] = plugin.pop(('fakenvapi', 'LatencyFlex1Mode'))   # the name nightlies have now
         full = {(s, k): v for s, k, v in fg.OPTISCALER_GAME} | {('Spoofing', k): v for k, v in fg.SPOOFED_GPU}
         self.assertEqual(plugin, {name: full[name] for name in plugin})

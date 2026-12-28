@@ -83,8 +83,8 @@ def own_rr_models(models, arch):
 
 
 # What a step of the build needs in memory: a model's compiler script (Python and numpy with the DLL's weights) takes up
-# to 1.9 GB, a script that runs shader compilers 0.9 GB and 80 to 100 MB for each of them (measured 2026-12-24)
-STEP_MB, SCRIPT_MB, COMPILER_MB = 2000, 900, 100
+# to ~1.5-1.9 GB peak, a script that runs shader compilers ~0.9 GB plus 80-100 MB per compiler process.
+STEP_MB, SCRIPT_MB, COMPILER_MB = 1500, 900, 100
 
 
 def memory():
@@ -101,14 +101,26 @@ def memory():
 
 
 def room(lanes, free, total, cpus):
-    """(steps at once, shader compilers in each) for LANES models: an eighth of the memory (2 GB at least) stays free
-    for Windows and what else is open. A PC with little free memory builds one model after the other."""
-    spare = max(0, free - max(2000, total // 8))
+    """(steps at once, shader compilers in each) for LANES models: keep at least 10% of RAM (1.5 GB min) free for
+    Windows and other apps, and split CPU threads evenly across concurrent lanes to avoid oversubscription."""
+    spare = max(0, free - max(1500, total // 10))
     asked = os.environ.get('D4R_MODEL_JOBS', '')
     steps = int(asked) if asked.isdigit() and int(asked) else min(spare // STEP_MB, max(1, cpus // 2))
     steps = max(1, min(steps, lanes))
-    compilers = (max(STEP_MB, spare // steps) - SCRIPT_MB) // COMPILER_MB
-    return steps, max(1, min(compilers, cpus))
+    mem_compilers = (max(STEP_MB, spare // steps) - SCRIPT_MB) // COMPILER_MB
+    cpu_share = max(2, cpus // steps) if steps > 1 else cpus
+    return steps, max(1, min(mem_compilers, cpu_share, cpus))
+
+
+def prune_old_builds(root, keep=2):
+    """Removes old finished build.* diagnostic folders so model-builds does not grow without bound."""
+    try:
+        dirs = sorted((p for p in root.iterdir() if p.is_dir() and p.name.startswith('build.')),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for old in dirs[keep:]:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def minutes(seconds):
@@ -194,13 +206,15 @@ def hip_device_only(quiet=False):
 
 
 def stub_network(arch):
-    """The K, L and M test frames only provide their network layers' launches (arguments and weight uploads): on RDNA2
-    those layers run as empty kernels (model_tools.py stub-ptx), so ZLUDA does not compile them with emulated matrix
-    products for minutes each. D4R_ENGINE_STUB_NETWORK=0 / 1 forces either, as in build-engine-models.sh."""
+    """The K, L and M test frames only provide their network layers' launches (arguments and weight uploads); their
+    rendered pixels are never checked (model_tools.py capture --stubbed). Replace those network layers with empty
+    kernels (model_tools.py stub-ptx) on every GPU by default so ZLUDA does not spend minutes translating or hanging on
+    new DLSS PTX kernels (e.g. 310.9.16). D4R_ENGINE_STUB_NETWORK=0 / 1 forces either, as in build-engine-models.sh."""
+    del arch
     forced = os.environ.get('D4R_ENGINE_STUB_NETWORK', 'auto')
     if forced in ('0', '1'):
         return forced == '1'
-    return arch.startswith('gfx103')
+    return True
 
 
 class Stopped(SystemExit):
@@ -208,8 +222,10 @@ class Stopped(SystemExit):
 
 
 class Builder:
-    def __init__(self, runtime, kit, work, timeout):
+    def __init__(self, runtime, kit, work, timeout, engine_dir=None, keep=False):
         self.runtime, self.kit, self.work, self.timeout = runtime, kit, work, timeout
+        self.engine_dir = Path(engine_dir) if engine_dir else runtime / 'engine'
+        self.keep = keep
         self.tools = kit / 'model_tools.py'
         self.dll = runtime / 'nvngx_dlss.dll'
         self.arch = ''
@@ -310,18 +326,20 @@ class Builder:
         work()
 
     @contextlib.contextmanager
-    def turn(self, log):
-        """wait until step LOG may run beside the others; the first lanes go first"""
+    def turn(self, log, light=False):
+        """wait until step LOG may run beside the others; light steps bypass the heavy memory/lane cap."""
         order = getattr(self.order, 'value', 0)
         with self.lock:
-            self.queue.append(order)
+            if not light:
+                self.queue.append(order)
             try:
-                while not self.stopping and (order != min(self.queue) or len(self.running) >= self.steps or
-                                             self.running and 0 < memory()[0] < STEP_MB):
+                while not light and not self.stopping and (order != min(self.queue) or len(self.running) >= self.steps or
+                                                           self.running and 0 < memory()[0] < STEP_MB):
                     self.lock.wait(1)
             finally:
-                self.queue.remove(order)
-                self.lock.notify_all()
+                if not light:
+                    self.queue.remove(order)
+                    self.lock.notify_all()
             if self.stopping:
                 raise Stopped(1)
             self.running[log] = (time.monotonic(), None)
@@ -359,16 +377,16 @@ class Builder:
             if self.stopping:
                 raise Stopped(1)
 
-    def python(self, log, *args, env=None):
+    def python(self, log, *args, env=None, light=False):
         """python ARGS... bounded by the timeout, its output in WORK/LOG (shown when it fails)"""
-        self.run(log, sys.executable, *map(str, args), env=env)
+        self.run(log, sys.executable, *map(str, args), env=env, light=light)
 
-    def run(self, log, *command, env=None, cwd=None, check=True, background=True):
+    def run(self, log, *command, env=None, cwd=None, check=True, background=True, light=False):
         """COMMAND bounded by the timeout, its output in WORK/LOG; False when it failed and not CHECK. Compilers run in
         the BACKGROUND: below normal priority, so the PC stays usable."""
         env = dict(os.environ if env is None else env)
         env.setdefault('D4R_DXC_JOBS', str(self.compilers))
-        with self.turn(log):
+        with self.turn(log, light=light):
             started = time.monotonic()
             child = subprocess.Popen([sys.executable, str(self.tools), 'run', '--log', str(self.work / log),
                                       '--timeout', str(self.timeout), *(['--background'] if background else []),
@@ -405,24 +423,29 @@ class Builder:
         return minutes(time.monotonic() - self.started) + (f' (slowest: {slowest})' if slowest else '')
 
     def place(self, name, source, ignore=()):
-        """replace RUNTIME/engine/NAME with the built model (renames: safe while a game runs)"""
-        engine = self.runtime / 'engine'
-        staged = self.work / 'place' / name
-        shutil.rmtree(staged, ignore_errors=True)
-        shutil.copytree(source, staged, ignore=shutil.ignore_patterns(*ignore))
-        self.python(f'{name}-manifest.log', self.tools, 'manifest', staged)
+        """replace ENGINE_DIR/NAME with the built model (renames: safe while a game runs; skips redundant copy when not --keep)"""
+        engine = self.engine_dir
         target, new, old = engine / name, engine / f'{name}.new', engine / f'{name}.old'
-        engine.mkdir(exist_ok=True)
+        engine.mkdir(parents=True, exist_ok=True)
         for stale in (new, old):
             shutil.rmtree(stale, ignore_errors=True)
-        shutil.move(staged, new)
+        if self.keep or ignore:
+            staged = self.work / 'place' / name
+            shutil.rmtree(staged, ignore_errors=True)
+            shutil.copytree(source, staged, ignore=shutil.ignore_patterns(*ignore))
+            source = staged
+        self.python(f'{name}-manifest.log', self.tools, 'manifest', source, light=True)
+        try:
+            shutil.move(str(source), str(new))
+        except OSError:
+            shutil.copytree(source, new)
         if target.exists():
             target.rename(old)
         new.rename(target)
         shutil.rmtree(old, ignore_errors=True)
         with self.lock:
             self.done += 1
-        self.say(f'  engine\\{name} ({sum(1 for _ in target.iterdir())} files)')
+        self.say(f'  {engine}\\{name} ({sum(1 for _ in target.iterdir())} files)')
 
     def frame(self, name):
         """one test frame of model NAME through this d4r folder; its uploads in WORK/NAME/replay"""
@@ -436,6 +459,9 @@ class Builder:
             'D4R_NGX_FEATURE_DIR': str(self.runtime),
             'D4R_NVAPI': str(self.runtime / 'nvapi' / 'nvapi64.dll'),
             'D4R_ZLUDA_LIBCUDA': str(self.runtime / 'zluda' / 'nvcuda.dll'),
+            'D4R_ZLUDA_NATIVE_DIR': str(self.runtime / 'kernels'),
+            'D4R_ZLUDA_CACHE_HOME': str(os.environ.get('D4R_HOME') or os.environ.get('D4R_CACHE_DIR')
+                                        or Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'd4r'),
             # NGX's CUDA backend, not the engine; CPU input polling, which the replay dump's synchronization needs
             'D4R_ENGINE': '0', 'D4R_SHIM_GPU_INPUT_WAIT': '0',
             'D4R_DLSS_PRESET': str(preset), 'D4R_HARNESS_CREATE_FLAGS': hex(flags),
@@ -611,9 +637,9 @@ class Builder:
         if name in ('e', 'f'):
             self.python(f'ptx-{name}.log', self.kit / 'kernels' / 'tools' / 'extract_dlss_ptx.py', self.dll, w / 'ptx')
         elif name == 'k':
-            self.python('k-extract.log', engine / 'extract_k.py', w / 'replay', w / 'model')
-            self.python('k-exact-extract.log', engine / 'extract_k.py', w / 'replay', w / 'model-exact', '--unfold-gains')
-            self.python('k-lut.log', engine / 'prepare_k.py', w, w / 'case', '--lut-only')
+            self.python('k-extract.log', engine / 'extract_k.py', w / 'replay', w / 'model', light=True)
+            self.python('k-exact-extract.log', engine / 'extract_k.py', w / 'replay', w / 'model-exact', '--unfold-gains', light=True)
+            self.python('k-lut.log', engine / 'prepare_k.py', w, w / 'case', '--lut-only', light=True)
 
     def sr(self, name):
         """Super Resolution model NAME (k, k-ldr, ...) from its test frame, which both variants read"""
@@ -656,6 +682,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=float(os.environ.get('D4R_MODEL_TIMEOUT', 3600)),
                         help='seconds allowed for each step (default 3600: the first frame compiles DLSS)')
     parser.add_argument('--keep', action='store_true', help='keep the captures and logs')
+    parser.add_argument('--output-engine', type=Path, metavar='DIR',
+                        help='destination folder for built models (default: RUNTIME/engine)')
     parser.add_argument('--rr-fold', type=Path, metavar='DIR',
                         help="rr-f: engine/rr/rr2_fold_fit.py's output (faster, not NVIDIA's exact weights)")
     a = parser.parse_args()
@@ -713,11 +741,13 @@ def main():
         fail(f'spirv-opt.exe is missing from {kit / "bin"} (an incomplete d4r folder; extract the release again)')
     os.environ['D4R_SPIRV_OPT'] = str(kit / 'bin' / 'spirv-opt.exe')
 
-    root = Path(os.environ.get('D4R_MODEL_LOG_DIR') or Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir()))
-                / 'd4r' / 'model-builds')
+    cache_home = Path(os.environ.get('D4R_HOME') or os.environ.get('D4R_CACHE_DIR')
+                      or Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'd4r')
+    root = Path(os.environ.get('D4R_MODEL_LOG_DIR') or cache_home / 'model-builds')
     root.mkdir(parents=True, exist_ok=True)
+    prune_old_builds(root, keep=2)
     work = Path(tempfile.mkdtemp(prefix='build.', dir=root))
-    b = Builder(runtime, kit, work, a.timeout)
+    b = Builder(runtime, kit, work, a.timeout, engine_dir=a.output_engine, keep=a.keep)
     if a.rr_fold:
         if not any(a.rr_fold.glob('*.npz')):
             fail(f'--rr-fold {a.rr_fold}: no fitted stages in it')
@@ -762,7 +792,7 @@ def main():
             if leftover.is_dir():
                 shutil.rmtree(leftover, ignore_errors=True)
     print(f'Model build diagnostics: {work}')
-    print(f'Engine models are in {runtime / "engine"}.')
+    print(f'Engine models are in {b.engine_dir}.')
     return 0
 
 

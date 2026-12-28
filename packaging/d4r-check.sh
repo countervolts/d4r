@@ -140,7 +140,11 @@ if [ -f "$INI" ]; then
     [ "$original_hook" = true ] || misconfigured 'Set [Hooks] HookOriginalNvngxOnly=true'
     for key in dx12upscaler rrupscaler; do
       choice=$(ini_value upscalers $key 2>/dev/null)
-      [ "$choice" = d4r ] && ok "[Upscalers] $key=d4r" || note "[Upscalers] $key=${choice:-auto}: pick d4r in OptiScaler's menu to use it"
+      # OptiScaler takes provider names in any case; installs from before the name was D4R have d4r
+      case "$choice" in
+        [Dd]4[Rr]) ok "[Upscalers] $key=$choice" ;;
+        *) note "[Upscalers] $key=${choice:-auto}: pick D4R in OptiScaler's menu to use it" ;;
+      esac
     done
   elif [ "$asi_backend" = yes ]; then
     plugins_path=$(ini_value plugins path 2>/dev/null) || plugins_path=auto

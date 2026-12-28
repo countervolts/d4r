@@ -28,7 +28,7 @@ FIELDS = [('RegisterTab', B, P, S, S, P, P), ('Section', V, S), ('Separator', V)
 
 def child(asi, saved, clicks):
     """Draws the tab once per click plus once more; CLICKS: [label, new index or bool]."""
-    out = {'frames': [], 'saved': dict(saved), 'reinit': 0, 'providers': []}
+    out = {'frames': [], 'saved': dict(saved), 'reinit': 0, 'providers': [], 'provider_names': [], 'tabs': []}
     frame, click, draw = [], [None], []
 
     def combo(label, current, items, count, disabled):
@@ -56,13 +56,13 @@ def child(asi, saved, clicks):
         out['reinit'] += 1
         return True
 
-    own = {'RegisterTab': lambda p, n, d, fn, u: bool(draw.append(C.CFUNCTYPE(None, P)(fn))) or True,
+    own = {'RegisterTab': lambda p, n, d, fn, u: bool(out['tabs'].append(n.decode()) or draw.append(C.CFUNCTYPE(None, P)(fn))) or True,
            'Section': lambda t: frame.append(['section', t.decode()]),
            'TextDisabled': lambda t: frame.append(['text', t.decode()]),
            'ItemTooltip': lambda t: frame.append(['tooltip', t.decode()]),
            'Combo': combo, 'Checkbox': checkbox, 'GetString': get_string, 'GetFloat': lambda p, k, d: d,
            'SetString': lambda p, k, v: out['saved'].__setitem__(k.decode(), v.decode()), 'ReInitUpscalers': reinit,
-           'RegisterProvider': lambda p, n, k, g, u: bool(out['providers'].append(k)) or True}
+           'RegisterProvider': lambda p, n, k, g, u: bool(out['provider_names'].append(n.decode()) or out['providers'].append(k)) or True}
     types = [(name, C.CFUNCTYPE(*signature)) for name, *signature in FIELDS]
     api_type = type('Api', (C.Structure,), {'_fields_': [('size', C.c_uint32), ('version', C.c_uint32), *types]})
     zero = lambda *a: 0
@@ -115,13 +115,15 @@ class PluginTabTests(unittest.TestCase):
         out = self.draw()
         frame = out['frames'][0]
         self.assertEqual([item[1] for item in frame if item[0] == 'section'],
-                         ['Super Resolution', 'Ray Reconstruction', "Frame Generation (d4r's DLSS-G)", 'Logging & Status'])
+                         ['Super Resolution', 'Ray Reconstruction', "Frame Generation (D4R's DLSS-G)", 'Logging & Status'])
         widgets = self.widgets(frame)
-        self.assertTrue({'DLSS Model', 'RR Model', 'FG Model', 'FG Speed', 'FG Maximum', "Write d4r's log"} <= set(widgets))
+        self.assertTrue({'DLSS Model', 'RR Model', 'FG Model', 'FG Speed', 'FG Maximum', "Write D4R's log"} <= set(widgets))
         self.assertFalse([label for label in widgets if 'Linear' in label])
         for index, item in enumerate(frame):   # every setting has a tooltip
             if item[0] in ('combo', 'checkbox'):
                 self.assertEqual(frame[index + 1][0], 'tooltip', item[1])
+        self.assertEqual(out['tabs'], ['D4R'])
+        self.assertEqual(out['provider_names'], ['D4R', 'D4R', 'D4R'])
         self.assertEqual(sorted(out['providers']), [4, 5, 6])
         self.assertIsNone(out['start']['D4R_FG_MODEL'])
 
@@ -137,22 +139,22 @@ class PluginTabTests(unittest.TestCase):
         self.assertIsNone(self.draw(saved=out['saved'], clicks=[['FG Model', 0]])['end']['D4R_FG_MODEL'])
 
     def test_logging(self):
-        self.assertTrue(self.widgets(self.draw()['frames'][0])["Write d4r's log"][2])
+        self.assertTrue(self.widgets(self.draw()['frames'][0])["Write D4R's log"][2])
         self.assertIn('plugin API v3', self.log.read_text())
-        out = self.draw(clicks=[["Write d4r's log", False], ['DLSS Model', 2]])
+        out = self.draw(clicks=[["Write D4R's log", False], ['DLSS Model', 2]])
         self.assertEqual((out['saved']['Logging'], out['end']['D4R_LOG']), ('false', '0'))
         text = self.log.read_text()
         self.assertIn('switched off', text)
         self.assertNotIn('Super Resolution model', text)
         self.log.unlink()
         out = self.draw(saved={'Logging': 'false'})
-        self.assertFalse(self.widgets(out['frames'][0])["Write d4r's log"][2])
+        self.assertFalse(self.widgets(out['frames'][0])["Write D4R's log"][2])
         self.assertFalse(self.log.exists())
         ini = self.tmp / 'd4r' / 'd4r.ini'
         ini.write_text(ini.read_text(encoding='utf-8').replace('Logging = true', 'Logging = false'), encoding='utf-8')
-        self.assertFalse(self.widgets(self.draw()['frames'][0])["Write d4r's log"][2])
+        self.assertFalse(self.widgets(self.draw()['frames'][0])["Write D4R's log"][2])
         self.assertFalse(self.log.exists())
-        self.draw(clicks=[["Write d4r's log", True]])   # and on again while the game runs
+        self.draw(clicks=[["Write D4R's log", True]])   # and on again while the game runs
         self.assertIn('switched on', self.log.read_text())
 
     def test_old_linear_lighting_choice_is_ignored(self):

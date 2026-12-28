@@ -721,7 +721,7 @@ def find_game(plugin_dir: Path, game, ini):
 
 
 def plugin_keys(ini: Ini, rows, plugin_dir: Path):
-    """OptiScaler v10 with OptiPluginApi v3 RegisterProvider: d4r.asi registers itself as the "d4r" DLSS SR and DLSS RR
+    """OptiScaler v10 with OptiPluginApi v3 RegisterProvider: d4r.asi registers itself as the "D4R" DLSS SR and DLSS RR
     provider, so it needs no NvngxPath. Returns what was set."""
     changed = []
     # From a d4r proxy install, or an ASI install from before the Plugin API: NvngxPath's route to d4r goes, "dlss",
@@ -778,7 +778,7 @@ def fg_keys(ini: Ini, rows, own):
         if not there:
             choice = 'input "DLSSG via Nvngx"' if own else 'output DLSSG'
             print('OptiScaler.ini already has a frame generation choice, so it stays. To use d4r\'s DLSS Frame Generation: '
-                  f'in OptiScaler\'s\n  menu (Insert) pick the FG {choice} and "d4r" as the FG Nvngx replacement, save '
+                  f'in OptiScaler\'s\n  menu (Insert) pick the FG {choice} and "D4R" as the FG Nvngx replacement, save '
                   'the INI and restart the game.')
     else:
         # what only the other route has goes back to the value from before

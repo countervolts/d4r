@@ -177,7 +177,7 @@ static std::string preset_number(const std::string& model)
     std::string name;
     for (char c : model)
         name += static_cast<char>(toupper(static_cast<unsigned char>(c)));
-    if (name.empty() || name == "GAME" || name == "DEFAULT")
+    if (name.empty() || name == "GAME" || name == "DEFAULT" || name == "AUTO")
         return std::string();
     if (name.find_first_not_of("0123456789") == std::string::npos)
         return name;
@@ -196,81 +196,154 @@ static std::string preset_number(const std::string& model)
     return std::string();
 }
 
+static std::wstring universal_home()
+{
+    wchar_t buf[MAX_PATH * 2] = {};
+    for (const wchar_t* var : {L"D4R_HOME", L"D4R_CACHE_DIR"})
+    {
+        const DWORD n = GetEnvironmentVariableW(var, buf, DWORD(std::size(buf)));
+        if (n > 0 && n < std::size(buf))
+        {
+            std::wstring out(buf, n);
+            while (!out.empty() && (out.back() == L'\\' || out.back() == L'/'))
+                out.pop_back();
+            return out;
+        }
+    }
+    const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, DWORD(std::size(buf)));
+    if (localLen > 0 && localLen < std::size(buf))
+        return std::wstring(buf, localLen) + L"\\d4r";
+    return {};
+}
+
+static bool dir_exists(const std::wstring& path)
+{
+    if (path.empty())
+        return false;
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
 void load_portable_config()
 {
     wchar_t module[MAX_PATH] = {};
     const DWORD length = GetModuleFileNameW(g_selfModule, module, MAX_PATH);
     if (length == 0 || length >= MAX_PATH)
         return;
-    std::wstring dir(module, length);
-    // ASI delivery keeps its runtime in a companion d4r/ folder beside the ASI.
+    std::wstring moduleDir(module, length);
+    // ASI delivery supports the clean 2-file layout (d4r.asi + d4r.ini together in OptiScaler\plugins\,
+    // assets/models/logs in %LOCALAPPDATA%\d4r) and stays compatible with legacy plugins\d4r\ and sibling d4r\.
     // DLL delivery stays self-relative.
-    const auto dot = dir.find_last_of(L'.');
-    const bool isAsi = dot != std::wstring::npos && _wcsicmp(dir.c_str() + dot, L".asi") == 0;
+    const auto dot = moduleDir.find_last_of(L'.');
+    const bool isAsi = dot != std::wstring::npos && _wcsicmp(moduleDir.c_str() + dot, L".asi") == 0;
+    moduleDir.resize(moduleDir.find_last_of(L"\\/"));
+    std::wstring dir = moduleDir;
+    std::wstring iniPath = dir + L"\\d4r.ini";
+    bool sharedLayout = false;
+    const std::wstring home = universal_home();
+    g_portable.sharedDir = home;
     if (isAsi)
     {
-        dir.resize(dir.find_last_of(L"\\/"));
-        const std::wstring beside = dir + L"\\d4r";
-        const size_t parentSlash = dir.find_last_of(L"\\/");
+        const std::wstring directIni = moduleDir + L"\\d4r.ini";
+        const std::wstring beside = moduleDir + L"\\d4r";
+        const size_t parentSlash = moduleDir.find_last_of(L"\\/");
         const std::wstring parentD4r =
-            parentSlash != std::wstring::npos ? dir.substr(0, parentSlash) + L"\\d4r" : std::wstring();
-        if (file_exists(beside + L"\\d4r.ini"))
+            parentSlash != std::wstring::npos ? moduleDir.substr(0, parentSlash) + L"\\d4r" : std::wstring();
+        if (file_exists(directIni))
+        {
+            sharedLayout = true;
+            iniPath = directIni;
+            dir = !home.empty() ? home : moduleDir;
+        }
+        else if (file_exists(beside + L"\\d4r.ini"))
+        {
             dir = beside;
+            iniPath = beside + L"\\d4r.ini";
+        }
         else if (!parentD4r.empty() && file_exists(parentD4r + L"\\d4r.ini"))
+        {
             dir = parentD4r;
+            iniPath = parentD4r + L"\\d4r.ini";
+        }
         else
-            dir = beside;
+        {
+            sharedLayout = !home.empty();
+            dir = sharedLayout ? home : beside;
+            iniPath = directIni;
+        }
     }
-    else
-        dir.resize(dir.find_last_of(L"\\/"));
+    g_portable.sharedLayout = sharedLayout;
+    g_portable.iniPath = iniPath;
     g_portable.dir = dir; // also without d4r.ini: the default log goes here
     std::string text;
-    if (!read_whole_file(dir + L"\\d4r.ini", text))
+    if (!read_whole_file(iniPath, text))
     {
         // Standalone d4r.asi dropped into OptiScaler v10's plugins\ folder without a companion d4r.ini:
         // on native Windows, auto-enable the D3D12 engine if local or %LOCALAPPDATA%\d4r\engine-models\ models exist.
         if (isAsi && GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") == nullptr)
         {
             g_portable.nativeWindows = true;
-            wchar_t local[MAX_PATH] = {};
-            const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-            const bool hasSharedModels =
-                localLen > 0 && localLen < MAX_PATH &&
-                GetFileAttributesW((std::wstring(local, localLen) + L"\\d4r\\engine-models").c_str()) != INVALID_FILE_ATTRIBUTES;
-            const bool hasLocalModels =
-                GetFileAttributesW((dir + L"\\engine").c_str()) != INVALID_FILE_ATTRIBUTES;
+            const bool hasSharedModels = !home.empty() && dir_exists(home + L"\\engine-models");
+            const bool hasLocalModels = dir_exists(moduleDir + L"\\d4r\\engine") || dir_exists(dir + L"\\engine");
             if (hasLocalModels || hasSharedModels)
             {
                 portable_set("D4R_ENGINE", "1");
                 portable_set("D4R_ENGINE_K", "0");
+                if (!file_exists(dir + L"\\nvcuda.dll"))
+                    portable_set("D4R_ENGINE_ONLY", "1");
                 const std::wstring localFsr = dir + L"\\amd_fidelityfx_denoiser_dx12.dll";
-                const std::wstring sharedFsr =
-                    localLen > 0 && localLen < MAX_PATH
-                        ? std::wstring(local, localLen) + L"\\d4r\\amd_fidelityfx_denoiser_dx12.dll"
-                        : std::wstring();
-                portable_set(L"D4R_FSR_RR_DLL",
-                             file_exists(localFsr) || sharedFsr.empty() || !file_exists(sharedFsr) ? localFsr : sharedFsr);
+                const std::wstring sharedFsr = !home.empty() ? home + L"\\amd_fidelityfx_denoiser_dx12.dll" : std::wstring();
+                const std::wstring cachedFsr =
+                    !home.empty() ? home + L"\\amd\\amd_fidelityfx_denoiser_dx12-1.2.1.4555.dll" : std::wstring();
+                const std::wstring pickedFsr = file_exists(localFsr) ? localFsr
+                                               : (!sharedFsr.empty() && file_exists(sharedFsr)) ? sharedFsr
+                                               : (!cachedFsr.empty() && file_exists(cachedFsr)) ? cachedFsr
+                                                                                                : localFsr;
+                portable_set(L"D4R_FSR_RR_DLL", pickedFsr);
             }
         }
         return; // developer layout: the launcher's environment has everything
     }
     const std::vector<IniEntry> ini = parse_ini(text);
     g_portable.active = true;
-    // Native Windows (no Wine): ZLUDA's Windows nvcuda.dll and d4r's NVAPI in the folder, HIP from the AMD driver
+    // Allow [Paths] HomeDir to override the universal folder in shared/2-file mode
+    if (const std::string homeOverride = ini_value(ini, "paths", "HomeDir");
+        !homeOverride.empty() && ascii_lower(homeOverride) != "auto")
+    {
+        g_portable.sharedDir = portable_path(homeOverride);
+        while (!g_portable.sharedDir.empty() &&
+               (g_portable.sharedDir.back() == L'\\' || g_portable.sharedDir.back() == L'/'))
+            g_portable.sharedDir.pop_back();
+        if (sharedLayout && !g_portable.sharedDir.empty())
+        {
+            dir = g_portable.sharedDir;
+            g_portable.dir = dir;
+        }
+    }
+    // Native Windows (no Wine): ZLUDA's Windows nvcuda.dll and D4R's NVAPI in the folder, HIP from the AMD driver
     g_portable.nativeWindows = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") == nullptr;
     g_portable.unixDir = g_portable.nativeWindows ? std::string() : unix_path(dir);
     if (!g_portable.nativeWindows && g_portable.unixDir.empty())
         g_portable.notes.push_back("cannot map the d4r folder to a Linux path");
 
-    // Files of the install; NGX looks for nvngx_dlss.dll next to this DLL.
+    // Files of the install; NGX looks for nvngx_dlss.dll next to this DLL (or universal nvidia\ folder in 2-file mode).
     // The Wine bridge is an ELF module: current Wine loads those only from a name ending in .so (error 126 otherwise);
     // installs from before that have it as nvcuda.dll.
+    const std::wstring sharedDir = g_portable.sharedDir;
     const std::wstring elfBridge = dir + L"\\nvcuda.dll.so";
     portable_set(L"D4R_NVCUDA_BRIDGE",
                  !g_portable.nativeWindows && file_exists(elfBridge) ? elfBridge : dir + L"\\nvcuda.dll");
     const std::string core = ini_value(ini, "paths", "NgxCore");
-    portable_set(L"D4R_NGX_CORE", core.empty() ? dir + L"\\ngx\\_nvngx.dll" : portable_path(core));
-    portable_set(L"D4R_NGX_FEATURE_DIR", dir);
+    const std::wstring defaultCore = file_exists(dir + L"\\ngx\\_nvngx.dll") ? dir + L"\\ngx\\_nvngx.dll"
+                                     : (!sharedDir.empty() && file_exists(sharedDir + L"\\nvidia\\_nvngx.dll"))
+                                         ? sharedDir + L"\\nvidia\\_nvngx.dll"
+                                         : dir + L"\\ngx\\_nvngx.dll";
+    portable_set(L"D4R_NGX_CORE", core.empty() ? defaultCore : portable_path(core));
+    const std::wstring featureDir = file_exists(dir + L"\\nvngx_dlss.dll") ? dir
+                                    : (!sharedDir.empty() && file_exists(sharedDir + L"\\nvidia\\nvngx_dlss.dll"))
+                                        ? sharedDir + L"\\nvidia"
+                                        : dir;
+    portable_set(L"D4R_NGX_FEATURE_DIR", featureDir);
     const std::string log = ini_value(ini, "debug", "Log");
     g_logFresh = log.empty();
     portable_set(L"D4R_SHIM_LOG", log.empty() ? dir + L"\\d4r_nvngx.log" : portable_path(log));
@@ -440,8 +513,16 @@ void load_portable_config()
     if (!fsrBeforeParticles.empty() && ascii_lower(fsrBeforeParticles) != "auto")
         portable_set("D4R_FSR_RR_BEFORE_PARTICLES", fsrBeforeParticles);
     const std::string fsrDenoiser = ini_value(ini, "rayreconstruction", "FsrDenoiser");
+    const std::wstring localFsr = dir + L"\\amd_fidelityfx_denoiser_dx12.dll";
+    const std::wstring sharedFsr = !sharedDir.empty() ? sharedDir + L"\\amd_fidelityfx_denoiser_dx12.dll" : std::wstring();
+    const std::wstring cachedFsr =
+        !sharedDir.empty() ? sharedDir + L"\\amd\\amd_fidelityfx_denoiser_dx12-1.2.1.4555.dll" : std::wstring();
+    const std::wstring defaultFsr = file_exists(localFsr) ? localFsr
+                                    : (!sharedFsr.empty() && file_exists(sharedFsr)) ? sharedFsr
+                                    : (!cachedFsr.empty() && file_exists(cachedFsr)) ? cachedFsr
+                                                                                     : localFsr;
     portable_set(L"D4R_FSR_RR_DLL", fsrDenoiser.empty() || ascii_lower(fsrDenoiser) == "auto"
-                                        ? dir + L"\\amd_fidelityfx_denoiser_dx12.dll"
+                                        ? defaultFsr
                                         : portable_path(fsrDenoiser));
     // override_supersampling_ray_reconstruction + supersampling_ray_reconstruction_scale:
     // Overrides Preset F's internal 1.5x post/history resolution multiplier (valid range 1.0 - 1.5).
@@ -541,14 +622,9 @@ void load_portable_config()
             }
             if (!on && g_portable.nativeWindows)
             {
-                wchar_t local[MAX_PATH] = {};
-                const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-                if (localLen > 0 && localLen < MAX_PATH)
-                {
-                    const DWORD attr = GetFileAttributesW((std::wstring(local, localLen) + L"\\d4r\\engine-models").c_str());
-                    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
-                        on = true;
-                }
+                if ((!sharedDir.empty() && dir_exists(sharedDir + L"\\engine-models")) ||
+                    (!home.empty() && dir_exists(home + L"\\engine-models")))
+                    on = true;
             }
         }
         else
@@ -564,6 +640,8 @@ void load_portable_config()
     portable_set("D4R_ENGINE_VKHIP", ini_flag(ini, "engine", "ExperimentalVkHip", 1) ? "1" : "0");
     if (const std::string engineOnly = ascii_lower(ini_value(ini, "engine", "EngineOnly")); !engineOnly.empty() && engineOnly != "auto")
         portable_set("D4R_ENGINE_ONLY", ini_flag(ini, "engine", "EngineOnly", 0) ? "1" : "0");
+    else if (sharedLayout && g_portable.nativeWindows && !file_exists(dir + L"\\nvcuda.dll"))
+        portable_set("D4R_ENGINE_ONLY", "1");
     // Ray Reconstruction's native stages follow ExperimentalVkHip (on by default for A - F on AMD's driver, A - E on
     // RADV); an explicit true or false overrides that ("auto", d4r.ini.default's value, keeps the default)
     if (const std::string rr = ascii_lower(ini_value(ini, "engine", "ExperimentalRrVkHip")); !rr.empty() && rr != "auto")
@@ -612,9 +690,12 @@ void load_portable_config()
             portable_set_unix(entry.key.c_str(), entry.value);
         }
 
-    if (!file_exists(dir + L"\\nvngx_dlss.dll"))
-        g_portable.notes.push_back("nvngx_dlss.dll is missing: copy NVIDIA's DLSS library (310.7 or 310.9 recommended) "
-                                   "into the d4r folder");
+    char engineOnlyEnv[8] = {};
+    const DWORD engineOnlyLen = GetEnvironmentVariableA("D4R_ENGINE_ONLY", engineOnlyEnv, sizeof(engineOnlyEnv));
+    const bool engineOnly = engineOnlyLen > 0 && engineOnlyLen < sizeof(engineOnlyEnv) && engineOnlyEnv[0] == '1';
+    if (!engineOnly && !file_exists(featureDir + L"\\nvngx_dlss.dll"))
+        g_portable.notes.push_back("nvngx_dlss.dll is missing: copy NVIDIA's DLSS library (310.9.16 recommended) "
+                                   "into the D4R folder");
     // Only a note: without the denoiser Super Sampling is unaffected and Ray Reconstruction
     // simply reports itself unavailable, which is the same thing the capability answer says.
     char backend[8] = {};
@@ -626,17 +707,112 @@ void load_portable_config()
         const DWORD fsrLength = GetEnvironmentVariableW(L"D4R_FSR_RR_DLL", fsrPath, MAX_PATH);
         if (fsrLength > 0 && fsrLength < MAX_PATH && !file_exists(fsrPath))
             g_portable.notes.push_back("[RayReconstruction] Backend = fsr, but AMD's amd_fidelityfx_denoiser_dx12.dll "
-                                       "(FidelityFX SDK 2.3, FSR Ray Regeneration 1.2) is missing from the d4r folder");
+                                       "(FidelityFX SDK 2.4, FSR Ray Regeneration 1.2) is missing from the D4R folder");
     }
-    else if (ini_flag(ini, "rayreconstruction", "Enable", 1) && !file_exists(dir + L"\\nvngx_dlssd.dll"))
-        g_portable.notes.push_back("nvngx_dlssd.dll is missing: copy NVIDIA's DLSS-Denoiser library (3.10.7, the "
-                                   "build that exports NVSDK_NGX_CUDA_*) into the d4r folder to get Ray "
-                                   "Reconstruction");
-    char engineOnlyEnv[8] = {};
-    const DWORD engineOnlyLen = GetEnvironmentVariableA("D4R_ENGINE_ONLY", engineOnlyEnv, sizeof(engineOnlyEnv));
-    const bool engineOnly = engineOnlyLen > 0 && engineOnlyLen < sizeof(engineOnlyEnv) && engineOnlyEnv[0] == '1';
+    else if (!engineOnly && ini_flag(ini, "rayreconstruction", "Enable", 1) &&
+             !file_exists(featureDir + L"\\nvngx_dlssd.dll"))
+        g_portable.notes.push_back("nvngx_dlssd.dll is missing: copy NVIDIA's DLSS-Denoiser library (310.9.16) "
+                                   "into the D4R folder to get Ray Reconstruction");
     wchar_t corePath[MAX_PATH] = {};
     const DWORD coreLength = GetEnvironmentVariableW(L"D4R_NGX_CORE", corePath, MAX_PATH);
     if (!engineOnly && coreLength > 0 && coreLength < MAX_PATH && !file_exists(corePath))
         g_portable.notes.push_back("the NGX core is missing: copy NVIDIA's _nvngx.dll into d4r\\ngx");
+}
+
+// Re-reads hot-reloadable settings from d4r.ini while the game is running.
+// Always overwrites both Win32 and CRT environment variables so engine runtimes see changes.
+bool d4r_reload_ini(bool* outLogging, std::string* outSummary)
+{
+    const std::wstring targetIni = !g_portable.iniPath.empty()
+                                       ? g_portable.iniPath
+                                       : (!g_portable.dir.empty() ? g_portable.dir + L"\\d4r.ini" : std::wstring());
+    if (targetIni.empty())
+        return false;
+    std::string text;
+    if (!read_whole_file(targetIni, text))
+        return false;
+    const std::vector<IniEntry> ini = parse_ini(text);
+    auto set_both = [](const char* name, const std::string& value) {
+        if (value.empty())
+        {
+            SetEnvironmentVariableA(name, nullptr);
+            _putenv_s(name, "");
+        }
+        else
+        {
+            SetEnvironmentVariableA(name, value.c_str());
+            _putenv_s(name, value.c_str());
+        }
+    };
+
+    const bool logging = ini_flag(ini, "debug", "Logging", 1) != 0;
+    set_both("D4R_LOG", logging ? "1" : "0");
+    if (outLogging != nullptr)
+        *outLogging = logging;
+
+    std::string model = ini_value(ini, "dlss", "Model");
+    const std::string modelLower = ascii_lower(model);
+    if (modelLower == "game" || modelLower == "auto")
+        model.clear();
+    else
+        model = preset_number(model.empty() ? "K" : model);
+    set_both("D4R_DLSS_PRESET", model);
+
+    const std::string linear = ascii_lower(ini_value(ini, "dlss", "LinearLighting"));
+    if (linear == "half" || linear == "0.5" || linear == "50")
+        set_both("D4R_ENGINE_K_LINEAR_LIGHTING", "50");
+    else if (linear == "full" || linear == "1" || linear == "on" || linear == "true" || linear == "100")
+        set_both("D4R_ENGINE_K_LINEAR_LIGHTING", "100");
+    else
+        set_both("D4R_ENGINE_K_LINEAR_LIGHTING", "");
+
+    const std::string speed = ascii_lower(ini_value(ini, "dlss", "Speed"));
+    const bool fast = speed == "fast";
+    if (speed.empty() || speed == "default" || speed == "exact" || fast)
+    {
+        set_both("D4R_ENGINE_M_FAST", fast ? "1" : "0");
+        set_both("D4R_ENGINE_K_FAST", fast ? "1" : "0");
+    }
+
+    set_both("D4R_FOLLOW_OPTISCALER", ini_flag(ini, "optiscaler", "FollowPresets", 1) == 0 ? "0" : "");
+
+    const std::string rrModel = ascii_lower(ini_value(ini, "rayreconstruction", "Model"));
+    if (rrModel.empty() || rrModel == "auto" || rrModel == "game")
+        set_both("D4R_RR_PRESET", "");
+    else if (rrModel == "default" || rrModel == "0")
+        set_both("D4R_RR_PRESET", "0");
+    else if (rrModel == "d" || rrModel == "4")
+        set_both("D4R_RR_PRESET", "4");
+    else if (rrModel == "e" || rrModel == "5")
+        set_both("D4R_RR_PRESET", "5");
+    else if (rrModel == "f" || rrModel == "6")
+        set_both("D4R_RR_PRESET", "6");
+
+    const std::string rrBackend = ascii_lower(ini_value(ini, "rayreconstruction", "Backend"));
+    if (rrBackend == "dlss" || rrBackend == "fsr")
+        set_both("D4R_RR_BACKEND", rrBackend);
+
+    std::string rrSpeed = ascii_lower(ini_value(ini, "rayreconstruction", "Speed"));
+    if (rrSpeed == "ultra" || rrSpeed == "fastest")
+        rrSpeed = "fast";
+    if (rrSpeed == "exact" || rrSpeed == "fast")
+        set_both("D4R_RR_SPEED", rrSpeed);
+    else if (rrSpeed.empty() || rrSpeed == "auto" || rrSpeed == "default")
+        set_both("D4R_RR_SPEED", "");
+
+    const std::string rrScale = ascii_lower(ini_value(ini, "rayreconstruction", "PostScale"));
+    if (rrScale == "1.0" || rrScale == "1.25")
+        set_both("D4R_RR2_POST_SCALE", rrScale);
+    else
+        set_both("D4R_RR2_POST_SCALE", "");
+
+    if (outSummary != nullptr)
+    {
+        *outSummary = "Logging=" + std::string(logging ? "true" : "false") +
+                      " Model=" + (model.empty() ? "game" : model) +
+                      " Speed=" + (fast ? "fast" : "exact") +
+                      " RR=" + (rrModel.empty() ? "auto" : rrModel) +
+                      " RRSpeed=" + (rrSpeed.empty() ? "exact" : rrSpeed);
+    }
+    return true;
 }

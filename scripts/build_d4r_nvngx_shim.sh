@@ -162,8 +162,16 @@ for source in "${SHIM_SOURCES[@]}"; do
 done
 while (( $(jobs -rp | wc -l) > 0 )); do wait -n; done
 printf 'compiled %d of %d shim units\n' "$shim_compiled" "${#SHIM_SOURCES[@]}"
+RES_OBJECT="$ROOT/build/d4r_nvngx_res.obj"
+WINDRES="${WINDRES:-$(command -v x86_64-w64-mingw32-windres || command -v llvm-windres || true)}"
+if [[ -n "$WINDRES" ]]; then
+  "$WINDRES" "$ROOT/tools/d4r_nvngx_version.rc" -O coff -o "$RES_OBJECT"
+  RES_LINK=("$RES_OBJECT")
+else
+  RES_LINK=()
+fi
 "$MINGW_CXX" -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -DD4R_ENGINE_VK_TABLE $HIP_DEFINES "-DD4R_RUNTIME_BUILD_ID=\"$BUILD_ID\"" -I"$ROOT/build/vulkan-include" -I"$ROOT/build/vulkan-staging" -I"$SPLIT_DIR" -shared -static -static-libgcc -static-libstdc++ \
-  "${SHIM_OBJECTS[@]}" "$ROOT/tools/d4r_ngx_param_host.cpp" "$PARAM_OBJECT" \
+  "${SHIM_OBJECTS[@]}" "$ROOT/tools/d4r_ngx_param_host.cpp" "$PARAM_OBJECT" "${RES_LINK[@]}" \
   -I"$ROOT/build/vkhip" "$ROOT/engine/vkhip/vkhip.cpp" "$ROOT/engine/vkhip/vkhip_net.cpp" \
   "$ROOT/engine/runtime.cpp" "$ROOT/engine/k_frame.cpp" "$ROOT/engine/game.cpp" "$ROOT/engine/game_m.cpp" "$ROOT/engine/game_rr.cpp" "$ROOT/engine/game_e.cpp" "$ROOT/engine/vk_dispatch.cpp" \
   "$ROOT/engine/d3d12/runtime_d3d12.cpp" "$ROOT/engine/d3d12/game_d3d12.cpp" \

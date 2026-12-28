@@ -151,6 +151,7 @@ bool file_exists(const std::wstring& path);
 std::string unix_path(const std::wstring& path);
 std::wstring widen(const std::string& text);
 void load_portable_config();
+bool d4r_reload_ini(bool* outLogging, std::string* outSummary);
 void logf(const char* format, ...);
 unsigned int env_uint(const char* name, unsigned int fallback);
 std::string env_string(const char* name);
@@ -534,7 +535,10 @@ struct PortableInstall
 {
     bool active = false;
     bool nativeMotionVectors = false;
-    std::wstring dir;                                         // the d4r folder
+    bool sharedLayout = false;                                // clean 2-file plugins\d4r.asi + plugins\d4r.ini layout
+    std::wstring dir;                                         // runtime/log/engine folder (sharedDir in sharedLayout)
+    std::wstring iniPath;                                     // exact d4r.ini path for load & hot reload
+    std::wstring sharedDir;                                   // universal D4R folder (%LOCALAPPDATA%\d4r or [Paths] HomeDir)
     std::string unixDir;                                      // the same folder as a Linux path
     std::vector<std::pair<std::string, std::string>> unixEnv; // for the bridge's d4rSetEnv
     bool nativeWindows = false; // not under Wine: Windows paths for ZLUDA, no ROCm folder

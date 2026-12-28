@@ -22,11 +22,11 @@
 # Left out on purpose: Plugins.Path (both install into the folder it names), Spoofing.Dxgi, UseFakenvapi on Windows and
 # StreamlineSpoofing (auto is right for a registered provider), Dx11Upscaler and VulkanUpscaler.
 need    Plugins.LoadAsiPlugins=true
-default Upscalers.Dx12Upscaler=d4r
-default Upscalers.RRUpscaler=d4r
+default Upscalers.Dx12Upscaler=D4R
+default Upscalers.RRUpscaler=D4R
 linux   Hooks.HookOriginalNvngxOnly=true
 linux   fakenvapi.UseFakenvapi=false
-fg      FrameGen.FGNvngxReplacement=d4r
+fg      FrameGen.FGNvngxReplacement=D4R
 fg      FrameGen.FGInput=Upscaler
 fg      FrameGen.FGOutput=DLSSG
 fg      FrameGen.Enabled=true

@@ -43,10 +43,10 @@ What install.cmd does:
   plus a few test frames on the GPU. You need no Python: d4r brings its own and uses only that;
 - sets these keys in OptiScaler.ini, after saving a copy as OptiScaler.ini.d4r-backup.<time>:
     [Plugins]   LoadAsiPlugins=true          (OptiScaler loads no plugins without it)
-    [Upscalers] Dx12Upscaler=d4r             (only if it was auto)
-    [Upscalers] RRUpscaler=d4r               (only if it was auto)
+    [Upscalers] Dx12Upscaler=D4R             (only if it was auto)
+    [Upscalers] RRUpscaler=D4R               (only if it was auto)
 - on RDNA3 and RDNA4, offers DLSS Frame Generation. If you say yes and have not picked another
-  frame generation, it also sets [FrameGen] FGNvngxReplacement=d4r, FGInput=Upscaler,
+  frame generation, it also sets [FrameGen] FGNvngxReplacement=D4R, FGInput=Upscaler,
   FGOutput=DLSSG and Enabled=true, [Spoofing] SpoofHAGS=true, and [fakenvapi] ForceReflex=2 and
   LowLatencyOutput=4, and adds NVIDIA's Streamline DLLs to OptiScaler\streamline.
   You turn it on in OptiScaler's menu (Insert).
@@ -57,8 +57,8 @@ What install.cmd does:
   An install from before this gets them when you run install.cmd again. Not tested in a game yet;
 - offers OptiPatcher, another OptiScaler plugin, which helps some games offer DLSS.
 
-Values you chose yourself stay. If you picked another upscaler, choose "d4r" in OptiScaler's menu.
-For a DirectX 11 game, choose "d4r" there too (untested).
+Values you chose yourself stay. If you picked another upscaler, choose "D4R" in OptiScaler's menu.
+For a DirectX 11 game, choose "D4R" there too (untested).
 Options: -Yes (no questions), -NoFrameGeneration, -NoOptiPatcher, -NoFsrRr, -NoEngine (no models).
 
 Update: extract the new zip and run its install.cmd. It keeps the settings you changed in d4r.ini.
@@ -106,20 +106,20 @@ What install.sh does:
   that they replace is kept as <name>.d4r-backup.<time>;
 - sets these keys in OptiScaler.ini, after saving a copy as OptiScaler.ini.d4r-backup.<time>:
     [Plugins]   LoadAsiPlugins=true          (OptiScaler loads no plugins without it)
-    [Upscalers] Dx12Upscaler=d4r             (only if it was auto)
-    [Upscalers] RRUpscaler=d4r               (only if it was auto)
+    [Upscalers] Dx12Upscaler=D4R             (only if it was auto)
+    [Upscalers] RRUpscaler=D4R               (only if it was auto)
     [Hooks]     HookOriginalNvngxOnly=true   (only if it was auto)
     [fakenvapi] UseFakenvapi=false           (only if it was auto)
 - on RDNA3 and RDNA4, sets up DLSS Frame Generation. It asks before it downloads NVIDIA's files for
   it (about 263 MB, once). If you have not picked another frame generation, it also sets [FrameGen]
-  FGNvngxReplacement=d4r, FGInput=Upscaler, FGOutput=DLSSG and Enabled=true, and [Spoofing]
+  FGNvngxReplacement=D4R, FGInput=Upscaler, FGOutput=DLSSG and Enabled=true, and [Spoofing]
   SpoofHAGS=true, and adds NVIDIA's Streamline DLLs to OptiScaler/streamline. Streamline files of
   your own stay. In a game with its own DLSS Frame Generation (it has a sl.dlss_g.dll) it sets
   FGInput=nvngxfg, FGOutput=nofg and Enabled=false instead, and you turn it on in the game's settings;
 - on RDNA3 and RDNA4, offers AMD's FSR Ray Regeneration, a second denoiser for Ray Reconstruction;
 - offers OptiPatcher, another OptiScaler plugin, which helps some games offer DLSS.
 
-Values you chose yourself stay. If you picked another upscaler, choose "d4r" in OptiScaler's menu.
+Values you chose yourself stay. If you picked another upscaler, choose "D4R" in OptiScaler's menu.
 Options: --yes (no questions), --no-fg, --no-optipatcher, --no-fsr-rr, --no-engine (no models).
 bash install.sh --help lists the rest.
 

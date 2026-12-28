@@ -169,9 +169,11 @@ int main() {
 namespace d4r::dx { struct MModel { bool lanes64; bool isPresetL() const { return false; } bool has64Lanes() const { return lanes64; } }; }
 int GetFileAttributesA(const char*) { return 0; }
 constexpr int INVALID_FILE_ATTRIBUTES = -1;
-bool accuracy;
+bool accuracy, rdna4;
+unsigned hip = 2;
 std::string net;
-unsigned env_uint(std::string name, unsigned fallback) { return name == "D4R_PREFER_ACCURACY" ? accuracy : fallback; }
+bool rdna4_installed() { return rdna4; }
+unsigned env_uint(std::string name, unsigned fallback) { return name == "D4R_PREFER_ACCURACY" ? accuracy : name == "D4R_D3DHIP_M" ? hip : fallback; }
 std::string env_string(std::string name) { assert(name == "D4R_DX_NET"); return net; }
 ''' + policy + package + r'''
 int main() {
@@ -181,6 +183,14 @@ int main() {
     assert(!engine_m_d3dhip_package(".", {}));
     accuracy = false;
     net = "dxil";
+    assert(!engine_m_d3dhip_package(".", {}));
+    net = "";
+    rdna4 = true;           // auto: the HIP layers on RDNA 3 only
+    assert(!engine_m_d3dhip_package(".", {}));
+    hip = 1;
+    assert(engine_m_d3dhip_package(".", {}));
+    rdna4 = false;
+    hip = 0;
     assert(!engine_m_d3dhip_package(".", {}));
 }
 ''')

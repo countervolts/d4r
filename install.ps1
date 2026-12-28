@@ -14,7 +14,8 @@ param(
     [switch]$NoFsrRr,        # do not download AMD's FSR Ray Regeneration denoiser (Ray Reconstruction's FSR RR choice)
     [switch]$NoOptiPatcher,  # do not add OptiPatcher (OptiScaler's ASI plugin for DLSS inputs in supported games)
     [string]$Folder = $PSScriptRoot,
-    [Alias('Game')][string]$GamePath   # plugin package: the game's folder, when it is not above this installer's
+    [Alias('Game')][string]$GamePath,  # plugin package: the game's folder, when it is not above this installer's
+    [switch]$Universal       # install/cache once in %LOCALAPPDATA%\d4r (or D4R_HOME); copy only d4r.asi + d4r.ini to games
 )
 # Windows PowerShell 5.1 (what install.cmd runs) leaves $PSScriptRoot empty in parameter defaults
 if (-not $Folder) { $Folder = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -104,26 +105,98 @@ function Native([scriptblock]$Block) {
 }
 
 $Root = (Resolve-Path -LiteralPath $Folder).Path
+$PluginTemplateDir = Join-Path $Root 'OptiScaler\plugins'
+$HasUniversalLayout = (Test-Path -LiteralPath (Join-Path $PluginTemplateDir 'd4r.asi') -PathType Leaf) -and
+                      (Test-Path -LiteralPath (Join-Path $PluginTemplateDir 'd4r.ini') -PathType Leaf)
 $Runtime = Join-Path $Root 'd4r'
-if (Test-Path -LiteralPath (Join-Path $Root 'd4r.ini')) { $Runtime = $Root }
-$absent = @('nvngx.dll', 'd4r.ini' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Runtime $_) -PathType Leaf) })
-if ($absent.Count) {
-    if (-not (Test-Path -LiteralPath $Runtime -PathType Container)) {
-        Fail "there is no d4r folder beside this installer (looked for $Runtime). Extract the whole zip, not only the installer, and run install.cmd from the extracted folder."
+if (-not $HasUniversalLayout -and (Test-Path -LiteralPath (Join-Path $Root 'd4r.ini'))) { $Runtime = $Root }
+if ($Universal -and $HasUniversalLayout) {
+    $absent = @('nvngx.dll' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Runtime $_) -PathType Leaf) })
+    if ($absent.Count -and -not (Test-Path -LiteralPath (Join-Path $Root 'nvngx.dll') -PathType Leaf)) {
+        Fail "missing nvngx.dll in $Runtime. Extract the whole installer folder and run install.cmd again."
     }
-    Fail ("missing from ${Runtime}: $($absent -join ', ').`n" +
-        "If the files are still being extracted or copied, wait until that is done and run install.cmd again.`n" +
-        "Otherwise extract the whole zip again. If a file disappears again, look in your virus scanner's quarantine and restore it.")
+} else {
+    $absent = @('nvngx.dll', 'd4r.ini' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Runtime $_) -PathType Leaf) })
+    if ($absent.Count) {
+        if (-not (Test-Path -LiteralPath $Runtime -PathType Container)) {
+            Fail "there is no d4r folder beside this installer (looked for $Runtime). Extract the whole zip, not only the installer, and run install.cmd from the extracted folder."
+        }
+        Fail ("missing from ${Runtime}: $($absent -join ', ').`n" +
+            "If the files are still being extracted or copied, wait until that is done and run install.cmd again.`n" +
+            "Otherwise extract the whole zip again. If a file disappears again, look in your virus scanner's quarantine and restore it.")
+    }
 }
-# The plugin package: from here on $Root and $Runtime are the installed plugin's
+# The plugin package: in -Universal mode all heavy files, models and caches stay in $Cache (%LOCALAPPDATA%\d4r or
+# D4R_HOME), and only d4r.asi + d4r.ini are copied to a game's OptiScaler\plugins\ folder.
+$Cache = if ($env:D4R_HOME) { $env:D4R_HOME } elseif ($env:D4R_CACHE_DIR) { $env:D4R_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'd4r' }
 $PluginHelper = Join-Path $Runtime 'optiscaler_plugin.ps1'
 $Plugin = $null
-if (Test-Path -LiteralPath $PluginHelper) {
+if ($Universal) {
+    if ($GamePath -and -not (Test-Path -LiteralPath (Join-Path $GamePath 'OptiScaler.ini'))) {
+        Fail "no OptiScaler.ini found in $GamePath. Install OptiScaler there first, or omit -Game."
+    }
+    # Promote runtime support files into the universal folder ($Cache) so it is self-contained and re-runnable.
+    # The user-facing drag-and-drop payload lives ONLY at $Cache\OptiScaler\plugins\{d4r.asi, d4r.ini}; no d4r.ini in d4r\.
+    $cachePlugins = Join-Path $Cache 'OptiScaler\plugins'
+    New-Item -ItemType Directory -Force -Path $Cache, $cachePlugins | Out-Null
+    $srcAsi = @(Join-Path $PluginTemplateDir 'd4r.asi'; Join-Path $Root 'd4r.asi'; Join-Path $Runtime 'd4r.asi') |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($srcAsi -and ([IO.Path]::GetFullPath($srcAsi) -ne [IO.Path]::GetFullPath((Join-Path $cachePlugins 'd4r.asi')))) {
+        Copy-Item -LiteralPath $srcAsi -Destination (Join-Path $cachePlugins 'd4r.asi') -Force
+    }
+    $srcIni = @(Join-Path $PluginTemplateDir 'd4r.ini'; Join-Path $Runtime 'd4r.ini') |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    $dstIni = Join-Path $cachePlugins 'd4r.ini'
+    if ($srcIni -and -not (Test-Path -LiteralPath $dstIni -PathType Leaf)) {
+        Copy-Item -LiteralPath $srcIni -Destination $dstIni -Force
+    }
+    # Remove any legacy stray d4r.ini directly in $Cache root (it belongs only in OptiScaler\plugins\d4r.ini)
+    $strayIni = Join-Path $Cache 'd4r.ini'
+    if ((Test-Path -LiteralPath $strayIni -PathType Leaf) -and (Test-Path -LiteralPath $dstIni -PathType Leaf)) {
+        Remove-Item -LiteralPath $strayIni -Force
+    }
+    $srcRuntime = if ((Test-Path -LiteralPath $Runtime -PathType Container) -and
+                      ([IO.Path]::GetFullPath($Runtime) -ne [IO.Path]::GetFullPath($Cache))) { $Runtime } else { $null }
+    if ($srcRuntime) {
+        foreach ($name in 'nvngx.dll', 'nvcuda.dll', 'd4r_hip_net.dll', 'amd_fidelityfx_denoiser_dx12.dll') {
+            $s = Join-Path $srcRuntime $name
+            $d = Join-Path $Cache $name
+            if (Test-Path -LiteralPath $s -PathType Leaf) {
+                if ($name -eq 'nvngx.dll' -or -not (Test-Path -LiteralPath $d -PathType Leaf)) {
+                    Copy-Item -LiteralPath $s -Destination $d -Force
+                }
+            }
+        }
+        # Always refresh tools\ when running from a package folder so scripts and model compilers never fall out of sync
+        $srcTools = Join-Path $srcRuntime 'tools'
+        $dstTools = Join-Path $Cache 'tools'
+        if (Test-Path -LiteralPath $srcTools -PathType Container) {
+            if (Test-Path -LiteralPath $dstTools) { Remove-Item -Recurse -Force -LiteralPath $dstTools }
+            Copy-Item -LiteralPath $srcTools -Destination $dstTools -Recurse -Force
+        }
+        foreach ($sub in 'kernels', 'nvapi', 'zluda', 'python', 'fg') {
+            $s = Join-Path $srcRuntime $sub
+            $d = Join-Path $Cache $sub
+            if ((Test-Path -LiteralPath $s -PathType Container) -and -not (Test-Path -LiteralPath $d -PathType Container)) {
+                Copy-Item -LiteralPath $s -Destination $d -Recurse -Force
+            }
+        }
+        foreach ($script in 'install.ps1', 'install.cmd') {
+            $s = @(Join-Path $Root $script; Join-Path $srcRuntime $script) |
+                Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if ($s -and ([IO.Path]::GetFullPath($s) -ne [IO.Path]::GetFullPath((Join-Path $Cache $script)))) {
+                Copy-Item -LiteralPath $s -Destination (Join-Path $Cache $script) -Force
+            }
+        }
+    }
+    $Root = $Cache
+    $Runtime = $Cache
+} elseif (Test-Path -LiteralPath $PluginHelper) {
     . $PluginHelper
     $Plugin = Install-PluginFiles (Split-Path -Parent $Runtime) $Root $GamePath
     $Root = $Plugin.Plugins
     $Runtime = Join-Path $Root 'd4r'
-} elseif ($GamePath) { Fail '-Game is for the plugin package (d4r.asi). Extract this release into the game folder and run install.cmd there.' }
+} elseif ($GamePath) { Fail '-Game is for the plugin package (d4r.asi) or -Universal. Extract this release into the game folder and run install.cmd there.' }
 # What games need here to offer DLSS, which an OptiScaler.ini from an earlier Windows release may lack: without an
 # NVAPI (AMD's driver has no nvapi64.dll) games such as Cyberpunk 2077 offer FSR, and OptiScaler's fakenvapi answers
 # them; OptiScaler treats non-NVIDIA GPUs as not DLSS capable unless told otherwise (ForceNvidia, d4r's patch).
@@ -183,7 +256,6 @@ if (-not $Plugin -and (Test-Path -LiteralPath $optiIni) -and -not (Test-Path -Li
     if ($changed) { Write-Host "OptiScaler.ini: set $($changed -join ', '), which games need to offer DLSS here." }
 }
 
-$Cache = if ($env:D4R_CACHE_DIR) { $env:D4R_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'd4r' }
 $Nvidia = Join-Path $Cache 'nvidia'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("d4r-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $Tmp, $Nvidia | Out-Null
@@ -260,11 +332,11 @@ function Install-Dlls {
     if ($needDlssd -and -not $dlssdSource) { $size += 47 }
     if ($needNgx -and -not $ngxSource) { $size += 988 }
     if ($size -gt 0) {
-        Write-Host "d4r needs NVIDIA's DLSS files, downloaded from NVIDIA under NVIDIA's license terms:"
+        Write-Host "D4R needs NVIDIA's DLSS files, downloaded from NVIDIA under NVIDIA's license terms:"
         Write-Host '  DLSS: https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt'
         Write-Host '  Driver: https://www.nvidia.com/en-us/drivers/nvidia-license/'
         if (-not (Ask "Download them now (~$size MiB, once: later installs use $Nvidia)?" $true)) {
-            Fail 'Not downloaded. d4r needs these files; run the installer again when you want to install them.'
+            Fail 'Not downloaded. D4R needs these files; run the installer again when you want to install them.'
         }
     }
     if ($needDlss -and -not $dlssSource) {
@@ -365,17 +437,23 @@ function Install-Engine {
     $models = @('rr-d', 'rr-e', 'rr-f', 'rr-d-gfx11', 'rr-e-gfx11', 'rr-f-gfx11', 'rr-f-gfx11-fast', 'k', 'k-ldr', 'm', 'm-ldr', 'l', 'l-ldr')
     $listed = Native { & $python $builder --list-models $Runtime 2>$null }
     if ($LASTEXITCODE -eq 0 -and "$listed".Trim() -eq 'none') {
-        Write-Host 'No engine models for this GPU: the native engine needs RDNA 3 or later, so d4r runs DLSS through ZLUDA here.'
+        Write-Host 'No engine models for this GPU: the native engine needs RDNA 3 or later, so D4R runs DLSS through ZLUDA here.'
         return
     }
     if ($LASTEXITCODE -eq 0 -and "$listed".Trim() -match '^[a-z0-9-]+(,[a-z0-9-]+)*$') { $models = "$listed".Trim() -split ',' }
+    # Probe GPU target once so RR/SR builds do not each spawn their own HIP check subprocess.
+    if (-not $env:D4R_GPU_ARCH) {
+        $detectedArch = Native { & $python -c "import importlib.util, sys; s = importlib.util.spec_from_file_location('bem', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.hip_device_only(quiet=True))" $builder 2>$null }
+        if ($LASTEXITCODE -eq 0 -and "$detectedArch".Trim() -match '^gfx[0-9a-z]+$') { $env:D4R_GPU_ARCH = "$detectedArch".Trim() }
+    }
     $rrModels = @($models | Where-Object { $_ -like 'rr-*' })
     $srModels = @($models | Where-Object { $_ -notlike 'rr-*' })
-    # One build serves every game with the same DLLs, builder and models: the key covers them.
+    # One build serves every game with the same DLLs, compiler sources and models (docs/notes excluded from key).
     $parts = @("models=$($models -join ',')", (Sha256 (Join-Path $Runtime 'nvngx_dlss.dll')),
         (Sha256 (Join-Path $Runtime 'nvngx_dlssd.dll')))
     $tools = Join-Path $Runtime 'tools'
-    Get-ChildItem -LiteralPath $tools -Recurse -File | Where-Object { $_.Extension -ne '.pyc' } |
+    Get-ChildItem -LiteralPath $tools -Recurse -File |
+        Where-Object { $_.Extension -notin '.pyc', '.md', '.txt' -and $_.FullName -notmatch '\\__pycache__\\' } |
         Sort-Object { $_.FullName.Substring($tools.Length) } | ForEach-Object { $parts += (Sha256 $_.FullName) }
     $sha = [Security.Cryptography.SHA256]::Create()
     $key = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($parts -join "`n"))) -replace '-', '').Substring(0, 16).ToLowerInvariant()
@@ -383,10 +461,34 @@ function Install-Engine {
     $stamp = Join-Path $engine '.d4r-models'
     $modelTools = Join-Path $tools 'models\model_tools.py'
     $have = { param($dir) Native { & $python $modelTools validate $dir @models 2>$null }; $LASTEXITCODE -eq 0 }
+    $shared = Join-Path $Cache "engine-models\$key"
+    if ($Universal) {
+        if (-not $RebuildEngine -and (Test-Path -LiteralPath $shared) -and (& $have $shared)) {
+            Write-Host "Universal engine models are up to date ($shared)."
+            return
+        }
+        Write-Host "Building the universal engine models directly into $shared ($($models -join ', '))."
+        Write-Host 'This runs once for all games at low CPU priority; more free memory builds more models side by side.'
+        $failed = @()
+        if ($rrModels) {
+            Native { & $python $builder --models ($rrModels -join ',') --output-engine $shared $Runtime }
+            if ($LASTEXITCODE -ne 0) { $failed += 'Ray Reconstruction' }
+        }
+        if ($srModels) {
+            Native { & $python $builder --models ($srModels -join ',') --output-engine $shared $Runtime }
+            if ($LASTEXITCODE -ne 0) { $failed += 'Super Resolution' }
+        }
+        if ($failed) {
+            $script:EngineFailed = $failed -join '/'
+            Write-Host "The engine models for $script:EngineFailed were not built (reason above)." -ForegroundColor Yellow
+            return
+        }
+        Write-Host "Universal engine models are in $shared."
+        return
+    }
     if (-not $RebuildEngine -and (Test-Path -LiteralPath $stamp) -and (Get-Content -LiteralPath $stamp) -eq $key -and (& $have $engine)) {
         Write-Host 'The engine models in this folder are up to date.'; return
     }
-    $shared = Join-Path $Cache "engine-models\$key"
     if (-not $RebuildEngine -and (Test-Path -LiteralPath $shared) -and (& $have $shared)) {
         Write-Host "Using the engine models built earlier ($shared)."
         foreach ($m in $models) {
@@ -510,7 +612,7 @@ function Install-FsrRr {
 function Install-OptiPatcher {
     if ($NoOptiPatcher -or -not (Test-Path -LiteralPath $optiIni)) { return }
     # the plugin package knows OptiScaler's plugin folder, has set LoadAsiPlugins, and leaves an OptiPatcher that is there
-    if ($Plugin -and (Get-ChildItem -LiteralPath $Root -Filter 'OptiPatcher*.asi' -File)) { Write-Host 'OptiPatcher is already installed.'; return }
+    if ($Plugin -and (Get-ChildItem -LiteralPath $Root -Filter 'OptiPatcher*.asi' -File -ErrorAction SilentlyContinue)) { Write-Host 'OptiPatcher is already installed.'; return }
     $path = Opti-Key 'Plugins' 'Path'
     $plugins = $(if ($Plugin) { $Root } elseif (-not $path -or $path -eq 'auto') { Join-Path $Game 'OptiScaler\plugins' }
                  elseif ([IO.Path]::IsPathRooted($path)) { $path } else { Join-Path $Game $path })
@@ -554,26 +656,61 @@ function Install-Asi {
 try {
     if ($EngineOnly) { $NoEngine = $false } else { Install-Dlls }
     Install-Engine
-    Install-Asi
-    Install-FsrRr
-    Install-OptiPatcher
-    Install-FrameGeneration
-    Write-Host 'Done.'
-    if ($Plugin) {
+    if (-not $Universal) {
+        Install-Asi
+        Install-FsrRr
+        Install-OptiPatcher
+        Install-FrameGeneration
+        Write-Host 'Done.'
+    } else {
+        Install-FsrRr
+        $optiDrop = Join-Path $Cache 'OptiScaler'
+        $asiDst = Join-Path $optiDrop 'plugins\d4r.asi'
+        $iniDst = Join-Path $optiDrop 'plugins\d4r.ini'
+        if ($GamePath) {
+            $gameIni = Join-Path $GamePath 'OptiScaler.ini'
+            $prevIni = $optiIni
+            $optiIni = $gameIni
+            $optiSub = Opti-Key 'Libraries' 'OptiDllPath'
+            if (-not $optiSub -or $optiSub -eq 'auto') { $optiSub = 'OptiScaler' }
+            $optiBase = if ([IO.Path]::IsPathRooted($optiSub)) { $optiSub } else { Join-Path $GamePath $optiSub }
+            if (-not (Test-Path -LiteralPath $optiBase -PathType Container)) { $optiBase = $GamePath }
+            $plugSub = Opti-Key 'Plugins' 'Path'
+            $pluginsDir = if (-not $plugSub -or $plugSub -eq 'auto') { Join-Path $optiBase 'plugins' }
+                          elseif ([IO.Path]::IsPathRooted($plugSub)) { $plugSub }
+                          else { Join-Path $GamePath $plugSub }
+            $optiIni = $prevIni
+            New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
+            if (Test-Path -LiteralPath $asiDst) { Copy-Item -LiteralPath $asiDst -Destination (Join-Path $pluginsDir 'd4r.asi') -Force }
+            if (Test-Path -LiteralPath $iniDst) { Copy-Item -LiteralPath $iniDst -Destination (Join-Path $pluginsDir 'd4r.ini') -Force }
+            Write-Host "Installed clean 2-file plugin into $pluginsDir (d4r.asi + d4r.ini only)."
+        }
+        Write-Host 'Done.'
+        Write-Host "Universal D4R is ready in: $Cache"
+        Write-Host 'Drag & drop this folder into any game folder (next to the .exe, merging with OptiScaler\):'
+        Write-Host "  $optiDrop"
+        Write-Host 'It contains only:'
+        Write-Host '  - OptiScaler\plugins\d4r.asi'
+        Write-Host '  - OptiScaler\plugins\d4r.ini'
+        Write-Host "Models and caches stay in $Cache (no duplication per game)."
+    }
+    if (-not $Universal -and $Plugin) {
         # OptiScaler makes games offer DLSS on AMD only while it finds an nvngx_dlss.dll below its folder
         if (-not (Test-Path -LiteralPath (Join-Path $Runtime 'nvngx_dlss.dll'))) {
             Write-Host "Warning: $Runtime\nvngx_dlss.dll is missing. Without it games do not offer DLSS. Run install.cmd again without -EngineOnly." -ForegroundColor Yellow
         }
-        Write-Host "Start the game and choose DLSS in its settings. OptiScaler's menu (Insert) shows d4r as the upscaler."
-        Write-Host "d4r's settings: $Runtime\d4r.ini. To remove d4r: $Runtime\uninstall.cmd"
+        Write-Host "Start the game and choose DLSS in its settings. OptiScaler's menu (Insert) shows D4R as the upscaler."
+        Write-Host "D4R's settings: $Runtime\d4r.ini. To remove D4R: $Runtime\uninstall.cmd"
     }
     if ($EngineFailed) {
-        Write-Host "Note: the engine models for $EngineFailed were not built (reason above). d4r runs those on its normal path." -ForegroundColor Yellow
+        Write-Host "Note: the engine models for $EngineFailed were not built (reason above). D4R runs those on its normal path." -ForegroundColor Yellow
         Write-Host 'Fix the cause and run: install.cmd -EngineOnly' -ForegroundColor Yellow
     }
     $finished = $true
 } finally {
-    try { Record-NewFiles } catch { Write-Host "Could not update $InstalledLog ($($_.Exception.Message)); uninstall.cmd still finds d4r's files by name." }
+    if (-not $Universal) {
+        try { Record-NewFiles } catch { Write-Host "Could not update $InstalledLog ($($_.Exception.Message)); uninstall.cmd still finds d4r's files by name." }
+    }
     Remove-Item -Recurse -Force -LiteralPath $Tmp -ErrorAction SilentlyContinue
 }
 # install.cmd's window would close before this can be read

@@ -81,6 +81,8 @@ variant, so the RDNA 3 engine keeps its own stages and converts between its toke
 plane layout: `tokens` ([tok][64] FP8) into the network's input, its head into `dec1`, a byte permutation
 (`engine/d3d12/m_planes.hlsl`, two dispatches). Everything else is the RDNA4 d3dhip machinery: the split list, the
 GPU-fence handoff, one network per render size. `D4R_D3DHIP_M=0` or `D4R_DX_NET=dxil` keeps the DXIL network.
+Since 2026-12-28 the default is `D4R_D3DHIP_M=2`: the HIP layers on RDNA 3 only, because preset L stopped after its first
+frame with them in a game on RDNA 4 (OptiScaler, Streamline frame generation). `1` uses them on every GPU.
 
 Since 2026-12-22 packages also hold stages that use the network's plane layout themselves (`rdna3/enc0_m_planes.dxil` and
 `dec0_m_planes.dxil`, L's `enc0_l_planes.dxil` and `dec0_l_planes.dxil`). The runtime then skips both permutations; L's

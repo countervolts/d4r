@@ -70,15 +70,15 @@ HookOriginalNvngxOnly=auto
 [Menu]
 ShowFps=true
 """
-BASE_KEYS = {'LoadAsiPlugins=auto': 'LoadAsiPlugins=true', 'Dx12Upscaler=auto': 'Dx12Upscaler=d4r',
-             'RRUpscaler=auto': 'RRUpscaler=d4r'}
+BASE_KEYS = {'LoadAsiPlugins=auto': 'LoadAsiPlugins=true', 'Dx12Upscaler=auto': 'Dx12Upscaler=D4R',
+             'RRUpscaler=auto': 'RRUpscaler=D4R'}
 LINUX_KEYS = {**BASE_KEYS, 'HookOriginalNvngxOnly=auto': 'HookOriginalNvngxOnly=true',
               'UseFakenvapi=auto': 'UseFakenvapi=false'}
-FG_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r', 'FGInput=auto': 'FGInput=Upscaler',
+FG_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R', 'FGInput=auto': 'FGInput=Upscaler',
            'FGOutput=auto': 'FGOutput=DLSSG', '\nEnabled=auto': '\nEnabled=true', 'SpoofHAGS=auto': 'SpoofHAGS=true',
            'ForceReflex=auto': 'ForceReflex=2', 'LowLatencyOutput=auto': 'LowLatencyOutput=4'}
 # a game with its own DLSS-G
-NATIVE_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r', 'FGInput=auto': 'FGInput=nvngxfg',
+NATIVE_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R', 'FGInput=auto': 'FGInput=nvngxfg',
                'FGOutput=auto': 'FGOutput=nofg', '\nEnabled=auto': '\nEnabled=false', 'SpoofHAGS=auto': 'SpoofHAGS=true',
                'SpoofedDeviceId=auto': 'SpoofedDeviceId=0x2C05',
                'SpoofedGPUName=auto': 'SpoofedGPUName=NVIDIA GeForce RTX 5070 Ti', 'ForceReflex=auto': 'ForceReflex=0',
@@ -210,7 +210,7 @@ class InstallTests(PluginCase):
                 self.assertEqual(tree(game), installed)
                 # a dry run changes nothing; the uninstall leaves the game as it was, plus the INI's copies
                 out = self.run_script(plugins / 'd4r/uninstall.ps1', '-Yes', '-DryRun', shell=shell)
-                self.assertIn('[Upscalers] Dx12Upscaler: d4r -> auto', out)
+                self.assertIn('[Upscalers] Dx12Upscaler: D4R -> auto', out)
                 self.assertEqual(tree(game), installed)
                 self.run_script(plugins / 'd4r/uninstall.ps1', '-Yes', shell=shell)
                 left = {k: v for k, v in tree(game).items() if 'backup' not in k}
@@ -379,7 +379,7 @@ $games | ForEach-Object {{ "GAME $_" }}
         text = self.ini(game).decode('latin-1')
         self.assertIn('dx12upscaler = fsr22\n', text)
         self.assertIn('LoadAsiPlugins=true\n', text)
-        self.assertIn('VulkanUpscaler=auto\nRRUpscaler=d4r\n', text)
+        self.assertIn('VulkanUpscaler=auto\nRRUpscaler=D4R\n', text)
         out = self.run_script(game / 'OptiScaler/plugins/d4r/uninstall.ps1', '-Yes')
         self.assertIn('LoadAsiPlugins goes back to false', out)
         self.assertEqual(self.ini(game), ini.encode('latin-1'))
@@ -387,7 +387,7 @@ $games | ForEach-Object {{ "GAME $_" }}
     def test_uninstall_leaves_changed_values(self):
         game = self.game()
         self.install(self.package(self.tmp / 'package'), '-Game', game)
-        later = replaced(replaced(INI, BASE_KEYS), {'Dx12Upscaler=d4r': 'Dx12Upscaler=xess', 'Dx11Upscaler=auto': 'Dx11Upscaler=d4r',
+        later = replaced(replaced(INI, BASE_KEYS), {'Dx12Upscaler=D4R': 'Dx12Upscaler=xess', 'Dx11Upscaler=auto': 'Dx11Upscaler=D4R',
                                                     'ShowFps=true': 'ShowFps=false'})
         write(game / 'OptiScaler.ini', later)
         self.run_script(game / 'OptiScaler/plugins/d4r/uninstall.ps1', '-Yes')
@@ -553,7 +553,7 @@ class FrameGenerationTests(PluginCase):
                 ({}, FG_KEYS, False),
                 ({'FGInput=auto': 'FGInput=nofg', 'FGOutput=auto': 'FGOutput=nofg'}, FG_KEYS, False),
                 ({'FGInput=auto': 'FGInput=fsrfg', 'FGOutput=auto': 'FGOutput=xefg'},
-                 {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r'}, True),
+                 {'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R'}, True),
                 ({'FGOutput=auto': 'FGOutput=dlssg', 'FGNvngxReplacement=auto': 'FGNvngxReplacement=nukems'}, {}, True),
                 ({'ForceReflex=auto': 'ForceReflex=1'}, FG_KEYS, False))):
             with self.subTest(changes=changes):
@@ -616,7 +616,7 @@ class FrameGenerationTests(PluginCase):
                 changed = replaced(self.ini(game).decode(), changes)
                 write(game / 'OptiScaler.ini', changed)
                 if expected is None:
-                    expected = replaced(changed, {'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r'})
+                    expected = replaced(changed, {'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R'})
                 out = self.keys(game, package, 'native', 'native')   # again: nothing new
                 self.assertEqual(self.ini(game).decode(), expected)
                 self.assertEqual(out.count('DLSSG via Nvngx'), 2 * told)
@@ -660,7 +660,7 @@ class FrameGenerationTests(PluginCase):
                     run(own)
                     results.append([l for l in self.ini(game).decode().splitlines() if not l.startswith(WINDOWS_ONLY)])
                 self.assertEqual(*results)
-                self.assertIn('FGNvngxReplacement=d4r', results[0])
+                self.assertIn('FGNvngxReplacement=D4R', results[0])
 
     def test_whole_install(self):
         """install.ps1 with fg_install.py, a stand-in for the kernel translation and this Python"""
@@ -893,7 +893,7 @@ class LinuxConnectorTests(unittest.TestCase):
                 after = self.connect(ini)
                 self.assertEqual(after, replaced(INI, LINUX_KEYS).replace('\n', newline))   # Path: already the default folder
                 self.assertEqual(self.connect(after), after)
-                self.assertIn('[Upscalers] Dx12Upscaler: d4r -> auto', self.uninstall('--dry-run'))
+                self.assertIn('[Upscalers] Dx12Upscaler: D4R -> auto', self.uninstall('--dry-run'))
                 self.assertEqual((self.game / 'OptiScaler.ini').read_bytes().decode(), after)
                 self.uninstall()
                 self.assertEqual((self.game / 'OptiScaler.ini').read_bytes().decode(), ini)
@@ -904,7 +904,7 @@ class LinuxConnectorTests(unittest.TestCase):
         after = self.connect(replaced(INI, {'Dx12Upscaler=auto': 'Dx12Upscaler=xess', 'LoadAsiPlugins=auto': 'LoadAsiPlugins=false'}))
         self.assertIn('Dx12Upscaler=xess\n', after)
         self.assertIn('LoadAsiPlugins=true\n', after)
-        write(self.game / 'OptiScaler.ini', after.replace('RRUpscaler=d4r', 'RRUpscaler=dlssd'))
+        write(self.game / 'OptiScaler.ini', after.replace('RRUpscaler=D4R', 'RRUpscaler=dlssd'))
         self.uninstall()
         self.assertEqual((self.game / 'OptiScaler.ini').read_bytes().decode(), replaced(INI, {
             'Dx12Upscaler=auto': 'Dx12Upscaler=xess', 'LoadAsiPlugins=auto': 'LoadAsiPlugins=false', 'RRUpscaler=auto': 'RRUpscaler=dlssd'}))

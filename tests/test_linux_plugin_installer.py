@@ -349,7 +349,7 @@ class InstallTests(PluginCase):
         out = self.install(self.package(), '--game', game, *QUIET)
         self.assertIn('kept your [Upscalers] Dx12Upscaler=xess', out)
         self.assertIn('\nLoadAsiPlugins=true\n', self.ini(game))   # the plugin cannot load without it
-        write(game / 'OptiScaler.ini', self.ini(game).replace('RRUpscaler=d4r', 'RRUpscaler=dlssd'))   # changed since
+        write(game / 'OptiScaler.ini', self.ini(game).replace('RRUpscaler=D4R', 'RRUpscaler=dlssd'))   # changed since
         self.uninstall(game / 'OptiScaler/plugins/d4r')
         self.assertEqual(self.ini(game), replaced(ini, {'RRUpscaler=auto': 'RRUpscaler=dlssd'}))
 
@@ -506,7 +506,7 @@ class FeatureTests(PluginCase):
         self.assertFalse((game / 'OptiScaler/plugins/OptiPatcher.asi').exists())
         self.assertTrue((game / 'OptiScaler/streamline/sl.dlss_g.dll').is_file())
         self.assertIn('already has a frame generation choice', out)
-        self.assertEqual(self.ini(game), replaced(ini, {**LINUX_KEYS, 'FGNvngxReplacement=auto': 'FGNvngxReplacement=d4r'}))
+        self.assertEqual(self.ini(game), replaced(ini, {**LINUX_KEYS, 'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R'}))
         self.uninstall(game / 'OptiScaler/plugins/d4r')
         self.assertEqual(self.files(game), before)
 
