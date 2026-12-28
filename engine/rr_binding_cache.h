@@ -5,14 +5,14 @@
 
 namespace d4r {
 // Keep borrowed descriptors alive for recorded GPU work. Once their budget is exhausted, the adapter copies every
-// input and output through stable images. Four optional inputs leave at most 16 further descriptor combinations.
+// input and output through stable images. Eight optional inputs leave at most 256 further descriptor combinations.
 inline constexpr size_t kRRDirectBindings = 16;
-inline constexpr size_t kRROptionalBindings = 1u << 4;
+inline constexpr size_t kRROptionalBindings = 1u << 8;
 inline constexpr size_t kRRMaxBindings = kRRDirectBindings + kRROptionalBindings;
 
 template<class View> class RRBindingCache {
 public:
-    using Views = std::array<View, 12>; // colour, motion, depth, eight guides, output; null means copied/absent
+    using Views = std::array<View, 16>; // colour, motion, depth, twelve guides, output; null means copied/absent
     // layoutMask records the descriptor layout of each borrowed view (bit i: non-GENERAL, e.g. SHADER_READ_ONLY_OPTIMAL):
     // the same views in different layouts need different descriptor sets, so they count as distinct combinations.
     bool useCopies(const Views& views, uint8_t optionalMask, uint32_t layoutMask = 0) {

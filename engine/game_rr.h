@@ -11,6 +11,8 @@ struct GameFrameR {
     GameImage specularHitDistance, disocclusionMask;
     // optional too: DLSSD.ScreenSpaceSubsurfaceScatteringGuide, DLSSD.ColorBeforeParticles
     GameImage subsurfaceGuide, colorBeforeParticles;
+    // preset F only: GBuffer.SpecularMvec, DLSSD.DepthOfFieldGuide, DLSSD.ColorBeforeTransparency, DLSSD.ResponsivityMask
+    GameImage specularMotion, depthOfFieldGuide, colorBeforeTransparency, responsivityMask;
     RFrameSettings settings;
     GameProfile profile;
 };

@@ -2317,6 +2317,8 @@ static void log_guides(Feature& feature, void* parameters, uint32_t frame)
         "DLSSD.ColorBeforeTransparency", "DLSSD.ResponsivityMask", "DLSS.TransparencyLayer", "DLSS.TransparencyLayerOpacity",
         "DLSS.TransparencyLayerMvecs"};
     const bool every = feature.rayReconstruction && native_d3d12_requested() && native_engine_rr_reads_every_guide(feature.preset);
+    // (the Vulkan engine's preset F: all but the transparency layer's)
+    const bool vulkan = feature.rayReconstruction && !native_d3d12_requested() && feature.preset == 6;
     std::string used, unused;
     auto add = [&](const char* name) {
         ID3D12Resource* const resource = get_resource(parameters, name);
@@ -2330,7 +2332,7 @@ static void log_guides(Feature& feature, void* parameters, uint32_t frame)
         for (const char* const n : read)
             known = known || (feature.rayReconstruction && std::strcmp(n, name) == 0);
         for (const char* const n : spare)
-            known = known || (every && std::strcmp(n, name) == 0);
+            known = known || ((every || (vulkan && std::strncmp(n, "DLSS.TransparencyLayer", 22) != 0)) && std::strcmp(n, name) == 0);
         (known ? used : unused) += text;
     };
     for (const AuxInput& input : kAuxInputs)

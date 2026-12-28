@@ -2541,6 +2541,24 @@ static bool record_engine_network_frame(Feature& feature, ID3D12GraphicsCommandL
              frame, preset, jitterX, jitterY, reset, mvScaleX, mvScaleY);
     return true;
 }
+// the nearest binary16 number that is not farther from zero
+inline float cut_to_half(float value)
+{
+    const uint16_t bits = float_to_half(value);
+    const float nearest = half_to_float(bits);
+    return std::fabs(nearest) > std::fabs(value) ? half_to_float(static_cast<uint16_t>(bits - 1)) : nearest;
+}
+// NGX adds MV.Offset, in render pixels, to the game's vectors, and with MVJittered (creation flag 4) the change of the jitter, cut
+// to binary16. Its kernels get the sum over MV.Scale, cut again; the first frame's previous jitter is 0.
+inline void jittered_motion_offset(const Feature& feature, const FrameParams& p, const float (&previous)[2], float (&offset)[2])
+{
+    const bool jittered = (feature.flags & 0x4) != 0;
+    if ((!jittered && p.mvOffsetX == 0.0f && p.mvOffsetY == 0.0f) || p.mvScaleX == 0.0f || p.mvScaleY == 0.0f)
+        return;
+    offset[0] = cut_to_half((p.mvOffsetX + (jittered ? cut_to_half(p.jitterX - previous[0]) : 0.0f)) / p.mvScaleX);
+    offset[1] = cut_to_half((p.mvOffsetY + (jittered ? cut_to_half(p.jitterY - previous[1]) : 0.0f)) / p.mvScaleY);
+}
+
 // Presets E (5) and F (6), DLSS 3's CNN (engine/runtime_e.inc, built by engine/compile_sr_e.py from
 // nvngx_dlss.dll 310.7.0): engine\e and engine\f next to this DLL, or D4R_ENGINE_MODEL_E_DIR / _F_DIR. One model
 // serves LDR and HDR, both motion resolutions; its network runs without cooperative matrices (RDNA2 included).

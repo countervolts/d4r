@@ -271,7 +271,8 @@ struct R2Engine {
     const Device& d;
     R2Model& model;
     uint32_t rw, rh, ow, oh, w0, h0;
-    uint32_t iw, ih, cw, ch, qw, qh;          // the intermediate (1.5x output), its half and quarter
+    uint32_t ew, eh;                          // the output rounded up to even: the output passes' sizes follow from it, as NGX's
+    uint32_t iw, ih, cw, ch, qw, qh;          // the intermediate (1.5x that), its half and quarter
     uint32_t nx, ny, maxW, maxH;              // output tiles and the largest tile rectangle (with its overlap)
     bool post32 = false;                      // use rr2_post_kernel_3_2 for this geometry
     uint64_t unit, tileB;                     // arena unit; where a tile slot's second region starts in it
@@ -420,7 +421,7 @@ struct R2Engine {
     std::vector<Bindings> bindings;
     Bindings* bound = nullptr;
     float prevJitter[2] = {0, 0};
-    Mat4 prevView{}, prevClip{};
+    rr_camera::Matrix prevView{}, prevClip{};
     uint32_t frame = 0;
     bool reset = true;
 
@@ -491,6 +492,10 @@ struct R2Engine {
                 // the optional inputs (harness captures capFX*, 2026-10-13): unbound without them, like NGX
                 case 272: return in.specularHitDistance ? G(in.specularHitDistance, false, in.specularHitDistanceLayout) : Resource{};
                 case 336: return in.disocclusionMask ? G(in.disocclusionMask, false, in.disocclusionMaskLayout) : Resource{};
+                case 208: return in.specularMotion ? G(in.specularMotion, false, in.specularMotionLayout) : Resource{};
+                case 304: return in.depthOfFieldGuide ? G(in.depthOfFieldGuide, false, in.depthOfFieldGuideLayout) : Resource{};
+                case 320: return in.colorBeforeTransparency ? G(in.colorBeforeTransparency, false, in.colorBeforeTransparencyLayout) : Resource{};
+                case 352: return in.responsivityMask ? G(in.responsivityMask, false, in.responsivityMaskLayout) : Resource{};
                 case 288: return in.subsurfaceGuide ? G(in.subsurfaceGuide, false, in.subsurfaceGuideLayout) : Resource{};
             } else switch (offset) {
                 case 368: return T(feat[par]); case 376: return T(mv[0]); case 384: return T(mv[1]);
@@ -526,9 +531,10 @@ struct R2Engine {
     R2Engine(const Device& device, R2Model& m, uint32_t renderWidth, uint32_t renderHeight, uint32_t outputWidth, uint32_t outputHeight, bool arenaAddress = false)
         : d(device), model(m), rw(renderWidth), rh(renderHeight), ow(outputWidth), oh(outputHeight) {
         w0 = (rw + 31) & ~31u; h0 = (rh + 31) & ~31u;
-        iw = (ow * 3 + 1) / 2; ih = (oh * 3 + 1) / 2;
+        ew = (ow + 1) & ~1u; eh = (oh + 1) & ~1u;
+        iw = ew / 2 * 3; ih = eh / 2 * 3;
         post32 = model.post32 && (3ull * ow < 4ull * rw || 3ull * oh < 4ull * rh);
-        cw = iw / 2; ch = ih / 2; qw = (cw + 1) / 2; qh = (ch + 1) / 2;
+        cw = (iw + 1) / 2; ch = (ih + 1) / 2; qw = (cw + 1) / 2; qh = (ch + 1) / 2;
         // tiles: columns of at most 720 and rows of at most 1620 intermediate pixels, 4 pixels of overlap inside
         // (270 rows with shortTiles, cut at even output rows, so at multiples of three here; y0 stays even)
         const bool even = model.shortTiles;
@@ -536,12 +542,12 @@ struct R2Engine {
         const auto cut = [&] {
             for (uint32_t ty = 0; ty < ny; ++ty)
                 for (uint32_t tx = 0; tx < nx; ++tx) {
-                    const uint32_t r0 = even ? ty * (oh / 2) / ny * 2 : ty * oh / ny;
-                    const uint32_t r1 = even && ty + 1 < ny ? (ty + 1) * (oh / 2) / ny * 2 : (ty + 1) * oh / ny;
+                    const uint32_t r0 = even ? ty * (eh / 2) / ny * 2 : ty * eh / ny;
+                    const uint32_t r1 = even && ty + 1 < ny ? (ty + 1) * (eh / 2) / ny * 2 : (ty + 1) * eh / ny;
                     const uint32_t x0 = tx * iw / nx, x1 = (tx + 1) * iw / nx, y0 = even ? r0 * 3 / 2 : ty * ih / ny;
                     const uint32_t y1 = even && ty + 1 < ny ? r1 * 3 / 2 : (ty + 1) * ih / ny;
                     src.push_back({x0 >= 4 ? x0 - 4 : 0, y0 >= 4 ? (even ? (y0 - 4) & ~1u : y0 - 4) : 0, std::min(iw, x1 + 4), std::min(ih, y1 + 4)});
-                    dst.push_back({tx * ow / nx, r0, (tx + 1) * ow / nx, r1});
+                    dst.push_back({tx * ew / nx, r0, (tx + 1) * ew / nx, r1});
                 }
         };
         cut();
@@ -717,7 +723,7 @@ struct R2Engine {
                 put64(p, offset, static_cast<uint64_t>(std::llround(units * static_cast<double>(unit))));
         }
         const float fr = static_cast<float>(rw), fh = static_cast<float>(rh), fiw = static_cast<float>(iw), fih = static_cast<float>(ih);
-        const float fow = static_cast<float>(ow), foh = static_cast<float>(oh);
+        const float few = static_cast<float>(ew), feh = static_cast<float>(eh);
         auto& p = blocks[R2Enc0];
         if (model.gather && model.stages[R2Gather].ranges)   // the six words compile_rr2.py appends to the block
             for (unsigned i = 0; i < 5; ++i) put32(p, p.size() - 24 + 4 * i, gatherWords[i]);
@@ -727,7 +733,7 @@ struct R2Engine {
         putF(p, 408, fr / fiw); putF(p, 412, fh / fih); putF(p, 416, fiw / fr); putF(p, 420, fih / fh);
         putF(p, 424, 1.0f / fr); putF(p, 428, 1.0f / fh); putF(p, 432, 1.0f / fiw); putF(p, 436, 1.0f / fih);
         put32(p, 468, rw - 1); put32(p, 472, rh - 1); put32(p, 488, iw); put32(p, 492, ih); put32(p, 496, cw); put32(p, 500, ch);
-        putF(p, 504, 1.0f / fiw); putF(p, 508, 1.0f / fih);
+        putF(p, 504, 1.0f / static_cast<float>(2 * cw)); putF(p, 508, 1.0f / static_cast<float>(2 * ch));
         putF(p, 512, 1.0f / static_cast<float>(2 * qw)); putF(p, 516, 1.0f / static_cast<float>(2 * qh));
         put32(p, 1076, rw); put32(p, 1080, rh);
         // the network's output for the output stage: dec0_1's argument 64
@@ -748,10 +754,10 @@ struct R2Engine {
             for (auto* wb : {&downBlocks[i], model.particles ? &downPBlocks[i] : nullptr}) {
                 if (!wb) continue;
                 auto& w = *wb;
-                put32(w, 0, iw); put32(w, 4, ih); put32(w, 8, ow); put32(w, 12, oh); put32(w, 16, ow); put32(w, 20, oh);
+                put32(w, 0, iw); put32(w, 4, ih); put32(w, 8, ew); put32(w, 12, eh); put32(w, 16, ow); put32(w, 20, oh);
                 put64(w, 24, slotAt[tileSlot(i)]); put64(w, 32, slotAt[tileSlot(i)] + tileB);
                 put32(w, 96, rw - 1); put32(w, 100, rh - 1);
-                putF(w, 104, fr / fow); putF(w, 108, fh / foh); putF(w, 112, fow / fiw); putF(w, 116, foh / fih);
+                putF(w, 104, fr / few); putF(w, 108, fh / feh); putF(w, 112, few / fiw); putF(w, 116, feh / fih);
                 put32(w, 128, dst[i].x0); put32(w, 132, dst[i].y0); put32(w, 136, dst[i].x1); put32(w, 140, dst[i].y1);
                 put32(w, 144, maxW); put32(w, 148, maxH);
                 put32(w, 152, src[i].x0); put32(w, 156, src[i].y0); put32(w, 160, src[i].x1); put32(w, 164, src[i].y1);
@@ -844,8 +850,8 @@ struct R2Engine {
                 .write(static_cast<const char*>(values.mapped), 16);
         }
         const float fr = static_cast<float>(rw), fh = static_cast<float>(rh), fiw = static_cast<float>(iw), fih = static_cast<float>(ih);
-        const float fow = static_cast<float>(ow), foh = static_cast<float>(oh);
-        const float pj[2] = {rst ? 0.0f : prevJitter[0], rst ? 0.0f : prevJitter[1]};
+        const float few = static_cast<float>(ew), feh = static_cast<float>(eh);
+        const float pj[2] = {prevJitter[0], prevJitter[1]};   // (0 before the first frame; a reset keeps it, as NGX does)
         for (unsigned stage = 0; stage < R2Network; ++stage) put32(blocks[stage], 80, r2Shift(stage, f));
         for (unsigned stage = 0; stage < R2Network; ++stage) {
             if (!chains(stage)) continue;
@@ -866,26 +872,16 @@ struct R2Engine {
         }
         auto& p = blocks[R2Enc0];
         putF(p, 392, pj[0]); putF(p, 396, pj[1]); putF(p, 400, settings.jitter[0]); putF(p, 404, settings.jitter[1]);
-        putF(p, 440, pj[0] / fr); putF(p, 444, pj[1] / fh);
+        putF(p, 440, pj[0] * (1.0f / fr)); putF(p, 444, pj[1] * (1.0f / fh));
         putF(p, 448, settings.motionScale[0] * (fiw / fr)); putF(p, 452, settings.motionScale[1] * (fih / fh));
+        putF(p, 456, settings.motionOffset[0]); putF(p, 460, settings.motionOffset[1]);
         // bytes 465 / 466: the reset flag and DLSS.Roughness.Mode packed (the roughness is the normals' w); 568: inverted
-        // depth; 569 / 571: DLSSD.SpecularHitDistance / DLSS.DisocclusionMask are bound (textures 272 / 336); 1028:
+        // depth; 569 / 571: DLSSD.SpecularHitDistance or GBuffer.SpecularMvec / DLSS.DisocclusionMask are bound (textures 272, 208 / 336); 1028:
         // DLSS.Use.HW.Depth (harness captures capFXrough, capFXinv, capFXhit, capFXmask, capFXhw, 2026-10-13)
         put32(p, 464, (rst ? 256u : 0u) | (settings.roughnessPacked ? 65536u : 0u));
-        put32(p, 568, (settings.depthInverted ? 1u : 0u) | (images.specularHitDistance ? 256u : 0u) | (images.disocclusionMask ? 0x1000000u : 0u));
+        put32(p, 568, (settings.depthInverted ? 1u : 0u) | (images.specularHitDistance || images.specularMotion ? 256u : 0u) | (images.disocclusionMask ? 0x1000000u : 0u));
         p[1028] = settings.hardwareDepth ? 1u : 0u;
-        // the camera, as presets D and E (runtime_rr.inc), 48 bytes further on
-        Mat4 view, clip;
-        for (int i = 0; i < 16; ++i) { view[i] = settings.worldToView[i]; clip[i] = settings.viewToClip[i]; }
-        const Mat4 last = mul(viewFromCamera(rst ? view : prevView, view), rst ? clip : prevClip);
-        prevView = view; prevClip = clip;
-        view[12] = view[13] = view[14] = 0.0;
-        const Mat4 rc = mul(view, clip), inv = inverse(rc);
-        const Mat4 toNdc{2.0 / rw, 0, 0, 0, 0, -2.0 / rh, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
-        const Mat4 toPixels{rw / 2.0, 0, 0, 0, 0, -(rh / 2.0), 0, 0, 0, 0, 1, 0, rw / 2.0, rh / 2.0, 0, 1};
-        putMat(p, 644, last); putMat(p, 708, clip); putMat(p, 772, clip); putMat(p, 836, inv);
-        putMat(p, 900, mul(toNdc, inv)); putMat(p, 964, mul(last, toPixels));
-        putF(p, 804, settings.jitter[0] * (2.0f / fr)); putF(p, 808, -settings.jitter[1] * (2.0f / fh));
+        putCamera(p, 644, settings, rst, fr, fh, prevView, prevClip);
         // byte 1032: NGX's frame index modulo 8 (0 - 7, then 0 again; 12-frame jitter capture, 2026-10-14). The raw
         // count matched the first eight frames only and made every later frame differ
         put32(p, 1032, f & 7u);
@@ -897,7 +893,7 @@ struct R2Engine {
                 if (!wb) continue;
                 auto& w = *wb;
                 putF(w, 120, settings.jitter[0]); putF(w, 124, settings.jitter[1]);
-                putF(w, 288, settings.jitter[0] * (fow / fr)); putF(w, 292, settings.jitter[1] * (foh / fh));
+                putF(w, 288, settings.jitter[0] * (few / fr)); putF(w, 292, settings.jitter[1] * (feh / fh));
                 // byte 196: the reset flag; with the particle layer also byte 197, and byte 198 set (capFXparticles)
                 put32(w, 196, wb == &downBlocks[i] ? (rst ? 1u : 0u) : (rst ? 0x010101u : 0x010000u));
             }
@@ -905,7 +901,7 @@ struct R2Engine {
         if (images.colorBeforeParticles) {
             if (!model.particles) throw std::runtime_error("this preset F model has no particle-layer downsample stage (downp)");
             if (!pb[0].handle) {
-                for (auto& t : pb) t.create(d, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT);
+                for (auto& t : pb) t.create(d, ew, eh, VK_FORMAT_R16G16B16A16_SFLOAT);
                 pbNew = true;
             }
         }
@@ -1158,7 +1154,7 @@ struct R2Engine {
         if (turns && !particles) {
             // a band: 6 rows of 32 filtered pixels, then the 8 rows of 16 output pixels of the band before. The last ones
             // run beside the pooling pass, after a barrier, which that needs
-            const uint32_t postRows = (maxH + 31) / 32, downRows = (oh + 15) / 16;
+            const uint32_t postRows = (maxH + 31) / 32, downRows = (eh + 15) / 16;
             const auto rows = [&](unsigned stage, VkDescriptorSet set, uint32_t x, uint32_t from, uint32_t count, uint32_t total) {
                 if (from >= total) return;
                 const Pipeline& p = model.stages[stage].chained;
@@ -1169,10 +1165,10 @@ struct R2Engine {
             const uint32_t bands = (postRows + 5) / 6;
             for (uint32_t band = 0; band < bands; ++band) {
                 rows(R2Post, b.post[0][cur], (maxW + 15) / 16, 6 * band, 6, postRows);
-                if (band) rows(R2Down, b.down[0], (ow + 15) / 16, 8 * (band - 1), 8, downRows);
+                if (band) rows(R2Down, b.down[0], (ew + 15) / 16, 8 * (band - 1), 8, downRows);
             }
             step();
-            rows(R2Down, b.down[0], (ow + 15) / 16, 8 * (bands - 1), downRows, downRows);
+            rows(R2Down, b.down[0], (ew + 15) / 16, 8 * (bands - 1), downRows, downRows);
             stageStamp();
         }
         else for (size_t g = 0; g <= groups; ++g) {

@@ -17,7 +17,7 @@ struct GameDenoiser::Impl {
     uint32_t width, height, outputWidth, outputHeight;
     game_detail::StageProfile profile;
     game_detail::CanonicalInputs fallback;                 // colour, motion, depth
-    std::array<game_detail::Plane, 8> guides;              // the guides and optional inputs, when one cannot be sampled directly
+    std::array<game_detail::Plane, 12> guides;              // the guides and optional inputs, when one cannot be sampled directly
     bool started = false;
     RRBindingCache<VkImageView> bindingCache;
     // debugging: D4R_ENGINE_RR_DUMP=DIR copies every engine image after each frame into a host-visible buffer and
@@ -106,15 +106,18 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
     // with its own layout (native Vulkan games commonly sample colour/guides as SR0 while depth stays GENERAL).
     // Inputs that are not borrowed (off the origin, or past the binding budget below) fall through to the copy
     // fallback in any layout: copyInput moves a SHADER_READ_ONLY_OPTIMAL source to TRANSFER_SRC for the copy and back.
-    // The four guides, then four optional inputs, with single-channel guides kept in single-channel copy planes.
-    const GameImage* guides[8] = {&frame.normals, &frame.roughness, &frame.diffuseAlbedo, &frame.specularAlbedo,
+    // The four guides, then eight optional inputs, with single-channel guides kept in single-channel copy planes.
+    const GameImage* guides[12] = {&frame.normals, &frame.roughness, &frame.diffuseAlbedo, &frame.specularAlbedo,
                                   &frame.specularHitDistance, &frame.disocclusionMask, &frame.subsurfaceGuide,
-                                  &frame.colorBeforeParticles};
-    const GameImage* const inputs[11] = {&frame.color, &frame.motion, &frame.depth, guides[0], guides[1], guides[2],
-                                         guides[3], guides[4], guides[5], guides[6], guides[7]};
-    const VkFormat guideFormats[8] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  &frame.colorBeforeParticles, &frame.specularMotion, &frame.depthOfFieldGuide,
+                                  &frame.colorBeforeTransparency, &frame.responsivityMask};
+    const GameImage* const inputs[15] = {&frame.color, &frame.motion, &frame.depth, guides[0], guides[1], guides[2],
+                                         guides[3], guides[4], guides[5], guides[6], guides[7],
+                                         guides[8], guides[9], guides[10], guides[11]};
+    const VkFormat guideFormats[12] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
                                       VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16_SFLOAT,
-                                      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
+                                      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16_SFLOAT,
+                                      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16_SFLOAT};
     auto present = [&](int i) { return i < 4 || guides[i]->image != VK_NULL_HANDLE; };
     auto borrow = [](const GameImage& image) {
         return image.view != VK_NULL_HANDLE && !image.x && !image.y &&
@@ -125,17 +128,17 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
     views[1] = borrow(frame.motion) ? frame.motion.view : VK_NULL_HANDLE;
     views[2] = borrow(frame.depth) ? frame.depth.view : VK_NULL_HANDLE;
     uint8_t optionalMask = 0;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 12; ++i) {
         if (present(i) && borrow(*guides[i])) views[3 + i] = guides[i]->view;
         if (i >= 4 && present(i)) optionalMask |= 1u << (i - 4);
     }
-    views[11] = game_detail::directOutput(frame.output, frame.color, frame.motion, frame.depth, false) &&
+    views[15] = game_detail::directOutput(frame.output, frame.color, frame.motion, frame.depth, false) &&
         frame.output.format == VK_FORMAT_R16G16B16A16_SFLOAT && !frame.output.x && !frame.output.y ?
         frame.output.view : VK_NULL_HANDLE;
     // Descriptor layouts are part of the cached identity: the same borrowed views in SR0 vs GENERAL need different
     // descriptor sets. Only borrowed views can be non-GENERAL; copied fallback planes are always GENERAL.
     uint32_t layoutMask = 0;
-    for (int i = 0; i < 11; ++i)
+    for (int i = 0; i < 15; ++i)
         if (views[i] != VK_NULL_HANDLE && inputs[i]->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             layoutMask |= 1u << i;
     // Budget complete combinations, including the output, optional-input presence and borrowed layouts. Individual
@@ -150,7 +153,7 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
         g.started = true;
     }
     g.fallback.record(cb, frame.color, frame.motion, frame.depth, w, h, w, h, directColor, directMotion, directDepth);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 12; ++i) {
         if (!present(i) || views[3 + i] != VK_NULL_HANDLE) continue;
         if (!g.guides[i].image) {
             g.fallback.ensure(cb, g.guides[i], guideFormats[i], w, h);
@@ -168,20 +171,23 @@ void GameDenoiser::record(VkCommandBuffer cb, const GameFrameR& frame) {
     images.colorLayout = directColor ? frame.color.layout : VK_IMAGE_LAYOUT_GENERAL;
     images.motionLayout = directMotion ? frame.motion.layout : VK_IMAGE_LAYOUT_GENERAL;
     images.depthLayout = directDepth ? frame.depth.layout : VK_IMAGE_LAYOUT_GENERAL;
-    VkImageView* guideViews[8] = {&images.normals, &images.roughness, &images.diffuseAlbedo, &images.specularAlbedo,
+    VkImageView* guideViews[12] = {&images.normals, &images.roughness, &images.diffuseAlbedo, &images.specularAlbedo,
                                   &images.specularHitDistance, &images.disocclusionMask, &images.subsurfaceGuide,
-                                  &images.colorBeforeParticles};
-    VkImageLayout* guideLayouts[8] = {&images.normalsLayout, &images.roughnessLayout, &images.diffuseAlbedoLayout,
+                                  &images.colorBeforeParticles, &images.specularMotion, &images.depthOfFieldGuide,
+                                  &images.colorBeforeTransparency, &images.responsivityMask};
+    VkImageLayout* guideLayouts[12] = {&images.normalsLayout, &images.roughnessLayout, &images.diffuseAlbedoLayout,
                                       &images.specularAlbedoLayout, &images.specularHitDistanceLayout,
                                       &images.disocclusionMaskLayout, &images.subsurfaceGuideLayout,
-                                      &images.colorBeforeParticlesLayout};
-    for (int i = 0; i < 8; ++i)
+                                      &images.colorBeforeParticlesLayout, &images.specularMotionLayout,
+                                      &images.depthOfFieldGuideLayout, &images.colorBeforeTransparencyLayout,
+                                      &images.responsivityMaskLayout};
+    for (int i = 0; i < 12; ++i)
         if (present(i)) {
             const bool direct = views[3 + i] != VK_NULL_HANDLE;
             *guideViews[i] = direct ? guides[i]->view : g.guides[i].view;
             *guideLayouts[i] = direct ? guides[i]->layout : VK_IMAGE_LAYOUT_GENERAL;
         }
-    const bool directOutput = views[11] != VK_NULL_HANDLE;
+    const bool directOutput = views[15] != VK_NULL_HANDLE;
     g.engine.setFrame(images, frame.settings, directOutput ? FrameOutput{frame.output.view, frame.output.format} : FrameOutput{});
     g.engine.recordFrame(cb, g.profile.pool(), g.profile.first());
     if (dump) g.recordDump(cb, frameCount);

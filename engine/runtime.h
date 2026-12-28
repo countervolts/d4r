@@ -234,6 +234,10 @@ struct RFrameImages {
     VkImageView specularHitDistance = VK_NULL_HANDLE, disocclusionMask = VK_NULL_HANDLE;
     // DLSSD.ScreenSpaceSubsurfaceScatteringGuide (one channel) and DLSSD.ColorBeforeParticles (colour), optional too
     VkImageView subsurfaceGuide = VK_NULL_HANDLE, colorBeforeParticles = VK_NULL_HANDLE;
+    // Preset F only. NGX has one place for DLSSD.ColorBeforeFog and the subsurface guide (subsurfaceGuide; the fog's wins),
+    // and GBuffer.SpecularMvec (two channels, as motion) wins over the hit distance
+    VkImageView specularMotion = VK_NULL_HANDLE, depthOfFieldGuide = VK_NULL_HANDLE;
+    VkImageView colorBeforeTransparency = VK_NULL_HANDLE, responsivityMask = VK_NULL_HANDLE;
     // Each sampled view's layout at record time (usually GENERAL, or SHADER_READ_ONLY_OPTIMAL for a native Vulkan
     // game's sampled inputs; mixed layouts per input are supported). Engine-owned fallback planes are GENERAL.
     VkImageLayout colorLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -247,8 +251,12 @@ struct RFrameImages {
     VkImageLayout disocclusionMaskLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout subsurfaceGuideLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout colorBeforeParticlesLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout specularMotionLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout depthOfFieldGuideLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout colorBeforeTransparencyLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout responsivityMaskLayout = VK_IMAGE_LAYOUT_GENERAL;
     // The runtimes find a frame's cached descriptor sets with memcmp over this struct: no padding may be left
-    // uninitialised (11 layouts after 11 views left 4 tail bytes, so every frame looked new and Ray Reconstruction
+    // uninitialised (an odd number of layouts, once 11 after 11 views, left 4 tail bytes, so every frame looked new and Ray Reconstruction
     // ran out of binding slots and fell back to CUDA at frame 33)
     uint32_t reserved = 0;
 };
@@ -256,6 +264,7 @@ static_assert(std::has_unique_object_representations_v<RFrameImages>, "RFrameIma
 struct RFrameSettings {
     float jitter[2] = {0, 0};         // Jitter.Offset, render pixels
     float motionScale[2] = {1, 1};    // MV.Scale
+    float motionOffset[2] = {0, 0};   // added to the vectors before MV.Scale (preset F)
     float preExposure = 1;            // DLSS.Pre.Exposure
     float frameTimeMs = 16.666667f;   // FrameTimeDeltaInMsec
     bool reset = false;

@@ -69,7 +69,7 @@ int main() {
             subprocess.run(['c++', '-O2', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', str(runner)],
                            input=source, text=True, check=True, capture_output=True)
             subprocess.run([str(runner)], check=True, timeout=10)
-        for engine in ('engine/runtime_rr2.inc', 'engine/d3d12/runtime_rr2_d3d12.inc'):
-            code = (ROOT / engine).read_text()
-            self.assertIn('putMat(p, 644, last);', code)
-            self.assertIn('putMat(p, 964, mul(last, toPixels));', code)
+        code = (ROOT / 'engine/d3d12/runtime_rr2_d3d12.inc').read_text()
+        self.assertIn('putMat(p, 644, last);', code)
+        self.assertIn('putMat(p, 964, mul(last, toPixels));', code)
+        self.assertIn('putCamera(p, 644, settings, rst, fr, fh, prevView, prevClip);', (ROOT / 'engine/runtime_rr2.inc').read_text())

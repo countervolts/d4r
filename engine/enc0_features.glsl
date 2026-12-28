@@ -82,6 +82,20 @@ uint ditherPair(vec2 v, uint n)
 #else
 #define ENC0_OUT F8T fe[32]
 #endif
+#ifdef D4R_HLSL
+#define MV16(v) (v)
+#else
+// NVIDIA's kernel rounds the three motion images to binary16 itself, to nearest even; an image store of an f32 value cuts
+// it off on AMD. In integers: RADV folds a conversion there and back away (round_half.glsl).
+float mv16(float v)
+{
+    const uint bits = floatBitsToUint(v), magnitude = bits & 0x7FFFFFFFu;
+    if (magnitude < 0x38800000u) return roundEven(v * 16777216.0) * (1.0 / 16777216.0);
+    if (magnitude >= 0x477FF000u) return magnitude > 0x7F800000u ? v : uintBitsToFloat((bits & 0x80000000u) | 0x7F800000u);
+    return uintBitsToFloat((bits + 4095u + ((bits >> 13) & 1u)) & 0xFFFFE000u);
+}
+#define MV16(v) vec2(mv16((v).x), mv16((v).y))
+#endif
 // The 32 dithered FP8 feature slots of block pixel pi (16 per plane) and the motion candidates of the pixel.
 void gatherFeatures(uint pi, ivec2 block, float e1, float e2, bool fusedFourth, out ENC0_OUT)
 {
@@ -125,7 +139,7 @@ void gatherFeatures(uint pi, ivec2 block, float e1, float e2, bool fusedFourth, 
     }
     if (!outside)
     {
-        imageStore(mvAOut, m, vec4(mvA, 0.0, 0.0)); imageStore(mvBOut, m, vec4(mvB, 0.0, 0.0)); imageStore(mvCOut, m, vec4(mvC, 0.0, 0.0));
+        imageStore(mvAOut, m, vec4(MV16(mvA), 0.0, 0.0)); imageStore(mvBOut, m, vec4(MV16(mvB), 0.0, 0.0)); imageStore(mvCOut, m, vec4(MV16(mvC), 0.0, 0.0));
     }
     const vec3 own = texelFetch(colorTex, texel(m), 0).rgb;
     // how much the motion changed since the previous frame

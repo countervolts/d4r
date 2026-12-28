@@ -21,7 +21,7 @@ Cache::Views effective(Cache& cache, Cache::Views views, uint8_t mask) {
     if (cache.useCopies(views, mask)) views.fill(0);
     // Stable adapter planes replace copied inputs. Optional guides stay null when absent; output has its own plane.
     for (size_t i = 0; i < views.size(); ++i) {
-        const bool present = i < 7 || i == 11 || (mask & (1u << (i - 7)));
+        const bool present = i < 7 || i == 15 || (mask & (1u << (i - 7)));
         if (!present) views[i] = 0;
         else if (!views[i]) views[i] = 1000 + i;
     }
@@ -36,12 +36,12 @@ int main() {
     // Cover output-only rotation, which the previous per-input guard missed.
     Cache output;
     for (unsigned i = 0; i < d4r::kRRDirectBindings; ++i) {
-        views[11] = 10 + i;
+        views[15] = 10 + i;
         assert(!output.useCopies(views, 15));
     }
-    views[11] = 99;
+    views[15] = 99;
     assert(output.useCopies(views, 15));
-    views[11] = 10; // Once copies are selected, even an old borrowed combination stays on stable planes.
+    views[15] = 10; // Once copies are selected, even an old borrowed combination stays on stable planes.
     assert(output.useCopies(views, 15));
 
     // No input needs more than three views to exceed the old 16-combination limit.
@@ -53,7 +53,7 @@ int main() {
             views[i] = 10 + 4 * i + ring % 3;
             ring /= 3;
         }
-        const uint8_t mask = frame < d4r::kRRDirectBindings ? 15 : frame % 16;
+        const uint8_t mask = frame < d4r::kRRDirectBindings ? 255 : frame % 256;
         bindings.insert({effective(rotating, views, mask), mask});
         assert(bindings.size() <= d4r::kRRMaxBindings);
     }
@@ -62,9 +62,9 @@ int main() {
     // Absent and copied optional guides share null candidate views but must have different identities.
     Cache optional;
     views.fill(0);
-    for (uint8_t mask = 0; mask < 16; ++mask) assert(!optional.useCopies(views, mask));
-    for (uint8_t mask = 0; mask < 16; ++mask) assert(!optional.useCopies(views, mask));
-    views[11] = 9;
+    for (unsigned mask = 0; mask < 16; ++mask) assert(!optional.useCopies(views, mask));
+    for (unsigned mask = 0; mask < 16; ++mask) assert(!optional.useCopies(views, mask));
+    views[15] = 9;
     assert(optional.useCopies(views, 0));
 
     // The same views in a different descriptor layout need a separate cached combination.

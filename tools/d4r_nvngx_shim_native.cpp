@@ -871,11 +871,7 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
     game.motionToRender[0] = p.mvScaleX;
     game.motionToRender[1] = p.mvScaleY;
     game.displayMotion = displayMotion;
-    if ((feature.flags & 0x4) != 0 && p.mvScaleX != 0.0f && p.mvScaleY != 0.0f)
-    {
-        game.motionOffset[0] = (p.jitterX - feature.engineJitter[0]) / p.mvScaleX;
-        game.motionOffset[1] = (p.jitterY - feature.engineJitter[1]) / p.mvScaleY;
-    }
+    jittered_motion_offset(feature, p, feature.engineJitter, game.motionOffset);
     game.renderWidth = p.renderWidth;
     game.renderHeight = p.renderHeight;
     game.reset = p.reset != 0 || feature.engineM == nullptr || feature.engineHistoryLost ||
@@ -1541,9 +1537,13 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         return refuse(slot == 1 ? "no preset E model (engine\\rr-e)" : (slot == 2 || slot == 6) ? "no preset F model" :
                       slot >= 3 ? "no preset A - C model (engine\\rr-a, rr-b, rr-c)" : "no preset D model (engine\\rr-d)");
     // NVSDK_NGX_DLSS_Feature_Flags: IsHDR 1, MVLowRes 2, MVJittered 4, DepthInverted 8.
-    if ((feature.flags & 0x3) != 0x3)
-        return refuse("needs the HDR flag and render-resolution motion vectors");
-    if ((feature.flags & 0x4) != 0)
+    // Preset F's kernels take the colour as HDR whatever flag 1 says, and jittered vectors with the change of the jitter
+    const bool presetF = slot == 2 || slot == 6;
+    if ((feature.flags & 0x2) == 0)
+        return refuse("needs render-resolution motion vectors");
+    if (!presetF && (feature.flags & 0x1) == 0)
+        return refuse("needs the HDR flag");
+    if (!presetF && (feature.flags & 0x4) != 0)
         return refuse("jittered motion vectors are not implemented");
     // Preset F below 4/3 scaling (DLAA and the like): NGX runs another output filter there, rr2_post_kernel_3_2
     // (harness runs at 1920x1080 output, 2026-10-13: 1440x810 and smaller render sizes use rr2_post_kernel, 1456x820
@@ -1589,10 +1589,19 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
     // the optional inputs a game may add (RE Requiem passes both): bound when present, like NGX
     ID3D12Resource* const hitDistance = get_resource(parameters, "DLSSD.SpecularHitDistance");
     ID3D12Resource* const disocclusion = get_resource(parameters, "DLSS.DisocclusionMask");
-    // and Cyberpunk 2077's: the subsurface scattering guide and the colour before particles
-    ID3D12Resource* const subsurface = get_resource(parameters, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide");
+    // and Cyberpunk 2077's: the colour before particles and the subsurface scattering guide
     ID3D12Resource* const beforeParticles = get_resource(parameters, "DLSSD.ColorBeforeParticles");
-    for (ID3D12Resource* input : {color, depth, motion, guides[0], guides[1], guides[2], guides[3], hitDistance, disocclusion, subsurface, beforeParticles})
+    // Preset F reads every guide that NVIDIA's does. NGX has one place for the fog's and the subsurface guide; the fog's wins
+    auto spare = [&](const char* name) { return presetF ? get_resource(parameters, name) : nullptr; };
+    ID3D12Resource* subsurface = spare("DLSSD.ColorBeforeFog");
+    if (subsurface == nullptr)
+        subsurface = get_resource(parameters, "DLSSD.ScreenSpaceSubsurfaceScatteringGuide");
+    ID3D12Resource* const specularMotion = spare("GBuffer.SpecularMvec");
+    ID3D12Resource* const depthOfField = spare("DLSSD.DepthOfFieldGuide");
+    ID3D12Resource* const beforeTransparency = spare("DLSSD.ColorBeforeTransparency");
+    ID3D12Resource* const responsivity = spare("DLSSD.ResponsivityMask");
+    for (ID3D12Resource* input : {color, depth, motion, guides[0], guides[1], guides[2], guides[3], hitDistance, disocclusion, subsurface, beforeParticles,
+                                  specularMotion, depthOfField, beforeTransparency, responsivity})
         if (input == output)
             return refuse("input/output texture aliasing is not supported");
     d4r::GameFrameR game;
@@ -1621,6 +1630,22 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         sources.push_back({subsurface, &game.subsurfaceGuide, 0, 0, rw, rh, inputState, D3D12_RESOURCE_STATE_COPY_SOURCE});
     if (beforeParticles != nullptr)
         sources.push_back({beforeParticles, &game.colorBeforeParticles, 0, 0, rw, rh, inputState, D3D12_RESOURCE_STATE_COPY_SOURCE});
+    for (const auto& [resource, image] : {std::pair{specularMotion, &game.specularMotion}, std::pair{depthOfField, &game.depthOfFieldGuide},
+                                          std::pair{beforeTransparency, &game.colorBeforeTransparency}, std::pair{responsivity, &game.responsivityMask}})
+        if (resource != nullptr)
+            sources.push_back({resource, image, 0, 0, rw, rh, inputState, D3D12_RESOURCE_STATE_COPY_SOURCE});
+    // these are left out where they cannot be read or do not cover the render size
+    auto optionalGuide = [&](const d4r::GameImage* image) {
+        return image == &game.specularMotion || image == &game.depthOfFieldGuide || image == &game.colorBeforeTransparency ||
+            image == &game.responsivityMask || (presetF && image == &game.subsurfaceGuide);
+    };
+    auto leaveOut = [&](Source& source, const D3D12_RESOURCE_DESC& desc, const char* why) {
+        if (!std::exchange(feature.engineGuideLeftOut, true))
+            logf("engine backend (Ray Reconstruction): feature %u: an optional guide (%llux%u, format %d) is left out: %s",
+                 feature.handle.Id, static_cast<unsigned long long>(desc.Width), desc.Height, int(desc.Format), why);
+        *source.image = {};
+        source.resource = nullptr;
+    };
     // a guide with its own subrect origin (DLSS.Input.Normals.Subrect.Base etc.) is not implemented
     for (size_t i = 0; i < sizeof(kAuxSubrectNames) / sizeof(kAuxSubrectNames[0]); ++i)
         if (p.auxSubrect[i][0] != 0 || p.auxSubrect[i][1] != 0)
@@ -1632,9 +1657,21 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         source.resource->GetDesc(&desc);
         if (FAILED(g_vk.interop->GetVulkanResourceInfo1(source.resource, &handle, &offset, &source.image->format)) ||
             handle == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
-            return refuse("a texture is not a single-sample 2D image");
+        {
+            if (!optionalGuide(source.image))
+                return refuse("a texture is not a single-sample 2D image");
+            leaveOut(source, desc, "not a single-sample 2D image");
+            continue;
+        }
         if (source.x + source.width > desc.Width || source.y + source.height > desc.Height)
+        {
+            if (optionalGuide(source.image))
+            {
+                leaveOut(source, desc, "smaller than the render size");
+                continue;
+            }
             return engine_vk_skip_uncovered(feature, "Ray Reconstruction", source.x, source.y, source.width, source.height, desc, frame);
+        }
         source.image->image = reinterpret_cast<VkImage>(handle);
         source.image->x = source.x;
         source.image->y = source.y;
@@ -1643,8 +1680,14 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         const bool exact = source.image == &game.output || (desc.Width == source.width && desc.Height == source.height);
         prepare_engine_view(feature, source.resource, desc, *source.image, source.image == &game.output,
                             source.x == 0 && source.y == 0 && exact, source.copyState);
+        if (optionalGuide(source.image) && source.image->aspect == VK_IMAGE_ASPECT_DEPTH_BIT && source.image->view == VK_NULL_HANDLE)
+        {
+            leaveOut(source, desc, "a depth format that cannot be sampled in place"); // (the guides' copy is a blit)
+            continue;
+        }
         g_vk.interop->GetVulkanImageLayout(source.resource, source.copyState, &source.image->layout);
     }
+    std::erase_if(sources, [](const Source& source) { return source.resource == nullptr; });
     // the same resource can appear twice (a game may pass one texture as two guides): transition it once
     for (size_t i = 0; i < sources.size(); ++i)
         for (size_t j = 0; j < i; ++j)
@@ -1682,6 +1725,8 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
     auto& s = game.settings;
     s.jitter[0] = p.jitterX; s.jitter[1] = p.jitterY;
     s.motionScale[0] = p.mvScaleX; s.motionScale[1] = p.mvScaleY;
+    if (presetF)
+        jittered_motion_offset(feature, p, feature.engineJitter, s.motionOffset);
     s.preExposure = p.preExposure;
     s.frameTimeMs = p.frameTime;
     s.reset = p.reset != 0 || feature.engineR == nullptr || feature.engineHistoryLost;
@@ -1766,6 +1811,8 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
             transition(list, sources[i].resource, sources[i].copyState, sources[i].state);
     if (!recorded)
         return refuse(failure);
+    feature.engineJitter[0] = p.jitterX;
+    feature.engineJitter[1] = p.jitterY;
     if (profile)
     {
         profile_timestamp(feature, list, frame, 2);

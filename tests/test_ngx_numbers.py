@@ -330,5 +330,42 @@ int main() {
         self.assertIn('const bool every = model->preset() == 6 && !model->gfx11();', evaluate)
 
 
+class VulkanTests(unittest.TestCase):
+    """what the Vulkan backend takes over from the D3D12 one"""
+    RUNTIME = (ENGINE / 'runtime_rr2.inc').read_text(encoding='utf-8')
+
+    def test_preset_f_gets_the_same_numbers(self):
+        self.assertIn('putCamera(p, 644, settings, rst, fr, fh, prevView, prevClip);', self.RUNTIME)
+        self.assertIn('putF(p, 456, settings.motionOffset[0]); putF(p, 460, settings.motionOffset[1]);', self.RUNTIME)
+        self.assertIn('ew = (ow + 1) & ~1u; eh = (oh + 1) & ~1u;', self.RUNTIME)
+        self.assertIn('images.specularHitDistance || images.specularMotion ? 256u : 0u', self.RUNTIME)
+
+    def test_preset_f_binds_the_guides_where_the_other_backend_does(self):
+        vulkan = dict(re.findall(r'case (208|288|304|320|352): return in\.(\w+) \?', self.RUNTIME))
+        d3d12 = dict(re.findall(r'case (208|288|304|320|352):\s+return in\.(\w+)\.resource \?', RR))
+        self.assertEqual(len(vulkan), 5)
+        self.assertEqual(vulkan, d3d12)
+
+    def test_m_rounds_its_stored_motion_to_nearest(self):
+        text = (ENGINE / 'enc0_features.glsl').read_text(encoding='utf-8')
+        body = definition_body(text, 'float mv16(')
+        got = run_host('#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\nusing uint = uint32_t;\n'
+                       'uint floatBitsToUint(float v) { uint b; std::memcpy(&b, &v, 4); return b; }\n'
+                       'float uintBitsToFloat(uint b) { float v; std::memcpy(&v, &b, 4); return v; }\n'
+                       'float roundEven(float v) { return std::nearbyint(v); }\n' + body.replace('16777216.0', '16777216.0f').replace('1.0 /', '1.0f /') + r'''
+int main() {
+    std::printf("bits");
+    for (uint64_t b = 0; b < 0x100000000ull; b += 99991) std::printf(" %u", floatBitsToUint(mv16(uintBitsToFloat(uint(b)))));
+    std::printf(" 0\n");
+}
+''')['bits'][:-1]
+        values = np.arange(0, 1 << 32, 99991, dtype=np.uint64).astype(np.uint32).view(np.float32)
+        with np.errstate(over='ignore', invalid='ignore'):
+            wanted = values.astype(np.float16).astype(np.float32)
+        real = ~np.isnan(values)
+        np.testing.assert_array_equal(np.array(got, np.uint32)[real], wanted.view(np.uint32)[real])
+        self.assertEqual(text.count('vec4(MV16('), 3)
+
+
 if __name__ == '__main__':
     unittest.main()
