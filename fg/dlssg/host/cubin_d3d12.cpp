@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -2756,13 +2758,18 @@ bool installListHooks(ID3D12Device* d3d)
 // into DLSS-G's command list. In the spike it is D3D12 work between two Vulkan batches (the batch ends there, as at
 // any other D3D12 call), so single kernels can be checked against the Vulkan route on the same frames.
 // configure(): [Host] Route=dxil -> every kernel, DXIL in CACHE/dxil compiled from CACHE/hlsl (build_hlsl.py) by
-// [Host] Dxc on first use; CUX_DXIL / CUX_DXIL_KERNELS (test overrides): a folder of compiled kernels / a name list
+// [Host] Dxc, when installing or in the background of a game; CUX_DXIL / CUX_DXIL_KERNELS (test overrides): a folder of
+// compiled kernels / a name list
 std::string g_dxDirS, g_dxKernelsS, g_hlslDir, g_dxc;
 std::string g_dxCompare;          // [Host] DxilCompare (see "DXIL compare")
 uint32_t g_dxCompareOut = 128;
 const char* g_dxDir = nullptr;
 const char* g_dxKernels = nullptr;
-struct DxPso { ID3D12PipelineState* pso = nullptr; bool tried = false; };
+struct DxPso {
+    enum { New, Queued, Done };
+    ID3D12PipelineState* pso = nullptr;   // valid once Done; null: the Vulkan route runs the kernel
+    std::atomic<int> state{New};
+};
 std::map<std::string, DxPso> g_dxPsos;
 
 bool dxInit()
@@ -2827,7 +2834,7 @@ bool dxInit()
         if (kv.second < 2048) memcpy(g.dxSamplersCpu + (size_t)kv.second * g.dxSmpInc, kv.first.data() + 1, std::min<size_t>(g.dxSmpInc, kv.first.size() - 1));
     g.dxOk = true;
     logf("DXIL route: kernels from %s (%s)%s%s", g_dxDir, g_dxKernels ? g_dxKernels : "none",
-         g_dxc.empty() ? "" : ", compiled on first use by ", g_dxc.c_str());
+         g_dxc.empty() ? "" : ", the missing ones compiled by ", g_dxc.c_str());
     return true;
 }
 
@@ -2838,17 +2845,58 @@ std::array<const char*, 4> dxVariants()
     return {g_cfg.accFast && g_cfg.texHw ? ".fa.hw" : nullptr, g_cfg.accFast ? ".fa" : nullptr, g_cfg.texHw ? ".hw" : nullptr, ""};
 }
 
-ID3D12PipelineState* dxPso(CuFunction& fn, const uint32_t block[3])
+bool runDxc(const std::string& args);
+bool dxWanted(const CuFunction& fn);
+bool dxReadSource(CuFunction& fn);
+
+// The kernels' pipelines are made on threads of their own: compiling one takes dxc up to ten seconds and all of them
+// half a minute, in which the game stood still. The game's threads only ask; until the answer is there no frame is
+// generated (launchSkipped, kernelsPending).
+struct DxJob {
+    std::string name, block;     // HASH8_ENTRY and .BXxBYxBZ[.w64]; without a block the UAV clear below
+    std::string defines;         // dxc's, for this block
+    DxPso* out = nullptr;
+};
+std::mutex g_jobLock, g_dxRsLock;
+std::condition_variable g_jobsDone;
+std::deque<DxJob> g_jobs;
+unsigned g_jobThreads = 0;                 // running workers (g_jobLock)
+std::atomic<int> g_kernelsPending{0};      // kernels asked for and not there yet
+bool g_compileOnly = false;                // compileOnly()
+
+// compiles SRC to PATH; a file is there whole or not at all (two games, or a game and the installer, share the cache)
+bool dxCompile(const std::string& flags, const std::string& src, const std::string& path)
 {
-    char key[64];
-    const uint32_t wave = fn.meta.t1_wave64 ? 64 : 32;
-    snprintf(key, sizeof key, ".%ux%ux%u%s", block[0], block[1], block[2], wave == 64 ? ".w64" : "");
-    std::string k = fn.module->hash + fn.name + key;
-    DxPso& e = g_dxPsos[k];
-    if (e.tried) return e.pso;
-    e.tried = true;
+    const std::string tmp = path + "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+    if (runDxc(flags + " -Fo \"" + tmp + "\" \"" + src + "\"") &&
+        MoveFileExW(wide(tmp).c_str(), wide(path).c_str(), MOVEFILE_REPLACE_EXISTING))
+        return true;
+    DeleteFileW(wide(tmp).c_str());
+    return false;
+}
+
+ID3D12PipelineState* dxCreatePso(const std::vector<uint8_t>& blob, const std::string& path)
+{
+    {
+        std::lock_guard<std::mutex> l(g_dxRsLock);   // (every kernel's root signature is NVX_RS, rt.hlsl)
+        if (!g.dxRs && FAILED(g.d3d->CreateRootSignature(0, blob.data(), blob.size(), __uuidof(ID3D12RootSignature), (void**)&g.dxRs))) {
+            logf("DXIL route: root signature from %s failed", path.c_str());
+            return nullptr;
+        }
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g.dxRs;
+    pd.CS = {blob.data(), blob.size()};
+    ID3D12PipelineState* pso = nullptr;
+    HRESULT hr = g.d3d->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+    logf("DXIL route: %s %s (0x%08lx)", path.c_str(), SUCCEEDED(hr) ? "loaded" : "FAILED", (unsigned long)hr);
+    return SUCCEEDED(hr) ? pso : nullptr;
+}
+
+ID3D12PipelineState* dxBuildKernel(const DxJob& job)
+{
     std::vector<uint8_t> blob;
-    std::string base = std::string(g_dxDir) + "/" + fn.module->hash.substr(0, 8) + "_" + fn.name, path;
+    std::string base = std::string(g_dxDir) + "/" + job.name, path;
     const auto variants = dxVariants();
     bool found = false;
     // a compiled kernel older than its source (build_hlsl.py rewrote the HLSL) is compiled again
@@ -2859,61 +2907,142 @@ ID3D12PipelineState* dxPso(CuFunction& fn, const uint32_t block[3])
             return false;
         return CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) < 0;
     };
-    std::string srcBase = g_hlslDir.empty() ? std::string() : g_hlslDir + "/" + fn.module->hash.substr(0, 8) + "_" + fn.name;
+    std::string srcBase = g_hlslDir.empty() ? std::string() : g_hlslDir + "/" + job.name;
     for (const char* v : variants) {
         if (!v) continue;
-        path = base + v + key + ".dxil";
+        path = base + v + job.block + ".dxil";
         if (!srcBase.empty() && stale(path, srcBase + v + ".hlsl")) break;   // compiled again below, same variant order
         if (readFile(path, blob)) { found = true; break; }
     }
     if (!found && !g_hlslDir.empty() && !g_dxc.empty()) {
         // compile the variant's source for this block shape (build_hlsl.py: CACHE/hlsl/NAME.hlsl, flags on line 1)
-        std::string name = fn.module->hash.substr(0, 8) + "_" + fn.name;
         for (const char* v : variants) {
             if (!v) continue;
-            std::string src = g_hlslDir + "/" + name + v + ".hlsl";
+            std::string src = srcBase + v + ".hlsl";
             std::vector<uint8_t> text;
             if (!readFile(src, text)) continue;
             std::string first(text.begin(), std::find(text.begin(), text.end(), (uint8_t)'\n'));
             std::string flags = first.rfind("// dxc: ", 0) == 0 ? first.substr(8) : "-T cs_6_6 -E main -enable-16bit-types -HV 2021";
             while (!flags.empty() && (flags.back() == '\r' || flags.back() == ' ')) flags.pop_back();
-            path = base + v + key + ".dxil";
-            char defs[128];
-            snprintf(defs, sizeof defs, " -DNVX_BX=%u -DNVX_BY=%u -DNVX_BZ=%u%s", block[0], block[1], block[2],
-                     fn.meta.t1_wave64 ? " -DNVX_WAVE=64" : "");   // glsl2hlsl.py: 32 unless told
-            std::string cmd = "\"" + g_dxc + "\" -nologo " + flags + defs + " -I \"" + g_hlslDir + "\" -Fo \"" + path + "\" \"" + src + "\"";
-            std::wstring wcmd = wide(cmd);
-            STARTUPINFOW si{sizeof si};
-            PROCESS_INFORMATION pi{};
-            DWORD code = 1;
+            path = base + v + job.block + ".dxil";
             ULONGLONG t0 = GetTickCount64();
-            if (CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 120000);
-                GetExitCodeProcess(pi.hProcess, &code);
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
-            }
-            logf("DXIL route: compiled %s%s for block %ux%ux%u in %llu ms (%s)", name.c_str(), v, block[0], block[1], block[2],
-                 (unsigned long long)(GetTickCount64() - t0), code == 0 ? "ok" : "FAILED: the Vulkan route runs it");
-            found = code == 0 && readFile(path, blob);
+            found = dxCompile(flags + job.defines + " -I \"" + g_hlslDir + "\"", src, path) && readFile(path, blob);
+            logf("DXIL route: compiled %s%s for block %s in %llu ms (%s)", job.name.c_str(), v, job.block.c_str() + 1,
+                 (unsigned long long)(GetTickCount64() - t0), found ? "ok" : "FAILED: the Vulkan route runs it");
             break;
         }
     }
     if (!found) {
-        logf("DXIL route: no %s%s.dxil", base.c_str(), key);
+        logf("DXIL route: no %s%s.dxil", base.c_str(), job.block.c_str());
         return nullptr;
     }
-    if (!g.dxRs && FAILED(g.d3d->CreateRootSignature(0, blob.data(), blob.size(), __uuidof(ID3D12RootSignature), (void**)&g.dxRs))) {
-        logf("DXIL route: root signature from %s failed", path.c_str());
-        return nullptr;
+    return g_compileOnly ? nullptr : dxCreatePso(blob, path);
+}
+
+ID3D12PipelineState* dxBuildClear();
+ID3D12PipelineState* dxClearPipeline();
+
+DWORD WINAPI dxWorker(void*)
+{
+    std::unique_lock<std::mutex> l(g_jobLock);
+    while (!g_jobs.empty()) {
+        DxJob job = std::move(g_jobs.front());
+        g_jobs.pop_front();
+        l.unlock();
+        ID3D12PipelineState* pso = job.block.empty() ? dxBuildClear() : dxBuildKernel(job);
+        job.out->pso = pso;
+        job.out->state.store(DxPso::Done, std::memory_order_release);
+        if (!job.block.empty()) g_kernelsPending--;
+        l.lock();
     }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-    pd.pRootSignature = g.dxRs;
-    pd.CS = {blob.data(), blob.size()};
-    HRESULT hr = g.d3d->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&e.pso);
-    logf("DXIL route: %s %s (0x%08lx)", path.c_str(), SUCCEEDED(hr) ? "loaded" : "FAILED", (unsigned long)hr);
-    if (FAILED(hr)) e.pso = nullptr;
-    return e.pso;
+    g_jobThreads--;
+    g_jobsDone.notify_all();
+    return 0;
+}
+
+// half the processor at low priority, in a game; the installer has nothing else to do
+void dxQueue(DxJob job)
+{
+    static const unsigned cores = std::max<DWORD>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS), 1);
+    job.out->state.store(DxPso::Queued, std::memory_order_relaxed);
+    if (!job.block.empty()) g_kernelsPending++;
+    {
+        std::lock_guard<std::mutex> l(g_jobLock);
+        g_jobs.push_back(std::move(job));
+        if (g_jobThreads >= (g_compileOnly ? cores : std::max(cores / 2, 1u))) return;
+        g_jobThreads++;
+    }
+    if (HANDLE t = CreateThread(nullptr, 0, dxWorker, nullptr, 0, nullptr)) {
+        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(t);
+    } else {
+        dxWorker(nullptr);
+    }
+}
+
+// the block shape fn runs with on the DXIL route
+void dxBlock(const CuFunction& fn, const uint32_t block[3], uint32_t out[3])
+{
+    for (int d = 0; d < 3; d++) out[d] = fn.dxMeta.t1_dispatch ? fn.dxMeta.t1_block[d] : block[d];
+}
+
+// fn's pipeline for a block shape (dxBlock's); pending: not known yet. Null and not pending: the Vulkan route runs it
+ID3D12PipelineState* dxPso(CuFunction& fn, const uint32_t block[3], bool& pending)
+{
+    char key[64], defines[128];
+    snprintf(key, sizeof key, ".%ux%ux%u%s", block[0], block[1], block[2], fn.meta.t1_wave64 ? ".w64" : "");
+    DxPso& e = g_dxPsos[fn.module->hash + fn.name + key];
+    const int state = e.state.load(std::memory_order_acquire);
+    pending = state != DxPso::Done;
+    if (state == DxPso::New) {
+        snprintf(defines, sizeof defines, " -DNVX_BX=%u -DNVX_BY=%u -DNVX_BZ=%u%s", block[0], block[1], block[2],
+                 fn.meta.t1_wave64 ? " -DNVX_WAVE=64" : "");   // glsl2hlsl.py: 32 unless told
+        dxQueue({fn.module->hash.substr(0, 8) + "_" + fn.name, key, defines, &e});
+    }
+    return pending ? nullptr : e.pso;
+}
+
+// a launch that is not recorded: its kernel is made ready all the same
+void dxRequest(CuFunction& fn, const uint32_t block[3])
+{
+    if (!dxWanted(fn) || !g.d3d) return;
+    dxReadSource(fn);
+    uint32_t bk[3];
+    bool pending;
+    dxBlock(fn, block, bk);
+    dxPso(fn, bk, pending);
+    dxClearPipeline();
+}
+
+// The kernels compiled before (by the installer or an earlier game), as soon as DLSS-G names their function, when it
+// creates its feature: which block shapes it launches a function with shows only in an evaluate, but the files tell
+void dxPreload(CuFunction& fn)
+{
+    if (!dxWanted(fn) || !g.d3d || g_compileOnly) return;
+    static const std::vector<std::string> files = [] {
+        std::vector<std::string> names;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(wide(g_dxDirS + "/*.dxil").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return names;
+        do names.push_back(utf8(fd.cFileName)); while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return names;
+    }();
+    dxClearPipeline();
+    const std::string start = fn.module->hash.substr(0, 8) + "_" + fn.name + ".";
+    const std::string end = fn.meta.t1_wave64 ? ".w64.dxil" : ".dxil";
+    for (const std::string& f : files) {
+        if (f.compare(0, start.size(), start) != 0 || f.size() <= start.size() + end.size() ||
+            f.compare(f.size() - end.size(), end.size(), end) != 0)
+            continue;
+        const std::string stem = f.substr(0, f.size() - end.size());   // HASH8_ENTRY[.fa][.hw].BXxBYxBZ
+        uint32_t bk[3];
+        int used = 0;
+        bool pending;
+        const std::string shape = stem.substr(stem.rfind('.') + 1);
+        if (sscanf(shape.c_str(), "%ux%ux%u%n", &bk[0], &bk[1], &bk[2], &used) == 3 && used == (int)shape.size())
+            dxPso(fn, bk, pending);
+    }
 }
 
 bool dxWanted(const CuFunction& fn)
@@ -3334,18 +3463,18 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
         }
     }
     // T1 kernels: their own block shape and grid, as launch() computes them for the Vulkan route
-    uint32_t bk[3] = {block[0], block[1], block[2]}, gr[3] = {grid[0], grid[1], grid[2]};
+    uint32_t bk[3], gr[3] = {grid[0], grid[1], grid[2]};
+    dxBlock(fn, block, bk);
     const KernelMeta& m = fn.dxMeta;
     if (m.t1_dispatch) {
-        for (int d = 0; d < 3; d++) {
-            bk[d] = m.t1_block[d];
-            gr[d] = (uint32_t)(((uint64_t)grid[d] * m.t1_num[d] + m.t1_den[d] - 1) / m.t1_den[d]);
-        }
+        for (int d = 0; d < 3; d++) gr[d] = (uint32_t)(((uint64_t)grid[d] * m.t1_num[d] + m.t1_den[d] - 1) / m.t1_den[d]);
         if (m.t1_fixed[0] && m.t1_fixed[1] && m.t1_fixed[2]) gr[0] = m.t1_fixed[0], gr[1] = m.t1_fixed[1], gr[2] = m.t1_fixed[2];
     }
     grid = gr;
     block = bk;
-    ID3D12PipelineState* pso = dxPso(fn, block);
+    bool pending = false;
+    ID3D12PipelineState* pso = dxPso(fn, block, pending);
+    if (pending) { t_skipped = true; return true; }
     if (!pso) return false;
     Chain* c = chainFor(list, true);
     if (!c || c->closed) return false;
@@ -3485,9 +3614,10 @@ bool runDxc(const std::string& args)
     STARTUPINFOW si{sizeof si};
     PROCESS_INFORMATION pi{};
     DWORD code = 1;
-    if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+    if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
+                        nullptr, &si, &pi))
         return false;
-    WaitForSingleObject(pi.hProcess, 120000);
+    if (WaitForSingleObject(pi.hProcess, 120000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
@@ -3861,7 +3991,7 @@ void launch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t b
         return;
     }
     // a frame that has lost a kernel runs no other: they would work on what the lost one did not write
-    if (t_skipped) return;
+    if (t_skipped || g_compileOnly) { t_skipped = true; dxRequest(fn, block); return; }
     if (dxLaunch(list, fn, grid, block, pbuf, psize)) return;
     uint32_t cmpSlot = 0;
     bool cmp = false;
@@ -4083,13 +4213,8 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )NVX";
 
-ID3D12PipelineState* dxClearPipeline()
+ID3D12PipelineState* dxBuildClear()
 {
-    static bool tried = false;
-    static ID3D12PipelineState* pso = nullptr;
-    if (tried) return pso;
-    tried = true;
-    if (!g.dxOk || !g.dxRs) return nullptr;
     std::string out = g_dxDirS + "/dx_clear_v2.dxil";
     std::vector<uint8_t> blob;
     if (!readFile(out, blob)) {
@@ -4100,22 +4225,21 @@ ID3D12PipelineState* dxClearPipeline()
         DWORD w = 0;
         WriteFile(f, kDxClearHlsl, (DWORD)strlen(kDxClearHlsl), &w, nullptr);
         CloseHandle(f);
-        if (!runDxc("-T cs_6_6 -E main -HV 2021 -Fo \"" + out + "\" \"" + src + "\"") || !readFile(out, blob)) {
+        if (!dxCompile("-T cs_6_6 -E main -HV 2021", src, out) || !readFile(out, blob)) {
             logf("DXIL clear: compiling %s failed", src.c_str());
             return nullptr;
         }
     }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-    pd.pRootSignature = g.dxRs;
-    pd.CS = {blob.data(), blob.size()};
-    HRESULT hr = g.d3d->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
-    if (FAILED(hr)) {
-        logf("DXIL clear: PSO failed (0x%08lx)", (unsigned long)hr);
-        pso = nullptr;
-    } else {
-        logf("DXIL clear: PSO ready");
-    }
-    return pso;
+    return g_compileOnly ? nullptr : dxCreatePso(blob, out);
+}
+
+// null: not there (yet), D3D12 clears
+ID3D12PipelineState* dxClearPipeline()
+{
+    static DxPso e;
+    const int state = e.state.load(std::memory_order_acquire);
+    if (state == DxPso::New && g.d3d && g_dxDir) dxQueue({"", "", "", &e});
+    return state == DxPso::Done ? e.pso : nullptr;
 }
 
 bool dxRecordClear(Chain* c, List* t, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource* res, const void* values, bool isFloat)
@@ -4492,6 +4616,7 @@ CuFunction* function(CuModule* mod, const char* name)
     fn->gkey = mod->hash + ":" + n;
     bool ok = loadKernel(*fn);
     logf("function %s (%.16s): %s", n.c_str(), mod->hash.c_str(), ok ? "translated" : "NOT AVAILABLE");
+    if (ok) dxPreload(*fn);
     g.functions.push_back(std::move(fn));
     return g.functions.back().get();
 }
@@ -4843,6 +4968,15 @@ void noteEvalColorFormats(unsigned backbufFmt, unsigned hudlessFmt)
 
 bool launchSkipped() { return t_skipped; }
 const char* unusableKernel() { return t_unusable; }
+bool kernelsPending() { return g_kernelsPending.load() > 0; }
+
+bool waitKernels(unsigned ms)
+{
+    std::unique_lock<std::mutex> l(g_jobLock);
+    return g_jobsDone.wait_for(l, std::chrono::milliseconds(ms), [] { return g_jobThreads == 0; });
+}
+
+void compileOnly() { g_compileOnly = true; }
 
 void newFeature() { markNewFeature(); }
 

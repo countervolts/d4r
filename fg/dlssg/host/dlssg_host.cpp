@@ -25,6 +25,7 @@
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <setupapi.h>
 #include <devguid.h>
 #include <vulkan/vulkan.h>
@@ -892,6 +893,7 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
         auto f = fn<T>(g_fg, "NVSDK_NGX_D3D12_CreateFeature");
         NgxHandle* inner = nullptr;
         NgxResult r;
+        bool compiling = false;
         {
             unsigned w = 0, hh = 0, bfmt = 0;
             if (params) {
@@ -901,9 +903,13 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
                     ms::getU(params, "BackbufferFormat", &bfmt);
             }
             if (g_cubin) { cux::newFeature(); cux::setCopyFmtExtent(w, hh, bfmt); }
+            compiling = g_cubin && cux::kernelsPending();
             cux::FgScope scope;
             r = f ? f(list, feature, params, &inner) : kFail;
         }
+        // the kernels compiled before are being loaded since; creating a feature is the moment to wait for that (not for
+        // kernels that an evaluate found missing: compiling those takes long)
+        if (g_cubin && !failed(r) && !compiling) cux::waitKernels(1000);
         if (!failed(r) && inner && handle) {
             auto* h = new FgHandle{{0}, inner};
             std::lock_guard<std::mutex> l(g_lock);
@@ -1458,11 +1464,14 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
     }
     // After a frame that was not generated the rest of its real frame is not either (the later indices use what the first
     // one computed), and the next one starts DLSS-G's history anew: without that it interpolates from the last real
-    // frame it saw, with motion vectors that reach back only one. DLSS-G shows the real frame for a reset itself.
+    // frame it saw, with motion vectors that reach back only one. DLSS-G shows the real frame for a reset itself. While
+    // kernels are being compiled DLSS-G is not called at all.
+    const bool compiling = g_cubin && cux::kernelsPending();
     if (idx <= 1) {
-        h->lost = false;
-        h->restart = h->stale;
-        h->stale = false;
+        h->lost = compiling;
+        h->lostResult = kOk;
+        h->restart = !compiling && h->stale;
+        h->stale = compiling;
     }
     NgxResult r = h->lostResult;
     if (!h->lost) {
@@ -1482,7 +1491,7 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
             static std::atomic<unsigned> told{0};
             if (told++ < 8)
                 logf("Evaluate(FG) #%llu (%u/%u): not generated (%s): the real frame is shown", (unsigned long long)n, idx, mfc,
-                     failed(r) ? "DLSS-G failed" : "a kernel did not run");
+                     failed(r) ? "DLSS-G failed" : cux::kernelsPending() ? "kernels are being compiled" : "a kernel did not run");
             if (const char* kernel = skipped ? cux::unusableKernel() : nullptr) {
                 static std::atomic<bool> off{false};
                 if (!off.exchange(true))
@@ -1550,6 +1559,133 @@ EXPORT NgxResult NVSDK_NGX_D3D12_ReleaseFeature(NgxHandle* handle)
         return r;
     }
     NEXT(T, "NVSDK_NGX_D3D12_ReleaseFeature", handle);
+}
+
+// For the installer (fg_install.py): compiles the kernels games launch into the cache, so that no game has to. The block
+// shape a kernel is launched with, part of the compiled kernel, is known only when DLSS-G records a frame: this records
+// frames of both models on a device of its own and submits none (cux::compileOnly).
+// 0: done, else the step that failed.
+static HRESULT makeResource(ID3D12Device* device, const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_STATES state, ID3D12Resource** r)
+{
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, __uuidof(ID3D12Resource), (void**)r);
+}
+static void recordFrames(ID3D12Device* device, ID3D12CommandAllocator* alloc, ID3D12GraphicsCommandList* list, bool lite,
+                         DXGI_FORMAT format, unsigned recomposition)
+{
+    const unsigned w = 1920, h = 1080, rw = 1280, rh = 720;
+    auto texture = [&](unsigned tw, unsigned th, DXGI_FORMAT f, bool output) {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = tw, d.Height = th, d.DepthOrArraySize = d.MipLevels = 1, d.Format = f, d.SampleDesc.Count = 1;
+        d.Flags = output ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        ID3D12Resource* r = nullptr;
+        makeResource(device, d, output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &r);
+        return r;
+    };
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, b.Width = 16, b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+    b.SampleDesc.Count = 1, b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, b.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource* flag = nullptr;
+    makeResource(device, b, D3D12_RESOURCE_STATE_COMMON, &flag);
+    ID3D12Resource* back = texture(w, h, format, false);
+    ID3D12Resource* hudless = texture(w, h, format, false);
+    ID3D12Resource* ui = texture(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false);
+    ID3D12Resource* depth = texture(rw, rh, DXGI_FORMAT_R32_FLOAT, false);
+    ID3D12Resource* motion = texture(rw, rh, DXGI_FORMAT_R16G16_FLOAT, false);
+    ID3D12Resource* out = texture(w, h, format, true);
+    static float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    Param p;
+    p.vtbl = kParamVtbl;
+    pm::setU(&p, "CreationNodeMask", 1);
+    pm::setU(&p, "VisibilityNodeMask", 1);
+    pm::setU(&p, "DLSSG.Width", w);
+    pm::setU(&p, "DLSSG.Height", h);
+    pm::setU(&p, "DLSSG.BackbufferFormat", format);
+    pm::setU(&p, "DLSSG.RenderWidth", rw);
+    pm::setU(&p, "DLSSG.RenderHeight", rh);
+    pm::setU(&p, "DLSSG.UserInterfaceRecompositionEnabled", recomposition);
+    g_lite = lite;
+    NgxHandle* feature = nullptr;
+    NgxResult r = kFail;
+    if (flag && back && hudless && ui && depth && motion && out) r = NVSDK_NGX_D3D12_CreateFeature(list, kFeatureFG, &p, &feature);
+    for (unsigned frame = 0; !failed(r) && feature && frame < 16; ++frame) {
+        // a reset, then every combination of what a caller may leave out or set otherwise
+        const unsigned v = frame ? frame - 1 : 0, count = v & 1 ? 5 : 1;
+        pm::setPtr(&p, "DLSSG.Backbuffer", back);
+        pm::setPtr(&p, "DLSSG.HUDLess", v & 2 ? nullptr : hudless);
+        pm::setPtr(&p, "DLSSG.UI", v & 4 ? ui : nullptr);
+        pm::setPtr(&p, "DLSSG.Depth", depth);
+        pm::setPtr(&p, "DLSSG.MVecs", motion);
+        pm::setPtr(&p, "DLSSG.OutputInterpolated", out);
+        pm::setPtr(&p, "DLSSG.OutputDisableInterpolation", flag);
+        for (const char* m : {"CameraViewToClip", "ClipToCameraView", "ClipToLensClip", "ClipToPrevClip", "PrevClipToClip"})
+            pm::setPtr(&p, (std::string("DLSSG.") + m).c_str(), identity);
+        pm::setF(&p, "DLSSG.MvecScaleX", 1.0f);
+        pm::setF(&p, "DLSSG.MvecScaleY", 1.0f);
+        pm::setF(&p, "DLSSG.CameraNear", 0.1f);
+        pm::setF(&p, "DLSSG.CameraFar", 1000.0f);
+        pm::setF(&p, "DLSSG.CameraFOV", 1.2f);
+        pm::setF(&p, "DLSSG.CameraAspectRatio", (float)w / h);
+        pm::setU(&p, "DLSSG.ColorBuffersHDR", format == DXGI_FORMAT_R8G8B8A8_UNORM ? 0 : 1);
+        pm::setU(&p, "DLSSG.CameraMotionIncluded", v & 8 ? 0 : 1);
+        pm::setU(&p, "DLSSG.DepthInverted", v & 8 ? 1 : 0);
+        pm::setU(&p, "DLSSG.MvecDilated", v & 8 ? 1 : 0);
+        pm::setU(&p, "DLSSG.Reset", frame ? 0 : 1);
+        pm::setU(&p, "DLSSG.MultiFrameCount", count);
+        for (unsigned i = 1; i <= count; ++i) {
+            pm::setU(&p, "DLSSG.MultiFrameIndex", i);
+            // past evalFg, which would call DLSS-G no more once the first kernel is being compiled
+            using T = NgxResult (*)(void*, const NgxHandle*, void*, void*);
+            FgHandle* handle = fgHandle(feature);
+            auto f = fn<T>(g_fg, "NVSDK_NGX_D3D12_EvaluateFeature");
+            cux::FgScope scope(list);
+            if (f && handle) f(list, handle->inner, &p, nullptr);
+        }
+        list->Close();
+        alloc->Reset();
+        list->Reset(alloc, nullptr);
+    }
+    logf("kernels for %s, format %u, UI recomposition %u: 0x%08X", lite ? "lite" : "full", (unsigned)format, recomposition, r);
+    if (feature) NVSDK_NGX_D3D12_ReleaseFeature(feature);
+    for (ID3D12Resource* t : {flag, back, hudless, ui, depth, motion, out})
+        if (t) t->Release();
+}
+
+EXPORT int D4R_DLSSG_CompileKernels()
+{
+    load();
+    if (!g_fg || !g_cubin) return 1;
+    // the AMD card with the most memory, as the installer chooses the kernels' target
+    auto factory = fn<HRESULT(WINAPI*)(REFIID, void**)>(LoadLibraryW(L"dxgi.dll"), "CreateDXGIFactory1");
+    auto create = fn<HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**)>(LoadLibraryW(L"d3d12.dll"), "D3D12CreateDevice");
+    IDXGIFactory1* dxgi = nullptr;
+    if (!factory || !create || FAILED(factory(__uuidof(IDXGIFactory1), (void**)&dxgi))) return 2;
+    IDXGIAdapter1 *best = nullptr, *adapter = nullptr;
+    SIZE_T memory = 0;
+    for (UINT i = 0; dxgi->EnumAdapters1(i, &adapter) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        if (SUCCEEDED(adapter->GetDesc1(&d)) && d.VendorId == 0x1002 && d.DedicatedVideoMemory > memory) {
+            memory = d.DedicatedVideoMemory;
+            best = adapter;
+        }
+    }
+    ID3D12Device* device = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    if (!best || FAILED(create(best, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void**)&device)) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&alloc)) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, __uuidof(ID3D12GraphicsCommandList),
+                                         (void**)&list)))
+        return 3;
+    cux::compileOnly();
+    initFg(0, L"", device, 0x15);
+    if (!g_fgInited) return 4;
+    for (bool lite : {false, true})
+        for (DXGI_FORMAT format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT})
+            for (unsigned recomposition : {0u, 1u})
+                if (!(lite && recomposition)) recordFrames(device, alloc, list, lite, format, recomposition);
+    return cux::waitKernels(300000) ? 0 : 5;   // (the process ends here: nothing is released)
 }
 
 // ---------------------------------------------------------------------------------------------- Vulkan NGX host

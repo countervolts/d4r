@@ -68,6 +68,9 @@ NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.
   the host writes 1 into the caller's `DLSSG.OutputDisableInterpolation` buffer and the real frame into the output. The
   next real frame starts DLSS-G's history anew, so it is shown without generated frames as well. Kernels that did not run
   are noticed on Windows only; under Proton the nvxrt layer runs them.
+- Windows: the kernels are compiled to D3D12 shaders during the setup (`D4R_DLSSG_CompileKernels` of the host, called by
+  `packaging/windows/fg_install.py`). What is missing in a game (`Exact` changed, a compile that failed) is compiled in the
+  background, and frames are generated once it is there.
 - Don't use it in online games with anti-cheat.
 
 ## Measured

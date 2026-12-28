@@ -1,11 +1,15 @@
 """packaging/windows/fg_install.py: a game with its own DLSS-G keeps its Frame Generation setting as the switch, other
-games get OptiScaler's DLSS-G output; where the game's plugins are looked for."""
+games get OptiScaler's DLSS-G output; where the game's plugins are looked for; the kernels compiled by the host."""
 import configparser
 import importlib.util
+import io
 import re
+import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('fg_install', ROOT / 'packaging/windows/fg_install.py')
@@ -87,6 +91,33 @@ class FgInstallTests(unittest.TestCase):
                           own['fakenvapi']['LatencyFlexMode'], own['Spoofing']['StreamlineSpoofing']),
                          ('0', '2', '2', 'auto'))
         self.assertEqual({(s, k) for s, k, _ in fg.OPTISCALER}, {(s, k) for s, k, _ in fg.OPTISCALER_GAME})
+
+    def test_kernels_are_compiled_by_the_host_and_a_failure_is_not_fatal(self):
+        runs = []
+
+        def run(code):
+            def call(command, env, **_):
+                runs.append((command[-2:], env['D4R_FG_MODEL'], env['D4R_DLSSG_PLUGIN']))
+                if isinstance(code, Exception):
+                    raise code
+                return subprocess.CompletedProcess(command, code)
+            return mock.patch.object(fg.subprocess, 'run', call)
+        host = [str(self.root / 'nvapi/nvapi64.dll'), str(self.root / 'fg/dlssg' / fg.HOST)]
+        with run(0):
+            self.assertTrue(fg.compile_kernels(self.root, ['full', 'lite']))
+        self.assertEqual(runs, [(host, 'full', '1'), (host, 'lite', '1')])
+        for code in (3, 0xC0000005, subprocess.TimeoutExpired('python', 600), OSError('blocked')):
+            text = io.StringIO()
+            with run(code), redirect_stdout(text):
+                self.assertFalse(fg.compile_kernels(self.root, ['full']))
+            self.assertIn('in the background', text.getvalue().replace('\n', ' '))
+
+    def test_a_host_that_does_not_load(self):
+        """the release's files are checked before; a damaged DLL must neither stop the setup nor open a message box"""
+        for name in ('nvapi/nvapi64.dll', 'fg/dlssg/' + fg.HOST):
+            touch(self.root / name)
+        with redirect_stdout(io.StringIO()):
+            self.assertFalse(fg.compile_kernels(self.root, ['full']))
 
 
 if __name__ == '__main__':
