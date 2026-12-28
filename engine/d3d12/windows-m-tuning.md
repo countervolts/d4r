@@ -62,7 +62,11 @@ tone-mapped) 56.3 dB before, 56.5 now, not visible, and 1.5 % less time (2.02 ->
 - Loads are asked for early and kept there by a branch that is never taken; so are the registers of a loop.
 
 Tried without gain: the exact stages shared with `Speed = fast` (5% slower there), 16 x 16 pixels a wave in the reconstruction,
-packed 16-bit sums in the layers, f32 sums for the reconstruction, other ring and turn sizes, a rounding in one instruction.
+packed 16-bit sums in the layers, f32 sums for the reconstruction, other ring and turn sizes, a rounding in one instruction,
+an input stage whose lanes outside the picture store out of bounds instead of in a branch (exact 0.0 to 0.1% faster, `Speed = fast`
+0.3 to 0.5% slower), the chained layers' rows of blocks dispatched in z instead of y (the same picture; 0.2 to 0.4% faster in exact, 0.3%
+in `Speed = fast`: too little for a second form of the dispatch). An odd number of blocks in a row costs nothing by itself: without
+the chain, `m_enc1` and `m_dec1` take 3% longer with 109 than with 108, but under 0.5% longer with 111 than with 110.
 
 Differences of `Speed = fast` that are not roundings: its network leaves out the tokens past the picture, and it refuses render sizes
 under 64.
