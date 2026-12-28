@@ -64,6 +64,10 @@ NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.
   folder, so the folder can be copied between games unchanged. With OptiScaler's `FlipMeterFG_Dx12`, which calls NGX
   directly with `DLSSG.IsRecording = 1`, the host adapts its inputs (see `EvalFixup` in `host/dlssg_host.cpp`);
   `FlipMeterBridge=0` in `dlssg_host.ini` turns that off.
+- A frame that cannot be generated is not shown as one: when DLSS-G refuses an evaluate, or one of its kernels did not run,
+  the host writes 1 into the caller's `DLSSG.OutputDisableInterpolation` buffer and the real frame into the output. The
+  next real frame starts DLSS-G's history anew, so it is shown without generated frames as well. Kernels that did not run
+  are noticed on Windows only; under Proton the nvxrt layer runs them.
 - Don't use it in online games with anti-cheat.
 
 ## Measured
