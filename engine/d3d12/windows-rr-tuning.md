@@ -108,6 +108,21 @@ pixel) and none where a group has no particles. Against the translated program t
 1706x960 to 2560x1440: the whole frame 3.55 ms before, 3.49 now. A game that gives the layer's own opacity or motion keeps the
 translated one (`downp_layer.dxil`).
 
+## Preset F: memory of the network's layers
+
+The layers run without barriers between them (`flow.hlsli`), and layers that may run at the same time cannot share memory. One
+barrier is kept, before `dec2_1`: what only the layers before it use is free again after it. `D4R_ENGINE_RR_CHAIN` is the mask of
+the stages without a barrier before them; `13ffe` leaves this one out too, `0` keeps every barrier (and the output passes' turns off).
+RX 9070 XT, the arena in MiB and the time of a frame (1440p: Cyberpunk 2077, 4K: the harness' scene):
+
+| | 1706x960 to 2560x1440 | 2560x1440 to 3840x2160 |
+|---|---:|---:|
+| no barrier (`13ffe`) | 232.5, 3.52 ms | 516.7, 7.51 ms |
+| one before `dec2_1` (`137fe`, the default) | 168.4, 3.53 ms | 374.3, 7.52 ms |
+
+Two barriers, before `enc1` and `dec1_0` (`12ffc`), would save another 28 MiB at 4K and cost 0.4 to 0.8 % instead of 0 to 0.3 %.
+The pictures are the same bit by bit.
+
 ## Preset F: throughput-first results
 
 F batches FP8 encodes and binary16 RNE conversions, removes redundant codec

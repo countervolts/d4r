@@ -185,6 +185,7 @@ try
     if (!enginePtr)
         enginePtr = std::make_unique<d4r::dx::REngine>(model, rw, rh, ow, oh);
     d4r::dx::REngine &engine = *enginePtr;
+    std::printf("arena: %.1f MiB\n", double(engine.arenaBytes()) / (1 << 20));
     const char *names[] = {"color",    "motion",      "depth",        "normals", "roughness", "diffuse",
                            "specular", "hitdistance", "disocclusion", "sss",     "particles",
                            "reflectionmotion", "depthoffield", "beforetransparency", "responsivity",
