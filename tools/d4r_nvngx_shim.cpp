@@ -1925,6 +1925,9 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
     // NGX runs the preset of the slot that fits the feature's sizes.
     const int presetSlot = d4r_preset_slot(quality, createWidth, createOutWidth);
     feature->preset = presets[presetSlot];
+    // The engine picks its model by the preset, so a hint without one takes NGX's default here (nativeD3d12: below)
+    if (!rayReconstruction && !nativeD3d12)
+        feature->preset = d4r_resolve_super_resolution_preset(feature->preset, presetSlot);
     // A GPU older than RDNA 3 on native Windows (g_engineGpuOff: no engine, no M/L packages) runs M and L on ZLUDA's
     // translation of NVIDIA's kernels with emulated matrix math: an RX 6650 XT took 8-12 s a frame on L and then lost
     // its device. Such a request runs K instead; D4R_ALLOW_SLOW_PRESETS=1 ([Env]) keeps it, for testing.
@@ -3744,6 +3747,17 @@ bool under_wine()
     return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
 }
 
+// The models in d4r\engine, for the tab. Proton runs the Vulkan engine, whose folders hold SPIR-V and not the DXIL that
+// native_engine_*_present look for.
+bool vulkan_model_installed(const wchar_t* folder, const wchar_t* file)
+{
+    return GetFileAttributesW((g_portable.dir + L"\\engine\\" + folder + L"\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+bool vulkan_rr_installed(int slot)
+{
+    return GetFileAttributesA((rr_model_directory(slot) + "\\rr.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 // Under Proton d4r_boot.dll has set frame generation up from d4r.ini before the menu's saved choices are read, and hands
 // it on in D4R_DLSSG_LITE (read by the DLSS-G host) and the Linux-side NVXRT_* (read by the nvxrt layer). Neither has
 // started yet, so a saved choice still replaces both.
@@ -4075,6 +4089,19 @@ void plugin_draw_tab(void*)
                     text += (text.empty() ? "" : ", ") + std::string(name);
             return text.empty() ? std::string("none") : text;
         };
+        const auto sr = [](const wchar_t* folder, const wchar_t* ldr, const wchar_t* file) {
+            return vulkan_model_installed(folder, file) || vulkan_model_installed(ldr, file);
+        };
+        if (under_wine())
+            api.TextDisabled(("Installed models: Super Resolution " +
+                              listed({{"K", sr(L"k", L"k-ldr", L"weights.bin")}, {"M", sr(L"m", L"m-ldr", L"offsets.bin")},
+                                      {"L", sr(L"l", L"l-ldr", L"offsets.bin")}, {"E", vulkan_model_installed(L"e", L"e.txt")},
+                                      {"F", vulkan_model_installed(L"f", L"e.txt")}}) +
+                              "; Ray Reconstruction " +
+                              listed({{"D", vulkan_rr_installed(0)}, {"E", vulkan_rr_installed(1)},
+                                      {"F", vulkan_rr_installed(2)}}))
+                                 .c_str());
+        else
         api.TextDisabled(("Installed models: Super Resolution " +
                           listed({{"K", native_engine_package_present(false) || native_engine_package_present(true)},
                                   {"M", native_engine_m_present(false, false) || native_engine_m_present(true, false)},

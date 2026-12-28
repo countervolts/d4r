@@ -234,7 +234,7 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
             "import json, os\n"
             "keys = ('D4R_RR_RELAXED', 'D4R_RR2_POOLED', 'D4R_RR2_UNGUARDED', 'D4R_RR_GFX10',\n"
             "        'D4R_RR_GFX11', 'D4R_RR_ULTRA', 'D4R_RR_GFX10_INT8', 'D4R_RR_MIX', 'D4R_RR_FUSE',\n"
-            "        'M_EXACT', 'D4R_SPIRV_OPT')\n"
+            "        'M_EXACT', 'D4R_SPIRV_OPT', 'D4R_RR_POST_3_2')\n"
             "print(json.dumps({k: os.environ.get(k) for k in keys}, sort_keys=True))\n"
         )
         setup = f'set -- {" ".join(shlex.quote(a) for a in args)}\n'
@@ -292,6 +292,12 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
         self.assertEqual(parsed["POOLED"], "rgb10_a2")
         self.assertTrue(parsed["UNGUARDED"])
         self.assertIsNone(parsed["M_EXACT"])
+
+    def test_every_preset_f_model_has_the_filter_below_4_over_3(self):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("D4R_RR", "D4R_PTX2RR"))}
+        for recipe in ("FP8", "GFX11", "GFX10", "FAST", "GFX11_FAST", "GFX10_FAST"):
+            with self.subTest(recipe):
+                self.assertEqual(self.recipe_probe([], f"RR_F_{recipe}_FLAGS", clean)["D4R_RR_POST_3_2"], "1")
 
     def test_exact_option_selects_exact_rr_arithmetic_and_ignores_hostile_env(self):
         for environment in (

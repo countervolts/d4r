@@ -159,3 +159,12 @@ inline unsigned int d4r_default_super_resolution_preset(int slot)
 {
     return slot == 3 ? 13u : slot == 4 ? 12u : 11u;
 }
+
+// A Super Resolution hint that names no model: none, "Latest", or a value with the top bit set (Subliminal's 0x8000000B).
+// DLSS 310.9.16 runs the slot's default for each, byte for byte (K at 1706x960 -> 1440p, M at 1280x720 -> 1440p). J is a
+// model of its own there, and stays.
+inline unsigned int d4r_resolve_super_resolution_preset(unsigned int preset, int slot)
+{
+    return preset == 0 || preset == kD4rPresetLatest || (preset & 0x80000000u) != 0
+        ? d4r_default_super_resolution_preset(slot) : preset;
+}

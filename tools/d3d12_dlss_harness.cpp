@@ -2148,6 +2148,16 @@ int main(int argc, char** argv)
     upload(exposureTexture, exposureRGBA32 ? static_cast<const void*>(exposureRGBA.data())
                                           : static_cast<const void*>(&exposureValue),
            exposureRGBA32 ? 16 : 4, srv);
+    // D4R_HARNESS_EXPOSURE_ROTATE=N: N equal exposure textures, another one each frame, as games with transient textures do
+    std::vector<ID3D12Resource*> exposureRing;
+    if (const char* count = std::getenv("D4R_HARNESS_EXPOSURE_ROTATE"))
+        for (int index = 0; index < std::atoi(count); ++index)
+        {
+            exposureRing.push_back(create_texture(1, 1, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE));
+            if (exposureRing.back() == nullptr)
+                return 1;
+            upload(exposureRing.back(), &exposureValue, 4, srv);
+        }
     const std::vector<uint8_t> outputInit10(packed ? static_cast<size_t>(outWidth) * outHeight * packedTexel : 0);
     upload(outputTexture, rgba8 ? static_cast<const void*>(outputInit8.data())
                           : packed ? static_cast<const void*>(outputInit10.data()) : static_cast<const void*>(outputInit.data()),
@@ -3313,6 +3323,9 @@ int main(int argc, char** argv)
             update_texture(exposureTexture, exposureRGBA32 ? static_cast<const void*>(rgba.data()) : static_cast<const void*>(&value),
                            exposureRGBA32 ? 16 : 4, srv);
         }
+        if (!exposureRing.empty())
+            d4r_ngx_set_d3d12_resource(parameters, "ExposureTexture",
+                                       exposureRing[static_cast<size_t>(frame - 1) % exposureRing.size()]);
         const DWORD start = GetTickCount();
         LARGE_INTEGER counterStart, counterRecorded, counterEnd, counterFrequency;
         QueryPerformanceFrequency(&counterFrequency);

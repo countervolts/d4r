@@ -382,6 +382,18 @@ int main() {
     assert(same(untouched, copy));
 ''')
 
+    def test_hints_without_a_model_take_ngx_defaults(self):
+        self.run_policy(r'''
+    const unsigned int hints[4] = {0u, 0x8000000Bu, 0x80000005u, kD4rPresetLatest}, models[6] = {5, 6, 10, 11, 12, 13};
+    for (const unsigned int hint : hints) {
+        assert(d4r_resolve_super_resolution_preset(hint, d4r_preset_slot(2, 1706, 2560)) == 11);   // Quality: K
+        assert(d4r_resolve_super_resolution_preset(hint, d4r_preset_slot(0, 1280, 2560)) == 13);   // Performance: M
+        assert(d4r_resolve_super_resolution_preset(hint, d4r_preset_slot(3, 853, 2560)) == 12);    // Ultra Performance: L
+    }
+    for (const unsigned int model : models)
+        assert(d4r_resolve_super_resolution_preset(model, 3) == model);
+''')
+
     def test_flagged_and_retired_presets_read_as_default(self):
         self.run_policy(r'''
     // Alan Wake 2 (Streamline): E and F with the high bit set, then OptiScaler recreates with zeros
