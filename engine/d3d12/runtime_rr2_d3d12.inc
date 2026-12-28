@@ -12,6 +12,9 @@ constexpr const char *R2Names[R2Stages] = {"enc0",  "enc1",   "enc2",  "enc3",  
                                            "post",  "down",   "pooled", "downp", "enc0g"};
 constexpr int R2Level[R2Network] = {0, 1, 2, 3, 4, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0};
 constexpr uint32_t R2ArenaUnits = 3152;
+// The stages without a barrier before them (planChains): enc1 to dec1_1 but for dec2_1. Its barrier lets the regions of the
+// stages before it be used again after it: an arena of 3403 units instead of 4699 (2560x1440 render: 374 instead of 517 MiB)
+constexpr uint32_t R2ChainMask = 0x37fe;
 constexpr uint32_t R2TileSlots = 16;
 constexpr UINT R2BindingBlocks = 16;
 
@@ -499,7 +502,7 @@ struct R2Engine
         for (unsigned stage = 0; stage < R2Network; ++stage)
             regions[stage] = model.stages[stage].pointers;
         const char *mask = std::getenv("D4R_ENGINE_RR_CHAIN");
-        const uint32_t wanted = mask && *mask ? uint32_t(std::strtoul(mask, nullptr, 16)) : 0x3ffeu;
+        const uint32_t wanted = mask && *mask ? uint32_t(std::strtoul(mask, nullptr, 16)) : R2ChainMask;
         if (never)
             return;
         bool any = false;
