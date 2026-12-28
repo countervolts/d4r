@@ -67,6 +67,12 @@ const uint HEAD_T = 16u, HEAD_S = 4u, HEAD_L = 3u, HEAD_F = 2u;
 const uint HEAD_T = HEAD32 ? 32u : 40u, HEAD_S = HEAD32 ? 8u : 10u, HEAD_L = HEAD32 ? 7u : 9u, HEAD_F = HEAD32 ? 2u : 3u;
 #endif
 #endif
+// K_PACKED_HEAD: dec0 wrote the packed head (kernels/k/pwin_half.h packed_head, vkhip on RDNA3; compile_k.py writes the
+// *_packed.spv files with it): four words per token, one per sub-block, with value 9 in the high half and the filter table's
+// index in the low byte. dec0 has written the token feature as well, so nothing here does.
+#ifndef K_PACKED_HEAD
+#define K_PACKED_HEAD 0
+#endif
 // D4R_K_DOT2_STAGE: the RDNA2 dot2 stage set (compile_k.py writes the *_dot2.spv files with it). These stages
 // intentionally use relaxed arithmetic relative to the cooperative-matrix path: the shared head pass (K_OUT_HEAD_SHARED),
 // the four-tap bilinear history fetch below and crPassRow without tap clamps. The cooperative-matrix stages keep the
@@ -165,7 +171,11 @@ layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D histOut;
 layout(set = 0, binding = 7, r16ui) uniform writeonly uimage2D hiresOut;
 layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D tokOut;
 layout(set = 0, binding = 9, FINAL_OUTPUT_FORMAT) uniform writeonly FINAL_OUTPUT_IMAGE finalOut;
+#if K_PACKED_HEAD
+layout(set = 0, binding = 10, std430) readonly buffer Head { uint w[]; } head;            // 4 words per token: one per sub-block
+#else
 layout(set = 0, binding = 10, std430) readonly buffer Head { float16_t h[]; } head;       // 40 values per token: 4 sub-blocks x 10
+#endif
 layout(set = 0, binding = 11, std430) readonly buffer Lut { uvec4 e[]; } lut;
 #endif
 #ifdef D4R_HLSL
@@ -1070,11 +1080,17 @@ void main()
 #else
     // out2tok is 0.5 (Engine::setFrame requires it) and the pixel is not negative, so shifts give the same token
     const uvec2 tku = uvec2(pix) >> 1u;
+#if K_PACKED_HEAD
+    const uint headWord = head.w[(((tku.y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tku.x >> 1u)) * 4u + ((tku.y & 1u) * 2u + (tku.x & 1u))];
+#else
     const uint hbase = (((tku.y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + (tku.x >> 1u)) * HEAD_T + ((tku.y & 1u) * 2u + (tku.x & 1u)) * HEAD_S;
+#endif
 #endif
     // sigmoid of a head word (the reference's fma chain: y = x * (x^2 + 27) / fma(x^2, 9, 27), sat(0.5*y + 0.5))
 #ifdef D4R_HLSL
     const float x = 0.5 * f16tof32(head_b.Load((hbase + 8u) * 2u) >> 16u);
+#elif K_PACKED_HEAD
+    const float x = 0.5 * unpackHalf2x16(headWord).y;
 #else
     const float x = 0.5 * float(head.h[hbase + HEAD_L]);
 #endif
@@ -1474,7 +1490,7 @@ void main()
     // ---------------------------------------------------------------- 4. kernel-predicted luma filter
 #if K_OUT_HEAD_SHARED
     const ivec2 mi = ivec2(floatBitsToInt(hd.y), floatBitsToInt(hd.z));
-#else
+#elif !K_PACKED_HEAD
 #if defined(D4R_HLSL) && D4R_COMPACT_HEAD
     const f16vec2 hm = unpackFloat2x16(headWord.x);
 #elif defined(D4R_HLSL)
@@ -1486,7 +1502,11 @@ void main()
     const ivec2 mi = clamp(ivec2(roundEven(vec2(m * float16_t(p.lutScale)))) + 8, 0, 15);
 #endif
     const uint fl = (bright << 2) | ((sig < 0.25 && f343 < 0.25) ? 2u : 0u) | (p.alphaThr > f343 ? 1u : 0u);
+#if K_PACKED_HEAD
+    const uvec4 le = lut.e[(((p.flags >> 8) & 15u) << 11) | (fl << 8) | (headWord & 255u)];
+#else
     const uvec4 le = lut.e[(((p.flags >> 8) & 15u) << 11) | (fl << 8) | uint(mi.x << 4) | uint(mi.y)];
+#endif
     const float16_t e0 = uint16BitsToFloat16(uint16_t(le.x)), e1 = uint16BitsToFloat16(uint16_t(le.x >> 16));
     const float16_t e2 = uint16BitsToFloat16(uint16_t(le.y)), slope = uint16BitsToFloat16(uint16_t(le.y >> 16));
     const bool alongX = (le.z & 0xffffu) == 0u;          // rows of taps step in y, taps within a row step in x
@@ -1827,7 +1847,7 @@ void main()
         precise const vec3 rgb = vec3((ycc.x + ycc.y) - ycc.z, ycc.z + fma(ycc.y, 0.0, ycc.x), (ycc.x - ycc.y) - ycc.z);
         imageStore(finalOut, p.outOrigin + pix, finalOutputValue(vec4(rgb, cur.a)));
     }
-#if !defined(D4R_HLSL) || !D4R_NO_TOKOUT
+#if (!defined(D4R_HLSL) || !D4R_NO_TOKOUT) && !K_PACKED_HEAD
     // ---------------------------------------------------------------- per-token feature for the next frame's input stage
     if (pix.x < p.tokW && pix.y < p.tokH)
     {

@@ -1125,3 +1125,462 @@ no Windows scheduling between devices. Off unless enabled; the default route is 
   slower at 4x (AMD's compiler uses faster loads and stores for an unbounded root buffer); rejected.
 - Harness timings of the DXIL route are bimodal in this machine state (4x: median 3.58 in one set of runs, 4.18 with
   min 3.51 in another, same build; VRAM use 1.2 of 12 GB): not explained yet, the Vulkan route stays ~3.87.
+
+## 2026-12-27: preset K's network on Linux (vkhip, RX 7700 XT gfx1101)
+
+Goal: K's network cheaper with byte-identical output, by any technique. On Linux K runs d4r's native layers inside the
+game's Vulkan list (vkhip), so the D3D12 goal's rules were applied to that route. Uncommitted working tree on main
+185a6a9.
+
+Environment: Linux 6.18.71-lts, Mesa 26.3.3 (RADV), ROCm 7.2.4 clang, GE-Proton11-3. Driver, clocks and power limits
+untouched; no game used. Control: the release's mix of layers (enc3, enc4, dec5, dec4, dec3 from the accuracy set),
+built from the same commit.
+
+Method:
+- Network bench: a Vulkan program around vkhip_net.cpp replays eight captured token frames per size, compares every
+  byte of the head with the control's, then times A B B A rounds with GPU timestamps.
+- Engine test: the D3D12 harness through Proton, moving scene, 160 frames, control / new / new / control, three
+  rounds; external_network_wait and gpu_eval from D4R_PROFILE.
+- Exactness: hashes of all 130 output frames per case. The history feeds the next frame, so it is covered too.
+
+**Result, engine test** (us, median of the runs, p99 in brackets):
+
+| Size | Network before | Network after | | Evaluation before | Evaluation after | |
+|---|---:|---:|---:|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 1071.5 (1130) | 830.0 (908) | -22.5% | 1760 (1826) | 1518.5 (1599.5) | -13.7% |
+| 1280x720 -> 2560x1440 | 1075.0 (1139.5) | 831.5 (906) | -22.7% | 1703 (1771) | 1460.5 (1535.5) | -14.2% |
+| 1920x1080 -> 3840x2160 | 2121 (2260) | 1670 (1777.5) | -21.3% | 3758.5 (3893) | 3292.5 (3414) | -12.4% |
+| 2560x1440 DLAA | 1074.5 (1129) | 863.5 (899.5) | -19.6% | 2043 (2114) | 1809.5 (1889) | -11.4% |
+| 1138x640 -> 1707x961 | 585.5 (612.5) | 455.5 (481) | -22.2% | 871 (903.5) | 741 (774) | -14.9% |
+
+The DLAA runs with the new layers spread over 806-892 us, the others within 4%. Network bench: 1137.4 -> 863.3 us at
+1440p (-24.1%), 2296.6 -> 1734.9 at 4K (-24.5%), 607.6 -> 477.1 at 1707x961 (-21.5%), all bytes equal.
+
+Identical in all 130 frames, control against new: HDR at the five sizes; LDR at 4K and DLAA; LDR into RGBA8, a reset
+every frame, a render size that shrinks at frame 50 and the jitter scene at 1706x960 -> 1440p and 1138x640 -> 1707x961;
+the all-accuracy set at the same two sizes. Video memory (module data and flags): +0.25 MB at 1440p output, +0.44 MB at
+4K, +0.19 MB at 1707x961. Code objects of every other target (gfx1030, gfx1100, gfx1201), of the ZLUDA set and of
+`D4R_K_HALF=0` are unchanged.
+
+Per layer with barriers (us, 1440p): enc0 242.6 -> 185.3, enc1 144.2 -> 120.2, enc2 73.4 -> 52.9, enc3 50.5 -> 42.8,
+enc4 29.0 -> 28.2, dec5 24.0 unchanged, dec4 28.6 -> 27.2, dec3 49.2 -> 42.8, dec2 71.2 -> 51.3, dec1 199.5 -> 153.8,
+dec0 234.4 -> 178.2.
+
+- **Kept: one token per lane in the outer six layers** (kernels/k/pwin_half.h). A wave32 v_wmma_f32_16x16x16_f16 on
+  gfx11 is two independent half-wave products: a result lane reads 8 of the 16 rows from its own half, and the other
+  rows are never read (1M results compared). The older layout gives both halves the same operands, so every result
+  needs an exchange between the halves and a byte permutation before it can feed the next product. With one token
+  per lane the f32 -> f16 conversions alone make the next operand. Same operands, K order and roundings. 1135.6 ->
+  968.8 us (-14.7%).
+- **Kept: register banks and delay hints after the compiler** (kernels/tools/wmma_banks.py). A product whose operands
+  fall into the wrong register banks takes 34-35 clocks instead of 32. The tool renames registers in the compiler's
+  assembly, writes new s_delay_alu hints and proves that every operand still reads the same value. Banks -1.3%, hints
+  another -4.5% (971.9 -> 916.6 us together).
+- **Kept: more operands requested ahead of the products** (eight weight operands instead of four, four shared-memory
+  rows instead of two), -2.2% (912.7 -> 892.4 us).
+- **Kept: the same idea for enc3, enc4, dec4 and dec3** (kernels/k/pwin_deep.h: the halves share 16 tokens and split a
+  tile's 16 channels; compact loops), -2.2% (889.6 -> 870.5 us), -2.5% with the register tool.
+- **Kept although each is within the noise alone:** GELU in level order (-0.7%), chained windows reading their layer's
+  weights once while they wait (-0.3%), enc0 chained into enc1 (-0.6%). The last two together, A/B against the build
+  without them: 865.9 -> 861.5 us (-0.5%, round medians spread by about as much).
+- **Rejected, exact but not faster:** skipping encoder waves that lie outside the frame (0 to +3 us, three variants);
+  fewer windows per processor through the shared-memory size (0 to +0.23%); the register tool on the unchanged dec5
+  (-0.01%) and on the old deep layers (-0.19%); constant offsets folded into the loads alone (+1.2%); unrolled deep
+  layers (+5 to +67 us); other group counts in the deep layers (+0.9% to +4.2%).
+- **Rejected, not exact:** v_wmma_f16 accumulators (25% of the results differ); shorter or fused GELU and dot2 sums
+  (other roundings). f32 accumulators in the deep layers round differently from the accuracy set.
+- **Ruled out without a build:** wave64. A 64-lane WMMA does the same 4096 multiply-adds in 34 clocks, and conversions,
+  packed f16 and fma do not issue two per clock. Instruction prefetch is already at the hardware's maximum.
+- **GPU hang (05:41), then no further GPU run.** Next try: enc4, dec5 and dec4 split into one-wave tasks that use all 27
+  processors and chain through flags without barriers (by arithmetic up to about 35 of 861 us). The first run faulted
+  on pages near address zero, the graphics ring timed out after 10 s, and the driver reset the ring and recovered.
+  Cause: the bench program was linked with an engine object from before the change, which passed the kernels no
+  scratch memory and no window count, so they wrote through null pointers. It says nothing about the layout, which
+  stays unmeasured and is not in the tree. Before another try: the kernels must return when their scratch pointer is
+  null, and the bench must rebuild its engine object whenever the engine source changes.
+- Timed-out waits were not counted by a debug build. Every wait is bounded, a timed-out one lasts over 0.1 s, and the
+  longest network time in the 4770 profiled frames with the new layers is 2.0 ms.
+- The no-barrier ceiling was not measured again; the earlier figure for the old layers is about 77 of 1101 us.
+
+What is left (estimates): the task layout above (-10 to -12 us each for enc4, dec5 and dec4); weights of dec5 and dec4
+read ahead by the layers before them (about 5 us, at most 8); dec1's attention heads one after the other to need less
+shared memory (unknown). The products alone take about 572 us of the outer layers' 742 at 32 clocks each, the hardware's
+peak rate, so exact work on the outer layers is nearly used up. Each remaining item is under 5% of the network.
+
+To use it: `D4R_VKHIP_LAYERS=1 kernels/build.sh k DIR` (and the accuracy twin) builds the new layers for gfx1101 on Linux
+by default; an installed K package keeps its old layers until it is built again.
+
+## 2026-12-27: preset K's whole pass on Linux, the head's hand-over (vkhip, RX 7700 XT gfx1101)
+
+Goal: the rest of the K pass cheaper with byte-identical output, 1440p output first. Same machine, rules and working tree
+as the section above; its layers are the control here, so these gains come on top. No game used, no GPU hang or driver
+message in this session.
+
+Method:
+- Pass bench: a Vulkan program around engine/game.cpp and vkhip_net.cpp runs whole K frames of a moving synthetic scene.
+  It compares the output, all history images, the token feature and the tokens with the control's, frame by frame, and
+  times the candidates in rotated order over several processes, with one timestamp per stage.
+- Engine test: the D3D12 harness through Proton, control / new / new / control, three rounds at 1440p output, two for the
+  other sizes, GPU time of the whole evaluation.
+
+**Result, engine test** (us, median of the runs, p99 in brackets):
+
+| Size | Before | After | |
+|---|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 1502.8 (1583.0) | 1460.7 (1545.6) | -2.8% |
+| 1280x720 -> 2560x1440 | 1448.0 (1528.0) | 1408.2 (1490.2) | -2.7% |
+| 1920x1080 -> 3840x2160 | 3326.6 (3491.6) | 3214.4 (3391.9) | -3.4% |
+| 2560x1440 DLAA | 1793.2 (1867.6) | 1744.6 (1821.5) | -2.7% |
+| 1138x640 -> 1707x961 | 749.6 (775.9) | 739.3 (758.8) | -1.4% |
+
+Repeated with the final build at 1440p output: -42.8 and -45.2 us. Video memory of the harness process: 492.4 -> 477.5 MB
+at 1706x960 -> 1440p, 470.0 -> 453.2 MB at 1280x720 -> 1440p.
+
+Identical: 130 of 130 output frames, HDR and LDR, at the five sizes through Proton; in the pass bench all frames and
+history at nine sizes, HDR and LDR (24 frames each), and at three sizes with broken input values, resets, a shrinking
+render size, display-resolution motion, the R11G11B10, RGB10A2 and RGBA8 stores, sharpness and pre-exposure (57 of 57
+comparisons). A separate test of dec0's index and feature conversions found no difference in 52,428,800 values. The
+SPIR-V of 140 other builds of the output stage, the preprocessed source of 168 (84 of them HLSL) and the machine code of
+117 kernels for gfx1030, gfx1100, gfx1102, gfx1200, gfx1201 and the ZLUDA sets are unchanged.
+
+- **Kept: the packed head** (kernels/k/pwin_half.h packed_head, output_k.comp K_PACKED_HEAD). dec0 already has the values
+  from which the output stage makes a sigmoid argument and a table index per sub-block, so it writes those: 16 bytes per
+  token instead of 64. It also writes the token feature, and the next input stage samples it through a linear image on
+  the network's memory, so the output stage has one image store less. Pass bench: -31.7 us at 1706x960 -> 1440p and
+  -36.0 at 1280x720 -> 1440p (24 processes); without the feature in place -22.0 and -23.5. A first version chose the head
+  with a specialization constant; that changed the machine code of all 72 other pipelines compared, so the packed head
+  is a build of its own.
+- **Where the time is** (pass bench, 1706x960 -> 1440p, us): exposure 25, input 205, network 808, output 495. The output
+  stage moves about 177 MB per frame (calculated), near what this memory delivers. The input stage takes 84 us with its memory
+  traffic taken away and about 205 with it; a pass that only touches each cache line of its images takes 132.
+- **Rejected, exact but not faster** (change of the pass at 1706x960 -> 1440p unless noted):
+  - reading the output stage's images ahead: after dec0 -2 to -7 us; over dec0's window rows -5 to +4 (30% of the images
+    cost dec0 38 us and save the output stage 37); during dec1 +5 to +7; during enc4, dec5 or dec4 +2 to +46, because the
+    lines are gone again when the output stage starts;
+  - reading the input stage's images ahead: before it +32, beside it +29, the two history planes alone -1 and +3;
+  - the input stage's depth tile at the size the frame needs (24 or 20 texels, not 36): 0.0, and -2.2 at 1280x720. It
+    does not wait for more waves: 9, 8 or 6 groups per WGP instead of 12 take the same time, 3 groups +94 us;
+  - lossless compression (DCC) of the luma history: -13 to -20 alone but -4 to +2 on top of the packed head; of the
+    colour planes: +8 to +18;
+  - the chain's flags cleared with the frame's setup, and lighter barriers between the stages: -1.1 and -1.4;
+  - other image offsets in memory, fewer groups in flight, the network's dead buffers used again (22 MB less memory): no
+    change in time.
+- **Not built, the bound is too small:**
+  - the reconstruction filter's largest-tap fallback only where it is needed: without it at all (not exact) -2.4 and +1.2
+    us, although it is a tenth of the stage's arithmetic;
+  - a short path for the input stage's padded rows: leaving out 3 of the 48 group rows (not exact) saves 6.3 us, 4.9 of
+    them in the stage;
+  - weights and code of the next layers read ahead: every layer run twice in a row is 19.6 us faster the second time over
+    all 14 dispatches, 11.3 of them in enc4, dec5 and dec4;
+  - the input stage beside enc0, or the output stage beside dec0: streaming the input stage's 48 MB beside enc0 costs 92
+    us of the 132 it takes alone (42 of 105 at 1280x720), beside dec0 87. With the stages' own arithmetic on top this
+    leaves an estimated 30 us at 1706x960 and 60 at 1280x720 at best. No stages were overlapped in this session.
+- **Measured wrongly once:** two builds of a read-ahead shader were compared that turned out to be the same file, since
+  the build script did not pass the define on. The numbers above are from the repeat with a check that the files differ.
+
+What is left (estimates): enc4, dec5 and dec4 as one-wave tasks (up to about 35 us; see the GPU hang above before another
+try); overlapping the stages as bounded above; the read-ahead of weights (about 5 us); the padded rows (at most 5 us); the
+exposure's serial sum (1 to 3 us). Each is under 5% of the pass.
+
+To use it: build the K layers for gfx1101 on Linux as above and package them with `compile_k.py --hip`; the DLL has to be
+built from this tree as well. An older DLL ignores the new files, and an older package keeps the 32-value head.
+
+## 2026-12-27: presets M and L, frame generation and RR F on Linux (RX 7700 XT gfx1101)
+
+Goal: the techniques that made K faster, tried on M, L, FG Full and Lite, and RR F exact and fast; byte-identical output
+of each variant, 1440p output first. Same machine and rules as the sections above, uncommitted working tree on main
+185a6a9. No game used, no GPU hang or driver message.
+
+### Presets M and L (vkhip)
+
+Method: the D3D12 harness through Proton, control (HEAD's layers) / new / new / control, a dropped warm-up run first, 160
+frames per run, three rounds at 1440p output and two at the other sizes; hashes of 130 output frames for exactness.
+
+**Result** (us, median of the runs, p99 in brackets):
+
+| Preset, size | Network before | Network after | | Evaluation before | Evaluation after | |
+|---|---:|---:|---:|---:|---:|---:|
+| M 1706x960 -> 2560x1440 | 4430 (4980) | 3939 (4400) | -11.1% | 5783 (6375) | 5280 (5812) | -8.7% |
+| M 1280x720 -> 2560x1440 | 2542 (2804) | 2172 (2455) | -14.6% | 3525 (3841) | 3159 (3475) | -10.4% |
+| M 2560x1440 DLAA | 10184 (10808) | 8448 (8854) | -17.0% | 13111 (13733) | 11514 (11965) | -12.2% |
+| M 1920x1080 -> 3840x2160 | 5615 (6065) | 4763 (5127) | -15.2% | 7983 (8457) | 7137 (7562) | -10.6% |
+| M 1137x641 -> 1706x962 | 2086 (2316) | 1798 (1948) | -13.8% | 2668 (2932) | 2384 (2542) | -10.7% |
+| L 1706x960 -> 2560x1440 | 7239 (8119) | 6388 (6959) | -11.8% | 8861 (9759) | 8024 (8611) | -9.5% |
+| L 1280x720 -> 2560x1440 | 4206 (4917) | 3809 (4404) | -9.5% | 5300 (6014) | 4904 (5543) | -7.5% |
+| L 2560x1440 DLAA | 16121 (16700) | 14497 (15103) | -10.1% | 19488 (20064) | 17857 (18424) | -8.4% |
+| L 1920x1080 -> 3840x2160 | 9160 (9706) | 8174 (8793) | -10.8% | 11969 (12513) | 10999 (11598) | -8.1% |
+| L 1137x641 -> 1706x962 | 3388 (3694) | 3014 (3310) | -11.1% | 3976 (4285) | 3594 (3899) | -9.6% |
+
+The new M layers spread by 4.5% between runs at 1706x960 -> 1440p, the others by 0.1 to 3.3%.
+
+Identical, 130 of 130 frames, for M and L: HDR and LDR at 1706x960 -> 1440p, 1280x720 -> 1440p, 1080p -> 4K, DLAA, 1137x641
+-> 1706x962 and 1001x563 -> 1502x844; a reset every frame at 1706x960 -> 1440p. Unchanged from HEAD's builds: gfx1100, gfx1151 and
+gfx1200 sets, gfx1102's L stages, the accuracy sets, the sets without `D4R_VKHIP_LAYERS` and `D4R_SWIN_LEAN=0`. Video memory of
+the harness process at 1706x960 -> 1440p: M 502.6 -> 496.3 MB, L 709.9 -> 703.5 MB.
+
+- **Kept: barriers that leave the cache alone** (kernels/m/swin_lean.h lean_sync). `__syncthreads()` fences all memory, which
+  on gfx11 in WGP mode drops the vector L0 cache, 26 to 29 times per block, with the weights in it. The blocks only pass
+  shared memory between their waves, so the fence covers only that.
+- **Kept: operands requested ahead of the products** (lean_gemm): weight tiles four ahead, activations two ahead, the first ones
+  before the barrier. Two to six weight tiles and two or three activations measured the same within the noise.
+- **Kept: fewer operations around the products**: constant offsets from one base per stage, transposed scores (one exchange
+  between lanes for the softmax sum, not four per pair), the hardware's f16 reciprocal and reciprocal square root (equal to
+  the rounded f32 divisions for all positive halves), e4m3 codes with one fma, a GELU of seven operations.
+- **Kept: register banks and delay hints** (kernels/tools/wmma_banks.py, as for K), which now also drops packs that put a
+  register's halves back where they are. K's machine code is unchanged by that.
+- **Rejected, no difference beyond the noise:** a four-lane second norm; other read-ahead depths; a longer search for the
+  register assignment.
+- **Not built, the bound is too small:** L's outer encoder and decoder in K's half-wave layout. They have one barrier, no bank
+  conflicts and no spills already; an estimated 2 to 3% of L. They only take the shorter packing and GELU.
+- **Measured wrongly, corrected:**
+  - the first run on a cold card is faster, which favoured whichever build ran first; the bench now drops a warm-up run;
+  - an odd-size check at 1138x640 -> 1707x961 did not test these layers: M and L refuse odd output sizes, and the frames came
+    from the CUDA fallback. The bench now fails when the fallback runs, and the odd sizes above are ones the engine takes.
+- **Found on the way, not changed:** on that CUDA fallback, 4 of about 120 runs with the CPU overloaded showed one frame that
+  equals the output four frames earlier; the next frame is right again. The path keeps four output slots, and the game's queue
+  waits for the frame's completion word with a bounded poll. The one such frame that was timed took 119 ms instead of 4, so
+  the likely cause is that the poll gave up and the slot's old picture was shown. Not proven.
+- A render size that changes while the game runs still moves M and L to the CUDA fallback, as before.
+
+Outside the network (us at 1706x960 -> 1440p): M input 374, expansion 257, reconstruction 687; L 480, 375, 745. Not worked on.
+
+### Frame generation (DLSS-G 310.9.16 through nvxrt, RADV)
+
+Whole frame, GPU ms per real frame at 2560x1440, median, three rounds, each side's runs within 1%:
+
+| Model, mode | Before | After | |
+|---|---:|---:|---:|
+| Full fast 2x | 2.769 | 2.236 | -19.2% |
+| Full fast 4x | 5.893 | 4.385 | -25.6% |
+| Full exact 4x | 6.634 | 5.462 | -17.7% |
+| Lite fast 2x | 1.511 | 1.465 | -3.0% |
+| Lite fast 4x | 2.114 | 2.062 | -2.5% |
+| Lite exact 4x | 2.642 | 2.589 | -2.0% |
+
+Every generated frame identical, fast and exact, at 2x, 4x and 6x (Full), 1080p, 2554x1438 and 4K, and with a captured game's
+inputs. `NVX_T1_SWEEP=0` builds the earlier kernels, file for file.
+
+- **Kept: the convolutions as row sweeps** (fg/dlssg/t1/_sweep.py, _dl1_sweep.py). A wave keeps its weights in registers and
+  walks down the rows; one input tile serves three products and goes from memory straight into the matrix registers.
+- **Kept: DL2Net's eight chained convolutions as one ordered task list** (_tasks.py) without grid barriers; every wait is bounded
+  and only for earlier tasks.
+- **Kept: the merge and the first convolution in one launch** (_merge.py); **packed images** between the blend, pull and push
+  passes (pipe_packed.py); the motion splat with one wave per tile (pipe_scatter.py); the RDNA4 forms of the unpack-pull and
+  downsample passes on RDNA3.
+- Lite uses few of these passes. Its largest, BlendCandidatesFGLite (3 x 152 us at 4x), waits for texture reads.
+
+### RR F, exact and fast
+
+- **Rejected: the stages as compiled HIP kernels with the register tool.** 11 of the 15 stages build without scratch memory, and
+  the tool removes nearly all their bank conflicts (dec3_0: 424 -> 0). GPU ms per frame, replay, two rounds:
+
+  | Model, size | Vulkan stages | HIP | HIP with banks |
+  |---|---:|---:|---:|
+  | fast 1706x960 -> 1440p | 12.87 | 14.49 | 14.29 (+11.1%) |
+  | fast 1280x720 -> 1440p | 7.53 | 8.35 | 8.23 (+9.4%) |
+  | exact 1706x960 -> 1440p | 15.90 | 18.07 | 17.78 (+11.8%) |
+  | exact 1280x720 -> 1440p | 9.09 | 10.31 | 10.11 (+11.2%) |
+
+  No large stage is faster than RADV's code in either model. The tool itself brings 1 to 2%.
+- **Ruled out by counting RADV's code:** 95 to 100% of its products do have the bank conflict, but the register assignment is
+  the driver's, and the gain would be about the tool's 1 to 2%. No barrier drops the cache there. The stages that take
+  most of the time run at 70 to 100% of what the vector units can issue, so M's read-ahead has little to win.
+- Exchanges between the wave's halves, which cost K so much, are about 1% of these stages' cycles.
+
+What is left (estimates): a table lookup's address in RR F's MLP takes two operations that could be one (about 1%, not
+reachable from GLSL); L's outer layers (2 to 3%); M's and L's stages around the network, untried.
+
+To use the M and L layers: `D4R_VKHIP_LAYERS=1 kernels/build.sh m DIR` for gfx1101 on Linux, then `compile_m.py --hip DIR`.
+
+## 2026-12-28: the Linux work of 2026-12-27 on native Windows (RX 7700 XT gfx1101)
+
+Goal: M, L, K and frame generation on native Windows with what made them faster on Linux, output byte-identical to what the same
+route gives today. On main 8a5b1e9.
+
+Environment: Windows 11 Pro 26300, AMD driver 32.0.32031.5009 (2026-12-12), HAGS off (HwSchMode 1), clocks and power limits
+untouched. Kernels: ROCm 7.14's clang 23.0.0git, the compiler of the installed packages. Shaders: the release's dxc.
+
+Method:
+- Two runtime folders outside the repo: control (8a5b1e9 without the Linux work) and new. They share the D3D12 stages, built
+  from the installed models' weights; the HIP layers and the DLLs differ. The control's M layers are, code byte for code byte,
+  the ones the installed package has.
+- Exactness: a SHA-256 of every output frame, 128 moving frames with a history reset every 50, control against new.
+- Time: d3d12_dlss_harness, GPU time around EvaluateFeature, 160 frames without the first 40, control / new / new / control,
+  three rounds, the order flipped every round. Medians of the runs, p99 in brackets.
+- A new kernel's first run is 3 frames, alone, first with D4R_HIP_M_CHAIN=0 (barriers, no waits between layers), then with the
+  chain. After every run the event log is read for driver events, by record number: the PC's clock was set back by 5 hours
+  during a run (time sync), and a check by time then failed and stopped the session although nothing was wrong.
+
+`v_permlanex16` returned right values in all 256 lanes: as the compiler's builtin, as the lean layers' asm and through every helper
+the M and K layers use. The Windows trap that kernels/common/wave32_exchange.h works around does not show with this driver.
+
+### Preset M (d3dhip, D4R_SWIN_LEAN=1)
+
+GPU ms per evaluation:
+
+| Size | Before | After | |
+|---|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 7.161 (7.285) | 6.236 (6.398) | -12.9% |
+| 1280x720 -> 2560x1440 | 4.397 (4.583) | 3.856 (4.001) | -12.3% |
+| 1920x1080 -> 3840x2160 | 9.926 (10.081) | 8.648 (8.862) | -12.9% |
+| 2560x1440 DLAA | 14.821 (15.113) | 12.817 (13.127) | -13.5% |
+| 1477x831 -> 2216x1246 | 5.361 (5.516) | 4.623 (4.747) | -13.8% |
+
+Runs of one side lie within 1.3% of each other; the control against itself: +0.1%. All frames identical at the five sizes, HDR
+and LDR. Video memory -5.2 MB.
+
+- **Kept: the lean Swin layers** (kernels/m/swin_lean.h with kernels/tools/wmma_banks.py). No layer uses scratch memory; dec2, enc1
+  and enc2 did before (168, 128 and 8 bytes). VGPRs, before -> after the register tool: dec1 136 -> 119, dec2 192 -> 172, enc1 192 ->
+  185, enc2 192 -> 175, tube 155 -> 184. The tool leaves 2 to 4 slow products per layer (98 to 246 before).
+- An output with an odd width or height has no preset M on this route (K runs it), so the odd size is an odd render size.
+
+### Preset L (d3dhip, D4R_SWIN_LEAN=1)
+
+GPU ms per evaluation:
+
+| Size | Before | After | |
+|---|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 10.955 (11.126) | 9.988 (10.125) | -8.8% |
+| 1280x720 -> 2560x1440 | 6.618 (6.801) | 6.081 (6.228) | -8.1% |
+| 854x480 -> 2560x1440 | 3.468 (3.550) | 3.152 (3.249) | -9.1% |
+| 1920x1080 -> 3840x2160 | 14.694 (15.006) | 13.532 (13.744) | -7.9% |
+| 2560x1440 DLAA | 23.375 (24.105) | 21.389 (21.840) | -8.5% |
+| 1477x831 -> 2216x1246 | 8.277 (8.432) | 7.585 (7.718) | -8.4% |
+
+Runs of one side lie within 0.9% of each other. All frames identical, HDR and LDR; 854x480 was compared in HDR only. Video
+memory -5.3 MB.
+
+- **Kept: the lean Swin layers**, the same change as for M.
+
+### M and L: the lean layers are the Windows default
+
+After the checks above `D4R_SWIN_LEAN=auto` also covers Windows hosts, for gfx1101's fast Swin layers with `D4R_VKHIP_LAYERS=1`: what
+package_release_windows.sh builds. The default build has, in code and kernel descriptors, the layers that were measured; those for
+gfx1100 and gfx1201 equal the last commit's. `D4R_SWIN_LEAN=0` brings the earlier layers back. Preset L's two vkhip stages keep
+their earlier code on Windows: not measured there. `D4R_K_HALF` stays off on Windows (preset K's default there is the DXIL network).
+
+### Preset K (d3dhip, D4R_D3DHIP_K=1, D4R_K_HALF=1)
+
+GPU ms per evaluation. This route is off by default:
+
+| Size | Before | After | |
+|---|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 2.206 (2.317) | 1.919 (1.993) | -13.0% |
+| 1280x720 -> 2560x1440 | 2.138 (2.242) | 1.852 (1.955) | -13.4% |
+| 1920x1080 -> 3840x2160 | 4.406 (4.545) | 3.836 (3.989) | -12.9% |
+
+Runs of one side lie within 1.4% of each other. All frames identical in HDR and LDR at these sizes and at 1477x831 -> 2215x1247,
+and in HDR at 2560x1440 DLAA. Not run: DLAA in LDR, times at DLAA and at the odd size. Video memory unchanged.
+
+The default DXIL network against the new HIP layers, both on the new runtime:
+
+| Size | DXIL (default) | d3dhip, new layers | |
+|---|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 1.713 (1.772) | 1.919 (2.008) | +12.1% |
+| 1280x720 -> 2560x1440 | 1.650 (1.699) | 1.851 (1.964) | +12.2% |
+
+- **Exact and faster on its route, but no reason to change the default**: DXIL stays faster at both 1440p sizes, uses about
+  206 MB less video memory, and its picture is not byte-identical to the HIP layers'.
+- With the new layers at 1706x960 -> 2560x1440 the stage profile gives 1.17 to 1.22 ms from the hand-off to the network and back,
+  0.53 ms for the output filter and 0.15 to 0.18 ms for the input.
+- Not tested: vkhip (Vulkan games).
+
+### Preset K inside the game's command list (d3daco, D4R_D3DACO_K=1): works after a build fix
+
+GPU ms per evaluation, the same DLL on both sides, the new layers (D4R_K_HALF=1) in d3daco:
+
+| Size | DXIL (default) | d3daco | |
+|---|---:|---:|---:|
+| 1706x960 -> 2560x1440 | 1.712 (1.760) | 1.682 (1.727) | -1.7% |
+| 1280x720 -> 2560x1440 | 1.649 (1.711) | 1.614 (1.665) | -2.2% |
+
+- Runs of one side lie within 0.4% of each other. At 1440p Quality it is 0.24 ms faster than d3dhip with the same layers (1.919).
+- Byte-identical to d3dhip: 128 frames each in HDR and LDR at both sizes; 3 frames at 640x360 -> 1280x720 with the old and with the
+  new layers. Not identical to DXIL, as d3dhip is not.
+- Video memory +31 MB over DXIL (d3dhip: +206 MB). Creation takes 0.13 to 0.24 s, most of it for the Vulkan driver's container.
+- No driver events. Not run: 4K, DLAA, odd sizes, times in LDR, any game.
+- The gain over DXIL is small and the picture changes with it: the default stays DXIL unless the maintainer decides otherwise.
+
+Before the fix:
+
+- Two runs of 3 frames, 640x360 -> 1280x720, the old K layers. Both died on the CPU in the first EvaluateFeature: access violation,
+  execute address 0x7ffc835e0000, in no loaded module. The device was not removed, every submitted fence had completed, no driver
+  events. The network's setup had not begun.
+- **Cause, by the second run's call stack: the build.** AMD's two driver interfaces (IAmdExtFactory, IAmdExtDevice5) were declared in
+  an unnamed namespace. g++ -O2 (16.2.0) sees that no class in the file implements them, turns each call into __cxa_pure_virtual
+  and drops the code behind it; the symbol is weak and missing in the DLL, so the call leaves the image. A DLL built this way
+  cannot run the route on any card. With -fno-devirtualize the call is right.
+- **Fixed** in engine/d3d12/aco_net_d3d12.cpp: the interfaces are out of the unnamed namespace. Calls that leave the image, by
+  disassembly: 2 before, both in this route, 0 after; d4r_hip_net.dll has none.
+- Checked without the GPU: the loader patches every data address of the old and new layers (0 wrong); none uses scratch memory or
+  other user SGPRs.
+
+### Frame generation (DLSS-G 310.9.16, D3D12 route, normal mode): sweeps and image passes ported
+
+Two switches, on for RDNA 3 on Windows once the checks below had passed: `NVX_HLSL_RDNA3_SWEEP=0` (build_hlsl.py) and
+`NVX_T1_WIN_IMAGES=0` (t1_apply.py), when the kernel cache is built, bring back every generated source as it was.
+
+GPU ms per real frame, p99 in brackets, medians of three rounds (control / new / new / control, 250 frames each):
+
+| Model, mode | Size | Before | After | |
+|---|---|---:|---:|---:|
+| Full 2x | 1280x720 -> 2560x1440 | 3.725 (4.130) | 3.116 (3.516) | -16.3% |
+| Full 4x | 1280x720 -> 2560x1440 | 7.905 (8.386) | 6.179 (6.635) | -21.8% |
+| Full 6x | 1280x720 -> 2560x1440 | 12.162 (12.749) | 9.281 (9.793) | -23.7% |
+| Full 2x | 1706x960 -> 2560x1440 | 3.760 (4.162) | 3.144 (3.541) | -16.4% |
+| Full 4x | 1706x960 -> 2560x1440 | 7.972 (8.438) | 6.221 (6.663) | -22.0% |
+| Full 2x | 2560x1440 DLAA | 3.803 (4.206) | 3.205 (3.596) | -15.7% |
+| Full 2x | 1277x719 -> 2554x1438 | 3.739 (4.150) | 3.131 (3.524) | -16.3% |
+| Full 2x | 960x540 -> 1920x1080 | 2.226 (2.629) | 1.918 (2.309) | -13.8% |
+| Full 2x | 1920x1080 -> 3840x2160 | 5.010 (5.444) | 4.235 (4.648) | -15.5% |
+| Lite 2x | 1280x720 -> 2560x1440 | 2.181 (2.571) | 2.096 (2.486) | -3.9% |
+| Lite 4x | 1280x720 -> 2560x1440 | 3.146 (3.533) | 2.950 (3.347) | -6.2% |
+
+Runs of one side lie within 0.3 to 1.5% of each other. Video memory: Full +7.2 MB (571.7 -> 578.9 at 1440p 2x), Lite unchanged.
+
+How the steps added up at 1280x720 to 2560x1440, each against the one before (Full, ms per real frame):
+
+| Step | 2x | 4x |
+|---|---:|---:|
+| five pooling convolutions as row sweeps | 3.731 -> 3.509 (-6.0%) | 7.949 -> 7.293 (-8.3%) |
+| packed images between blend, pull and push | 3.513 -> 3.327 (-5.3%) | 7.297 -> 6.755 (-7.4%) |
+| motion splat, unpack-pull (and downsample, dropped later) | 3.324 -> 3.241 (-2.5%) | 6.746 -> 6.543 (-3.0%) |
+| three upsampling convolutions (with a fourth, dropped later) | 3.248 -> 3.162 (-2.6%) | not measured alone |
+
+- **Kept: eight of DL2Net's convolutions as row sweeps** (fg/dlssg/translator/rdna3_sweep.py), after t1/_sweep.py's idea but
+  written for gfx11's register layout and 32 KB of shared memory. Per kernel at 2x, us: block 1 conv0 173 -> 48, convPre
+  115 -> 48, block 0 conv0_c8 46 -> 29, block 1 conv1 27 -> 16, block 0 conv1 23 -> 23; the upsampling ones block 1 bot1 138 -> 82,
+  block 1 bot0 94 -> 45, block 0 bot1 62 -> 48.
+- **Kept: packed images** (t1/pipe_packed.py) between OutputPull (391 -> 345), BlendCandidatesFused (339 -> 316) and
+  OutputPushFine (134 -> 41). All three convert or none: build_hlsl.py leaves the set to the Vulkan route when one fails.
+- **Kept: the motion splat with one wave per tile** (t1/pipe_scatter.py, 210 -> 153) **and the unpack-pull pass** (108 -> 73).
+- **Compiled at install.** The sweeps take dxc 0.3 to 4 s each, 42 s for the first five as straight code and about 10 s once
+  their rows were a loop; today's five take 1 s. A game would stand still for that on the first use. build_hlsl.py now
+  compiles them itself when dxc is on PATH (the installer's), four at a time: files byte-identical to the host's own.
+- **Not kept: block 0 bot0** (64 input channels). Its weights do not fit in a wave's registers; read again for every tile it got
+  slower: 63 us today, 97 with 4 rows a tile, 171 with 8, 161 with 10.
+- **Not kept: downsample** (202 -> 201). **Not kept: one code path for the inside and the edge** of the image: compiles in 4 s
+  instead of 10, but the frame is 2.8% (2x) and 3.8% (4x) slower.
+- Not ported: the four DL1Net kernels of t1/_dl1_sweep.py take 92 us together here, 3% of the frame. The DL2Net task list and the
+  merged first convolution are launch groups, which the D3D12 route does not start.
+
+Checks. On the CPU (WARP with a 32-lane emulation of the matrix layout): old and new kernel on the same random memory, the whole
+memory compared, at five sizes with subnormal and large values, infinities, NaNs and large terms that cancel. Identical, nothing
+written outside the output. Those last terms were added because the first inputs did not notice two swapped products.
+On the GPU, a SHA-256 of every generated frame, 128 moving frames with a history reset every 50, today's kernels against the
+new ones: identical at every row of the table, and for Full 2x with HDR10 input and in exact mode. 2944 generated frames, the
+intended kernels ran as D3D12, no driver events.
+
+- **The Vulkan route** ([Host] Route=vulkan, Vulkan games, and any kernel that fails as D3D12) gets the image passes, not the
+  sweeps: Full 2x 6.605 -> 6.330 ms (-4.2%), 4x 15.376 -> 14.616 (-4.9%), identical for Full 2x and 4x, Lite 2x and exact mode.
+- The second generated frame after a start differs from run to run on the Vulkan route with the unchanged kernels too (five runs,
+  five pictures); every other frame is stable. Not new, not looked into.
+- **Caught before it shipped:** the all-or-none rule for the packed images went by kernel name and took three D3D12 kernels away
+  from RDNA 4, whose own T1 kernels of the same names rely on the plain fallback. It now looks for the blend's T1 file, which
+  only the packed set has. Caches built for RDNA 4 and, with both switches off, for RDNA 3 equal the last commit's file for
+  file, rt.hlsl (three unused functions more) apart; the 101 RDNA 4 kernels that compile at a fixed test shape give the same DXIL.
+- The first 128-frame comparison was worthless: the test program copied only the last frame back, so 128 equal hashes were
+  two pictures. Every result here counts distinct frames.
+- The first runs of Full used 310.7.0 from an old folder; the release installs 310.9.16. The table is 310.9.16.
+- Exact mode: its convolutions run on the Vulkan route, so only the image passes change there, and its second frame varies.
+- HDR was tested as RGB10A2 with `DLSSG.ColorBuffersHDR` = 1, not as FP16. Not tested: a real game, other RDNA 3 chips.

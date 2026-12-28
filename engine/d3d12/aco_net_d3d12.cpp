@@ -42,6 +42,9 @@ std::vector<uint8_t> slurp(const std::string& path) {
 // ---- AMD's D3D12 driver extension (amdxc64.dll): the factory and the device interface with CreateComputePipelineFromElf
 const GUID kIidFactory = {0x014937EC, 0x9288, 0x446F, {0xA9, 0xAC, 0xD7, 0x5A, 0x8E, 0x3A, 0x98, 0x4F}};
 const GUID kIidDevice5 = {0xBDC14598, 0xB7D2, 0x4A8D, {0x9C, 0xA5, 0x67, 0x84, 0x8E, 0x2A, 0xF7, 0x45}};
+} // namespace
+// Not in the unnamed namespace: the driver implements these. There the compiler sees that no class here does and turns
+// every call into a call of the pure virtual (g++ -O2, a jump to an address outside the DLL).
 struct IAmdExtFactory : IUnknown { virtual HRESULT STDMETHODCALLTYPE CreateInterface(IUnknown* outer, REFIID riid, void** object) = 0; };
 struct AmdExtElfInfo { uint32_t type = 2; void* next = nullptr; const void* elf = nullptr; size_t size = 0; uint32_t threads[3] = {1, 1, 1}; };
 struct IAmdExtDevice5 : IUnknown {
@@ -55,6 +58,7 @@ struct IAmdExtDevice5 : IUnknown {
     virtual void STDMETHODCALLTYPE SetPrimitiveTopology(ID3D12GraphicsCommandList*, uint32_t) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateComputePipelineFromElf(AmdExtElfInfo* info, REFIID riid, void** pipeline) = 0;
 };
+namespace {
 
 ComPtr<IAmdExtDevice5> extension(ID3D12Device* device) {
     HMODULE amdxc = GetModuleHandleW(L"amdxc64.dll");

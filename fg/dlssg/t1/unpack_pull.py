@@ -10,6 +10,7 @@ import _conv
 HASH = '7185c71d8c2d6e76e2a330f5281c329740398ee1c85ea55101ec8999afa95d49'
 ENTRY = 'Kernel_Prev2CurrUnpackPull'
 T0_HANDLES = True
+APPLIES = _conv.RDNA4 or _conv.IMAGES11
 
 SHARED = '''#extension GL_EXT_shared_memory_block : require
 // one word per window row: pixels 0-7, pixels 8-15, then the pixels -2, -1, 16, 17
@@ -197,9 +198,27 @@ void main() {
 }
 '''
 
+# The same without shared memory blocks, for glsl2hlsl.py (_conv.py IMAGES11 on Windows): the bytes of a row word in arrays of
+# their own
+ARRAYS = 'shared uint nvx_row0[20], nvx_row1[20], nvx_row2[20];\nshared vec4 nvx_l4[16];\n'
+AS_ARRAYS = [
+    ('nvx_rowb[4u * (l.y + 2u) + (lid >> 7u)] = uint8_t(w);',
+     '{ if (lid < 128u) nvx_row0[l.y + 2u] = w & 255u; else nvx_row1[l.y + 2u] = w & 255u; }'),
+    ('nvx_rowh[2u * row] = uint16_t(w);', '{ nvx_row0[row] = w & 255u; nvx_row1[row] = (w >> 8u) & 255u; }'),
+    ('nvx_rowb[4u * row + 2u] = uint8_t(w & 15u);', 'nvx_row2[row] = w & 15u;'),
+    ('uint a = nvx_rows[l.y + i];', 'uint a = nvx_row0[l.y + i] | (nvx_row1[l.y + i] << 8u) | (nvx_row2[l.y + i] << 16u);'),
+    ('bitfieldExtract(d0 & d1 & d2, int(l.x), 3) == 7u', '(((d0 & d1 & d2) >> l.x) & 7u) == 7u'),
+]
+
 
 def build(src):
     head, sep, _ = src.partition('\nvoid main() {')
-    if not _conv.RDNA4 or not sep or 'shared uint smem[980];\n' not in head:     # (_conv.py)
+    if not sep or 'shared uint smem[980];\n' not in head:     # (_conv.py)
         return None
+    if _conv.IMAGES11 and not _conv.RADV11:
+        body = BODY
+        for a, b in AS_ARRAYS:
+            assert body.count(a) == 1
+            body = body.replace(a, b)
+        return head.replace('shared uint smem[980];\n', ARRAYS, 1) + '\n' + body, ['t1_wave 64']
     return head.replace('shared uint smem[980];\n', SHARED, 1) + '\n' + BODY, ['t1_wave 64']

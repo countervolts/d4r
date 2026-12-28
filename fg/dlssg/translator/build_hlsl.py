@@ -8,12 +8,14 @@ variant, as in the Vulkan cache. The host compiles each source per block shape o
 the DXIL in CACHE/dxil. The generated sources derive from the translated kernels: they stay in the local cache.
 A T1 kernel that uses more of GLSL than the converter knows falls back to the plain translation of the same kernel when
 that has the same dispatch. A kernel that does not convert is listed in CACHE/hlsl/failed.txt (with the T1 kernels that
-fell back) and keeps the Vulkan route.
+fell back) and keeps the Vulkan route. With dxc on PATH (the installer's), rdna3_sweep.py's kernels are compiled at once.
 """
 import glob
 import os
 import shutil
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -35,6 +37,13 @@ RUNTIME = [os.path.join(HERE, 'rt.hlsl'), os.path.join(HERE, 'rt_smem.hlsli'), o
            AGS_WMMA]
 
 
+# t1/pipe_packed.py's kernels hand images on in a layout of their own: as T1 kernels they convert together, or none of them
+# has HLSL and the Vulkan route runs all three. The plain translation of one beside the others would read the wrong layout.
+# The first is the mark of the set: no other T1 file replaces it (RDNA4 has T1 kernels of its own for the other two, which
+# keep the plain fallback).
+PACKED = ('76f335da_Kernel_BlendCandidatesFused', '6d656fea_Kernel_OutputPull', '940f071f_Kernel_OutputPushFine')
+
+
 def plain_translation(directory, entry, variant):
     """the plain (T0) source of a T1 kernel, or None: only when the T1 kernel keeps the plain kernel's dispatch, which
     the host takes from the T1 kernel's .meta"""
@@ -46,6 +55,31 @@ def plain_translation(directory, entry, variant):
             return None
     source = base + variant + '.comp'
     return open(source, encoding='utf-8').read() if os.path.exists(source) else None
+
+
+def precompile(out, dxil, dxc, workers=4):
+    """Compile the kernels that state their own group (// t1_block: rdna3_sweep.py) as the host would on their first use, with
+    its file names and flags (cubin_d3d12.cpp dxPso): they take dxc seconds, which a game would stand still for. A kernel that
+    fails here is left to the host. -> (compiled, failed)"""
+    def one(source):
+        with open(source, encoding='utf-8') as f:
+            lines = [next(f, '') for _ in range(2)]
+        if not (lines[0].startswith('// dxc: ') and lines[1].startswith('// t1_block ')):
+            return None
+        block = lines[1].split()[2:5]
+        target = os.path.join(dxil, '%s.%s.dxil' % (os.path.basename(source)[:-5], 'x'.join(block)))
+        defs = ['-DNVX_B%s=%s' % (axis, n) for axis, n in zip('XYZ', block)]
+        r = subprocess.run([dxc, '-nologo', *lines[0].split()[2:], *defs, '-I', out, '-Fo', target + '.tmp', source],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            os.replace(target + '.tmp', target)
+        elif os.path.exists(target + '.tmp'):
+            os.remove(target + '.tmp')
+        return r.returncode == 0
+    os.makedirs(dxil, exist_ok=True)
+    with ThreadPoolExecutor(workers) as pool:
+        done = list(pool.map(one, sorted(glob.glob(os.path.join(out, '*.hlsl')))))
+    return done.count(True), done.count(False)
 
 
 def main():
@@ -61,6 +95,8 @@ def main():
     arch = open(arch_file, encoding='utf-8').read().strip() if os.path.exists(arch_file) else ''
     gfx12, gfx11 = arch == 'gfx12', arch == 'gfx11'
     opt_applied, opt_missed = [], []
+    packed_set = bool(glob.glob(os.path.join(cache, 'kernels', PACKED[0][:8] + '*', PACKED[0][9:] + '.t1.comp')))
+    packed_failed = False
     for d in sorted(glob.glob(os.path.join(cache, 'kernels', '*', ''))):
         module = os.path.basename(os.path.dirname(d))
         for f in sorted(glob.glob(d + '*.comp')):
@@ -71,10 +107,14 @@ def main():
             if 't1' not in parts and os.path.exists(os.path.join(d, entry + variant + '.t1.comp')):
                 continue
             name = '%s_%s%s' % (module[:8], entry, variant)
+            # (t1_apply.py writes a T1 kernel's texture-unit variant without the t1 in its name)
+            t1 = 't1' in parts or os.path.exists(os.path.join(d, entry + '.t1.comp'))
+            packed = packed_set and name.startswith(PACKED)
             try:
-                text, flags, modes = glsl2hlsl.convert(open(f, encoding='utf-8').read())
+                text, flags, modes = glsl2hlsl.convert(open(f, encoding='utf-8').read(), lanes=gfx11 and t1)
             except glsl2hlsl.Err as e:
-                plain = plain_translation(d, entry, variant) if 't1' in parts else None
+                plain = plain_translation(d, entry, variant) if 't1' in parts and not packed else None
+                packed_failed |= packed
                 try:
                     if plain is None:
                         raise e
@@ -107,6 +147,11 @@ def main():
                 source = optimized
             open(os.path.join(out, name + '.hlsl'), 'w', encoding='utf-8', newline='\n').write(source)
             ok += 1
+    if packed_failed:
+        for name in PACKED:
+            for f in glob.glob(os.path.join(out, name + '*.hlsl')):
+                os.remove(f)
+        failed.append('t1/pipe_packed.py: not all of its kernels converted: all three on the Vulkan route')
     open(os.path.join(out, 'failed.txt'), 'w', encoding='utf-8', newline='\n').write(
         '\n'.join(failed + ['plain translation used for ' + f for f in fell_back]) + '\n')
     if (gfx12 and RDNA4_OPT) or (gfx11 and RDNA3_OPT):
@@ -118,6 +163,9 @@ def main():
               % (rdna[4], len(opt_applied), len(opt_missed), rdna))
     print('build_hlsl: %d kernel sources in %s, %d not converted, %d T1 kernels as their plain translation (failed.txt)'
           % (ok, out, len(failed), len(fell_back)))
+    dxc = shutil.which('dxc')
+    if gfx11 and RDNA3_OPT and rdna3_opt.SWEEP and dxc:
+        print('build_hlsl: %d kernels compiled ahead, %d left to their first use' % precompile(out, os.path.join(cache, 'dxil'), dxc))
 
 
 if __name__ == '__main__':

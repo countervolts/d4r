@@ -147,14 +147,15 @@ def package_hip(output, kernels, capture, accuracy=None):
             if not src.exists():
                 raise ValueError(f'{src} is missing')
             (output / folder / src.name).write_bytes(src.read_bytes())
-        # dec0 with the compact head (kernels/build.sh builds it for RDNA3): vkhip takes it when the fast set has it,
-        # and its presence makes the engine create the output stages' variant for it
-        compact = source / f'{HIP_KERNEL.format("dec0")}_h32.hsaco'
-        target = output / folder / compact.name
-        if folder == 'hip' and compact.exists() and 'dec0' not in rounded:
-            target.write_bytes(compact.read_bytes())
-        else:
-            target.unlink(missing_ok=True)
+        # dec0 with the compact head (kernels/build.sh builds it for RDNA3) and with the packed one (gfx1101 on Linux): vkhip
+        # takes one when the fast set has it, and its presence makes the engine create the output stages' variant for it
+        for suffix in ('_h32', '_packed'):
+            variant = source / f'{HIP_KERNEL.format("dec0")}{suffix}.hsaco'
+            target = output / folder / variant.name
+            if folder == 'hip' and variant.exists() and 'dec0' not in rounded:
+                target.write_bytes(variant.read_bytes())
+            else:
+                target.unlink(missing_ok=True)
     if rounded:
         print(f'hip/: accuracy build for {", ".join(rounded)} (same speed, closer to NVIDIA); fast build for the other layers')
 
@@ -399,6 +400,23 @@ def d3d12_weight_tiles(index, weights, llpc=False, wvo_scaled=False):
 OUTPUT_STORES = ((None, 'output_k'), ('OUTPUT_RGB10', 'output_k_rgb10'), ('OUTPUT_RGBA8', 'output_k_store_rgba8'),
                  ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),
                  ('OUTPUT_BGRA8', 'output_k_store_bgra8'), ('OUTPUT_E5B9G9R9', 'output_k_store_e5b9g9r9'))
+
+
+def packed_stages(output, ldr, hist):
+    """The fast output stages once more for the packed head (output_k.comp K_PACKED_HEAD), in a package with the dec0 that
+    writes it (kernels/build.sh _packed). The runtime takes that head when every stage it could need has its twin."""
+    packed = (output / 'hip' / f'{HIP_KERNEL.format("dec0")}_packed.hsaco').exists()
+    for blend, suffix in ((None, ''),) + (() if ldr else (('0.5', '_lin50'), ('1.0', '_lin100'))):
+        for define, store in OUTPUT_STORES:
+            target = output / f'{store}{suffix}_packed.spv'
+            if not packed:
+                target.unlink(missing_ok=True)
+                continue
+            shader_pool.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', *hist, '-DK_PACKED_HEAD=1',
+                             *([f'-DLIN_BLEND={blend}'] if blend else []), *([f'-D{define}=1'] if define else []),
+                             *(['-DLDR=1'] if ldr else []), str(HERE / 'output_k.comp'), '-o', str(target)])
+
+
 # The network for RDNA4 on RADV, for 64-lane waves: these layers have one wave per window and wait for each other's windows
 # instead of a barrier (layer_k64.comp, k_flow.glsl: <layer>_w64.spv). The three deepest have few windows and more channels
 # than one wave's registers hold: up to six dispatches of many groups per window (layer_k64_split.comp: <layer>_w64_s1.spv ...
@@ -1260,6 +1278,8 @@ def main():
     shader_pool.wait()
     if a.hip:
         package_hip(a.output, a.hip, a.capture, a.hip_accuracy)
+        packed_stages(a.output, a.ldr, HIST)
+        shader_pool.wait()
     files = sorted(a.output.glob('*.bin')) + sorted(a.output.glob('*.spv')) + sorted(a.output.glob('*.dxil'))
     if a.hip:
         files += sorted(a.output.glob('hip/*.hsaco'))

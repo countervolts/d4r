@@ -33,7 +33,11 @@ public:
                  std::string& error);
     VkBuffer tokens() const;
     VkBuffer head() const;
-    bool compactHead() const;  // K: the head holds 32 values per token (head32.h), not 40
+    // K: the values per token of the head as dec0 writes it, ExternalNetwork::headValues: 40, 32 (head32.h) or 4 words for the
+    // packed head (kernels/k/pwin_half.h packed_head). With that one the token feature lies in featureMemory() at featureAt().
+    uint32_t headValues() const;
+    VkDeviceMemory featureMemory() const;
+    uint64_t featureAt() const;
     uint32_t dispatchesPerFrame() const;
     void record(VkCommandBuffer command, bool reset);
     // D4R_VKHIP_STAMPS: GPU timestamps around every network dispatch, one "D4R_VKHIP_STAMPS" line per sampled frame

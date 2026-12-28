@@ -17,6 +17,15 @@
 // PWIN_DATAFLOW (D4R_VKHIP_LAYERS, vkhip's chain): not this layer. A chained block sets its flag only once its stores
 // have landed, which costs enc0 more than the overlap with enc1 saves (RX 7700 XT, 1706x960 -> 2560x1440: 215 ->
 // 239 us); vkhip_net.cpp chains a boundary only where both layers export d4r_dataflow.
+// RDNA3, vkhip sets (D4R_K_HALF): one token per lane (pwin_half.h), byte-identical. This layer chains into enc1 then: it
+// is bound by its vector operations, so a block that waits for its stores costs nothing, and enc1 fills enc0's tail.
+// d4r-build-flags-half: -mcumode -DWM_CVT_ASM
+#ifdef PWIN_HALF
+#define PWIN_F32ACC
+#define PWIN_TOUCH_N 0 // the first layer waits for nothing
+#include "pwin_half.h"
+HALF_POS_ENCODER(dltss_pwin_enc0_layer, 2, 32, 64, 16)
+#else
 #undef PWIN_DATAFLOW
 #define PWIN_F32ACC
 // the reference folds the residual into the output projection in this layer (accuracy builds follow it)
@@ -30,3 +39,4 @@
 extern "C" __device__ __attribute__((used)) uint32_t d4r_reset_window_cycle = 1;
 #endif
 POS_ENCODER(dltss_pwin_enc0_layer, 2, 32, 64, 16, 2)
+#endif

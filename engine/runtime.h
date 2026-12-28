@@ -39,9 +39,17 @@ struct HistoryImages { VkImage color, luma, feature; };
 // MEngine::networkBufferBytes; the input stage writes the tokens and the expansion reads the head. Preset K:
 // `tokens` is Engine::networkTokenBytes and `head` is Engine::networkHeadBytes; the input stage writes the
 // tokens and the final store reads the head.
-// compactHead: the network writes 32 values per token into `head` (engine/vkhip/head32.h) instead of 40; needs a model
-// whose output stages have that variant (a package with hip/dltss_pwin_dec0_layer_h32.hsaco)
-struct ExternalNetwork { VkBuffer tokens = VK_NULL_HANDLE, head = VK_NULL_HANDLE; bool compactHead = false; };
+// headValues: what the network writes per token into `head`: 40 values, 32 (the compact head, engine/vkhip/head32.h) or
+// PackedHead: four words, what the output stage makes of those values (kernels/k/pwin_half.h packed_head). The last two need
+// a model whose output stages have that variant (Model::headValues). With PackedHead the network has written the token feature
+// too, for the next frame's input stage: featureMemory holds it at featureAt, rows of the token grid, four halves a token.
+constexpr unsigned PackedHead = 4;
+struct ExternalNetwork {
+    VkBuffer tokens = VK_NULL_HANDLE, head = VK_NULL_HANDLE;
+    unsigned headValues = 40;
+    VkDeviceMemory featureMemory = VK_NULL_HANDLE;
+    VkDeviceSize featureAt = 0;
+};
 
 // The network's shaders: cooperative matrices (layer.comp, VK_KHR_cooperative_matrix with 16x16x16 f16 inputs / f32
 // accumulation) or v_dot2_f32_f16 without them (layer_dot2.comp, the model's <layer>_dot2.spv: RDNA2). Auto takes
@@ -70,7 +78,9 @@ public:
     bool hasGameExposure() const; // packaged shaders read FrameImages::exposure (exposure flag 4)
     bool hasRatioTables() const; // lut.bin holds all sixteen reconstruction tables, not only one ratio's
     bool hasAccuracyStages() const; // reconstruction compiled with D4R_ACCURACY
-    bool hasCompactHead() const;    // output stages for ExternalNetwork::compactHead
+    // the smallest head the output stages read (ExternalNetwork::headValues): PackedHead with a package's
+    // hip/dltss_pwin_dec0_layer_packed.hsaco (D4R_ENGINE_K_PACKED_HEAD=0: not), 32 with its ..._h32.hsaco, else 40
+    unsigned headValues() const;
     bool hasPlanarHistory() const;  // history_planes.bin: the colour history is three images (historyImages().color: Y, Co)
     unsigned linearLighting() const;   // 0, 50 or 100: share of the K reconstruction blended in linear light
     bool hasRgb10Output() const; // a packaged RGB10A2 final-store variant is available

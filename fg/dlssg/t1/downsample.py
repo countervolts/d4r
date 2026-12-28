@@ -9,6 +9,7 @@ import _conv
 HASH = '7947c805931c02ebbd468b4a8f27a7fce1b2a5cd55c1cfa5ffe067581aa14049'
 ENTRY = 'Kernel_DownsampleRGBAndEstimateUIFused'
 T0_HANDLES = True
+APPLIES = _conv.RDNA4 or _conv.RADV11     # (nothing gained on Windows, measured)
 
 BODY = r'''
 shared vec4 nvx_half[64];
@@ -86,6 +87,6 @@ CALL = '    if (nvx_p32(140u) == 2u && nvx_p8(168u) == 0u && nvx_p8(149u) == 0u 
 
 def patch(src):
     head, sep, body = src.partition('\nvoid main() {\n')
-    if not _conv.RDNA4 or not sep:     # (_conv.py)
+    if not sep:     # (_conv.py)
         return None
     return head + '\n' + BODY + '\nvoid main() {\n' + CALL + body

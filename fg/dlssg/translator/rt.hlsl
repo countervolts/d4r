@@ -724,6 +724,22 @@ T nvx_clustered_##OP##16(T x) \
     x = nvx_clustered_##OP##8(x); \
     return x SYM WaveReadLaneAt(x, WaveGetLaneIndex() ^ 8u); \
 }
+// subgroupShuffleXor(x, d): the quad reads where the lanes are in one quad (flat groups: four lanes in a row)
+#define NVX_SHUFFLE_XOR(T) T nvx_shuffle_xor(T x, uint d) \
+{ \
+    if (d == 1u) return QuadReadAcrossX(x); \
+    if (d == 2u) return QuadReadAcrossY(x); \
+    return WaveReadLaneAt(x, WaveGetLaneIndex() ^ d); \
+}
+NVX_SHUFFLE_XOR(uint)
+NVX_SHUFFLE_XOR(uint2)
+NVX_SHUFFLE_XOR(float)
+NVX_SHUFFLE_XOR(float2)
+NVX_SHUFFLE_XOR(float3)
+NVX_SHUFFLE_XOR(float4)
+bool2 lessThan(uint2 a, uint2 b) { return a < b; }
+bool2 lessThan(int2 a, int2 b) { return a < b; }
+bool nvx_inverse_ballot(uint4 m) { uint l = WaveGetLaneIndex(); return ((m[l >> 5] >> (l & 31u)) & 1u) != 0u; }
 NVX_CLUSTERED(add, +, float)
 NVX_CLUSTERED(add, +, float4)
 NVX_CLUSTERED(or, |, uint)

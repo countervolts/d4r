@@ -337,8 +337,17 @@ LEFTOVER = re.compile(r'\b(subgroup(?!s\b)\w+|nonuniformEXT|bitfieldExtract|bitf
                       r'smv2?|smh|smf)\s*[(<\[]|^\s*(?:shared|layout\s*\()|\bscalar\)', re.M)
 
 
-def convert_body(body):
-    s = BUFREF.sub(bufref, body)
+def lane_ops(s):
+    """the lane exchanges, ballots and shared variables of the T1 image passes (t1/_conv.py IMAGES11)"""
+    s = re.sub(r'\bsubgroupShuffleXor\s*\(', 'nvx_shuffle_xor(', s)
+    s = re.sub(r'\bsubgroupBallot\s*\(', 'WaveActiveBallot(', s)
+    s = re.sub(r'\bsubgroupInverseBallot\s*\(', 'nvx_inverse_ballot(', s)
+    s = re.sub(r'\bline\b', 'line_', s)            # a word of HLSL's (geometry shaders)
+    return re.sub(r'^shared (\w+ \w+(?:\[[^\]]*\])?(?:, \w+(?:\[[^\]]*\])?)*;)', r'groupshared \1', s, flags=re.M)
+
+
+def convert_body(body, lanes=False):
+    s = BUFREF.sub(bufref, lane_ops(body) if lanes else body)
     s = static_globals(array_ctors(s))
     # memory through pointers: NvxT(a).v as a store, an atomic's operand or a load (balanced, nested in any order)
     s = rewrite_ptr(s)
@@ -407,7 +416,7 @@ void main(uint3 nvx_g : SV_GroupID, uint nvx_i : SV_GroupIndex)
 '''
 
 
-def convert(src):
+def convert(src, lanes=False):
     prefix, body = split_kernel(src)
     pre, modes, words = convert_prefix(prefix)
     pre = re.sub(r'^\s*shared\b', 'groupshared', pre, flags=re.M)
@@ -432,7 +441,7 @@ def convert(src):
     out += rest
     if re.search(r'\bsm(?:v2?|h|f)\[', body):
         out.append('#include "rt_smem.hlsli"')
-    out.append(convert_body(body))
+    out.append(convert_body(body, lanes))
     out.append(ENTRY)
     flags = ['-T', 'cs_6_6', '-E', 'main', '-enable-16bit-types', '-HV', '2021']
     if (4460, 32) in modes:

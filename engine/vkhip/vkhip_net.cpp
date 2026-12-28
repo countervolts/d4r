@@ -176,7 +176,9 @@ struct Net {
     std::vector<uint8_t> args;  // the kernarg blocks, 256 bytes each, at argsAt
     uint64_t argsAt = 0;
     uint64_t flagsAt = 0, flagsBytes = 0;  // the chained dispatches' completion flags, cleared every evaluation
-    bool uploaded = false, compactHead = false;
+    bool uploaded = false;
+    uint32_t headValues = 40;       // K: KNetwork::headValues
+    uint64_t featureAt = 0;         // the packed head's token feature in `memory`; 0: none
     uint32_t frame = 0, windowFrame = 0, phases = 8;
     bool resetWindowCycle = false;
 
@@ -538,7 +540,9 @@ KNetwork::KNetwork() : impl(std::make_unique<detail::Net>()) {}
 KNetwork::~KNetwork() = default;
 VkBuffer KNetwork::tokens() const { return impl->tokens; }
 VkBuffer KNetwork::head() const { return impl->head; }
-bool KNetwork::compactHead() const { return impl->compactHead; }
+uint32_t KNetwork::headValues() const { return impl->headValues; }
+VkDeviceMemory KNetwork::featureMemory() const { return impl->featureAt ? impl->memory : VK_NULL_HANDLE; }
+uint64_t KNetwork::featureAt() const { return impl->featureAt; }
 uint32_t KNetwork::dispatchesPerFrame() const { return uint32_t(impl->nodes[0].size()); }
 void KNetwork::enableDump(const std::string& directory, uint32_t frames) { impl->enableDump(directory, frames); }
 void KNetwork::enableStamps(void (*log)(const char*), float timestampPeriod) { impl->enableStamps(log, timestampPeriod); }
@@ -590,8 +594,12 @@ bool KNetwork::create(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPhy
     uint64_t used = 0;
     auto carve = [&](uint64_t bytes) { used = (used + kAlign - 1) / kAlign * kAlign; const uint64_t at = used; used += bytes; return at; };
     const uint64_t planTokens = uint64_t(tw) * th * 16 * 2, planHead = uint64_t(tw) * th * 40 * 2;
-    const uint64_t tokensSize = std::max(planTokens, tokenBytes), headSize = std::max(planHead, headBytes);
+    // a dec0 that packs its head writes so many bytes per token and then the token feature's eight, not the 80 of 40 values
+    const uint64_t packed = global32(modules[10], "d4r_head_packed", 0), packedWords = uint64_t(tw) * th * packed;
+    const uint64_t tokensSize = std::max(planTokens, tokenBytes);
+    const uint64_t headSize = packed ? packedWords + uint64_t(tw) * th * 8 : std::max(planHead, headBytes);
     const uint64_t tokensAt = carve(tokensSize + kTail), headAt = carve(headSize + kTail);
+    if (packed) { n.headValues = uint32_t(packed / 4); n.featureAt = headAt + packedWords; }
     std::vector<uint64_t> wAt(11), act(11, ~0ull), full(5, ~0ull), gAt(11);
     for (uint32_t i = 0; i < 11; ++i) wAt[i] = carve(weightBytes[i] + kWeightTail);
     for (uint32_t i = 0; i < 11; ++i) {
@@ -721,7 +729,7 @@ bool KNetwork::create(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPhy
         if (!d4r::compactHeadWeights(w.data(), w.size(), headAt, global32(modules[10], "d4r_head_kt", 0))) {
             error = "dec0: compact head outside its weights"; return false;
         }
-        n.compactHead = true;
+        if (!packed) n.headValues = 32;
     }
     {
         const char* light = std::getenv("D4R_VKHIP_LIGHT_BARRIERS");

@@ -26,8 +26,16 @@ multiply-add for its fma (two roundings instead of one), and single frames came 
 Of the convolutions only the normal mode's (NAME.fa) change. Exact mode's round after every product, and on the DXIL
 route that is slower than the hand-offs it saves: 1440p 2x took 17.8 ms instead of 9.8 with the block convolutions there, and
 36.7 ms with the k_conv kernels as well (same frames). They keep their source, which DXC refuses, and so the Vulkan route.
+
+- sweep (rdna3_sweep.py; NVX_HLSL_RDNA3_SWEEP=0 skips it): eight of DL2Net's convolutions as row sweeps, kernels of
+  their own instead of a transform. The same chain of products for every output element, so the same bytes.
 """
+import os
 import re
+
+import rdna3_sweep
+
+SWEEP = os.environ.get('NVX_HLSL_RDNA3_SWEEP') != '0'
 
 STAGE = re.compile(
     r'    for \(uint e = lid; e < \d+u; e \+= [^\n]+\) \{\n'
@@ -155,6 +163,8 @@ def loads_ahead(text):
 
 def apply(name, text):
     """(new text, None) when a transform applied, (text, reason) when it did not, (text, None) for other kernels."""
+    if SWEEP and (sweep := rdna3_sweep.kernel(name)):
+        return sweep, None
     if UPSCALE.match(name):
         return separate_products(text, 24)
     if KCONV3.match(name):

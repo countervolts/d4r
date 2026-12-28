@@ -381,6 +381,27 @@ __device__ __forceinline__ half_t f16(float v)
     return (half_t)v;
 }
 
+// GELU of two halves: x (0.5 + c (a - b |c|)) with c = x clamped to [-2, 2], every operation rounded to f16.
+__device__ __forceinline__ hv2 gelu2(hv2 x)
+{
+    const hv2 a = {f16(0.41216981f), f16(0.41216981f)}, b = {f16(0.08108133f), f16(0.08108133f)};
+#ifdef SWIN_LEAN
+    // One operation shorter, the same bits for all 65536 inputs: beyond 2 the sum's own limits, 0 and 1, take the place
+    // of the clamp of x. The slope stops falling at 0.25, its value at 2, so that the sum stays outside those limits.
+    const hv2 ax = __builtin_bit_cast(hv2, (u16x2)(__builtin_bit_cast(u16x2, x) & (unsigned short)0x7fff));
+    const hv2 slope = __builtin_elementwise_max((hv2)(a - (hv2)(b * ax)), (hv2){0.25f16, 0.25f16});
+    const hv2 t = x * slope;
+    hv2 s;
+    asm("v_pk_add_f16 %0, 0.5, %1 op_sel_hi:[0,1] clamp" : "=v"(s) : "v"(t));
+    return x * s;
+#else
+    const hv2 c = __builtin_elementwise_max(__builtin_elementwise_min(x, (hv2){2.0f16, 2.0f16}), (hv2){-2.0f16, -2.0f16});
+    const hv2 ac = __builtin_bit_cast(hv2, (u16x2)(__builtin_bit_cast(u16x2, c) & (unsigned short)0x7fff));
+    const hv2 inner = a - (hv2)(b * ac);
+    return x * (hv2)((hv2){0.5f16, 0.5f16} + (hv2)(c * inner));
+#endif
+}
+
 // SWIN_APPROX_RECIP: the reciprocal square root and the reciprocal as the hardware approximations ZLUDA lowers
 // rsqrt.approx / rcp.approx to (v_rsq_f32, v_rcp_f32) instead of correctly rounded divisions. The two differ in
 // the last f32 bit for some arguments, which changes about one token in 20,000 after the f16 rounding: a kernel

@@ -2029,7 +2029,7 @@ bool engine_k_wants_vkhip(const d4r::Model& model)
 std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& directory, uint32_t outWidth,
                                                               uint32_t outHeight, size_t tokenBytes, size_t headBytes,
                                                               bool presetM, bool presetL, uint32_t renderWidth,
-                                                              uint32_t renderHeight, bool head32)
+                                                              uint32_t renderHeight, unsigned headValues)
 {
     if (env_uint("D4R_ENGINE_VKHIP", 1) == 0) return nullptr;
     auto unavailable = [&](const std::string& reason) {
@@ -2073,10 +2073,12 @@ std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& direct
     else
     for (const char* layer : {"enc0", "enc1", "enc2", "enc3", "enc4", "dec5", "dec4", "dec3", "dec2", "dec1", "dec0"}) {
         const std::string name = std::string("dltss_pwin_") + layer + "_layer";
-        // dec0 with the compact head (32 values per token, engine/vkhip/head32.h) where the fast set has it and the
-        // model has the output stages for it; D4R_ENGINE_K_HEAD32=0 keeps the 40-value layer
-        if (head32 && !accuracy && !std::strcmp(layer, "dec0") && env_uint("D4R_ENGINE_K_HEAD32", 1) != 0 &&
-            load(widen(hipDir + name + "_h32.hsaco"), files.code[name])) continue;
+        // dec0 with the head the model has output stages for, where the fast set has that layer: the packed one
+        // (kernels/k/pwin_half.h packed_head; D4R_ENGINE_K_PACKED_HEAD=0: not) or 32 values per token
+        // (engine/vkhip/head32.h); D4R_ENGINE_K_HEAD32=0 keeps the 40-value layer
+        const char* variant = headValues == d4r::PackedHead ? "_packed.hsaco" : headValues == 32 ? "_h32.hsaco" : nullptr;
+        if (variant && !accuracy && !std::strcmp(layer, "dec0") && env_uint("D4R_ENGINE_K_HEAD32", 1) != 0 &&
+            load(widen(hipDir + name + variant), files.code[name])) continue;
         if (!load(widen(hipDir + name + ".hsaco"), files.code[name]))
             return unavailable(name + ".hsaco missing");
     }
@@ -2086,8 +2088,9 @@ std::unique_ptr<vkhip::KNetwork> create_engine_vkhip_k(const std::string& direct
                                      headBytes, error)
                   : network->create(g_vk.device, g_vk.deviceProc, g_vk.memory, files, outWidth, outHeight, tokenBytes,
                                     headBytes, error))) return unavailable(error);
-    logf("experimental vkhip ready on %s: %u native dispatches, %s layers, shared image-format adapter, regular/inverted depth",
-         gfx.c_str(), network->dispatchesPerFrame(), accuracy ? "accuracy" : "fast");
+    logf("experimental vkhip ready on %s: %u native dispatches, %s layers%s, shared image-format adapter, regular/inverted depth",
+         gfx.c_str(), network->dispatchesPerFrame(), accuracy ? "accuracy" : "fast",
+         network->headValues() == d4r::PackedHead ? ", packed head" : "");
     if (env_uint("D4R_VKHIP_STAMPS", 0) != 0)
         network->enableStamps([](const char* line) { logf("%s", line); }, timestampPeriod);
     if (const std::string dump = env_string("D4R_VKHIP_DUMP_DIR"); !dump.empty())
@@ -2100,7 +2103,7 @@ bool create_engine_vkhip(Feature& feature, const std::string& directory, size_t 
 {
     feature.engineVkHip = create_engine_vkhip_k(directory, feature.outWidth, feature.outHeight, tokenBytes, headBytes,
                                                 presetM, feature.preset == 12, renderWidth, renderHeight,
-                                                !presetM && feature.engineHead32);
+                                                presetM ? 40 : feature.engineHeadValues);
     return feature.engineVkHip != nullptr;
 }
 

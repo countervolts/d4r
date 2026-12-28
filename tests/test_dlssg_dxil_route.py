@@ -1,16 +1,21 @@
 """fg/dlssg on native Windows: glsl2hlsl.py's forms for T1 and DXIL-route kernels.
 
 No NVIDIA code: the snippets are written here."""
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FG = ROOT / 'fg/dlssg'
 sys.path.insert(0, str(FG / 'translator'))
 sys.path.insert(0, str(FG / 't1'))
 import _conv  # noqa: E402
+import build_hlsl  # noqa: E402
 import glsl2hlsl  # noqa: E402
 
 
@@ -34,6 +39,18 @@ class Forms(unittest.TestCase):
         with self.assertRaises(glsl2hlsl.Err):
             glsl2hlsl.convert_body('void main() {\n    x = subgroupShuffleXor(x, 1u);\n}\n')
 
+    def test_lane_operations_only_where_asked_for(self):
+        src = ('shared uint row0[20], row1[20];\nshared vec4 half_[64];\nvoid f(uint line) {\n'
+               '    uint x = subgroupShuffleXor(line, 1u);\n    uvec4 b = subgroupBallot(x > 0u);\n'
+               '    bool c = subgroupInverseBallot(b);\n    uint outline = 0u;\n}\n')
+        out = glsl2hlsl.lane_ops(src)
+        self.assertEqual(out, 'groupshared uint row0[20], row1[20];\ngroupshared vec4 half_[64];\nvoid f(uint line_) {\n'
+                              '    uint x = nvx_shuffle_xor(line_, 1u);\n    uvec4 b = WaveActiveBallot(x > 0u);\n'
+                              '    bool c = nvx_inverse_ballot(b);\n    uint outline = 0u;\n}\n')
+        runtime = (Path(glsl2hlsl.__file__).parent / 'rt.hlsl').read_text(encoding='utf-8')
+        self.assertIn('bool nvx_inverse_ballot(', runtime)
+        self.assertIn('nvx_shuffle_xor', runtime)
+
     def test_kernels_that_compute_pointer_offsets_list_them(self):
         """cubin_d3d12.cpp checks only the listed parameters: a pair of integers read as a pointer sends the kernel to the
         Vulkan route when a game's buffer is at that address (issue #109)"""
@@ -46,6 +63,110 @@ class Forms(unittest.TestCase):
 
     def test_wave_size_is_the_hosts(self):
         self.assertIn('[WaveSize(NVX_WAVE)]', glsl2hlsl.ENTRY)
+
+
+
+class PackedImages(unittest.TestCase):
+    """t1/pipe_packed.py's three kernels hand images on in their own layout: build_hlsl.py converts all of them or none"""
+    HASHES = {'76f335da': 'Kernel_BlendCandidatesFused', '6d656fea': 'Kernel_OutputPull', '940f071f': 'Kernel_OutputPushFine'}
+
+    def build(self, broken, without_t1=()):
+        def convert(src, lanes=False):
+            if 'BROKEN' in src:
+                raise glsl2hlsl.Err('no')
+            return src, [], set()
+        with tempfile.TemporaryDirectory() as cache:
+            Path(cache, 'arch').write_text('gfx11\n')
+            for module, entry in {**self.HASHES, 'aaaaaaaa': 'other'}.items():
+                d = Path(cache, 'kernels', module + '0' * 56)
+                d.mkdir(parents=True)
+                (d / (entry + '.comp')).write_text('plain\n')
+                if module not in without_t1:
+                    (d / (entry + '.t1.comp')).write_text('BROKEN\n' if module in broken else 't1\n')
+                (d / (entry + '.meta')).write_text('entry %s\n' % entry)
+            with mock.patch.object(build_hlsl.glsl2hlsl, 'convert', convert), \
+                    mock.patch.object(sys, 'argv', ['build_hlsl.py', cache]), mock.patch('builtins.print'):
+                build_hlsl.main()
+            made = {f.name[:8]: f.read_text() for f in Path(cache, 'hlsl').glob('*.hlsl') if f.name[8:9] == '_'}
+            return made, Path(cache, 'hlsl', 'failed.txt').read_text()
+
+    def test_all_three(self):
+        made, failed = self.build(())
+        self.assertEqual(set(made), {*self.HASHES, 'aaaaaaaa'})
+        self.assertNotIn('pipe_packed', failed)
+
+    def test_none_when_one_does_not_convert(self):
+        for one in self.HASHES:
+            made, failed = self.build((one,))
+            self.assertEqual(set(made), {'aaaaaaaa'}, one)
+            self.assertIn('pipe_packed', failed)
+
+    def test_rdna4_kernels_of_the_same_names_keep_the_plain_fallback(self):
+        made, failed = self.build(('6d656fea', '940f071f'), without_t1=('76f335da',))       # (no T1 kernel for the blend)
+        self.assertEqual(set(made), {*self.HASHES, 'aaaaaaaa'})
+        self.assertIn('plain', made['6d656fea'])
+        self.assertNotIn('pipe_packed', failed)
+
+    def test_only_the_packed_set_replaces_the_blend(self):
+        users = [f.name for f in (FG / 't1').glob('*.py') if re.search(r'^HASH = .76f335da', f.read_text(encoding='utf-8'), re.M)]
+        self.assertEqual(users, ['_pack_blend.py'])
+
+    def test_other_kernels_keep_the_plain_fallback(self):
+        made, _ = self.build(('aaaaaaaa',))
+        self.assertEqual(set(made), {*self.HASHES, 'aaaaaaaa'})
+        self.assertIn('plain', made['aaaaaaaa'])
+
+
+class Precompile(unittest.TestCase):
+    """build_hlsl.py precompile: the files that the host (cubin_d3d12.cpp dxPso) looks for, made with its flags"""
+
+    def test_names_flags_and_failures(self):
+        calls = []
+
+        def dxc(cmd, **_):
+            calls.append(cmd)
+            Path(cmd[cmd.index('-Fo') + 1]).write_text('dxil')
+            return subprocess.CompletedProcess(cmd, int('bad' in cmd[-1]))
+        with tempfile.TemporaryDirectory() as cache:
+            out, dxil = Path(cache, 'hlsl'), Path(cache, 'dxil')
+            out.mkdir()
+            head = '// dxc: -T cs_6_6 -DNVX_OFF32\n'
+            (out / 'a_good.fa.hlsl').write_text(head + '// t1_block 32 4 1\n// t1_grid 1 2 4 8 1 1\n')
+            (out / 'b_bad.hlsl').write_text(head + '// t1_block 32 2 1\n')
+            (out / 'c_block_in_its_meta.hlsl').write_text(head + 'void main() {}\n')
+            (out / 'rt.hlsl').write_text('')
+            with mock.patch.object(build_hlsl.subprocess, 'run', dxc):
+                self.assertEqual(build_hlsl.precompile(str(out), str(dxil), 'dxc'), (1, 1))
+            self.assertEqual([f.name for f in dxil.iterdir()], ['a_good.fa.32x4x1.dxil'])
+        good = next(c for c in calls if 'a_good' in c[-1])
+        self.assertEqual(good[:7], ['dxc', '-nologo', '-T', 'cs_6_6', '-DNVX_OFF32', '-DNVX_BX=32', '-DNVX_BY=4'])
+
+    def test_host_uses_the_same_names(self):
+        host = (FG / 'host/cubin_d3d12.cpp').read_text(encoding='utf-8')
+        self.assertIn('".%ux%ux%u%s", block[0], block[1], block[2]', host)
+        self.assertIn('" -DNVX_BX=%u -DNVX_BY=%u -DNVX_BZ=%u%s"', host)
+        self.assertIn('g_cache + "/dxil"', host)
+
+
+class WindowsImagePasses(unittest.TestCase):
+    """the switch NVX_T1_WIN_IMAGES (t1/_conv.py IMAGES11)"""
+
+    def flags(self, module, platform='win32', **env):
+        code = ("import sys; sys.platform = %r; sys.path[:0] = sys.argv[1:]; import _conv, %s as m; "
+                "print(_conv.IMAGES11, m.APPLIES)" % (platform, module))
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(('NVX_', 'PTXC_'))}
+        r = subprocess.run([sys.executable, '-B', '-c', code, str(FG / 't1'), str(FG / 'translator')], env={**clean, 'PTXC_LAYOUT': 'gfx11', **env},
+                           capture_output=True, text=True, check=True)
+        return r.stdout.split()
+
+    def test_on_for_windows_unless_switched_off(self):
+        for module in ('pipe_packed', 'pipe_scatter', 'unpack_pull', 'downsample'):
+            self.assertEqual(self.flags(module), ['True', str(module != 'downsample')], module)  # (no gain there on Windows)
+            self.assertEqual(self.flags(module, NVX_T1_WIN_IMAGES='0'), ['False', 'False'], module)
+
+    def test_linux_has_all_of_them(self):
+        for module in ('pipe_packed', 'pipe_scatter', 'unpack_pull', 'downsample'):
+            self.assertEqual(self.flags(module, platform='linux'), ['True', 'True'], module)
 
 
 if __name__ == '__main__':

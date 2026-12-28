@@ -39,9 +39,9 @@ model folder has `hipnet.bin`, and falls through to d3dhip, then the DXIL networ
 
 ## Checks
 
-The PAL builder (`pal_elf.h`) replaced the first version's splicer on 2026-12-15 and has not run on hardware yet. Before
-it goes back on by default: the network's output must be byte-identical to d3dhip's on an RDNA3 GPU (the numbers below
-are the first version's).
+The PAL builder (`pal_elf.h`) replaced the first version's splicer on 2026-12-15. On 2026-12-28 it ran on an RX 7700 XT
+(gfx1101, driver 32.0.32031.5009): the upscaler's output is byte-identical to d3dhip's over 128 frames at 1706x960 and
+1280x720 -> 2560x1440, HDR and LDR; times are in docs/hillclimb/journal.md. 4K, DLAA, odd sizes and games are not checked yet.
 
 ### First version (RX 7800 XT, gfx1101, 26.11)
 

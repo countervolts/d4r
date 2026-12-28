@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'engine'))
@@ -55,6 +56,12 @@ def package(root, arch, with_accuracy=True):
 
 def read(output, folder, name):
     return (output / folder / f'{KERNEL.format(name)}.hsaco').read_text()
+
+
+def write_dec0_variants(directory):
+    """dec0 with the compact head and with the packed one, as kernels/build.sh adds them to the fast set"""
+    for suffix in ('_h32', '_packed'):
+        (directory / f'{KERNEL.format("dec0")}{suffix}.hsaco').write_bytes(f'fast:dec0{suffix}'.encode())
 
 
 class HipPackagingTests(unittest.TestCase):
@@ -108,6 +115,62 @@ class HipPackagingTests(unittest.TestCase):
             output = package(Path(temporary), 'gfx1101')
             for name in ORDER:
                 self.assertEqual(read(output, 'hip', name), f'fast:{name}')
+
+    def test_the_dec0_variants_go_into_the_fast_folder_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = package(root, 'gfx1101')
+            fast, accuracy = root / 'kernels/gfx1101', root / 'kernels/accuracy/gfx1101'
+            write_dec0_variants(fast)
+            compile_k.package_hip(output, fast, root / 'capture', accuracy)
+            for suffix in ('_h32', '_packed'):
+                name = f'{KERNEL.format("dec0")}{suffix}.hsaco'
+                self.assertEqual((output / 'hip' / name).read_text(), f'fast:dec0{suffix}')
+                self.assertFalse((output / 'hip-accuracy' / name).exists())
+
+    def test_the_dec0_variants_leave_with_the_fast_dec0(self):
+        """A package made over an older one must not keep a dec0 that does not belong to its kernels."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = package(root, 'gfx1101')
+            fast, accuracy = root / 'kernels/gfx1101', root / 'kernels/accuracy/gfx1101'
+            names = [f'{KERNEL.format("dec0")}{suffix}.hsaco' for suffix in ('_h32', '_packed')]
+            write_dec0_variants(fast)
+            compile_k.package_hip(output, fast, root / 'capture', accuracy)
+            os.environ['D4R_K_ROUNDED_LAYERS'] = 'dec0'
+            compile_k.package_hip(output, fast, root / 'capture', accuracy)
+            self.assertEqual([name for name in names if (output / 'hip' / name).exists()], [])
+            os.environ['D4R_K_ROUNDED_LAYERS'] = ''
+            compile_k.package_hip(output, fast, root / 'capture', accuracy)
+            self.assertEqual([name for name in names if (output / 'hip' / name).exists()], names)
+            for name in names:
+                (fast / name).unlink()
+            compile_k.package_hip(output, fast, root / 'capture', accuracy)
+            self.assertEqual([name for name in names if (output / 'hip' / name).exists()], [])
+
+    def test_the_packed_head_brings_an_output_stage_for_every_store(self):
+        """The runtime takes the packed dec0 only when each output stage of the package has its _packed twin."""
+        stores = [store for _, store in compile_k.OUTPUT_STORES]
+        for ldr, suffixes in ((False, ('', '_lin50', '_lin100')), (True, ('',))):
+            with tempfile.TemporaryDirectory() as temporary, mock.patch.object(compile_k.shader_pool, 'run') as run:
+                output = Path(temporary)
+                (output / 'hip').mkdir()
+                expected = {f'{store}{suffix}_packed.spv' for store in stores for suffix in suffixes}
+                for name in expected:
+                    (output / name).write_bytes(b'stale')
+                compile_k.packed_stages(output, ldr, ['-DHIST_PLANAR=1'])
+                run.assert_not_called()
+                self.assertEqual(list(output.glob('*_packed.spv')), [])
+                (output / 'hip' / f'{KERNEL.format("dec0")}_packed.hsaco').write_bytes(b'kernel')
+                compile_k.packed_stages(output, ldr, ['-DHIST_PLANAR=1'])
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual({Path(command[-1]).name for command in commands}, expected)
+                self.assertEqual(len(commands), len(expected))
+                for command in commands:
+                    self.assertIn('-DK_PACKED_HEAD=1', command)
+                    self.assertIn('-DHIST_PLANAR=1', command)
+                    self.assertEqual('-DLDR=1' in command, ldr)
+                    self.assertEqual(any(flag.startswith('-DLIN_BLEND=') for flag in command), '_lin' in command[-1])
 
     def test_an_unknown_layer_is_refused(self):
         os.environ['D4R_K_ROUNDED_LAYERS'] = 'enc9'

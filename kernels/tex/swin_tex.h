@@ -106,6 +106,19 @@ __device__ __forceinline__ hv2 l_signed(hv2 mag, hv2 sign)
 {
     return __builtin_bit_cast(hv2, (__builtin_bit_cast(uint32_t, mag) & 0x7fff7fffu) | (__builtin_bit_cast(uint32_t, sign) & 0x80008000u));
 }
+#ifdef SWIN_LEAN
+// four codes with the signs of a and b, in element order. t = (E + 7) 1024 + k for a code 8 (E - 9) + k: the code is
+// t + (t >> 7) - 128 in its low byte, which the 16-bit product with 258 has in its high byte.
+__device__ __forceinline__ uint32_t l_pack(l_round ra, l_round rb, hv2 a, hv2 b)
+{
+    const u16x2 k = {258, 258}, o = {0x8000, 0x8000};
+    const uint32_t ca = __builtin_bit_cast(uint32_t, (u16x2)(__builtin_bit_cast(u16x2, ra.t) * k + o));
+    const uint32_t cb = __builtin_bit_cast(uint32_t, (u16x2)(__builtin_bit_cast(u16x2, rb.t) * k + o));
+    const uint32_t m = __builtin_amdgcn_perm(cb, ca, 0x07050301u);
+    const uint32_t s = __builtin_amdgcn_perm(__builtin_bit_cast(uint32_t, b), __builtin_bit_cast(uint32_t, a), 0x07050301u);
+    return (s & 0x80808080u) | (m & 0x7f7f7f7fu);
+}
+#else
 // their codes, in the low byte of each half (plain 32-bit ops: neither half borrows or carries)
 __device__ __forceinline__ uint32_t l_code(l_round r) { return (r.t - r.e) + (r.e >> 7) - 0x1c481c48u; }
 // four codes with the signs of a and b, in element order
@@ -115,6 +128,7 @@ __device__ __forceinline__ uint32_t l_pack(l_round ra, l_round rb, hv2 a, hv2 b)
     const uint32_t s = __builtin_amdgcn_perm(__builtin_bit_cast(uint32_t, b), __builtin_bit_cast(uint32_t, a), 0x07050301u);
     return (s & 0x80808080u) | (m & 0x7f7f7f7fu);
 }
+#endif
 __device__ __forceinline__ uint32_t l_codes4(hv2 a, hv2 b) { return l_pack(l_quant(l_pk_min(l_abs(a), 448.0f)), l_quant(l_pk_min(l_abs(b), 448.0f)), a, b); }
 __device__ __forceinline__ hv2 l_q8(hv2 v) { return l_signed(l_mag(l_quant(l_pk_min(l_abs(v), 448.0f))), v); }
 // a matrix operand whose complete 16 K values are already in this lane

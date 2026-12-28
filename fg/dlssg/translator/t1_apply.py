@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Apply T1 kernel overrides to a translated nvxrt kernel cache.
 usage: t1_apply.py CACHE_DIR T1_DIR
-Each T1_DIR/*.py defines HASH (module hash, as in CACHE/kernels/HASH), ENTRY and patch(glsl) -> glsl | None.
+Each T1_DIR/*.py defines HASH (module hash, as in CACHE/kernels/HASH), ENTRY and patch(glsl) -> glsl | None, or
+build(glsl) -> (glsl, [meta lines]) | None. SET = [(HASH, ENTRY, patch), ...] instead: kernels that hand data to each other
+in a layout of their own; all of them are replaced or none. APPLIES = False: not for this GPU or driver, left alone.
 patch() edits the T0 translation (CACHE/kernels/HASH/ENTRY.comp): it must return None when the code it expects is not
 there (translator changed), which keeps the T0 kernel. T1 code must be bit-identical to T0 (checked with
 on captured launches before a patch is added). The patched GLSL replaces ENTRY.comp/.spv; the T0
@@ -20,14 +22,42 @@ if FAST:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ptxc
 
-def restore_t0(base, meta_lines):
+def t0_meta(base):
+    # without earlier T1 lines (dispatch overrides belong to a T1 kernel only)
+    return [l for l in open(base + '.meta').read().splitlines() if not l.startswith('t1_') and not l.startswith('huse')]
+
+
+def restore_t0(base):
     # an earlier run may have left a T1 binary: rebuild the T0 one so .spv and .meta agree
-    open(base + '.meta', 'w').write(ptxc.with_handle_meta('\n'.join(meta_lines) + '\n', open(base + '.comp').read()))
+    meta = ptxc.with_handle_meta('\n'.join(t0_meta(base)) + '\n', open(base + '.comp').read())
+    open(base + '.meta', 'w').write(meta)
+    drop_fa(base)
+    if os.path.exists(base + '.t1.comp'):
+        os.remove(base + '.t1.comp')
     ptxc.compile_glsl(base + '.comp', base + '.spv.tmp')
     os.replace(base + '.spv.tmp', base + '.spv')
     ptxc.compile_hw_variant(open(base + '.comp').read(), base)
 
 FA_EXTS = ('.fa.t1.comp', '.fa.spv', '.fa.hw.comp', '.fa.hw.spv', '.fa.meta')
+
+
+def load(prefix, t1dir, fn):
+    spec = importlib.util.spec_from_file_location(prefix + fn[:-3], os.path.join(t1dir, fn))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def kernels(m):
+    """[(hash, entry, function(T0 source) -> (glsl, meta lines) or None)] of a T1 file"""
+    def full(patch):
+        def run(src):
+            out = patch(src)
+            return None if out is None else (out, [])
+        return run
+    if hasattr(m, 'SET'):
+        return [(h, e, full(f)) for h, e, f in m.SET]
+    return [(m.HASH, m.ENTRY, m.build if hasattr(m, 'build') else full(m.patch))]
 
 
 def drop_fa(base):
@@ -68,30 +98,26 @@ def main_fast(cache, t1dir):
     for fn in sorted(os.listdir(t1dir)):
         if not fn.endswith('.py') or fn.startswith('_') or fn.startswith('g_'):
             continue
-        spec = importlib.util.spec_from_file_location('t1fa_' + fn[:-3], os.path.join(t1dir, fn))
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        base = os.path.join(cache, 'kernels', m.HASH, m.ENTRY)
-        if not os.path.exists(base + '.comp'):
+        m = load('t1fa_', t1dir, fn)
+        if not getattr(m, 'APPLIES', True):
             continue
-        src = open(base + '.comp').read()
-        if hasattr(m, 'build'):
-            res = m.build(src)
-            out, extra = (None, None) if res is None else (res[0], list(res[1]))
-        else:
-            out, extra = m.patch(src), None
-        if out is None:
-            drop_fa(base)
-            continue
-        try:
-            if write_fa(base, out, extra):
-                ok += 1
-                print('t1 fa: %s -> %s' % (fn, m.ENTRY))
-            else:
-                same += 1
-        except ptxc.Err as ex:
-            drop_fa(base)
-            print('t1 fa: %s: compile failed (%s): plain T1 kept' % (fn, ex))
+        for h, entry, build in kernels(m):
+            base = os.path.join(cache, 'kernels', h, entry)
+            if not os.path.exists(base + '.comp'):
+                continue
+            res = build(open(base + '.comp').read())
+            if res is None:
+                drop_fa(base)
+                continue
+            try:
+                if write_fa(base, res[0], list(res[1])):
+                    ok += 1
+                    print('t1 fa: %s -> %s' % (fn, entry))
+                else:
+                    same += 1
+            except ptxc.Err as ex:
+                drop_fa(base)
+                print('t1 fa: %s: compile failed (%s): plain T1 kept' % (fn, ex))
     print('t1 fa applied %d, unchanged %d' % (ok, same))
     gdir = os.path.join(cache, 'groups')
     def get_t0(h, entry):
@@ -101,9 +127,9 @@ def main_fast(cache, t1dir):
     for fn in sorted(os.listdir(t1dir)):
         if not (fn.startswith('g_') and fn.endswith('.py')):
             continue
-        spec = importlib.util.spec_from_file_location('t1gfa_' + fn[:-3], os.path.join(t1dir, fn))
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
+        m = load('t1gfa_', t1dir, fn)
+        if not getattr(m, 'APPLIES', True):
+            continue
         base = os.path.join(gdir, m.NAME)
         for ext in ('.fa.comp', '.fa.spv'):
             if os.path.exists(base + ext):
@@ -136,54 +162,45 @@ def main():
     for fn in sorted(os.listdir(t1dir)):
         if not fn.endswith('.py') or fn.startswith('_') or fn.startswith('g_'):
             continue
-        spec = importlib.util.spec_from_file_location('t1_' + fn[:-3], os.path.join(t1dir, fn))
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        base = os.path.join(cache, 'kernels', m.HASH, m.ENTRY)
-        if not os.path.exists(base + '.comp'):
-            print('t1: %s: no %s in this cache (other DLL version): skipped' % (fn, m.ENTRY))
-            skipped += 1
+        m = load('t1_', t1dir, fn)
+        if not getattr(m, 'APPLIES', True):
             continue
-        src = open(base + '.comp').read()
-        # the T0 meta without earlier T1 lines (dispatch overrides belong to a T1 kernel only)
-        meta_lines = [l for l in open(base + '.meta').read().splitlines() if not l.startswith('t1_') and not l.startswith('huse')]
-        extra = []
-        if hasattr(m, 'build'):
-            res = m.build(src)          # full replacement: (glsl, [meta lines]) or None
-            out = None if res is None else res[0]
-            if res is not None:
-                extra = list(res[1])
-        else:
-            out = m.patch(src)
-        if out is None:
-            restore_t0(base, meta_lines)
-            drop_fa(base)
-            print('t1: %s: translation of %s does not match the patch: T0 kept' % (fn, m.ENTRY))
-            skipped += 1
+        todo = [(os.path.join(cache, 'kernels', h, entry), entry, build) for h, entry, build in kernels(m)]
+        there = [base for base, _, _ in todo if os.path.exists(base + '.comp')]
+        if len(there) < len(todo):
+            print('t1: %s: no %s in this cache (other DLL version): skipped' % (fn, ', '.join(e for _, e, _ in todo)))
+            for base in there:
+                restore_t0(base)
+            skipped += len(todo)
             continue
-        open(base + '.t1.comp', 'w').write(out)
-        try:
-            ptxc.compile_glsl(base + '.t1.comp', base + '.spv.tmp')
-        except ptxc.Err as ex:
-            restore_t0(base, meta_lines)
-            drop_fa(base)
-            print('t1: %s: compile failed (%s): T0 kept' % (fn, ex))
-            skipped += 1
+        why, made = None, []
+        for base, entry, build in todo:
+            res = build(open(base + '.comp').read())
+            if res is None:
+                why = 'translation of %s does not match the patch' % entry
+                break
+            open(base + '.t1.comp', 'w').write(res[0])
+            try:
+                ptxc.compile_glsl(base + '.t1.comp', base + '.spv.tmp')
+                ptxc.compile_hw_variant(res[0], base)
+            except ptxc.Err as ex:
+                why = '%s: compile failed (%s)' % (entry, ex)
+                break
+            made.append(res)
+        if why:                                  # T0 for every kernel of the file: a SET only works whole
+            for base in there:
+                restore_t0(base)
+            print('t1: %s: %s: T0 kept' % (fn, why))
+            skipped += len(todo)
             continue
-        os.replace(base + '.spv.tmp', base + '.spv')
-        try:
-            ptxc.compile_hw_variant(out, base)
-        except ptxc.Err as ex:
-            restore_t0(base, meta_lines)
-            drop_fa(base)
-            print('t1: %s: fast filtering variant failed to compile (%s): T0 kept' % (fn, ex))
-            skipped += 1
-            continue
-        # a full replacement reads the same handles as the translation it replaces, in code the scan does not follow
-        handles = src if getattr(m, 'T0_HANDLES', False) else out
-        open(base + '.meta', 'w').write(ptxc.with_handle_meta('\n'.join(meta_lines + extra) + '\n', handles))
-        ok += 1
-        print('t1: %s -> %s' % (fn, m.ENTRY))
+        for (base, entry, _), (out, extra) in zip(todo, made):
+            meta = t0_meta(base) + list(extra)
+            os.replace(base + '.spv.tmp', base + '.spv')
+            # a full replacement reads the same handles as the translation it replaces, in code the scan does not follow
+            handles = open(base + '.comp').read() if getattr(m, 'T0_HANDLES', False) else out
+            open(base + '.meta', 'w').write(ptxc.with_handle_meta('\n'.join(meta) + '\n', handles))
+            ok += 1
+            print('t1: %s -> %s' % (fn, entry))
     print('t1 applied %d, skipped %d' % (ok, skipped))
     apply_groups(cache, t1dir)
     apply_wave(cache, t1dir)
@@ -229,9 +246,9 @@ def apply_groups(cache, t1dir):
     for fn in sorted(os.listdir(t1dir)):
         if not (fn.startswith('g_') and fn.endswith('.py')):
             continue
-        spec = importlib.util.spec_from_file_location('t1g_' + fn[:-3], os.path.join(t1dir, fn))
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
+        m = load('t1g_', t1dir, fn)
+        if not getattr(m, 'APPLIES', True):
+            continue
         # a member is (hash, entry) or a list of alternatives [(hash, entry), ...] (nvxrt accepts any of them)
         alts = [mm if isinstance(mm, list) else [mm] for mm in m.MEMBERS]
         if any(get_t0(h, e) is None for a in alts for h, e in a):

@@ -1611,9 +1611,10 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
                 if (engine_k_wants_vkhip(*model))
                     state.kVkHip = create_engine_vkhip_k(ldr ? g_engine.directoryLdr : g_engine.directory, feature.outWidth,
                                                          feature.outHeight, tokenBytes, headBytes, false, false, 0, 0,
-                                                         model->hasCompactHead());
+                                                         model->headValues());
                 const d4r::ExternalNetwork external = state.kVkHip ?
-                    d4r::ExternalNetwork{state.kVkHip->tokens(), state.kVkHip->head(), state.kVkHip->compactHead()} : d4r::ExternalNetwork{};
+                    d4r::ExternalNetwork{state.kVkHip->tokens(), state.kVkHip->head(), state.kVkHip->headValues(),
+                                         state.kVkHip->featureMemory(), state.kVkHip->featureAt()} : d4r::ExternalNetwork{};
                 state.k = std::make_unique<d4r::GameUpscaler>(*model, g_vk.physical, g_vk.device, feature.outWidth,
                                                               feature.outHeight, feature.outWidth, feature.outHeight,
                                                               state.kVkHip ? &external : nullptr);

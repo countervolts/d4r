@@ -2144,7 +2144,7 @@ bool engine_evaluate(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Re
             const size_t tokenBytes = static_cast<size_t>(d4r::Engine::networkTokenBytes(feature.outWidth, feature.outHeight));
             const size_t headBytes = static_cast<size_t>(d4r::Engine::networkHeadBytes(feature.outWidth, feature.outHeight));
             const std::string& directory = ldr ? g_engine.directoryLdr : g_engine.directory;
-            feature.engineHead32 = model->hasCompactHead();
+            feature.engineHeadValues = model->headValues();
             const bool vkhip = engine_k_wants_vkhip(*model) &&
                                create_engine_vkhip(feature, directory, tokenBytes, headBytes);
             if (!vkhip && !g.engineOnly && engine_k_native_rdna3())
@@ -2154,7 +2154,8 @@ bool engine_evaluate(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Re
                 create_engine_network(feature, directory, "K", true,
                                       feature.outWidth, feature.outHeight, tokenBytes, headBytes);
             const d4r::ExternalNetwork external = vkhip ?
-                d4r::ExternalNetwork{feature.engineVkHip->tokens(), feature.engineVkHip->head(), feature.engineVkHip->compactHead()} :
+                d4r::ExternalNetwork{feature.engineVkHip->tokens(), feature.engineVkHip->head(), feature.engineVkHip->headValues(),
+                                     feature.engineVkHip->featureMemory(), feature.engineVkHip->featureAt()} :
                 d4r::ExternalNetwork{feature.engineTokens.buffer, feature.engineHead.buffer};
             feature.engine = std::make_unique<d4r::GameUpscaler>(*model, g_vk.physical, g_vk.device,
                                                                  feature.outWidth, feature.outHeight,

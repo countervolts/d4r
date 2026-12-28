@@ -9,6 +9,7 @@ import _conv
 HASH = '940f071f868e81e4c9e48e8d8ec0f9fcabc33a019236e12b0292e236c1ae147a'
 ENTRY = 'Kernel_OutputPushFine'
 T0_HANDLES = True
+APPLIES = _conv.RDNA4
 
 BODY = r'''
 // the tile's texels of level 1 (10x10), 2 (6x6), 3 (4x4) and 4 (3x3), one more than the tile on every side

@@ -1070,6 +1070,9 @@ __device__ __forceinline__ void swin_tok_core(const h8* const ch, const f8v* con
             for (int k = 0; k < 4; ++k)
             {
                 const hv2 zv = z[nt].pair(k);
+#ifdef SWIN_LEAN
+                gl[k] = gelu2(zv);
+#else
                 // minimum / maximum instead of swin_block.h's minnum / maxnum: they differ only for a NaN z, and
                 // then the product with z below is NaN either way (no canonicalising instruction per pair)
 #ifdef SWIN_GELU_NUM
@@ -1086,6 +1089,7 @@ __device__ __forceinline__ void swin_tok_core(const h8* const ch, const f8v* con
                 const hv2 inner = (hv2){f16(0.41216981f), f16(0.41216981f)} -
                                   (hv2)((hv2){f16(0.08108133f), f16(0.08108133f)} * az);
                 gl[k] = zv * (hv2)((hv2){0.5f16, 0.5f16} + (hv2)(cz * inner));
+#endif
             }
             T16 gelu;
 #pragma unroll

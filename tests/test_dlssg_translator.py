@@ -136,6 +136,60 @@ class TranslatorTests(unittest.TestCase):
             if saved is not None:
                 os.environ['PTXC_LAYOUT'] = saved
 
+    @unittest.skipUnless(shutil.which('glslangValidator'), 'needs glslangValidator')
+    def test_kernel_set_is_replaced_whole_or_not_at_all(self):
+        # t1_apply.py: kernels that hand data to each other in a private layout (SET) may not run next to T0 ones
+        glsl = '#version 460\nlayout(local_size_x = 8) in;\nshared uint a[8];\nvoid main() { a[gl_LocalInvocationIndex] = %s; }\n'
+        t1 = ("SET = [('m1', 'k1', lambda s: s.replace('= 1u', '= 3u')),\n"
+              "       ('m2', 'k2', lambda s: %s)]\n")
+        good, broken, unmatched = "s.replace('= 2u', '= 4u')", "s.replace('= 2u', '= undefined')", 'None'
+        with tempfile.TemporaryDirectory() as d:
+            cache, t1dir = Path(d) / 'cache', Path(d) / 't1'
+            t1dir.mkdir()
+            base = {}
+            for i, value in ((1, '1u'), (2, '2u')):
+                base[i] = cache / 'kernels' / f'm{i}' / f'k{i}'
+                base[i].parent.mkdir(parents=True)
+                base[i].with_suffix('.comp').write_text(glsl % value)
+                base[i].with_suffix('.meta').write_text(f'entry k{i}\nparam_size 8\n')
+                ptxc.compile_glsl(str(base[i]) + '.comp', str(base[i]) + '.spv')
+
+            def state():
+                return [Path(str(b) + x).read_bytes() for b in base.values() for x in ('.spv', '.meta')]
+
+            def apply(second):
+                (t1dir / 'pair.py').write_text(t1 % second)
+                subprocess.run([sys.executable, '-I', str(ROOT / 'fg/dlssg/translator/t1_apply.py'), str(cache), str(t1dir)],
+                               check=True, capture_output=True)
+                return state()
+
+            t0 = state()
+            t1_state = apply(good)
+            self.assertNotEqual(t1_state[0], t0[0])
+            self.assertNotEqual(t1_state[2], t0[2])
+            for second in (broken, unmatched):
+                self.assertEqual(apply(second), t0)
+                self.assertEqual(apply(good), t1_state)
+
+    @unittest.skipUnless(shutil.which('glslangValidator'), 'needs glslangValidator')
+    def test_kernels_for_another_gpu_are_left_alone(self):
+        # t1_apply.py: APPLIES = False neither replaces a kernel nor puts T0 back over another file's replacement
+        glsl = '#version 460\nlayout(local_size_x = 8) in;\nshared uint a[8];\nvoid main() { a[gl_LocalInvocationIndex] = 1u; }\n'
+        with tempfile.TemporaryDirectory() as d:
+            cache, t1dir = Path(d) / 'cache', Path(d) / 't1'
+            t1dir.mkdir()
+            base = cache / 'kernels' / 'm1' / 'k1'
+            base.parent.mkdir(parents=True)
+            base.with_suffix('.comp').write_text(glsl)
+            base.with_suffix('.meta').write_text('entry k1\nparam_size 8\n')
+            ptxc.compile_glsl(str(base) + '.comp', str(base) + '.spv')
+            t0 = base.with_suffix('.spv').read_bytes()
+            (t1dir / 'a.py').write_text("HASH, ENTRY = 'm1', 'k1'\ndef patch(s): return s.replace('= 1u', '= 3u')\n")
+            (t1dir / 'b.py').write_text("HASH, ENTRY, APPLIES = 'm1', 'k1', False\ndef patch(s): return None\n")
+            subprocess.run([sys.executable, '-I', str(ROOT / 'fg/dlssg/translator/t1_apply.py'), str(cache), str(t1dir)],
+                           check=True, capture_output=True)
+            self.assertNotEqual(base.with_suffix('.spv').read_bytes(), t0)
+
 
 if __name__ == '__main__':
     unittest.main()

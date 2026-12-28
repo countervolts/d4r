@@ -15,6 +15,7 @@ struct VkTable {
     PFN_vkCreateEvent CreateEvent = nullptr;
     PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
     PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties GetPhysicalDeviceImageFormatProperties = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
@@ -63,6 +64,7 @@ struct VkTable {
     PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
     PFN_vkCmdPushConstants CmdPushConstants = nullptr;
     PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements = nullptr;
+    PFN_vkGetImageSubresourceLayout GetImageSubresourceLayout = nullptr;
     PFN_vkMapMemory MapMemory = nullptr;
     PFN_vkUnmapMemory UnmapMemory = nullptr;
     PFN_vkUpdateDescriptorSets UpdateDescriptorSets = nullptr;
@@ -75,6 +77,7 @@ inline bool hasDispatchBase() { return vkTable.CmdDispatchBase != nullptr; }
 } // namespace d4r
 #define vkGetDeviceProcAddr ::d4r::vkTable.GetDeviceProcAddr
 #define vkGetPhysicalDeviceFormatProperties ::d4r::vkTable.GetPhysicalDeviceFormatProperties
+#define vkGetPhysicalDeviceImageFormatProperties ::d4r::vkTable.GetPhysicalDeviceImageFormatProperties
 #define vkGetPhysicalDeviceMemoryProperties ::d4r::vkTable.GetPhysicalDeviceMemoryProperties
 #define vkGetPhysicalDeviceProperties ::d4r::vkTable.GetPhysicalDeviceProperties
 #define vkGetPhysicalDeviceProperties2 ::d4r::vkTable.GetPhysicalDeviceProperties2
@@ -123,6 +126,7 @@ inline bool hasDispatchBase() { return vkTable.CmdDispatchBase != nullptr; }
 #define vkGetBufferDeviceAddress ::d4r::vkTable.GetBufferDeviceAddress
 #define vkCmdPushConstants ::d4r::vkTable.CmdPushConstants
 #define vkGetImageMemoryRequirements ::d4r::vkTable.GetImageMemoryRequirements
+#define vkGetImageSubresourceLayout ::d4r::vkTable.GetImageSubresourceLayout
 #define vkMapMemory ::d4r::vkTable.MapMemory
 #define vkUnmapMemory ::d4r::vkTable.UnmapMemory
 #define vkUpdateDescriptorSets ::d4r::vkTable.UpdateDescriptorSets

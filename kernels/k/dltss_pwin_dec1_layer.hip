@@ -10,6 +10,14 @@
 // RDNA4: native f16-accumulator WMMA, no QKV split, one owner per norm row (which spills 40 bytes and is still the
 // faster build: 1.01 against 1.12 ms for the 4K network without it in dec1, dec2 and enc2)
 // d4r-build-flags-gfx12: -DPWIN_VEC_FROM_WEIGHTS -DPWIN_NORM_OWNER -DPWIN_PK_ELEM -DPWIN_F16ACC_NATIVE -mllvm -amdgpu-set-wave-priority
+// RDNA3, vkhip sets (D4R_K_HALF): one token per lane (pwin_half.h), byte-identical
+// d4r-build-flags-half: -DWM_CVT_ASM
+#ifdef PWIN_HALF
+#define PWIN_F32ACC
+#include "pwin_half.h"
+HALF_DECODER(dltss_pwin_dec1_layer, 2, 64, 64)
+#else
 #define PWIN_F32ACC
 #include "pwin_layer.h"
 PWIN_DECODER(dltss_pwin_dec1_layer, 2, 64, 64)
+#endif

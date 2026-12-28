@@ -109,12 +109,41 @@ so it must never be used as ZLUDA's native kernel set. `D4R_VKHIP_M_CHAIN=0` res
 every layer. A block waits for the producer blocks of the tokens it reads after mirroring at the image edges, so the
 trimmed grids (`D4R_ENGINE_M_TRIM`) chain too.
 
+On gfx1101 and Linux the fast set's blocks are the lean ones (`D4R_SWIN_LEAN`; `kernels/m/swin_lean.h`): barriers that
+fence shared memory only and so keep the weights in the vector L0 cache, operands requested ahead of the matrix products,
+fewer operations around them, and then `kernels/tools/wmma_banks.py` as for preset K below. L's two outer vkhip stages take
+the shorter packing and the register tool. The bytes are those of the earlier layers. `D4R_SWIN_LEAN=0` builds the earlier
+ones; `D4R_SWIN_LEAN=1` selects the new ones on another gfx11 target or a Windows host, where they are not measured. RX 7700
+XT, D3D12 harness through Proton, median GPU time of the whole evaluation: M 5783 -> 5280 us at 1706x960 -> 2560x1440 and
+3525 -> 3159 us at 1280x720 -> 2560x1440; L 8861 -> 8024 and 5300 -> 4904 us.
+
 Preset K's layers chain the same way: `D4R_VKHIP_LAYERS=1 kernels/build.sh k DIR` (and, with
 `D4R_PREFER_ACCURACY=1`, the accuracy twin ACCDIR), packaged with `compile_k.py --hip DIR --hip-accuracy ACCDIR`.
-vkhip chains a boundary when both layers export `d4r_dataflow`; enc0 and dec5 never do (enc0's flags, set once its
-stores land, cost more than its overlap with enc1 saves). `D4R_VKHIP_K_CHAIN=0` restores the barriers. Releases build
+vkhip chains a boundary when both layers export `d4r_dataflow`. dec5 never does, and enc0 only in the half-wave build
+below: in the others its flags, set once its stores land, cost more than its overlap with enc1 saves.
+`D4R_VKHIP_K_CHAIN=0` restores the barriers. Releases build
 these sets as `kernels/<target>-swin-hip`, `kernels/<target>-pwin-hip` and `kernels/accuracy/<target>-pwin-hip`, and
 `build-engine-models.sh` packages them when present. Every chained set gives the same bytes as the barrier build.
+
+On gfx1101 and Linux these K sets use the half-wave layouts (`D4R_K_HALF`; `kernels/k/pwin_half.h` for the outer six
+layers, `kernels/k/pwin_deep.h` for enc3, enc4, dec4 and dec3; dec5 keeps its phase kernels). A wave32
+`v_wmma_f32_16x16x16_f16` on gfx11 is two independent products, one per half-wave, so a lane can hold one token's whole
+row and its results need no exchange between the halves before the next product. `kernels/tools/wmma_banks.py` then
+renames registers in the compiler's assembly, because a product takes 32 clocks only with its operands in the right
+register banks (34-35 otherwise), and writes new delay hints; it proves that every operand still reads the same value.
+The bytes are those of the earlier layers. `D4R_K_HALF=0` builds the earlier layers; `D4R_K_HALF=1` selects the new
+ones on another gfx11 target or a Windows host, where they are not measured. RX 7700 XT, D3D12 harness through Proton,
+median GPU time: network 1071.5 -> 830 us at 1706x960 -> 2560x1440 and 2121 -> 1670 us at 1920x1080 -> 3840x2160.
+
+The fast set then also holds `dltss_pwin_dec0_layer_packed.hsaco`, a dec0 that hands the reconstruction only what it reads
+(`packed_head` in `kernels/k/pwin_half.h`): four words per token, one per sub-block, with value 9 and the filter table's
+index, and behind them the token feature, which the next frame's input stage samples in place through a linear image on
+the network's memory. The output stage reads 16 bytes per token instead of 64 and stores no feature. `compile_k.py --hip`
+writes the output stages for it (`output_k*_packed.spv`). The runtime takes this head when the package has both and the
+driver lays out a linear RGBA16F image without padding (the log's ready line says `packed head`), else the 32-value one;
+`D4R_ENGINE_K_PACKED_HEAD=0` keeps the 32-value one. The output bytes are the same. RX 7700 XT, D3D12 harness through
+Proton, median GPU time of the whole evaluation: 1502.8 -> 1460.7 us at 1706x960 -> 2560x1440, 1448.0 -> 1408.2 us at
+1280x720 -> 2560x1440 and 3326.6 -> 3214.4 us at 1920x1080 -> 3840x2160, with 15 to 17 MB less video memory at 1440p.
 
 The wide stage set's reconstruction and downsample run as one stage (`engine/postdown_m.comp`): a workgroup
 reconstructs 48x48 pixels, keeps their packed codes in shared memory and filters them into its 32x32 output pixels,

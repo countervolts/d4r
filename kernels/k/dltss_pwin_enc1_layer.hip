@@ -7,6 +7,14 @@
 // d4r-build-flags-gfx11: -DPOS_VSHARE1 -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPOS_DIRECT_NORM -DPWIN_VSH_SWZ
 // RDNA4: native f16-accumulator WMMA + direct norm (210 -> 173 VGPRs, occ 7 -> 8, -10.2% at 4K)
 // d4r-build-flags-gfx12: -DPOS_VSHARE1 -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPOS_DIRECT_NORM -DPWIN_F16ACC_NATIVE
+// RDNA3, vkhip sets (D4R_K_HALF): one token per lane (pwin_half.h), byte-identical
+// d4r-build-flags-half: -DWM_CVT_ASM
+#ifdef PWIN_HALF
+#define PWIN_F32ACC
+#include "pwin_half.h"
+HALF_POS_ENCODER(dltss_pwin_enc1_layer, 2, 64, 64, 0)
+#else
 #define PWIN_F32ACC
 #include "pwin_pos_recompute.h"
 POS_RECOMPUTE_ENCODER(dltss_pwin_enc1_layer, 2, 64, 64, 0, 1)
+#endif

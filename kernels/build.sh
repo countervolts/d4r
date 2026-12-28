@@ -15,6 +15,14 @@
 #   D4R_L_GFX11    auto (default): native four-wave L enc0/dec0 on gfx1101 fast sets;
 #                   0 keeps the original texture neural bodies; 1 opts in on other gfx11 targets.
 #                   Uses scaled FP16 WMMA, never requires native FP8. Accuracy sets stay unchanged.
+#   D4R_K_HALF     auto (default): preset K's layers of the vkhip sets (D4R_VKHIP_LAYERS) in the half-wave product
+#                   layouts (k/pwin_half.h, k/pwin_deep.h), then tools/wmma_banks.py, on gfx1101 and Linux; the same
+#                   output bytes. 0 keeps the earlier layer code; 1 opts in on other gfx11 targets and on Windows hosts.
+#   D4R_SWIN_LEAN  auto (default): the M/L Swin layers of the vkhip sets (D4R_VKHIP_LAYERS) and preset L's two vkhip
+#                   stages with fewer vector operations and streamed operands (m/swin_lean.h), then
+#                   tools/wmma_banks.py, on gfx1101; the same output bytes. On Windows hosts only the Swin layers
+#                   ("build.sh m" with D4R_VKHIP_LAYERS=1). 0 keeps the earlier code; 1 opts in elsewhere on gfx11. Fast
+#                   sets only.
 #   D4R_SWIN_TOKEN_GFX11  1: experimental RDNA3 token-major M/L Swin with exact quantization,
 #                   f16 WMMA and register-only layout exchange; no native FP8 required.
 #   D4R_ENC3_CONTENT_CACHE  1: validate every enc3 weight tile by its complete source bytes,
@@ -24,7 +32,8 @@
 #   D4R_VKHIP_LAYERS  1: the network layers for an engine model's vkhip network only (compile_m.py / compile_k.py
 #                   --hip): M/L Swin layers take TubeParams and chain to the next through completion flags
 #                   (SWIN_DATAFLOW), plus f32 e4m3 encoding (SWIN_DIRECT_E4M3) and, on gfx12, op_sel f16 widening
-#                   (SWIN_HI_OPSEL); preset K's layers chain likewise (PWIN_DATAFLOW; enc0 and dec5 stay unchained).
+#                   (SWIN_HI_OPSEL); preset K's layers chain likewise (PWIN_DATAFLOW; dec5 stays unchained, and enc0
+#                   without D4R_K_HALF).
 #                   Never for ZLUDA's native kernel set: NVIDIA's parameter blocks have no flag pointers.
 #   D4R_WMMA_SOFT   1: RDNA2's software matrix products (kernels/common/wmma_layout.h) on an RDNA3 target, to
 #                   validate and time the RDNA2 kernels on RDNA3 hardware (gfx103x targets always use them)
@@ -61,6 +70,19 @@ case "$L11" in
     1) [[ "$ARCH" == gfx11* && "$ACCURACY" == 0 ]] || { echo 'D4R_L_GFX11=1 requires a gfx11 fast set' >&2; exit 2; } ;;
     *) echo 'D4R_L_GFX11 must be auto, 0 or 1' >&2; exit 2 ;;
 esac
+K_HALF="${D4R_K_HALF:-auto}"
+case "$K_HALF" in
+    auto|0) ;;
+    1) [[ "$ARCH" == gfx11* && "${D4R_VKHIP_LAYERS:-0}" == 1 ]] ||
+           { echo 'D4R_K_HALF=1 requires a gfx11 target and D4R_VKHIP_LAYERS=1' >&2; exit 2; } ;;
+    *) echo 'D4R_K_HALF must be auto, 0 or 1' >&2; exit 2 ;;
+esac
+LEAN="${D4R_SWIN_LEAN:-auto}"
+case "$LEAN" in
+    auto|0) ;;
+    1) [[ "$ARCH" == gfx11* && "$ACCURACY" == 0 ]] || { echo 'D4R_SWIN_LEAN=1 requires a gfx11 fast set' >&2; exit 2; } ;;
+    *) echo 'D4R_SWIN_LEAN must be auto, 0 or 1' >&2; exit 2 ;;
+esac
 TOKEN11="${D4R_SWIN_TOKEN_GFX11:-0}"
 [[ "$TOKEN11" == 0 || "$TOKEN11" == 1 ]] || { echo "D4R_SWIN_TOKEN_GFX11 must be 0 or 1" >&2; exit 2; }
 if [[ "$TOKEN11" == 1 && "$ARCH" != gfx11* ]]; then
@@ -79,6 +101,16 @@ esac
 CLANG="$ROCM/lib/llvm/bin/clang++"
 [[ -x "$CLANG" ]] || { echo "clang++ not found in $ROCM/lib/llvm/bin (set D4R_ROCM_DIR)" >&2; exit 2; }
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WINDOWS_HOST=1 ;; *) WINDOWS_HOST=0 ;; esac
+if [[ "$K_HALF" == auto ]]; then
+    K_HALF=0
+    [[ "$ARCH" == gfx1101 && "$WINDOWS_HOST" == 0 && "${D4R_VKHIP_LAYERS:-0}" == 1 && "${D4R_WMMA_SOFT:-0}" != 1 ]] && K_HALF=1
+fi
+if [[ "$LEAN" == auto ]]; then
+    LEAN=0
+    # Windows: the d3dhip layers of M and L (package_release_windows.sh), measured there; preset L's vkhip stages were not
+    [[ "$ARCH" == gfx1101 && "$ACCURACY" == 0 && "${D4R_WMMA_SOFT:-0}" != 1 ]] &&
+        [[ "$WINDOWS_HOST" == 0 || ( "$WHAT" == m && "${D4R_VKHIP_LAYERS:-0}" == 1 ) ]] && LEAN=1
+fi
 # ROCm keeps the device libraries in amdgcn/bitcode, AMD's Windows HIP SDK in lib/llvm/amdgcn/bitcode
 DEVICE_LIBS="$ROCM/amdgcn/bitcode"
 [[ -d "$DEVICE_LIBS" ]] || DEVICE_LIBS="$ROCM/lib/llvm/amdgcn/bitcode"
@@ -97,6 +129,19 @@ if [[ "$ACCURACY" == 1 ]] && compgen -G "$OUT/*.hsaco" >/dev/null &&
     exit 2
 fi
 rm -f "$OUT/d4r-accuracy.txt"
+
+# register banks of the matrix products and delay hints (same instructions, proven register renaming) for the kernel
+# "$OUT/$1.hsaco" from the assembly in directory $2; the compiler's own code object stays where the tool cannot run
+renumber() {
+    if python3 "$HERE/tools/wmma_banks.py" "$2"/*.s "$2/banks.S" >"$2/banks.log" 2>&1 &&
+        "$CLANG" -x assembler -target amdgcn-amd-amdhsa -mcpu="$ARCH" -o "$2/banks.hsaco" "$2/banks.S"; then
+        mv "$2/banks.hsaco" "$OUT/$1.hsaco"
+    else
+        echo "$1: tools/wmma_banks.py did not run, the compiler's registers stay (slower, same output)" >&2
+        cat "$2/banks.log" >&2
+        return 1
+    fi
+}
 
 # HIP source -> raw code object (the kernel name inside matches the DLSS kernel it replaces)
 build_hip() {
@@ -130,10 +175,19 @@ build_hip() {
     esac
     [[ "$ACCURACY" == 1 ]] && extra+=" -DD4R_ACCURACY"
     [[ "${D4R_WMMA_SOFT:-0}" == 1 ]] && extra+=" -DD4R_WMMA_SOFT"
+    # D4R_K_HALF: a "d4r-build-flags-half:" line (fast sets) or a "d4r-build-flags-half-accuracy:" line opts a kernel in
+    local half="half"
+    [[ "$ACCURACY" == 1 ]] && half="half-accuracy"
+    if [[ "$K_HALF" == 1 ]] && grep -q "^// d4r-build-flags-$half:" "$src"; then
+        flags="$(sed -n "s|^// d4r-build-flags-$half: *||p" "$src") -DPWIN_HALF"
+    else
+        half=""
+    fi
     # shellcheck disable=SC2086
     (cd "$tmp" && "$CLANG" -x hip --offload-arch="$ARCH" --offload-device-only -O3 $flags $extra -I"$ROCM/include" \
         --rocm-path="$ROCM" --rocm-device-lib-path="$DEVICE_LIBS" -I"$(dirname "$src")" \
         -o "$OUT/$name.hsaco" "$src" -save-temps=cwd --no-gpu-bundle-output)
+    if [[ -n "$half" || " $extra " == *" -DSWIN_LEAN "* ]] && renumber "$name" "$tmp"; then name+=" (banks)"; fi
     printf '%-52s %s\n' "$name" "$(grep -hE '^; (NumVgprs|ScratchSize|Occupancy)' "$tmp"/*.s | tail -3 | paste -sd' ')"
     rm -rf "$tmp"
 }
@@ -166,6 +220,8 @@ if [[ "$WHAT" == all || "$WHAT" == k ]]; then
     # RDNA3, RDNA 3.5 and (Linux) RDNA4 fast sets: dec0 once more with the compact head (32 values per token), for vkhip
     # (engine/vkhip/head32.h; the engine's model packages it and its output stages take the matching variant)
     [[ ( "$ARCH" == gfx11* || ( "$ARCH" == gfx12* && "$WINDOWS_HOST" == 0 ) ) && "$ACCURACY" != 1 ]] && job build_hip "$HERE/k/dltss_pwin_dec0_layer.hip" "$pwin_flags -DPWIN_HEAD32" _h32
+    # the half-wave layout's dec0 also finishes the head for the output stage (pwin_half.h packed_head)
+    [[ "$K_HALF" == 1 && "$ACCURACY" != 1 ]] && job build_hip "$HERE/k/dltss_pwin_dec0_layer.hip" "$pwin_flags -DPWIN_HEAD32 -DPWIN_HEAD_PACKED" _packed
     drain
 fi
 if [[ "$RDNA2" == 0 && ( "$WHAT" == all || "$WHAT" == m || "$WHAT" == l ) ]]; then
@@ -184,6 +240,7 @@ if [[ "$RDNA2" == 0 && ( "$WHAT" == all || "$WHAT" == m || "$WHAT" == l ) ]]; th
         swin_flags+=" -DSWIN_HI_OPSEL"
         [[ "$FP8" == 1 && "$ACCURACY" != 1 && "$WINDOWS_HOST" == 0 ]] && swin_flags+=" -DSWIN_TOK_WPAIR -mcumode -DSWIN_AMD_SAT8"
     fi
+    [[ "$LEAN" == 1 && "${D4R_VKHIP_LAYERS:-0}" == 1 && "$TOKEN11" == 0 ]] && swin_flags+=" -DSWIN_LEAN"
     swin_flags+=" ${D4R_SWIN_CFLAGS:-}"
     for src in "$HERE"/m/rrlite_*.hip; do job build_hip "$src" "$swin_flags"; done
     drain
@@ -201,11 +258,17 @@ if [[ "$WHAT" == all || "$WHAT" == tex || "$WHAT" == l ]]; then
         # accumulator tiles start from an f32 copy of the constants, widened once by the prep kernel), SWIN_GELU_NUM (the
         # GELU clamp with min / max: its input is never NaN), SWIN_CODES_PK and SWIN_DECODE_ADDSHIFT (the FP8 encoder and
         # decoder in fewer packed ops, checked for every input): enc0l 0.976 -> 0.893 ms, dec0l 0.886 -> 0.808 ms
+        # D4R_SWIN_LEAN: the GELU and the FP8 packing in fewer operations, then register banks.
         build_l_net() {
-            ("$CLANG" -x hip -std=c++20 -nogpuinc -nogpulib -O3 -mno-wavefrontsize64 --offload-device-only \
+            local tmp lean=""
+            [[ "$LEAN" == 1 ]] && lean="-DSWIN_LEAN -save-temps=cwd"
+            tmp="$(mktemp -d)"
+            (cd "$tmp" && "$CLANG" -x hip -std=c++20 -nogpuinc -nogpulib -O3 -mno-wavefrontsize64 --offload-device-only \
                 --offload-arch="$ARCH" --no-gpu-bundle-output -DD4R_TEX_GFX11 -DD4R_TEX_GFX11_SCALED -DWM_HALF_BPERMUTE -DSWIN_HALF_BPERMUTE \
                 -DWM_ZLUDA_SWIZZLE -DSWIN_TOK_T16F -DSWIN_GELU_NUM -DSWIN_CODES_PK -DSWIN_DECODE_ADDSHIFT \
-                -DSWIN_L_BUFFER_WEIGHTS -DD4R_TEX_PARALLEL_WINDOWS -DD4R_L_WIDENED -I"$HERE/tex" -o "$OUT/$1.hsaco" "$HERE/tex/$2.hip")
+                -DSWIN_L_BUFFER_WEIGHTS -DD4R_TEX_PARALLEL_WINDOWS -DD4R_L_WIDENED $lean -I"$HERE/tex" -o "$OUT/$1.hsaco" "$HERE/tex/$2.hip")
+            [[ -z "$lean" ]] || renumber "$1" "$tmp" || true
+            rm -rf "${tmp:?}"
         }
         job build_l_net rrlite_enc0l_net enc0l_net
         job build_l_net rrlite_dec0l_net dec0l_net

@@ -42,6 +42,13 @@ TUNED_CUS = 56
 GFX11 = os.environ.get('PTXC_LAYOUT') == 'gfx11'
 # RDNA3 on Windows: some layers are faster in other shapes with AMD's compiler (measured there; Linux keeps GFX11's)
 WIN11 = GFX11 and sys.platform == 'win32'
+# RDNA3 on Linux: the kernels of _sweep.py, _dl1_sweep.py, _tasks.py and _merge.py replace the shared-memory ones below. They
+# write the WMMA operands in RADV's register layout and use subgroup operations that glsl2hlsl.py does not convert.
+# NVX_T1_SWEEP=0 (when the kernel cache is built): the earlier kernels; the frames are the same bit for bit.
+RADV11 = GFX11 and not WIN11 and os.environ.get('NVX_T1_SWEEP') != '0'
+# RDNA3 on Windows: Linux's image passes too (pipe_packed.py, pipe_scatter.py, unpack_pull.py), whose GLSL glsl2hlsl.py
+# converts. NVX_T1_WIN_IMAGES=0 (when the kernel cache is built): the earlier kernels, the same frames bit for bit.
+IMAGES11 = RADV11 or WIN11 and os.environ.get('NVX_T1_WIN_IMAGES') != '0'
 # RDNA4: kernels, operand layouts and grids of its own, measured with RADV and with AMD's D3D12 driver on Windows
 RDNA4 = not GFX11
 

@@ -55,6 +55,9 @@ __device__ __forceinline__ gop ping_lda(const half_t* base,int row,int col) {
 
 #endif
 
+#ifdef SWIN_LEAN
+#include "swin_lean.h"
+#endif
 // NH heads (NVIDIA's warps per block) run on NW waves (NW = NH, or 2 NH to halve LDS per wave)
 template <int C, int NH, int NW, int NPM, bool TUBE, int CIN>
 __device__ __forceinline__ void swin_block(const CommonParams& p, const TubeParams* tp, const wslot* w16, const int bx,
@@ -181,6 +184,9 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
     }
 #endif
 
+#ifdef SWIN_LEAN
+    swin_block_lean<C, NH, NW, NPM, TUBE, CIN>(p, w16, bx, by);
+#else
     // block input words (encoders: fp8 input, decoders: fp8 skip), issued first so their latency
     // overlaps the patch expand; word k of thread tid is idx = tid + 32 NW k
     constexpr int NSW = 64 * C / 4 / (32 * NW);
@@ -841,12 +847,7 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
                         for (int e = 0; e < 2; ++e)
                         {
                             const hv2 zv = z[mm][nt].pair(i / 2 + e);
-                            const hv2 cz = __builtin_elementwise_max(__builtin_elementwise_min(zv, (hv2){2.0f16, 2.0f16}),
-                                                                     (hv2){-2.0f16, -2.0f16});
-                            const hv2 az = __builtin_bit_cast(hv2, (u16x2)(__builtin_bit_cast(u16x2, cz) & (unsigned short)0x7fff));
-                            const hv2 inner = (hv2){f16(0.41216981f), f16(0.41216981f)} -
-                                              (hv2)((hv2){f16(0.08108133f), f16(0.08108133f)} * az);
-                            gl[e] = zv * (hv2)((hv2){0.5f16, 0.5f16} + (hv2)(cz * inner));
+                            gl[e] = gelu2(zv);
                         }
                         uint8_t* const gc = G8 + (cw * 64 + 16 * (mb + mm)) * GST + col;
                         put22(gc + mrow(i) * GST, gc + mrow(i + 1) * GST, gc + mrow(i + 2) * GST, gc + mrow(i + 3) * GST, gl[0],
@@ -857,12 +858,7 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
                     for (int i = 0; i < 8; i += 2)
                     {
                         const hv2 zv = z[mm][nt].pair(i / 2);
-                        const hv2 cz = __builtin_elementwise_max(__builtin_elementwise_min(zv, (hv2){2.0f16, 2.0f16}),
-                                                                 (hv2){-2.0f16, -2.0f16});
-                        const hv2 az = __builtin_bit_cast(hv2, (u16x2)(__builtin_bit_cast(u16x2, cz) & (unsigned short)0x7fff));
-                        const hv2 inner = (hv2){f16(0.41216981f), f16(0.41216981f)} -
-                                          (hv2)((hv2){f16(0.08108133f), f16(0.08108133f)} * az);
-                        const hv2 gl = zv * (hv2)((hv2){0.5f16, 0.5f16} + (hv2)(cz * inner));
+                        const hv2 gl = gelu2(zv);
                         const hv2 gq = q8x2(gl);
 #ifdef SWIN_DENSE_G
                         const int r0 = 16 * (mb + mm) + mrow(i), r1 = 16 * (mb + mm) + mrow(i + 1);
@@ -1099,6 +1095,7 @@ __device__ __forceinline__ void swin_block(const CommonParams& p, const TubePara
         }
     }
     }
+#endif // SWIN_LEAN
 
 #ifdef SWIN_DATAFLOW
     if constexpr (true)

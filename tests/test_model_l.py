@@ -1,4 +1,5 @@
 """L must retain its unfolded neural math when native surface stores are substituted."""
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -77,6 +78,28 @@ class ModelLTests(unittest.TestCase):
                     capture_output=True,text=True)
                 self.assertNotEqual(p.returncode,0)
                 self.assertIn('D4R_L_GFX11=1 requires a gfx11 fast set',p.stderr)
+
+    def test_lean_layers_need_a_gfx11_fast_set(self):
+        for arch, accuracy, lean, message in [
+                ('gfx1201', '0', '1', 'D4R_SWIN_LEAN=1 requires a gfx11 fast set'),
+                ('gfx1101', '1', '1', 'D4R_SWIN_LEAN=1 requires a gfx11 fast set'),
+                ('gfx1101', '0', 'yes', 'D4R_SWIN_LEAN must be auto, 0 or 1')]:
+            with self.subTest(arch=arch, accuracy=accuracy, lean=lean), tempfile.TemporaryDirectory() as directory:
+                p = subprocess.run(bash(str(ROOT/'kernels/build.sh'), 'm', directory),
+                    env=dict(os.environ, D4R_SWIN_LEAN=lean, D4R_GPU_ARCH=arch, D4R_PREFER_ACCURACY=accuracy),
+                    capture_output=True, text=True)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn(message, p.stderr)
+
+    def test_register_tool_drops_only_packs_that_change_nothing(self):
+        spec = importlib.util.spec_from_file_location('wmma_banks', ROOT/'kernels/tools/wmma_banks.py')
+        banks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(banks)
+        dropped = ['\tv_pack_b32_f16 v7, v7.l, v7.h\n', '\tv_pack_b32_f16_e64 v12, v12.l, v12.h ; note\n']
+        kept = ['\tv_pack_b32_f16 v7, v7.h, v7.l\n', '\tv_pack_b32_f16 v7, v7.l, v8.h\n',
+                '\tv_pack_b32_f16 v1, v12.l, v12.h\n', '\tv_pack_b32_f16 v12, v1.l, v1.h\n',
+                '\tv_pack_b32_f16 v7, -v7.l, v7.h\n', '\tv_mov_b32_e32 v7, v7\n']
+        self.assertEqual(banks.tidy(dropped + kept), kept)
 
 
 if __name__ == '__main__':

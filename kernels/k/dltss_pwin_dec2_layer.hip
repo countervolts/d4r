@@ -8,6 +8,14 @@
 // d4r-build-flags-gfx11: -DPWIN_NO_BUFFER_IMG -DPWIN_VEC_FROM_WEIGHTS -DPWIN_NORM_OWNER -mllvm -amdgpu-set-wave-priority
 // RDNA4: native f16-accumulator WMMA + norm owner + wave priority (spills 40 bytes, still faster; see dec1)
 // d4r-build-flags-gfx12: -DPWIN_NO_BUFFER_IMG -DPWIN_VEC_FROM_WEIGHTS -DPWIN_NORM_OWNER -DPWIN_PK_ELEM -DPWIN_F16ACC_NATIVE -mllvm -amdgpu-set-wave-priority
+// RDNA3, vkhip sets (D4R_K_HALF): one token per lane (pwin_half.h), byte-identical
+// d4r-build-flags-half: -DWM_CVT_ASM
+#ifdef PWIN_HALF
+#define PWIN_F32ACC
+#include "pwin_half.h"
+HALF_DECODER(dltss_pwin_dec2_layer, 2, 64, 96)
+#else
 #define PWIN_F32ACC
 #include "pwin_layer.h"
 PWIN_DECODER(dltss_pwin_dec2_layer, 2, 64, 96)
+#endif

@@ -8,6 +8,7 @@ import _conv
 HASH = '6d656fea6ca8e6ebe9f3d31098a1c829f71c65a39c8cd0ab9e56af1750958e14'
 ENTRY = 'Kernel_OutputPull'
 T0_HANDLES = True
+APPLIES = _conv.RDNA4
 
 BODY = r'''
 shared uint nvx_rows[20];
