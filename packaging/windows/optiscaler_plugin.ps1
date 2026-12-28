@@ -283,6 +283,12 @@ function Read-Record([string]$Runtime) {
     if (Is-File $file) { foreach ($line in [IO.File]::ReadAllLines($file, $Utf8)) { if ($line) { $rows.Add([string[]]($line -split "`t")) } } }
     , $rows
 }
+# NAME's row, or nothing
+function Find-Row($Rows, [string]$Ini, [string]$Name) {
+    foreach ($row in $Rows) { if ($row[0] -eq 'ini' -and $row.Count -eq 5 -and $row[1] -eq $Ini -and $row[2] -eq $Name) { return , $row } }
+}
+# VALUE is what CURRENT says; OptiScaler's menu saves its own defaults (0, nofg) as auto
+function Holds([string]$Current, [string]$Value) { $Current -eq $Value -or ((Is-Auto $Current) -and $Value -in '0', 'nofg') }
 function Write-Record([string]$Runtime, $Rows) {
     [IO.File]::WriteAllLines((Join-Path $Runtime $RecordName), [string[]]@($Rows | ForEach-Object { $_ -join "`t" }), $Utf8)
 }
@@ -290,17 +296,16 @@ function Write-Record([string]$Runtime, $Rows) {
 function Set-RecordedKey($Lines, $Rows, [string]$Ini, [string]$Name, [string]$Value, $Before) {
     if ($null -eq $Before) { $Before = $Missing }
     Set-Key $Lines $Name $Value
-    foreach ($row in $Rows) {
-        if ($row[0] -eq 'ini' -and $row.Count -eq 5 -and $row[1] -eq $Ini -and $row[2] -eq $Name) { $row[3] = $Value; return }
-    }
+    $row = Find-Row $Rows $Ini $Name
+    if ($row) { $row[3] = $Value; return }
     $Rows.Add([string[]]('ini', $Ini, $Name, $Value, $Before))
 }
 
 # --- install ----------------------------------------------------------------------------------------------------------
-# d4r\plugin.settings, the one table of d4r's keys: When (need, default, fg, linux), Name (Section.Key), Value
+# d4r\plugin.settings, the one table of d4r's keys: When (need, default, fg, native, linux), Name (Section.Key), Value
 function Read-PluginTable([string]$Runtime) {
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $Runtime 'plugin.settings'))) {
-        if ($line -match '^\s*(need|default|fg|linux)\s+([^=\s]+)\s*=\s*(.*?)\s*$') { [pscustomobject]@{ When = $Matches[1]; Name = $Matches[2]; Value = $Matches[3] } }
+        if ($line -match '^\s*(need|default|fg|native|linux)\s+([^=\s]+)\s*=\s*(.*?)\s*$') { [pscustomobject]@{ When = $Matches[1]; Name = $Matches[2]; Value = $Matches[3] } }
     }
 }
 function Stop-NoOptiScaler([string]$Why) {
@@ -409,7 +414,8 @@ function Copy-Plugin([string]$Package, [string]$Plugins, $List) {
         Where-Object { $_ -like 'd4r\*' -or $_ -eq 'd4r.asi' } | ForEach-Object { "$($List[$_])  $($_.Replace('\', '/'))" }), $Utf8)
     Write-Host $(if ($copied) { "Installed: $Plugins\d4r.asi and $target ($copied of $($names.Count) files new or changed)" } else { "$Plugins\d4r.asi and $target are up to date." })
 }
-# d4r's keys in OptiScaler.ini (GROUP: base, or fg after frame generation was set up), with one backup and the record
+# d4r's keys in OptiScaler.ini (GROUP: base, or after frame generation was set up fg, or native
+# for a game with its own DLSS-G), with one backup and the record
 function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
     $lines = Read-Ini $Ini; $rows = Read-Record $Runtime
     $before = $lines -join "`n"; $set = @(); $recorded = $rows.Count
@@ -425,7 +431,11 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
             $host_ = $route.Replace('/', '\') -like '*d4r\fg\dlssg\*'
             foreach ($key in 'Enabled', 'FGInput', 'FGOutput', 'FGNvngxReplacement') {
                 $value = Get-Key $lines "FrameGen.$key"
-                if ($null -ne $value -and ($host_ -or $value -in 'false', 'nofg')) { Set-Key $lines "FrameGen.$key" 'auto' }
+                if ($null -ne $value -and ($host_ -or $value -in 'false', 'nofg')) {
+                    Set-Key $lines "FrameGen.$key" 'auto'
+                    $row = Find-Row $rows $Ini "FrameGen.$key"
+                    if ($row) { $row[3] = 'auto' }   # not a choice of the user's
+                }
             }
         }
         # keys earlier versions set here that only Linux needs: back to the value from before, unless changed since
@@ -441,14 +451,28 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
         }
         $wanted = @($table | Where-Object { $_.When -in 'need', 'default' })
     } else {
-        $wanted = @($table | Where-Object { $_.When -eq 'fg' })
-        $picked = @('FrameGen.FGInput', 'FrameGen.FGOutput' | Where-Object { $v = Get-Key $lines $_; -not (Is-Auto $v) -and $v -ne 'nofg' })
-        if ($picked) {
-            $ours = $picked.Count -eq 2 -and -not ($wanted | Where-Object { $_.Name -in $picked -and (Get-Key $lines $_.Name) -ne $_.Value })
+        $native = @($table | Where-Object { $_.When -eq 'native' })
+        $wanted = @($table | Where-Object { $_.When -eq 'fg' -and ($Group -eq 'fg' -or $_.Name -notin $native.Name) })
+        if ($Group -eq 'native') { $wanted += $native }
+        $route = @($wanted | Where-Object { $_.Name -in 'FrameGen.FGInput', 'FrameGen.FGOutput' })
+        $there = -not ($route | Where-Object { -not (Holds (Get-Key $lines $_.Name) $_.Value) })
+        $picked = @($route | Where-Object { $row = Find-Row $rows $Ini $_.Name; -not (Holds (Get-Key $lines $_.Name) $(if ($row) { $row[3] } else { 'nofg' })) })
+        # nothing more to set when the route is there, unless the user picked the game's own DLSS-G before d4r did
+        if ($(if ($there) { $Group -eq 'fg' -or 'FrameGen.FGInput' -notin $picked.Name } else { $picked })) {
             $wanted = @($wanted | Where-Object { $_.Name -eq 'FrameGen.FGNvngxReplacement' })
-            if (-not $ours) {
+            if (-not $there) {
                 Write-Host 'OptiScaler.ini already has a frame generation choice, so it stays. To use d4r''s DLSS Frame Generation: in OptiScaler''s'
-                Write-Host '  menu (Insert) pick the FG output DLSSG and "d4r" as the FG Nvngx replacement, save the INI and restart the game.'
+                Write-Host "  menu (Insert) pick the FG $(if ($Group -eq 'native') { 'input "DLSSG via Nvngx"' } else { 'output DLSSG' }) and `"d4r`" as the FG Nvngx replacement, save the INI and restart the game."
+            }
+        } else {
+            # what only the other route has goes back to the value from before
+            foreach ($old in @($native | Where-Object { $_.Name -notin $wanted.Name })) {
+                $row = Find-Row $rows $Ini $old.Name
+                if (-not $row -or -not (Holds (Get-Key $lines $old.Name) $row[3])) { continue }
+                $section, $key = $old.Name -split '\.', 2
+                Set-Key $lines $old.Name $row[4]
+                $set += "[$section] $key=$($row[4])"
+                [void]$rows.Remove($row)
             }
         }
     }
@@ -456,13 +480,19 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
         $value = Get-Key $lines $want.Name
         if ($value -eq $want.Value) { continue }
         $free = (Is-Auto $value) -or $want.When -eq 'need' -or ($want.Name -in 'FrameGen.FGInput', 'FrameGen.FGOutput' -and $value -eq 'nofg')
+        # set by d4r before: the user's when changed since (OptiScaler saves an FGNvngxReplacement it does not use as auto)
+        $row = $(if ($Group -ne 'base' -and $want.Name -ne 'FrameGen.FGNvngxReplacement') { Find-Row $rows $Ini $want.Name })
+        if ($row) {
+            if (Holds $value $want.Value) { continue }
+            $free = Holds $value $row[3]
+        }
         $section, $key = $want.Name -split '\.', 2
         if (-not $free) { Write-Host "OptiScaler.ini: kept your [$section] $key=$value (d4r's would be $($want.Value))"; continue }
         Set-RecordedKey $lines $rows $Ini $want.Name $want.Value $value
         $set += "[$section] $key=$($want.Value)"
     }
     if ($rows.Count -lt $recorded) { Write-Record $Runtime $rows }
-    if (($lines -join "`n") -ceq $before) { Write-Host "OptiScaler.ini: nothing to change$(if ($Group -eq 'fg') { ' for frame generation' })."; return }
+    if (($lines -join "`n") -ceq $before) { Write-Host "OptiScaler.ini: nothing to change$(if ($Group -ne 'base') { ' for frame generation' })."; return }
     $backup = "$Ini.d4r-backup.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     for ($i = 1; Is-File $backup; $i++) { $backup = "$($backup -replace '-\d$', '')-$i" }
     Write-Record $Runtime $rows

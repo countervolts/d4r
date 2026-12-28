@@ -2,6 +2,7 @@
 games get OptiScaler's DLSS-G output; where the game's plugins are looked for."""
 import configparser
 import importlib.util
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,30 +29,47 @@ class FgInstallTests(unittest.TestCase):
         game = install / 'platform/steam'
         game.mkdir(parents=True)
         plugin = install / 'Engine/Plugins/Runtime/Nvidia/StreamlineCore/Binaries/ThirdParty/Win64/sl.dlss_g.dll'
-        self.assertIsNone(fg.game_streamline(game))
+        self.assertIsNone(fg.game_streamline(game, game / 'OptiScaler'))
         touch(game / 'OptiScaler/streamline/sl.dlss_g.dll')   # what this setup puts there for games without DLSS-G
         touch(install / 'd4r/sl.dlss_g.dll')
-        self.assertIsNone(fg.game_streamline(game))
+        self.assertIsNone(fg.game_streamline(game, game / 'OptiScaler'))
         touch(plugin)
-        self.assertEqual(fg.game_streamline(game), plugin)
+        self.assertEqual(fg.game_streamline(game, game / 'OptiScaler'), plugin)
 
     def test_steam_search_stays_in_the_game(self):
         game = self.root / 'steamapps/common/A/bin'
         game.mkdir(parents=True)
         touch(self.root / 'steamapps/common/B/sl.dlss_g.dll')
-        self.assertIsNone(fg.game_streamline(game))
+        self.assertIsNone(fg.game_streamline(game, game / 'OptiScaler'))
 
     def test_other_stores(self):
         unreal = self.root / 'Games/Title/Project/Binaries/Win64'
         unreal.mkdir(parents=True)
         touch(self.root / 'Games/Other/sl.dlss_g.dll')
-        self.assertIsNone(fg.game_streamline(unreal))
+        self.assertIsNone(fg.game_streamline(unreal, unreal / 'OptiScaler'))
         plugin = self.root / 'Games/Title/Engine/Plugins/sl.dlss_g.dll'
         touch(plugin)
-        self.assertEqual(fg.game_streamline(unreal), plugin)
+        self.assertEqual(fg.game_streamline(unreal, unreal / 'OptiScaler'), plugin)
         plain = self.root / 'Games/Plain'   # the .exe in the install root: nothing above it is searched
         plain.mkdir()
         self.assertEqual(fg.install_roots(plain), [plain])
+
+    def test_flat_game_and_optiscalers_own_streamline(self):
+        game = self.root / 'Cyberpunk/bin/x64'
+        game.mkdir(parents=True)
+        touch(game / 'streamline/sl.dlss_g.dll')   # [Libraries] OptiDllPath is the game's folder
+        self.assertIsNone(fg.game_streamline(game, game))
+        touch(game / 'sl.dlss_g.dll')
+        self.assertEqual(fg.game_streamline(game, game), game / 'sl.dlss_g.dll')
+
+    def test_plugin_table_follows_the_full_release(self):
+        rows = re.findall(r'(?m)^(fg|native)\s+(\w+)\.(\w+)=(.*)$', (ROOT / 'packaging/plugin.settings').read_text(encoding='utf-8'))
+        plugin = {(s, k): v for when in ('fg', 'native') for w, s, k, v in rows if w == when}
+        # d4r.asi is OptiScaler's provider, not its NGX library
+        self.assertEqual((plugin.pop(('FrameGen', 'FGInput')), plugin.pop(('FrameGen', 'FGNvngxReplacement'))), ('nvngxfg', 'd4r'))
+        plugin['fakenvapi', 'LatencyFlexMode'] = plugin.pop(('fakenvapi', 'LatencyFlex1Mode'))   # the name nightlies have now
+        full = {(s, k): v for s, k, v in fg.OPTISCALER_GAME} | {('Spoofing', k): v for k, v in fg.SPOOFED_GPU}
+        self.assertEqual(plugin, {name: full[name] for name in plugin})
 
     def test_settings_switch_both_ways(self):
         def read(text):

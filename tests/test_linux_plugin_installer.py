@@ -27,10 +27,11 @@ if WINDOWS:
 
 import pty   # not on Windows
 
-from test_windows_plugin_installer import FG_KEYS, INI, LINUX_KEYS, OLD, STOCK, replaced, sha, tree, write
+from test_windows_plugin_installer import FG_KEYS, INI, LINUX_KEYS, NATIVE_KEYS, OLD, STOCK, UNREAL, WINDOWS_ONLY, replaced, sha, tree, write
 
 ROOT = Path(__file__).resolve().parents[1]
-LINUX_FG_KEYS = {k: v for k, v in FG_KEYS.items() if not k.startswith(('ForceReflex', 'LowLatencyOutput'))}
+LINUX_FG_KEYS = {k: v for k, v in FG_KEYS.items() if not k.startswith(WINDOWS_ONLY)}
+LINUX_NATIVE_KEYS = {k: v for k, v in NATIVE_KEYS.items() if not k.startswith(WINDOWS_ONLY)}
 STREAMLINE = ('nvngx_dlssg.dll', 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll')
 QUIET = ('--yes', '--no-engine', '--no-fg', '--no-fsr-rr', '--no-optipatcher')
 ARCHIVES = Path(os.environ.get('D4R_PYTHON_DIR') or Path.home() / '.cache/d4r-python')
@@ -473,6 +474,23 @@ class FeatureTests(PluginCase):
         self.uninstall(plugins / 'd4r')
         self.assertEqual(self.files(game), before)
         self.assertFalse((game / 'OptiScaler/streamline').exists())
+
+    def test_game_with_its_own_dlssg(self):
+        for name, exe, dlls in (('flat', 'common/Flat/bin/x64', 'common/Flat/bin/x64'),
+                                ('unreal', 'common/Title/Project/Binaries/Win64', f'common/Title/{UNREAL}')):
+            with self.subTest(name):
+                game = self.game(exe)
+                before = self.files(game)
+                package = self.package('package ' + name)
+                self.assertIn("in OptiScaler's menu", self.install(package, '--game', game, *self.ARGS))
+                self.assertEqual(self.ini(game), replaced(INI, {**LINUX_KEYS, **LINUX_FG_KEYS}))   # what every game got before
+                dll = write(self.tmp / dlls / 'sl.dlss_g.dll', b'')
+                for _ in range(2):
+                    self.assertIn('This game has its own', self.install(package, '--game', game, *self.ARGS))
+                    self.assertEqual(self.ini(game), replaced(INI, {**LINUX_KEYS, **LINUX_NATIVE_KEYS}))
+                self.uninstall(game / 'OptiScaler/plugins/d4r')
+                dll.unlink()
+                self.assertEqual(self.files(game), before)
 
     def test_the_users_own_files_stay(self):
         own = {'OptiScaler/streamline/sl.common.dll': b'the user has this one',

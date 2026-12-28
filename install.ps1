@@ -463,10 +463,11 @@ function Install-FrameGeneration {
         }
     }
     $dlssg = Join-Path $dir 'nvngx_dlssg.dll'   # one DLL holds both models
-    $route = $(if ($Plugin) { @('--plugin', '--opti-dir', $Plugin.Opti) } else { @() })
+    $route = $(if ($Plugin) { @('--plugin', '--opti-dir', $Plugin.Opti, '--game', $Game) } else { @() })
     Native { & $python $setup $Runtime --full $dlssg --lite $dlssg --streamline $dir @route }
-    if ($LASTEXITCODE -ne 0) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
-    elseif ($Plugin) { Set-PluginKeys $optiIni $Runtime 'fg' }
+    $native = $Plugin -and $LASTEXITCODE -eq 4   # the game has its own DLSS-G
+    if ($LASTEXITCODE -ne 0 -and -not $native) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
+    elseif ($Plugin) { Set-PluginKeys $optiIni $Runtime $(if ($native) { 'native' } else { 'fg' }) }
 }
 
 # AMD's FSR Ray Regeneration denoiser in d4r\ (cached in %LOCALAPPDATA%\d4r\amd), on RDNA3 and RDNA4: FSR RR is then one

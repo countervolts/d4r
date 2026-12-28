@@ -473,9 +473,12 @@ class InstallCheckTests(unittest.TestCase):
             self.assertIn('CONFIG   Set [Hooks] HookOriginalNvngxOnly=true', check(text=ini.replace('NvngxOnly=true', 'NvngxOnly=auto')))
             fg = ini + '[FrameGen]\nEnabled=true\nFGInput=Upscaler\nFGOutput=DLSSG\n'
             self.assertRegex(check(text=fg), r'MISSING  \S.*fg/dlssg/nvngx_dlssg\.dll')
+            native = ini + '[FrameGen]\nEnabled=false\nFGInput=nvngxfg\nFGOutput=nofg\n'   # the game's own DLSS-G
+            self.assertRegex(check(text=native), r'MISSING  \S.*fg/dlssg/nvngx_dlssg\.dll')
             (d4r / 'fg/dlssg').mkdir(parents=True)
             (d4r / 'fg/dlssg/nvngx_dlssg.dll').touch()
-            self.assertIn('ok       DLSS Frame Generation', check(text=fg))
+            for text in (fg, native):
+                self.assertIn('ok       DLSS Frame Generation', check(text=text))
             (d4r / 'd4r_boot.dll').unlink()
             self.assertRegex(check(), r'MISSING  \S.*d4r_boot\.dll')
 

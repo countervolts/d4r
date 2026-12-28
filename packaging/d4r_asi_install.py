@@ -14,10 +14,12 @@ Linux counterpart of packaging/windows/optiscaler_plugin.ps1, with the same step
       For OptiScaler v10 they come from plugin.settings beside this file, and d4r/plugin-install.txt records them for
       uninstall.sh; for OptiScaler 0.9, which has no Plugin API, NvngxPath points at d4r.asi.
   d4r_asi_install.py --fg PLUGIN_DIR [--game DIR] [--ini FILE]
-      The keys for DLSS Frame Generation, after it was set up.
+      The keys for DLSS Frame Generation, after it was set up: another route for a game with its own DLSS-G, as
+      d4r-features.py beside this file finds it.
 All of it can be repeated. The user's own choices in OptiScaler.ini are never changed."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -568,14 +570,23 @@ def write_record(runtime: Path, rows):
     write_atomic(runtime / RECORD, ''.join('\t'.join(row) + '\n' for row in rows).encode('utf-8'))
 
 
+def find_row(ini: Ini, rows, name):
+    return next((row for row in rows if row[0] == 'ini' and len(row) == 5 and row[1] == str(ini.path) and row[2] == name), None)
+
+
+def holds(current, value) -> bool:
+    """VALUE is what CURRENT says; OptiScaler's menu saves its own defaults (0, nofg) as auto"""
+    return same(current, value) or (is_auto(current) and value.lower() in ('0', 'nofg'))
+
+
 def set_recorded(ini: Ini, rows, name, value):
     """Sets NAME=VALUE and notes it in ROWS; the value from before the first install stays the one to go back to"""
     before = ini.get(name)
     ini.set(name, value)
-    for row in rows:
-        if row[0] == 'ini' and len(row) == 5 and row[1] == str(ini.path) and row[2] == name:
-            row[3] = value
-            return
+    row = find_row(ini, rows, name)
+    if row:
+        row[3] = value
+        return
     rows.append(['ini', str(ini.path), name, value, MISSING if before is None else before])
 
 
@@ -693,7 +704,7 @@ def locate(package: Path, game_path, yes, result_file):
 def plugin_table(*groups):
     """(when, Section.Key, value) of plugin.settings, the one table both installers read"""
     for line in Path(__file__).resolve().with_name('plugin.settings').read_text(encoding='utf-8').splitlines():
-        match = re.fullmatch(r'\s*(need|default|fg|linux)\s+([^=\s]+)\s*=\s*(.*?)\s*', line)
+        match = re.fullmatch(r'\s*(need|default|fg|native|linux)\s+([^=\s]+)\s*=\s*(.*?)\s*', line)
         if match and match[1] in groups:
             yield match[1], match[2], match[3]
 
@@ -726,6 +737,9 @@ def plugin_keys(ini: Ini, rows, plugin_dir: Path):
             value = ini.get(f'FrameGen.{key}')
             if value is not None and (host or value.lower() in ('false', 'nofg')):
                 ini.set(f'FrameGen.{key}', 'auto')
+                row = find_row(ini, rows, f'FrameGen.{key}')
+                if row:
+                    row[3] = 'auto'   # not a choice of the user's
     if plugin_folder(ini.path.parent, ini, quiet=True).resolve() != plugin_dir:
         # the user's own plugin folder, which OptiScaler does not look in by itself
         value = windows_path(plugin_dir)
@@ -734,19 +748,47 @@ def plugin_keys(ini: Ini, rows, plugin_dir: Path):
     return changed + set_keys(ini, rows, plugin_table('need', 'default', 'linux'))
 
 
-def fg_keys(ini: Ini, rows):
-    # the fakenvapi ones are for Windows: under Proton Reflex goes through DXVK-NVAPI (UseFakenvapi=false)
-    wanted = [row for row in plugin_table('fg') if not row[1].startswith('fakenvapi.')]
-    picked = [name for name in ('FrameGen.FGInput', 'FrameGen.FGOutput')
-              if not is_auto(ini.get(name)) and not same(ini.get(name), 'nofg')]
-    if picked:
-        ours = len(picked) == 2 and all(same(ini.get(name), value) for _, name, value in wanted if name in picked)
+def own_dlssg(game: Path, opti: Path) -> bool:
+    """the game drives DLSS-G itself: the full release's search, in d4r-features.py"""
+    spec = importlib.util.spec_from_file_location('d4r_features', Path(__file__).resolve().with_name('d4r-features.py'))
+    features = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(features)
+    return features.game_streamline(game, opti)
+
+
+def fg_keys(ini: Ini, rows, own):
+    """OWN: the game has its own DLSS-G"""
+    # the fakenvapi ones are for Windows: under Proton Reflex goes through DXVK-NVAPI (UseFakenvapi=false). So is the
+    # GPU's name: there d4r_boot.dll gives NVAPI the identity, and the full release sets none in OptiScaler.ini
+    native = [row for row in plugin_table('native') if not row[1].startswith(('fakenvapi.', 'Spoofing.Spoofed'))]
+    replaced = [row[1] for row in native] if own else []
+    wanted = [row for row in plugin_table('fg') if not row[1].startswith('fakenvapi.') and row[1] not in replaced]
+    if own:
+        wanted += native
+    changed, picked, there = [], [], True
+    for _, name, value in wanted:
+        if name in ('FrameGen.FGInput', 'FrameGen.FGOutput'):
+            row = find_row(ini, rows, name)
+            there = there and holds(ini.get(name), value)
+            if not holds(ini.get(name), row[3] if row else 'nofg'):
+                picked.append(name)
+    # nothing more to set when the route is there, unless the user picked the game's own DLSS-G before d4r did
+    if (not own or 'FrameGen.FGInput' not in picked) if there else picked:
         wanted = [row for row in wanted if row[1] == 'FrameGen.FGNvngxReplacement']
-        if not ours:
+        if not there:
+            choice = 'input "DLSSG via Nvngx"' if own else 'output DLSSG'
             print('OptiScaler.ini already has a frame generation choice, so it stays. To use d4r\'s DLSS Frame Generation: '
-                  'in OptiScaler\'s\n  menu (Insert) pick the FG output DLSSG and "d4r" as the FG Nvngx replacement, save '
+                  f'in OptiScaler\'s\n  menu (Insert) pick the FG {choice} and "d4r" as the FG Nvngx replacement, save '
                   'the INI and restart the game.')
-    return set_keys(ini, rows, wanted)
+    else:
+        # what only the other route has goes back to the value from before
+        for _, name, _ in native:
+            row = find_row(ini, rows, name)
+            if name not in (w[1] for w in wanted) and row and holds(ini.get(name), row[3]):
+                ini.set(name, row[4])
+                rows.remove(row)
+                changed.append('[{}] {}={}'.format(*name.split('.', 1), row[4]))
+    return changed + set_keys(ini, rows, wanted)
 
 
 def set_keys(ini: Ini, rows, wanted):
@@ -758,6 +800,12 @@ def set_keys(ini: Ini, rows, wanted):
         section, key = name.split('.', 1)
         free = is_auto(current) or when == 'need' or \
             (name in ('FrameGen.FGInput', 'FrameGen.FGOutput') and same(current, 'nofg'))
+        # set by d4r before: the user's when changed since (OptiScaler saves an FGNvngxReplacement it does not use as auto)
+        row = find_row(ini, rows, name) if when in ('fg', 'native') and key != 'FGNvngxReplacement' else None
+        if row:
+            if holds(current, value):
+                continue
+            free = holds(current, row[3])
         if not free:
             print(f'OptiScaler.ini: kept your [{section}] {key}={current} (d4r\'s would be {value})')
             continue
@@ -874,7 +922,7 @@ def connect(plugin_dir: Path, game, ini_path, frame_generation):
         return
     rows = read_record(runtime)
     if frame_generation:
-        keys = fg_keys(ini, rows)
+        keys = fg_keys(ini, rows, own_dlssg(game, opti_folder(game, ini)))
     else:
         if d3d12_conflict(game, runtime):
             fail('OptiScaler is installed as d3d12.dll. Use another loader name (dxgi.dll or winmm.dll), then run this again')
