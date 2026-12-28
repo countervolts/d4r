@@ -86,6 +86,16 @@ two. Linux (RADV) runs F at about 14 / 10 / 5 ms in the same three modes: what i
 under LLVM against ACO (F Performance: the network 13.6 ms of 15.6; the deep stages' phase 1 spills under LLVM at every
 loop rolling, so phases pay only on level 5), and the output passes on AMD's D3D12 compiler (about 1.4 ms).
 
+## Frames the engine cannot run (2026-12-28)
+
+This holds for RDNA 4 too. A frame whose inputs the engine cannot take (a guide is missing, a texture has the wrong size,
+format or origin) is skipped: the output stays as it is, and the next frame that runs restarts the history. After an
+exception, a failed allocation for one, the engine is released and a new one is tried 30 frames later. The engine is given
+up, until the game makes a new feature, after 240 skipped frames in a row or 64 lost engines in all; at once for a removed
+device or for what the feature was created with (no model, no HDR flag). `d4r_nvngx.log` has a line for the first skipped
+frame (`skips frame`), the recovery (`records again`) and the end (`given up`). Missing camera matrices are not such a case:
+they count as identity.
+
 ## Speed = fast on D3D12 (2026-12-17)
 
 The shim's D3D12 route reads `[RayReconstruction] Speed` (`D4R_RR_SPEED`; `ultra` and `fastest` are `fast`) at every

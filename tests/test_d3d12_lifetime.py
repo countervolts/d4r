@@ -73,6 +73,92 @@ int main() {
 }
 ''')
 
+    def test_rr_recording_cut_short_lives_until_its_list_has_run(self):
+        src = (ROOT / 'tools/d4r_nvngx_shim_internal.h').read_text()
+        methods = src[src.index('bool pending = false; // a recording awaits submitted/discarded'):]
+        methods = methods[:methods.index('// D4R_PROFILE: GPU timestamps')]
+        self.run_host(r'''
+#include <cassert>
+#include <cstdint>
+#include <memory>
+struct ID3D12Fence { uint64_t done = 0; uint64_t GetCompletedValue() { return done; } };
+namespace d4r::dx { template<class T> using ComPtr = T*; }
+struct Engine {   // knows of no recording: a report throws in the real one
+    void submitted(ID3D12Fence*, uint64_t) { assert(false); }
+    void discarded() { assert(false); }
+    bool idle() const { return true; }
+};
+struct EngineDxFeature {
+    std::unique_ptr<Engine> upscaler, denoiser = std::make_unique<Engine>(), upscalerM, upscalerRdna3;
+    float committedJitter[2]{}, pendingJitter[2]{};
+''' + methods + r'''
+};
+int main() {
+    EngineDxFeature executed, dropped;
+    executed.cutShort = dropped.cutShort = true;
+    ID3D12Fence fence;
+    executed.submitted(&fence, 7);
+    assert(!executed.idle());
+    fence.done = 7;
+    assert(executed.idle());
+    dropped.discarded();
+    assert(dropped.idle());
+}
+''')
+
+    def test_rr_skips_a_bad_frame_and_gives_up_only_after_many(self):
+        src = (ROOT / 'tools/d4r_nvngx_shim_native_d3d12.cpp').read_text()
+        rule = src[src.index('static bool engine_dx_rr_skip('):src.index('static bool engine_evaluate_d3d12_rr(')]
+        self.run_host(r'''
+#include <cassert>
+#include <cstdint>
+struct Feature {
+    struct { unsigned Id = 1; } handle;
+    bool engineHistoryLost = false, engineFrameSkipped = false;
+    uint32_t engineFrames = 1, engineSkips = 0, engineSkipRuns = 0, engineFailures = 0, engineRetryAt = 0;
+};
+int lines;
+template<class... A> void logf(const char*, A...) { ++lines; }
+''' + rule + r'''
+int main() {
+    Feature one;                                   // a frame without its guides
+    assert(!engine_dx_rr_skip(one, 5, "guides", false));
+    assert(one.engineHistoryLost && one.engineFrameSkipped && one.engineRetryAt == 0 && lines == 1);
+    Feature young;                                 // nothing on the screen yet: the game is told
+    young.engineFrames = 0;
+    assert(!engine_dx_rr_skip(young, 1, "guides", false) && !young.engineFrameSkipped);
+
+    Feature never;                                 // no memory, for ever: few attempts, one line, then the end
+    lines = 0;
+    unsigned attempts = 0;
+    uint32_t frame = 1;
+    for (bool gone = false; !gone; ++frame) {
+        const bool pause = frame < never.engineRetryAt;
+        attempts += !pause;
+        gone = pause ? engine_dx_rr_skip(never, frame, nullptr, false) : engine_dx_rr_skip(never, frame, "memory", true);
+        assert(frame < 1000 && !(gone && pause));
+    }
+    assert(attempts == 9 && frame == 242 && lines == 1);
+
+    Feature often;                                 // an engine lost again and again, with good frames in between
+    lines = 0;
+    unsigned lost = 1;
+    for (frame = 1; !engine_dx_rr_skip(often, frame, "memory", true); frame += 31, ++lost)
+        often.engineSkips = 0;
+    assert(lost == 64 && lines == 8);
+}
+''')
+
+    def test_rr_refuses_for_good_only_what_a_frame_cannot_change(self):
+        src = (ROOT / 'tools/d4r_nvngx_shim_native_d3d12.cpp').read_text()
+        rr = src[src.index('static bool engine_evaluate_d3d12_rr('):src.index('static bool engine_evaluate_d3d12(')]
+        frame = rr[rr.index('if (model->preset() == 6 && d4r_rr_needs_post_3_2('):]
+        self.assertEqual(frame.count('refuse('), 2)      # no submission hooks, a removed device
+        self.assertIn('GetDeviceRemovedReason() != S_OK ? refuse(e.what()) : skip(e.what(), true)', frame)
+        # a new engine waits for the pause, and the old one's memory is freed before that
+        self.assertLess(frame.index('reap_engine_dx();'), frame.index('if (frame < feature.engineRetryAt)'))
+        self.assertLess(frame.index('if (frame < feature.engineRetryAt)'), frame.index('std::make_unique<EngineDxFeature>'))
+
     def test_ml_fast_network_respects_accuracy(self):
         src = (ROOT / 'tools/d4r_nvngx_shim_native_d3d12.cpp').read_text()
         policy = src[src.index('static bool engine_m_hip_allowed()'):].split('#endif', 1)[0]
