@@ -4,7 +4,8 @@ release (install.ps1 runs it after the engine models; the Windows counterpart of
 (gfx11) or RDNA4 (gfx12) GPU it
   - translates both DLSS-G DLLs' CUDA kernels for this GPU's generation (d4r\\fg\\dlssg\\tools\\dlssg_setup.py) into
     %LOCALAPPDATA%\\d4r\\nvxrt-gfx11 (RDNA3) or %LOCALAPPDATA%\\d4r\\nvxrt (RDNA4), and converts them to HLSL for the
-    host's D3D12 (DXIL) route (d4r\\fg\\dlssg\\translator\\build_hlsl.py; compiled to DXIL in the game on first use),
+    host's D3D12 (DXIL) route (d4r\\fg\\dlssg\\translator\\build_hlsl.py), which it then has compiled by the host itself: the
+    game compiles only what is missing, in the background, without generated frames until that is done,
   - puts the DLLs in d4r\\fg\\dlssg\\full and lite (both DLSS-G 310.9.16), Streamline's DLLs in OptiScaler's
     streamline folder (its DLSS-G output) and d4r's shim beside them as the host's next core,
   - writes d4r.ini [FrameGeneration] and routes OptiScaler's NGX path through the DLSS-G host, with the OptiScaler
@@ -87,6 +88,34 @@ if hip.hipInit(0) == 0:
             arch = props.raw[1160:1160 + 256].split(b"\0")[0].split(b":")[0].decode(errors="replace") or "-"
         print(size.value, arch)
 '''
+
+
+# the DLSS-G host compiles every kernel games launch into the cache (D4R_DLSSG_CompileKernels, dlssg_host.cpp); it asks NVAPI
+COMPILE_KERNELS = r"""
+import ctypes, sys
+ctypes.WinDLL("kernel32").SetErrorMode(0x8003)   # no message boxes
+nvapi = ctypes.WinDLL(sys.argv[1])
+sys.exit(ctypes.WinDLL(sys.argv[2]).D4R_DLSSG_CompileKernels())
+"""
+
+
+def compile_kernels(runtime, models):
+    """in a process of its own per model DLL; the kernels a failure leaves out are compiled in the game"""
+    host = runtime / 'fg' / 'dlssg' / HOST
+    for model in models:
+        # (D4R_DLSSG_PLUGIN: without a next core)
+        env = dict(os.environ, D4R_FG_BACKEND='dlssg', D4R_FG_MODEL=model, D4R_DLSSG_PLUGIN='1')
+        try:
+            result = subprocess.run([sys.executable, '-c', COMPILE_KERNELS, str(runtime / 'nvapi' / 'nvapi64.dll'), str(host)],
+                                    env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+            reason = f'exit code {result.returncode}' if result.returncode else ''
+        except (OSError, subprocess.TimeoutExpired) as error:
+            reason = str(error)
+        if reason:
+            print(f'DLSS Frame Generation: its kernels were not all compiled ({reason}); the game compiles the rest in the '
+                  'background, and generated frames start when that is done')
+            return False
+    return True
 
 
 def gpu_target():
@@ -261,6 +290,9 @@ def main():
         newline = '\r\n' if '\r\n' in d4r_text else '\n'
         d4r_text = d4r_text.rstrip('\r\n') + newline * 2 + D4R_INI_SECTION.replace('\n', newline)
     write_text(d4r_ini, update_ini(d4r_text, [('FrameGeneration', 'Backend', 'dlssg'), ('FrameGeneration', 'KernelCache', str(cache))]))
+    if build_hlsl.is_file():
+        print('DLSS Frame Generation: compiling its kernels...', flush=True)
+        compile_kernels(runtime, ['full'] if filecmp.cmp(a.full, a.lite, shallow=False) else ['full', 'lite'])
     own = game_streamline(game, opti_dir)
     if not a.plugin:
         # OptiScaler: NGX through the DLSS-G host, and its DLSS-G output on. The path is absolute: OptiScaler builds

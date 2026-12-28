@@ -162,7 +162,7 @@ class Rdna4OptTest(unittest.TestCase):
     def test_host_takes_the_shape_from_the_source(self):
         host = (ROOT / 'fg/dlssg/host/cubin_d3d12.cpp').read_text(encoding='utf-8')
         launch = host[host.index('bool dxLaunchImpl('):]
-        self.assertIn('const KernelMeta& m = fn.dxMeta;', launch[:launch.index('ID3D12PipelineState* pso = dxPso(fn, block);')])
+        self.assertIn('const KernelMeta& m = fn.dxMeta;', launch[:launch.index('ID3D12PipelineState* pso = dxPso(fn, block, pending);')])
         self.assertIn('"// t1_"', host)
 
     def test_copy_format_is_opt_in(self):

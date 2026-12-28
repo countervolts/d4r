@@ -838,6 +838,21 @@ class FrameGenerationSetupTests(unittest.TestCase):
         self.assertEqual((runtime / 'd4r_dlssg_next.dll').read_bytes(), b'fixture')
         self.assertEqual((game / 'OptiScaler/streamline/sl.common.dll').read_bytes(), b'new sl.common.dll')
 
+    def test_a_failed_kernel_compile_leaves_the_exit_code(self):
+        """the host here is no DLL; the setup goes on and still tells install.ps1 about the game's own DLSS-G"""
+        game = self.tmp / 'game'
+        runtime = self.runtime(game / 'OptiScaler/plugins/d4r')
+        write(runtime / 'fg/dlssg/translator/build_hlsl.py', '')
+        write(game / 'OptiScaler.ini', INI)
+        plugin = ('--plugin', '--opti-dir', str(game / 'OptiScaler'), '--game', str(game))
+        self.assertIn('not all compiled', self.run_setup(runtime, *plugin))
+        write(game / 'sl.dlss_g.dll', b'')
+        self.assertIn('not all compiled', self.run_setup(runtime, *plugin, code=4))
+        release = self.runtime(self.tmp / 'other/d4r')
+        write(release / 'fg/dlssg/translator/build_hlsl.py', '')
+        write(self.tmp / 'other/OptiScaler.ini', INI)
+        self.assertIn('not all compiled', self.run_setup(release))
+
 
 class LinuxConnectorTests(unittest.TestCase):
     """packaging/d4r_asi_install.py reads the same table; uninstall.sh undoes what it recorded"""

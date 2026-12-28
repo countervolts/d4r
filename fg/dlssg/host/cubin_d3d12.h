@@ -26,7 +26,7 @@ struct Config {
     unsigned copyFmt = 0;      // [Host] CopyFmt (#88): 0/off keep DLSS-G's RGBA16F output-size internal copies; 1/auto match
                                // the backbuffer (R10G10B10A2_UNORM / R8G8B8A8_UNORM, else unchanged); 24 force
                                // R10G10B10A2_UNORM; 28 force R8G8B8A8_UNORM. Not exact (<= 1 LSB of the 10-bit output)
-    std::wstring dxc;          // dxc.exe that compiles them on first use (CACHE/hlsl -> CACHE/dxil)
+    std::wstring dxc;          // dxc.exe that compiles them (CACHE/hlsl -> CACHE/dxil): the installer all, a game what is missing
     std::wstring dxilCompare;  // [Host] DxilCompare: one kernel on Vulkan as usual and on DXIL into a shadow of its output,
                                // the two compared on the GPU and logged (finds where a translation differs in a game)
     unsigned dxilCompareOut = 128; // [Host] DxilCompareOut: byte offset of that kernel's output surface parameter
@@ -56,6 +56,13 @@ struct FgScope {
 bool launchSkipped();
 // The kernel it was, when it cannot run in this session (no translation in the cache, or no pipeline); else null
 const char* unusableKernel();
+// The DXIL route's kernels are compiled and loaded in the background: whether some asked for are not there yet, and a
+// wait for all of them (false: not within ms)
+bool kernelsPending();
+bool waitKernels(unsigned ms);
+// For the installer, before DLSS-G creates a feature: evaluates run nothing on the GPU, the kernels they launch are only
+// compiled into the cache
+void compileOnly();
 // Before nvngx_dlssg.dll creates a frame generation feature: its buffers start a pointer heap of their own (the DXIL
 // route then finds all of one launch's buffers in one heap while the previous feature is still alive)
 void newFeature();

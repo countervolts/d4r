@@ -4,8 +4,8 @@
 Converts every translated kernel of the cache (CACHE/kernels/<module>/<entry>[.fa][.hw][.t1].comp, the files the
 Vulkan route compiles) with glsl2hlsl.py into CACHE/hlsl/<module8>_<entry>[.fa][.hw].hlsl, next to the runtime it
 includes (rt.hlsl, rt_smem.hlsli, ags_wmma.hlsli copied into CACHE/hlsl). A T1 file replaces the translated one of its
-variant, as in the Vulkan cache. The host compiles each source per block shape on first use (dxcompiler.dll) and keeps
-the DXIL in CACHE/dxil. The generated sources derive from the translated kernels: they stay in the local cache.
+variant, as in the Vulkan cache. The host compiles each source per block shape (dxc.exe), at the end of the setup or in
+the background of a game, and keeps the DXIL in CACHE/dxil. The generated sources derive from the translated kernels: they stay in the local cache.
 A T1 kernel that uses more of GLSL than the converter knows falls back to the plain translation of the same kernel when
 that has the same dispatch. A kernel that does not convert is listed in CACHE/hlsl/failed.txt (with the T1 kernels that
 fell back) and keeps the Vulkan route.
