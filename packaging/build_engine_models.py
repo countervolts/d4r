@@ -9,10 +9,9 @@ usage: python build-engine-models.py [--models rr-d,rr-e,rr-f,k,k-ldr,...] [D4R_
 
 Super Resolution: NVIDIA's DLSS keeps the weights packed in nvngx_dlss.dll; they are read where NGX unpacks them. The
 bundled Vulkan test app renders one frame per model through this d4r folder's nvngx.dll, which runs NGX's CUDA backend
-on ZLUDA (zluda\\), and the bridge (nvcuda.dll) saves what NGX uploads. The d4r folder's kernels run DLSS's
-networks on RDNA3 and RDNA4, so a test frame takes seconds even with ZLUDA's cache empty (17 s for K on an RX 9070
-XT). On RDNA2 ZLUDA would compile K's, L's and M's network layers with emulated matrix products (minutes each), so
-their test frames run them as empty kernels (stub_network): only their launches are read.
+on ZLUDA (zluda\\), and the bridge (nvcuda.dll) saves what NGX uploads. The test frames run K's, L's and M's network
+layers as empty kernels (stub_network), as only their launches are read: ZLUDA would take minutes for each of them on
+RDNA2, and for a DLSS version that the d4r folder's own kernels do not know.
 Ray Reconstruction (rr-d, rr-e, rr-f): everything comes from nvngx_dlssd.dll 310.9.16 itself, as on Linux (no test
 frame, no ZLUDA).
 The test frames run first, one at a time. Everything after them is compiling on the CPU: the models build side by side,

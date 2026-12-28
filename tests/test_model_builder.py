@@ -277,7 +277,7 @@ class ModelBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             code, ran, work = self.windows_main(Path(t), '--models', 'k,k-ldr,m')
             self.assertEqual(code, 0)
-            self.assertEqual(ran[:2], ['frame k', 'frame m'])          # the GPU's part first
+            self.assertEqual(ran[:3], ['stubs.log', 'frame k', 'frame m'])   # the empty network kernels, then the GPU's part
             self.assertEqual(sorted(r for r in ran if r.startswith('place')), ['place k', 'place k-ldr', 'place m'])
             self.assertEqual([p for p in work.iterdir() if p.is_dir()], [])
             self.assertTrue(any(work.glob('*.log')))
