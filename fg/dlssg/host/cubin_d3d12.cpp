@@ -464,6 +464,8 @@ std::mutex g_viewLock;
 std::unordered_map<SIZE_T, ViewRec> g_views;
 std::unordered_map<SIZE_T, D3D12_SAMPLER_DESC> g_samplers;
 thread_local int t_fg = 0;
+thread_local bool t_skipped = false;   // a launch of this evaluate did not run (launchSkipped)
+thread_local const char* t_unusable = nullptr;   // the kernel of it that never will (unusableKernel)
 
 uint32_t findMemtype(uint32_t bits, VkMemoryPropertyFlags want)
 {
@@ -3854,14 +3856,18 @@ void launch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t b
     if (!fn.meta.ok) {
         if (!fn.warned) logf("launch of %s skipped: no translated kernel", fn.name.c_str());
         fn.warned = true;
+        t_skipped = true;
+        t_unusable = fn.name.c_str();
         return;
     }
+    // a frame that has lost a kernel runs no other: they would work on what the lost one did not write
+    if (t_skipped) return;
     if (dxLaunch(list, fn, grid, block, pbuf, psize)) return;
     uint32_t cmpSlot = 0;
     bool cmp = false;
     if (!g_dxCompare.empty() && fn.name == g_dxCompare) dxCompareBefore(list, pbuf, psize, cmpSlot, cmp);
     Batch* b = batchFor(list);
-    if (!b) return;
+    if (!b) { t_skipped = true; return; }
     if (cmp) dxCompareAfter(list, fn, grid, block, pbuf, psize, cmpSlot);
     if (g_splitLog) if (Chain* tc = findChain(nativeList(list))) tc->trace += " K:" + fn.name.substr(0, 40);
     VkCommandBuffer cmd = b->cmd;
@@ -3879,7 +3885,7 @@ void launch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t b
         if (m.t1_fixed[0] && m.t1_fixed[1] && m.t1_fixed[2]) gx = m.t1_fixed[0], gy = m.t1_fixed[1], gz = m.t1_fixed[2];
     }
     VkPipeline pipe = getPipeline(fn, k);
-    if (!pipe) return;
+    if (!pipe) { t_skipped = true; t_unusable = fn.name.c_str(); return; }
     serialize(cmd);
     uint8_t pc[kPushBytes] = {};
     if (pbuf && m.big_params) {
@@ -3892,6 +3898,7 @@ void launch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t b
         uint32_t si = 0;
         if (!g.bpMap || psize > kBpSlot || !ringTake(g.bpFree, &Exec::CmdSlots::bp, cmd, si)) {
             logf("launch of %s skipped: no big parameter slot", fn.name.c_str());
+            t_skipped = true;
             return;
         }
         memcpy(g.bpMap + (size_t)si * kBpSlot, pbuf, psize);
@@ -4775,6 +4782,7 @@ void attach(void* device)
 FgScope::FgScope(void* list) : list(list), outer(t_fg == 0)
 {
     t_fg++;
+    if (outer) t_skipped = false, t_unusable = nullptr;
     if (list && g_listHooks) {
         std::lock_guard<std::recursive_mutex> l(g_lock);
         chainFor(static_cast<List*>(list), true);
@@ -4832,6 +4840,9 @@ void noteEvalColorFormats(unsigned backbufFmt, unsigned hudlessFmt)
         }
     }
 }
+
+bool launchSkipped() { return t_skipped; }
+const char* unusableKernel() { return t_unusable; }
 
 void newFeature() { markNewFeature(); }
 
