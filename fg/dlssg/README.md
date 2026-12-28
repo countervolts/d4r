@@ -98,4 +98,5 @@ multiply-add, and it needs one). When the GPU is idle between frames it lowers i
 `scripts/build_dlssg.sh` builds the host and the layer; `scripts/package_release.sh` stages them into
 `d4r/fg/dlssg`. `harness/run.sh` runs a DLSS-G DLL on a synthetic scene without a game
 (`NVXRT_ARCH=gfx11 VKD3D_DIR=<d4r vkd3d build> harness/run.sh nvngx_dlssg.dll outdir --mfc 3`).
+`--check` prints every generated frame's hash and the longest evaluate's CPU time, `--fail-at N` makes DLSS-G refuse frame N.
 More detail: [docs/architecture.md](docs/architecture.md).
