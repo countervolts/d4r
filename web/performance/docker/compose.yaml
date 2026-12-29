@@ -1,4 +1,4 @@
-# d4r.ayois.gay. Reached through the Cloudflare tunnel only: its route points at http://localhost:8083.
+# Cloudflare tunnel route: http://localhost:8083
 name: d4r-performance
 services:
   site:
@@ -39,7 +39,6 @@ services:
 networks:
   site:
     driver_opts:
-      # answers requests, but starts no connection itself: no way out to the internet, and firewall.nft, which goes by this
-      # name, keeps it away from the server and its network
+      # no outbound connections; firewall.nft matches this bridge name
       com.docker.network.bridge.enable_ip_masquerade: "false"
       com.docker.network.bridge.name: d4r-perf0

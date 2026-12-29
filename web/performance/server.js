@@ -1,4 +1,4 @@
-// d4r.ayois.gay: takes DLSS times from d4r's plugin and shows them. Node's own modules only; no packages, no scripts in the pages.
+// d4r.ayois.gay: requests, limits and the database.
 import { createServer } from 'node:http';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -6,11 +6,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { CODE, chartsPage, choicesOf, codeOf, isId, isPossible, missingPage, privacyPage, rdnaName, readReport, readResult, reportPage, summarize, tablePage } from './lib.js';
 
-const BODY = 2048;          // bytes of a request
+const BODY = 2048;          // bytes
 const ROWS = 300;           // results per report
-const POSTS = 40, REPORTS = 5; // per address: requests in ten minutes, new reports in a day
-const TABLE_AGE = 60_000;   // ms the public table is reused
-const MEASURING = 10_000, TICKET_AGE = 180_000; // ms: a result comes at least and at most this long after its ticket
+const POSTS = 40, REPORTS = 5; // per address: requests per 10 min, new reports per day
+const TABLE_AGE = 60_000;   // ms
+const MEASURING = 10_000, TICKET_AGE = 180_000; // ms: allowed ticket age
 
 export function openDatabase(file) {
   const db = new DatabaseSync(file);
@@ -25,7 +25,7 @@ export function openDatabase(file) {
   return db;
 }
 
-// Counts per address, in memory and under a key that changes daily with the counts, so no address can be read back.
+// Hashed addresses, in memory only, reset daily.
 class Limits {
   constructor(now) { this.now = now; this.reset(); }
   reset() { this.salt = randomBytes(32); this.day = Math.floor(this.now() / 86_400_000); this.posts = new Map(); this.reports = new Map(); this.window = 0; }
@@ -49,8 +49,7 @@ class Limits {
   }
 }
 
-// The plugin gets a ticket when someone presses the button and sends it back with the result, which counts only if there was
-// time to measure it. One ticket is good for one person and one result per model. Nothing is kept until it is used.
+// One ticket: one person, one result per model.
 class Tickets {
   constructor(now) { this.now = now; this.key = randomBytes(32); this.used = new Map(); }
   sign(text) { return createHmac('sha256', this.key).update(text).digest('base64url').slice(0, 24); }
@@ -84,7 +83,7 @@ export function createSite(db, { now = Date.now } = {}) {
   const isHidden = db.prepare('SELECT 1 FROM hidden WHERE code = ?');
   const unhide = db.prepare('DELETE FROM hidden WHERE code = ?');
   let rows = [], versions = [], tables = new Map(), tableAt = -Infinity;
-  const groups = (version = '') => { // everything, or what one d4r version brought in
+  const groups = (version = '') => {
     if (now() - tableAt > TABLE_AGE) {
       rows = all.all(); tables = new Map(); tableAt = now();
       versions = [...new Set(rows.map((r) => r.build))].sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));

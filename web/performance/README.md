@@ -1,20 +1,22 @@
 # d4r.ayois.gay
 
-Takes the DLSS times people choose to share from d4r's tab in OptiScaler, and shows them: a public table per card, and a
-report page for each person. Node's own modules only, no packages, no scripts in the pages.
+A public table of the DLSS times shared from OptiScaler's D4R tab, and a report page per person. Node only, no packages.
 
-- `lib.js`: what a result may hold, the report's code, the pages. `server.js`: requests, limits, the database.
-- A result needs a ticket from `POST /api/start` that is at least 10 seconds old, a card d4r runs on, and a speed the model
-  has there (`isPossible` in `lib.js`: a new fast version or card needs a line). That stops junk, not a careful fake.
-- `docker/reports.sh list`, then `hide CODE` or `show CODE`: takes a report out of the public table, or puts it back.
-- `nvidia.json`: K, L and M per GeForce card in Performance mode, from NVIDIA's DLSS Programming Guide (address inside).
-- `gpus.json`: card names by PCI device and revision, from libdrm's `amdgpu.ids` (MIT).
-- `node --test test/` runs the tests; `node demo.js` shows the site with made-up results.
+- `lib.js`: result checks, report codes, pages. `server.js`: requests, limits, database.
+- A new card or fast version needs a line in `isPossible` (`lib.js`).
+- `docker/reports.sh list`, `hide CODE`, `show CODE`: manage the reports in the public table.
+- `nvidia.json`: times from NVIDIA's DLSS Programming Guide.
+- `gpus.json`: card names from libdrm's `amdgpu.ids` (MIT).
+- `node --test test/`: tests. `node demo.js`: the site with made-up results.
 
-Deploy: copy this folder to the server and run, in `docker/`, `docker compose up -d --build`. The results are in `data/`.
+## Deploy
 
-On the server, once: `firewall.nft` goes to `/etc/d4r-performance/` and `d4r-performance-firewall.service` to
-`/etc/systemd/system/` (enable it), which keep the container from connecting to anything. `d4r-performance-rebuild.service`
-and `.timer` go to `~/.config/systemd/user/` (enable the timer): a rebuild every Monday for Node's security fixes.
+Copy this folder to the server and run `docker compose up -d --build` in `docker/`. The results are in `data/`.
+
+Once per server:
+
+- `firewall.nft` to `/etc/d4r-performance/`
+- `d4r-performance-firewall.service` to `/etc/systemd/system/`, then enable it
+- `d4r-performance-rebuild.service` and `.timer` to `~/.config/systemd/user/`, then enable the timer
 
 Never expose a development server through the tunnel.

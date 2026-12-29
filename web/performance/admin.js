@@ -1,5 +1,4 @@
-// For the site's owner, on the server (docker/reports.sh): list [text] shows every result with its report's code, hide and
-// show take a report out of the public table and put it back. The table follows within a minute.
+// list [text] | hide CODE | show CODE, run through docker/reports.sh.
 import { openDatabase } from './server.js';
 import { gpuName } from './lib.js';
 

@@ -1,4 +1,4 @@
-// What a result may hold, who it belongs to, and the pages. No I/O here.
+// Result checks, report codes and pages.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
@@ -6,17 +6,17 @@ export const PRESETS = {
   K: 'K (DLSS 4)', M: 'M (DLSS 4.5)', L: 'L (DLSS 4.5)', E: 'E (DLSS 3)', F: 'F (DLSS 3)',
   RR_D: 'Ray Reconstruction D', RR_E: 'Ray Reconstruction E', RR_F: 'Ray Reconstruction F',
 };
-export const SLOWER_THAN_CARD = 1.25; // against the typical time of the same card,
-export const ENOUGH_PEOPLE = 5;       // once this many people make up that time
+export const SLOWER_THAN_CARD = 1.25; // times the typical time
+export const ENOUGH_PEOPLE = 5;
 const GPUS = JSON.parse(readFileSync(new URL('./gpus.json', import.meta.url), 'utf8'));
-const NVIDIA = JSON.parse(readFileSync(new URL('./nvidia.json', import.meta.url), 'utf8')); // K, L and M in Performance mode, by output size
-const STYLE = createHash('sha256').update(readFileSync(new URL('./style.css', import.meta.url))).digest('hex').slice(0, 8); // a new style is a new address
+const NVIDIA = JSON.parse(readFileSync(new URL('./nvidia.json', import.meta.url), 'utf8'));
+const STYLE = createHash('sha256').update(readFileSync(new URL('./style.css', import.meta.url))).digest('hex').slice(0, 8); // cache key
 const ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'; // no 0/o, 1/l/i
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const CODE = /^[2-9a-hjkmnp-z]{5}-[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{5}$/;
 
 export const isId = (id) => typeof id === 'string' && ID.test(id);
-// The report's address: made from the private ID, which it does not reveal. The site stores the code only.
+// Only the code is stored, never the ID.
 export function codeOf(id) {
   const hash = createHash('sha256').update('d4r-report:' + id).digest();
   const text = Array.from(hash.subarray(0, 18), (byte) => ALPHABET[byte % 31]).join('');
@@ -27,7 +27,7 @@ const whole = (v, low, high) => Number.isInteger(v) && v >= low && v <= high;
 const time = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0.02 && v <= 1000;
 const size = (v) => Array.isArray(v) && v.length === 2 && whole(v[0], 64, 16384) && whole(v[1], 64, 16384);
 const FIELDS = ['v', 'ticket', 'id', 'build', 'os', 'gpu', 'driver', 'preset', 'speed', 'render', 'output', 'frames', 'median', 'worst'];
-// A result as the plugin sends it, or null. Everything a page shows is a number or matches a narrow pattern.
+// The checked result, or null.
 export function readResult(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
   if (Object.keys(body).length !== FIELDS.length || !FIELDS.every((name) => Object.hasOwn(body, name))) return null;
@@ -43,7 +43,7 @@ export function readResult(body) {
            frames, median: round(median), worst: round(worst) };
 }
 
-// Chips amdgpu.ids does not name, or whose many revisions it names only in part.
+// Chips missing from amdgpu.ids.
 const CHIPS = {
   '1114': 'AMD Radeon 840M / 860M', '13c0': 'AMD Radeon 610M', '1435': 'Steam Deck OLED', '1506': 'AMD Radeon 610M', '150e': 'AMD Radeon 880M / 890M',
   '1586': 'AMD Radeon 8050S / 8060S', '15bf': 'AMD Radeon 740M / 760M / 780M', '15c8': 'AMD Radeon 740M', '163f': 'Steam Deck LCD', '164d': 'AMD Radeon 660M / 680M',
@@ -57,17 +57,15 @@ function knownName(pci) {
   return same.size === 1 ? [...same][0] : null;
 }
 export const gpuName = (pci) => knownName(pci) ?? `AMD GPU ${pci}`;
-// RDNA 2, 3 (with 3.5) or 4 from the PCI device, 0 for anything d4r does not run on (older cards, Instinct).
+// RDNA generation, 0 if unsupported.
 export function generation(pci) {
   const chip = parseInt(pci.slice(0, 4), 16), within = (low, high) => chip >= low && chip <= high;
   if (within(0x73a0, 0x73ff) || within(0x7420, 0x743f) || [0x13c0, 0x1435, 0x1506, 0x163f, 0x164d, 0x164e, 0x1681].includes(chip)) return 2;
   if (within(0x7440, 0x749f) || [0x1114, 0x150e, 0x1586, 0x15bf, 0x15c8, 0x1900, 0x1901, 0x1902].includes(chip)) return 3;
   return within(0x7550, 0x759f) ? 4 : 0;
 }
-// The same as people know it: RDNA 3.5 is in the newer laptop chips.
 export const rdnaName = (pci) => `RDNA ${['1114', '150e', '1586', '1902'].includes(pci.slice(0, 4)) ? '3.5' : generation(pci)}`;
-// Whether d4r can produce this result at all: a card it runs on, that system's driver, and a fast version only where a
-// model has one. Follows the engine (Model::isFast(), MModel::isFast(), rr-f-fast): a new fast version needs a line here.
+// Keep in step with the engine: Model::isFast(), MModel::isFast(), rr-f-fast.
 export function isPossible({ gpu, os, driver, preset, speed }) {
   const rdna = generation(gpu);
   if (!rdna || !knownName(gpu) || (os === 'windows' && !driver.startsWith('AMD '))) return false;
@@ -83,7 +81,7 @@ export function quality(r) {
   return `${ratio.toFixed(2)}x`;
 }
 
-// By mode, not by the exact render size: one game rounds 1440p Quality to 1705x960, another to 1706x960.
+// By mode: games round render sizes differently.
 const groupKey = (r) => [gpuName(r.gpu), r.os, r.preset, r.speed, r.ow, r.oh, quality(r)].join('|');
 const at = (sorted, share) => {
   const place = (sorted.length - 1) * share, low = Math.floor(place);
@@ -91,8 +89,7 @@ const at = (sorted, share) => {
 };
 const newer = (a, b) =>
   (a.day ?? '').localeCompare(b.day ?? '') || a.build.localeCompare(b.build, 'en', { numeric: true }) || b.median - a.median;
-// One row per card and system for each model and resolution, from the first person on: how many people, their typical time
-// (the median) and the middle half. Everyone counts once, with their newest result, whatever d4r version it came from.
+// One row per card, system, model and resolution, with each person's newest result.
 export function summarize(rows) {
   const groups = new Map();
   for (const row of rows) {
@@ -108,10 +105,9 @@ export function summarize(rows) {
   return groups;
 }
 
-// A person's own rows, with the typical time of the same card and what looks wrong.
 export function readReport(rows, groups) {
   return rows.map((row) => {
-    const { people = 0, typical: usual } = groups.get(groupKey(row)) ?? {}, typical = people > 1 ? usual : null; // alone, it would be their own time
+    const { people = 0, typical: usual } = groups.get(groupKey(row)) ?? {}, typical = people > 1 ? usual : null;
     const notes = typical && people >= ENOUGH_PEOPLE && row.median > typical * SLOWER_THAN_CARD ? ['slower-than-card'] : [];
     return { ...row, name: gpuName(row.gpu), people, typical, notes };
   });
@@ -144,7 +140,7 @@ ${main}
 </html>
 `;
 }
-// A menu of links, without a script: picking one opens the page with that filter and the others as they are.
+// A menu of links, no script.
 function menu(path, label, name, values, filters, all = [['', 'All']]) {
   const chosen = filters[name], link = (value) => {
     const query = new URLSearchParams(Object.entries({ ...filters, [name]: value }).filter(([, v]) => v)).toString();
@@ -155,7 +151,7 @@ function menu(path, label, name, values, filters, all = [['', 'All']]) {
   return `<div class="menu"><span>${label}</span><details name="filter"><summary aria-label="${label}: ${escape(shown)}"><b>${escape(shown)}</b></summary><ul>${items.join('')}</ul></details></div>`;
 }
 
-// One bar per card for one model, output size and mode, fastest first. NVIDIA's own times exist in Performance mode only.
+// NVIDIA's times are for Performance mode only.
 const sizeOf = (g) => `${g.ow}x${g.oh}`;
 const area = (size) => size.split('x').reduce((a, b) => a * b, 1);
 export function choicesOf(all) {
@@ -177,12 +173,12 @@ export function chartBars(all, { os, rdna, gpu, model, res, mode }) {
 }
 function chart(found) {
   const { bars, radeon, nvidia } = found, most = Math.max(...bars.map((b) => b.time));
-  const row = (b) => { // the widths are SVG attributes, as the page allows no inline style; the second rect squares the start
+  const row = (b) => { // SVG widths: the CSP blocks inline styles
     const width = `${(100 * b.time / most).toFixed(2)}%`, who = b.nvidia ? 'NVIDIA' : `${b.more}, ${b.people} ${b.people === 1 ? 'person' : 'people'}`;
     return `<li class="${b.nvidia ? 'nvidia' : 'amd'}" title="${escape(`${b.name}: ${ms(b.time)} (${who})`)}"><span>${escape(b.name)}${b.nvidia ? '' : ` <small>${escape(b.more)}</small>`}</span><svg height="16" aria-hidden="true"><rect width="${width}" height="16" rx="4"/><rect width="4" height="16"/></svg><b>${ms(b.time)}</b></li>`;
   };
   const notes = [radeon ? '' : 'No Radeon times for this yet.',
-    nvidia ? `NVIDIA: from its <a href="${NVIDIA.source}">DLSS guide</a>, measured outside a game.` : found.mode === 'Performance' ? 'NVIDIA has no times for this resolution.' : 'NVIDIA only publishes Performance mode.'].filter(Boolean);
+    nvidia ? `NVIDIA: from its <a href="${NVIDIA.source}">DLSS guide</a>, not in game.` : found.mode === 'Performance' ? 'NVIDIA has no times for this resolution.' : 'NVIDIA only publishes Performance mode.'].filter(Boolean);
   return `<section><h2>${escape(PRESETS[found.preset])}, ${escape(found.size.replace('x', '×'))}, ${escape(found.mode)}</h2>
 ${bars.length ? `${radeon && nvidia ? '<p class="legend"><i class="amd"></i>AMD with d4r <i class="nvidia"></i>NVIDIA</p>\n' : ''}<ol class="bars">\n${bars.map(row).join('\n')}\n</ol>` : ''}
 <p class="small">${notes.join(' ')}</p></section>`;
@@ -197,7 +193,7 @@ const cardMenus = (path, all, versions, filters) => {
 const modelMenus = (path, choices, filters, any) => menu(path, 'Model', 'model', choices.model.map((p) => [p, PRESETS[p]]), filters, any) +
   menu(path, 'Resolution', 'res', choices.res.map((r) => [r, r.replace('x', '×')]), filters, any) + menu(path, 'Mode', 'mode', choices.mode.map((m) => [m, m]), filters, any);
 
-// groups: everything, for the menus; shown: the same from one d4r version, when the filter names one
+// groups: all, for the menus; shown: the chosen d4r version
 export function chartsPage(groups, filters, versions = [], shown = groups) {
   const all = [...groups.values()], choices = choicesOf(all), found = chartBars([...shown.values()], filters);
   return page('d4r charts', `<h1>DLSS times by card</h1>
@@ -235,7 +231,7 @@ export function reportPage(code, lines, hidden = false) {
   const notes = sorted.flatMap((line) => line.notes.map((note) => `<li>${NOTES[note](line)}</li>`));
   const versions = [...new Set(sorted.map((l) => l.build))];
   return page(`Report ${code}`, `<h1>Report <code>${code}</code></h1>
-<p class="lead">Only people with this link can see this. Lower is better.</p>
+<p class="lead">Only visible with this link. Lower is better.</p>
 ${hidden ? '<p><strong>Hidden from the public table.</strong> Wrong? Say so on <a href="https://github.com/countervolts/d4r/issues">GitHub</a>.</p>\n' : ''}${notes.length ? `<ul class="notes">${notes.join('')}</ul>` : ''}
 ${versions.map((build) => { const own = sorted.filter((l) => l.build === build); return `<h2>d4r ${escape(build)}</h2>
 <div class="wide"><table>
@@ -243,7 +239,7 @@ ${versions.map((build) => { const own = sorted.filter((l) => l.build === build);
 <tbody>
 ${own.map((l) => `<tr><td>${escape(l.name)} <small>${osName[l.os]}, ${escape(l.driver)}</small></td><td>${model(l)}</td><td>${resolution(l)}</td><td class="n strong">${ms(l.median)}</td><td class="n">${ms(l.worst)}</td><td class="n">${ms(l.typical)}</td></tr>`).join('\n')}
 </tbody></table></div>`; }).join('\n')}
-<p class="small">Same card: the typical time of everyone with this card, system, model and resolution.</p>`, { hidden: true });
+<p class="small">Same card: typical time for this card, system, model and resolution.</p>`, { hidden: true });
 }
 export const missingPage = () => page('No report', `<h1>No report here</h1>
 <p>Just shared? Reload in 15 seconds.</p>`, { hidden: true });
@@ -257,7 +253,7 @@ export const privacyPage = () => page('What is stored', `<h1>What is stored</h1>
 </ul>
 <p>Not the game, your name, files, serial numbers or IP address.</p>
 <h2>Your ID</h2>
-<p>A random ID is made on your PC the first time you share, and sent with each result. The site only keeps the report code made from it. The link to your report can't delete anything.</p>
+<p>A random ID made on your PC, sent with each result. Only the report code made from it is stored.</p>
 <h2>IP addresses</h2>
 <p>Kept scrambled in memory for up to a day to stop spam, never saved. Cloudflare sees them too.</p>
 <h2>Deleting</h2>

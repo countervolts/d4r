@@ -1,7 +1,5 @@
-# The d4r.ayois.gay container may answer, but not connect to anything: not to this server, its network or other containers.
-# Matches only the container's own bridge (compose.yaml). Loaded at boot by d4r-performance-firewall.service.
-# An answer comes from the site's port and is not the packet that opens a connection. Written without connection tracking
-# ("ct state"), whose module cannot load between a kernel update and the restart.
+# The container may answer, but not open connections. Matches the bridge name in compose.yaml.
+# No "ct state": its module cannot load between a kernel update and the restart.
 table inet d4r_performance
 delete table inet d4r_performance
 table inet d4r_performance {

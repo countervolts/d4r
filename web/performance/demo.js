@@ -1,4 +1,4 @@
-// The site with made-up results in memory, to look at the pages: node demo.js, then open the printed addresses.
+// The site with made-up results: node demo.js
 import { randomUUID } from 'node:crypto';
 import { codeOf } from './lib.js';
 import { createSite, openDatabase } from './server.js';

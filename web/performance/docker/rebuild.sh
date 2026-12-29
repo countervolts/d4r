@@ -1,6 +1,5 @@
 #!/bin/sh
-# Weekly: rebuilds the site on the newest Node 24 image, for its security fixes. If the new one does not answer, the
-# previous one comes back. Touches only this site's container and images. FORCE=1 restarts it even when nothing is new.
+# Weekly rebuild on the newest Node 24 image; goes back if the new one does not answer. FORCE=1 always restarts.
 set -eu
 cd "$(dirname "$0")"
 URL=${URL:-http://127.0.0.1:8083/}
@@ -22,7 +21,6 @@ if [ "$new" = "$old" ] && [ "${FORCE:-0}" != 1 ]; then echo 'nothing new'; exit 
 docker compose up -d --no-build --force-recreate
 if answers; then
     echo "now running $(docker exec d4r-performance node --version)"
-    # the image before the previous one: this site's own, and in use nowhere
     if [ -n "$older" ] && [ "$older" != "$old" ] && [ "$older" != "$new" ]; then docker image rm "$older" >/dev/null 2>&1 || true; fi
     exit 0
 fi
