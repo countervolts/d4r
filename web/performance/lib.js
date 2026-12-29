@@ -15,6 +15,8 @@ const ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'; // no 0/o, 1/l/i
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const CODE = /^[2-9a-hjkmnp-z]{5}-[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{5}$/;
 
+const inOrder = new Intl.Collator('en', { numeric: true }).compare; // shared: slow to create
+
 export const isId = (id) => typeof id === 'string' && ID.test(id);
 // Only the code is stored, never the ID.
 export function codeOf(id) {
@@ -74,9 +76,11 @@ export function isPossible({ gpu, os, driver, preset, speed }) {
   if (preset === 'M' || preset === 'L') return rdna === 4 || (os === 'windows' && rdna === 3);
   return false;
 }
+const MODES = { DLAA: 1, Quality: 1.5, Balanced: 1.724, Performance: 2, 'Ultra Performance': 3 };
+const scaleOf = (mode) => MODES[mode] ?? parseFloat(mode); // for sorting
 export function quality(r) {
   const ratio = r.ow / r.rw;
-  for (const [name, want] of [['DLAA', 1], ['Quality', 1.5], ['Balanced', 1.724], ['Performance', 2], ['Ultra Performance', 3]])
+  for (const [name, want] of Object.entries(MODES))
     if (Math.abs(ratio - want) < 0.02 * want) return name;
   return `${ratio.toFixed(2)}x`;
 }
@@ -88,7 +92,7 @@ const at = (sorted, share) => {
   return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (place - low);
 };
 const newer = (a, b) =>
-  (a.day ?? '').localeCompare(b.day ?? '') || a.build.localeCompare(b.build, 'en', { numeric: true }) || b.median - a.median;
+  (a.day ?? '').localeCompare(b.day ?? '') || inOrder(a.build, b.build) || b.median - a.median;
 // One row per card, system, model and resolution, with each person's newest result.
 export function summarize(rows) {
   const groups = new Map();
@@ -117,8 +121,12 @@ export function readReport(rows, groups) {
 const escape = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const ms = (v) => (v == null ? '–' : `${v.toFixed(2)} ms`);
 const osName = { linux: 'Linux', windows: 'Windows' };
-const model = (r) => escape(PRESETS[r.preset]) + (r.speed === 'fast' ? ' <small>fast</small>' : '');
+const short = (name) => name.replace('AMD Radeon ', '').replace(/ Graphics$/, '');
 const resolution = (r) => `${r.ow}×${r.oh} <small>${escape(quality(r))}, from ${r.rw}×${r.rh}</small>`;
+const model = (preset, speed) => {
+  const [, name, more] = PRESETS[preset].match(/^(\w) \((.+)\)$/) ?? [, preset.replace('_', ' '), 'Ray Reconstruction'];
+  return `${name} <small>${more}${speed === 'fast' ? ', fast' : ''}</small>`;
+};
 
 function page(title, main, { hidden = false } = {}) {
   return `<!doctype html>
@@ -140,26 +148,36 @@ ${main}
 </html>
 `;
 }
+// The page with some filters changed.
+const address = (path, filters, change) => {
+  const query = new URLSearchParams(Object.entries({ ...filters, ...change }).filter(([, v]) => v)).toString();
+  return escape(query ? `${path}?${query}` : path);
+};
 // A menu of links, no script.
 function menu(path, label, name, values, filters, all = [['', 'All']]) {
-  const chosen = filters[name], link = (value) => {
-    const query = new URLSearchParams(Object.entries({ ...filters, [name]: value }).filter(([, v]) => v)).toString();
-    return escape(query ? `${path}?${query}` : path);
-  };
-  const items = [...all, ...values].map(([value, text]) => `<li><a href="${link(value)}"${value === chosen ? ' aria-current="true"' : ''}>${escape(text)}</a></li>`);
-  const shown = values.find(([value]) => value === chosen)?.[1] ?? 'All';
-  return `<div class="menu"><span>${label}</span><details name="filter"><summary aria-label="${label}: ${escape(shown)}"><b>${escape(shown)}</b></summary><ul>${items.join('')}</ul></details></div>`;
+  const chosen = filters[name], shown = values.find(([value]) => value === chosen)?.[1];
+  const items = [...all, ...values].map(([value, text]) => `<li><a href="${address(path, filters, { [name]: value })}"${value === chosen ? ' aria-current="true"' : ''}>${escape(text)}</a></li>`);
+  return `<div class="menu"><details name="filter"><summary><b><span>${label}</span>${shown ? ` ${escape(shown)}` : ''}</b></summary><ul>${items.join('')}</ul></details></div>`;
 }
+const newestCardsFirst = (a, b) => rdnaName(b.gpu).localeCompare(rdnaName(a.gpu)) || inOrder(a.name, b.name);
+const generationPicker = (all, filters) => `<p class="cards">${['', ...[...new Set(all.map((g) => rdnaName(g.gpu)))].sort().reverse()].map((rdna) =>
+  `<a href="${address('/', filters, { rdna })}"${filters.rdna === rdna ? ' aria-current="true"' : ''}>${rdna || 'All cards'}</a>`).join('')}</p>`;
 
 // NVIDIA's times are for Performance mode only.
 const sizeOf = (g) => `${g.ow}x${g.oh}`;
 const area = (size) => size.split('x').reduce((a, b) => a * b, 1);
+const isCommon = (size) => NVIDIA.outputs.includes(size);
+function mostSharedSizes(groups) {
+  const people = new Map();
+  for (const g of groups) people.set(sizeOf(g), (people.get(sizeOf(g)) ?? 0) + g.people);
+  return [...people.keys()].sort((a, b) => people.get(b) - people.get(a) || isCommon(b) - isCommon(a) || area(a) - area(b));
+}
 export function choicesOf(all) {
-  const modes = ['DLAA', 'Quality', 'Balanced', 'Performance', 'Ultra Performance'], found = (get, more) => [...new Set([...all.map(get), ...more])];
+  const found = (get, more) => [...new Set([...all.map(get), ...more])];
   return {
     model: Object.keys(PRESETS).filter((p) => ['K', 'M', 'L'].includes(p) || all.some((g) => g.preset === p)),
     res: found(sizeOf, NVIDIA.outputs).sort((a, b) => area(a) - area(b)),
-    mode: found(quality, ['Performance']).sort((a, b) => modes.indexOf(a) - modes.indexOf(b) || a.localeCompare(b)),
+    mode: found(quality, ['Performance']).sort((a, b) => scaleOf(a) - scaleOf(b)),
   };
 }
 export function chartBars(all, { os, rdna, gpu, model, res, mode }) {
@@ -167,56 +185,127 @@ export function chartBars(all, { os, rdna, gpu, model, res, mode }) {
   const cards = all.filter((g) => g.preset === preset && quality(g) === wanted && (!os || g.os === os) && (!rdna || rdnaName(g.gpu) === rdna) && (!gpu || g.name === gpu));
   const people = (size) => cards.filter((g) => sizeOf(g) === size).reduce((sum, g) => sum + g.people, 0);
   const size = res || NVIDIA.outputs.reduce((best, next) => (people(next) > people(best) ? next : best), '2560x1440'), at = NVIDIA.outputs.indexOf(size);
-  const radeon = cards.filter((g) => sizeOf(g) === size).map((g) => ({ name: g.name.replace('AMD Radeon ', ''), more: osName[g.os] + (g.speed === 'fast' ? ', fast' : ''), time: g.typical, people: g.people }));
+  const radeon = cards.filter((g) => sizeOf(g) === size).map((g) => ({ name: short(g.name), more: osName[g.os] + (g.speed === 'fast' ? ', fast' : ''), os: osName[g.os], speed: g.speed, time: g.typical, people: g.people }));
   const nvidia = wanted === 'Performance' && at >= 0 ? Object.entries(NVIDIA.cards).map(([name, times]) => ({ name, time: times[preset][at], nvidia: true })) : [];
   return { preset, size, mode: wanted, radeon: radeon.length, nvidia: nvidia.length, bars: [...radeon, ...nvidia].sort((a, b) => a.time - b.time) };
 }
-function chart(found) {
-  const { bars, radeon, nvidia } = found, most = Math.max(...bars.map((b) => b.time));
-  const row = (b) => { // SVG widths: the CSP blocks inline styles
-    const width = `${(100 * b.time / most).toFixed(2)}%`, who = b.nvidia ? 'NVIDIA' : `${b.more}, ${b.people} ${b.people === 1 ? 'person' : 'people'}`;
-    return `<li class="${b.nvidia ? 'nvidia' : 'amd'}" title="${escape(`${b.name}: ${ms(b.time)} (${who})`)}"><span>${escape(b.name)}${b.nvidia ? '' : ` <small>${escape(b.more)}</small>`}</span><svg height="16" aria-hidden="true"><rect width="${width}" height="16" rx="4"/><rect width="4" height="16"/></svg><b>${ms(b.time)}</b></li>`;
+const CARDS = 20; // Radeon cards before "Show all"
+const COMPARED = ['K', 'M', 'L'];
+// One row per card and system, a column per model, one scale.
+function chart(found, everything, link) {
+  const cards = new Map(), middle = {}, { size, mode } = found.K;
+  for (const p of COMPARED) {
+    middle[p] = found[p].bars[found[p].bars.length >> 1]?.time;
+    for (const b of found[p].bars) {
+      if (!cards.has(b.name)) cards.set(b.name, { name: b.name, nvidia: b.nvidia, people: 0, best: {}, systems: new Map() });
+      const card = cards.get(b.name), system = b.os ?? '';
+      card.people += b.people ?? 0; card.best[p] ??= b.time;
+      if (!card.systems.has(system)) card.systems.set(system, {});
+      const times = card.systems.get(system), other = times[p]; // exact or fast, the most shared
+      if (!other || b.people > other.people || (b.people === other.people && b.speed === 'exact')) times[p] = b;
+    }
+  }
+  // Cards can lack a model, so sort by the average time relative to each model's median.
+  const speed = (card) => { const own = Object.entries(card.best).map(([p, time]) => time / middle[p]); return own.reduce((x, y) => x + y, 0) / own.length; };
+  const radeon = [...cards.values()].filter((c) => !c.nvidia), shared = new Set(radeon.toSorted((x, y) => y.people - x.people).slice(0, everything ? undefined : CARDS));
+  const shown = [...cards.values()].filter((c) => c.nvidia || shared.has(c)).sort((x, y) => speed(x) - speed(y));
+  const most = Math.max(...shown.flatMap((c) => [...c.systems.values()].flatMap((times) => Object.values(times).map((b) => b.time))));
+  const cell = (p, b) => { // SVG widths: the CSP blocks inline styles
+    if (!b) return `<td class="${p}"><i>–</i></td>`;
+    const who = b.nvidia ? 'NVIDIA' : `${b.more}, ${b.people} ${b.people === 1 ? 'person' : 'people'}`;
+    return `<td class="${p}"><span title="${escape(`${b.name}, ${p}: ${ms(b.time)} (${who})`)}"><svg width="${(100 * b.time / most).toFixed(2)}%" aria-hidden="true"></svg><b>${b.time.toFixed(2)}</b>${b.speed === 'fast' ? ' <small>fast</small>' : ''}</span></td>`;
   };
-  const notes = [radeon ? '' : 'No Radeon times for this yet.',
-    nvidia ? `NVIDIA: from its <a href="${NVIDIA.source}">DLSS guide</a>, not in game.` : found.mode === 'Performance' ? 'NVIDIA has no times for this resolution.' : 'NVIDIA only publishes Performance mode.'].filter(Boolean);
-  return `<section><h2>${escape(PRESETS[found.preset])}, ${escape(found.size.replace('x', '×'))}, ${escape(found.mode)}</h2>
-${bars.length ? `${radeon && nvidia ? '<p class="legend"><i class="amd"></i>AMD with d4r <i class="nvidia"></i>NVIDIA</p>\n' : ''}<ol class="bars">\n${bars.map(row).join('\n')}\n</ol>` : ''}
-<p class="small">${notes.join(' ')}</p></section>`;
+  const rows = (c) => [...c.systems].sort(([x], [y]) => x.localeCompare(y)).map(([system, times], i) =>
+    `<tr>${i ? '' : `<th scope="rowgroup" rowspan="${c.systems.size}">${escape(c.name)}</th>`}<th scope="row">${system}</th>${COMPARED.map((p) => cell(p, times[p])).join('')}</tr>`).join('\n');
+  const notes = [radeon.length ? '' : 'No Radeon times for this yet.',
+    found.K.nvidia ? `NVIDIA: from its <a href="${NVIDIA.source}">DLSS guide</a>, not in game.` : mode === 'Performance' ? 'NVIDIA has no times for this resolution.' : 'NVIDIA only publishes Performance mode.'].filter(Boolean);
+  return `<section class="chart pick-${found.picked}"><h2>${escape(size.replace('x', '×'))}, ${escape(mode)}</h2>
+<p class="small">GPU time per frame in ms. Lower is better.</p>
+${shown.length ? `${radeon.length && found.K.nvidia ? '<p class="legend"><i class="amd"></i>AMD with d4r <i class="nvidia"></i>NVIDIA</p>\n' : ''}<table class="compare">
+<thead><tr><th><span class="unseen">Card</span></th><th><span class="unseen">System</span></th>${COMPARED.map((p) => `<th scope="col" class="${p}">${model(p)}</th>`).join('')}</tr></thead>
+${shown.map((c) => `<tbody class="${c.nvidia ? 'nvidia' : 'amd'}">${rows(c)}</tbody>`).join('\n')}
+</table>` : ''}
+${radeon.length > shared.size ? `<p><a href="${link}">Show all ${radeon.length} Radeon cards</a></p>\n` : ''}<p class="small">${notes.join(' ')}</p></section>`;
 }
 
-const cardMenus = (path, all, versions, filters) => {
-  const cards = [...new Set(all.map((g) => g.name))].sort((a, b) => a.localeCompare(b, 'en', { numeric: true })), generations = [...new Set(all.map((g) => rdnaName(g.gpu)))].sort();
-  return menu(path, 'System', 'os', Object.keys(osName).filter((name) => all.some((g) => g.os === name)).map((name) => [name, osName[name]]), filters) +
-    menu(path, 'Generation', 'rdna', generations.map((g) => [g, g]), filters) + menu(path, 'Card', 'gpu', cards.map((c) => [c, c.replace('AMD Radeon ', '')]), filters) +
-    menu(path, 'd4r version', 'd4r', versions.map((v) => [v, v]), filters);
-};
-const modelMenus = (path, choices, filters, any) => menu(path, 'Model', 'model', choices.model.map((p) => [p, PRESETS[p]]), filters, any) +
-  menu(path, 'Resolution', 'res', choices.res.map((r) => [r, r.replace('x', '×')]), filters, any) + menu(path, 'Mode', 'mode', choices.mode.map((m) => [m, m]), filters, any);
+const systemMenu = (path, all, filters) => menu(path, 'System', 'os', Object.keys(osName).filter((name) => all.some((g) => g.os === name)).map((name) => [name, osName[name]]), filters);
+const versionMenu = (path, versions, filters) => menu(path, 'd4r version', 'd4r', versions.map((v) => [v, v]), filters);
+const generationMenu = (path, all, filters) => menu(path, 'Generation', 'rdna', [...new Set(all.map((g) => rdnaName(g.gpu)))].sort().map((g) => [g, g]), filters);
+const cardMenu = (path, all, filters) => menu(path, 'Card', 'gpu', [...new Set(all.map((g) => g.name))].sort((a, b) => inOrder(a, b)).map((c) => [c, short(c)]), filters);
+// Menus list the most shared sizes and the named modes.
+const SIZES_IN_MENU = 10;
+function usual(all, choices, filters) {
+  const sizes = new Set([...NVIDIA.outputs, ...mostSharedSizes(all).slice(0, SIZES_IN_MENU), filters.res]);
+  return { ...choices, res: choices.res.filter((size) => sizes.has(size)), mode: choices.mode.filter((mode) => Object.hasOwn(MODES, mode) || mode === filters.mode) };
+}
+const modelMenu = (path, choices, filters) => menu(path, 'Model', 'model', choices.model.map((p) => [p, PRESETS[p]]), filters);
+const settingMenus = (path, choices, filters, any) => menu(path, 'Resolution', 'res', choices.res.map((r) => [r, r.replace('x', '×')]), filters, any) + menu(path, 'Mode', 'mode', choices.mode.map((m) => [m, m]), filters, any);
 
 // groups: all, for the menus; shown: the chosen d4r version
 export function chartsPage(groups, filters, versions = [], shown = groups) {
-  const all = [...groups.values()], choices = choicesOf(all), found = chartBars([...shown.values()], filters);
+  const all = [...groups.values()], some = [...shown.values()], each = (res) => Object.fromEntries(COMPARED.map((p) => [p, chartBars(some, { ...filters, model: p, res })]));
+  const people = (res) => Object.values(each(res)).flatMap((f) => f.bars).reduce((sum, b) => sum + (b.people ?? 0), 0);
+  const size = filters.res || NVIDIA.outputs.map((res) => [res, people(res)]).reduce((best, next) => (next[1] > best[1] ? next : best), ['2560x1440', 0])[0];
+  const found = { ...each(size), picked: filters.model || 'K' }, picked = { ...filters, model: found.picked, res: size, mode: found.K.mode };
   return page('d4r charts', `<h1>DLSS times by card</h1>
-<p class="lead">GPU time per frame. Lower is better.</p>
-<div class="menus">${modelMenus('/charts', { ...choices, model: ['K', 'M', 'L'] }, { ...filters, model: found.preset, res: found.size, mode: found.mode }, [])}${cardMenus('/charts', all, versions, filters)}</div>
-${chart(found)}`);
+<div class="menus">${settingMenus('/charts', usual(all, choicesOf(all), picked), picked, [])}${systemMenu('/charts', all, filters)}${generationMenu('/charts', all, filters)}${cardMenu('/charts', all, filters)}${versionMenu('/charts', versions, filters)}</div>
+<p class="cards models">${COMPARED.map((p) => `<a href="${address('/charts', picked, { model: p })}"${p === found.picked ? ' aria-current="true"' : ''}>${escape(PRESETS[p])}</a>`).join('')}</p>
+${chart(found, filters.all, address('/charts', filters, { all: '1' }))}`);
+}
+// A row per card, resolution, mode and system, with its times by model.
+function settingsOf(groups) {
+  const rows = new Map();
+  for (const g of [...groups].sort((a, b) => newestCardsFirst(a, b) || a.ow * a.oh - b.ow * b.oh || a.ow - b.ow || scaleOf(quality(a)) - scaleOf(quality(b)) || a.os.localeCompare(b.os))) {
+    const key = [g.name, g.ow, g.oh, quality(g), g.os].join('|');
+    if (!rows.has(key)) rows.set(key, { ...g, mode: quality(g), people: 0, times: [] });
+    rows.get(key).times.push(g); rows.get(key).people += g.people;
+  }
+  return [...rows.values()];
+}
+const isNamed = (r) => Object.hasOwn(MODES, r.mode);
+const mostShared = (a, b) => b.people - a.people || b.times.length - a.times.length || isNamed(b) - isNamed(a) || isCommon(sizeOf(b)) - isCommon(sizeOf(a));
+function table(rows, presets, filters) {
+  const alone = filters.gpu !== '';
+  const time = (g, both) => {
+    const notes = [both || g.speed === 'fast' ? g.speed : '', alone && g.people > 1 ? `${g.low.toFixed(2)}–${g.high.toFixed(2)}` : '', alone && g.people > 1 ? `${g.people}\u00a0people` : ''].filter(Boolean);
+    return `<span><b>${g.typical.toFixed(2)}</b>${notes.length ? ` <small>${notes.join(', ')}</small>` : ''}</span>`;
+  };
+  // all cards: exact or fast, the most shared
+  const cell = (found, times = alone ? found : found.sort((a, b) => b.people - a.people || a.speed.localeCompare(b.speed)).slice(0, 1)) => `<td>${times.length ? times.sort((a, b) => a.speed.localeCompare(b.speed)).map((g) => time(g, times.length > 1)).join('') : '<i>–</i>'}</td>`;
+  const line = (r, i, list) => { // same-size, same-mode: hidden repeats on a card's page
+    const before = alone && list[i - 1], sameSize = before && sizeOf(before) === sizeOf(r), sameMode = sameSize && before.mode === r.mode;
+    const name = alone ? '' : `<a href="${address('/', filters, { gpu: r.name, rdna: '' })}">${escape(short(r.name))}</a> `;
+    return `<tr${sameMode ? ' class="same-mode"' : sameSize ? ' class="same-size"' : ''}><th scope="row"><div class="setting">${name}<span>${r.ow}×${r.oh}</span> <span>${escape(r.mode)}${alone ? ` <small>from ${r.rw}×${r.rh}</small>` : ''}</span> <span>${osName[r.os]}</span></div></th>${presets.map((p) => cell(r.times.filter((g) => g.preset === p))).join('')}</tr>`;
+  };
+  const parts = alone ? [['', rows]] : [...Map.groupBy(rows, (r) => rdnaName(r.gpu))];
+  return `<div${presets.length > 4 ? ' class="many"' : ''}><table class="times ${alone ? 'alone' : 'cards-table'}">
+<thead><tr><th><span class="unseen">Setting</span></th>${presets.map((p) => `<th scope="col">${model(p)}</th>`).join('')}</tr></thead>
+${parts.map(([rdna, own]) => `<tbody>
+${alone ? '' : `<tr class="part"><th colspan="${presets.length + 1}" scope="rowgroup">${rdna}</th></tr>\n`}${own.map(line).join('\n')}
+</tbody>`).join('\n')}
+</table></div>`;
+}
+// All cards: the most shared setting of each. One card: the most shared sizes, the rest folded.
+const FOLD_FROM = 12, SIZES = 4;
+function times(groups, filters) {
+  const presets = Object.keys(PRESETS).filter((p) => groups.some((g) => g.preset === p)), rows = settingsOf(groups);
+  if (!filters.gpu) return table([...Map.groupBy(rows, (r) => r.name).values()].map((own) => own.toSorted(mostShared)[0]), presets, filters);
+  const sizes = new Set(mostSharedSizes(groups).slice(0, SIZES)), usualRows = rows.filter((r) => sizes.has(sizeOf(r)) && isNamed(r));
+  if (rows.length <= FOLD_FROM || usualRows.length === 0 || usualRows.length === rows.length) return table(rows, presets, filters);
+  const rest = rows.filter((r) => !usualRows.includes(r));
+  return `${table(usualRows, presets, filters)}
+<details class="rest"><summary>${rest.length} less common ${rest.length === 1 ? 'setting' : 'settings'}</summary>${table(rest, presets, filters)}</details>`;
 }
 export function tablePage(groups, filters, versions = [], shown = groups) {
-  const all = [...groups.values()], { os, rdna, gpu, model: preset, res, mode } = filters, order = Object.keys(PRESETS), choices = choicesOf(all);
-  const rows = [...shown.values()].filter((g) => (!os || g.os === os) && (!rdna || rdnaName(g.gpu) === rdna) && (!gpu || g.name === gpu) && (!preset || g.preset === preset) &&
-    (!res || sizeOf(g) === res) && (!mode || quality(g) === mode)).sort((a, b) =>
-    a.name.localeCompare(b.name, 'en', { numeric: true }) || a.os.localeCompare(b.os) || order.indexOf(a.preset) - order.indexOf(b.preset) ||
-    a.speed.localeCompare(b.speed) || a.ow * a.oh - b.ow * b.oh || b.rw - a.rw);
-  const body = rows.length === 0
-    ? `<p class="empty">${all.length === 0 ? 'Nobody has shared their times yet.' : 'Nothing matches.'}</p>`
-    : `<div class="wide"><table>
-<thead><tr><th>Card</th><th>Model</th><th>Resolution</th><th class="n">Typical</th><th class="n">Middle half</th><th class="n">People</th></tr></thead>
-<tbody>
-${rows.map((g) => `<tr><td>${escape(g.name)} <small>${osName[g.os]}</small></td><td>${model(g)}</td><td>${resolution(g)}</td><td class="n strong">${ms(g.typical)}</td><td class="n">${g.people > 1 ? `${g.low.toFixed(2)}–${g.high.toFixed(2)}` : '–'}</td><td class="n">${g.people}</td></tr>`).join('\n')}
-</tbody></table></div>`;
-  return page('d4r performance', `<h1>DLSS times on Radeon</h1>
-<p class="lead">GPU time per frame. Lower is better.</p>
-${all.length === 0 ? '' : `<div class="menus">${cardMenus('/', all, versions, filters)}${modelMenus('/', choices, filters)}</div>`}
+  const all = [...groups.values()], { os, rdna, gpu, model: preset, res, mode } = filters;
+  const found = [...shown.values()].filter((g) => (!os || g.os === os) && (!rdna || rdnaName(g.gpu) === rdna) && (!gpu || g.name === gpu) && (!preset || g.preset === preset) &&
+    (!res || sizeOf(g) === res) && (!mode || quality(g) === mode));
+  const body = all.length === 0 ? '<p class="empty">Nobody has shared their times yet.</p>' : found.length === 0 ? '<p class="empty">Nothing matches. <a href="/">Show everything</a></p>' : times(found, filters);
+  const more = gpu ? (found.some((g) => g.people > 1) ? ' With several people it is the median and the middle half.' : '') : ' Each card shows its most shared setting. Pick a card for the rest.';
+  return page(gpu ? `${short(gpu)}: d4r performance` : 'd4r performance', `${gpu ? `<p class="back"><a href="${address('/', filters, { gpu: '' })}">All cards</a></p>\n` : ''}<h1>DLSS times on ${escape(gpu ? short(gpu) : 'Radeon')}</h1>
+<p class="lead">GPU time per frame in ms. Lower is better.${more}</p>
+${all.length === 0 ? '' : `${gpu ? '' : generationPicker(all, filters)}
+<div class="menus">${cardMenu('/', rdna ? all.filter((g) => rdnaName(g.gpu) === rdna) : all, filters)}${modelMenu('/', choicesOf(all), filters)}${settingMenus('/', usual(all, choicesOf(all), filters), filters)}${systemMenu('/', all, filters)}${versionMenu('/', versions, filters)}</div>`}
 ${body}
 <h2>Add yours</h2>
 <p>Press “Share my DLSS times” in OptiScaler's D4R tab. Needs the next d4r version.</p>`);
@@ -226,19 +315,19 @@ const NOTES = {
   'slower-than-card': (l) => `<strong>${escape(PRESETS[l.preset])} is slower than usual for this card:</strong> ${ms(l.median)}, typically ${ms(l.typical)}.`,
 };
 export function reportPage(code, lines, hidden = false) {
-  const sorted = [...lines].sort((a, b) => b.build.localeCompare(a.build, 'en', { numeric: true }) ||
+  const sorted = [...lines].sort((a, b) => inOrder(b.build, a.build) ||
     Object.keys(PRESETS).indexOf(a.preset) - Object.keys(PRESETS).indexOf(b.preset) || a.ow * a.oh - b.ow * b.oh || b.rw - a.rw);
   const notes = sorted.flatMap((line) => line.notes.map((note) => `<li>${NOTES[note](line)}</li>`));
-  const versions = [...new Set(sorted.map((l) => l.build))];
+  const parts = Map.groupBy(sorted, (l) => [l.build, l.name, l.os, l.driver].join('|'));
   return page(`Report ${code}`, `<h1>Report <code>${code}</code></h1>
-<p class="lead">Only visible with this link. Lower is better.</p>
+<p class="lead">Only visible with this link. Times in ms, lower is better.</p>
 ${hidden ? '<p><strong>Hidden from the public table.</strong> Wrong? Say so on <a href="https://github.com/countervolts/d4r/issues">GitHub</a>.</p>\n' : ''}${notes.length ? `<ul class="notes">${notes.join('')}</ul>` : ''}
-${versions.map((build) => { const own = sorted.filter((l) => l.build === build); return `<h2>d4r ${escape(build)}</h2>
-<div class="wide"><table>
-<thead><tr><th>Card and driver</th><th>Model</th><th>Resolution</th><th class="n">Time</th><th class="n">Worst 1%</th><th class="n">Same card</th></tr></thead>
+${[...parts.values()].map((own) => `<h2>${escape(short(own[0].name))} <small>d4r ${escape(own[0].build)}, ${osName[own[0].os]}, ${escape(own[0].driver)}</small></h2>
+<div class="wide"><table class="own">
+<thead><tr><th>Model</th><th>Resolution</th><th class="n">Time</th><th class="n">Worst 1%</th><th class="n">Same card</th></tr></thead>
 <tbody>
-${own.map((l) => `<tr><td>${escape(l.name)} <small>${osName[l.os]}, ${escape(l.driver)}</small></td><td>${model(l)}</td><td>${resolution(l)}</td><td class="n strong">${ms(l.median)}</td><td class="n">${ms(l.worst)}</td><td class="n">${ms(l.typical)}</td></tr>`).join('\n')}
-</tbody></table></div>`; }).join('\n')}
+${own.map((l) => `<tr><td>${model(l.preset, l.speed)}</td><td>${resolution(l)}</td><td class="n strong">${l.median.toFixed(2)}</td><td class="n">${l.worst.toFixed(2)}</td><td class="n">${l.typical?.toFixed(2) ?? '–'}</td></tr>`).join('\n')}
+</tbody></table></div>`).join('\n')}
 <p class="small">Same card: typical time for this card, system, model and resolution.</p>`, { hidden: true });
 }
 export const missingPage = () => page('No report', `<h1>No report here</h1>

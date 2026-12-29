@@ -157,7 +157,7 @@ export function createSite(db, { now = Date.now } = {}) {
         const filters = { os: one('os', (g) => g.os), rdna: one('rdna', (g) => rdnaName(g.gpu)), gpu: one('gpu', (g) => g.name),
           model: listed('model'), res: listed('res'), mode: listed('mode'), d4r: versions.includes(asked('d4r')) ? asked('d4r') : '' };
         if (path === '/') return html(res, 200, tablePage(found, filters, versions, groups(filters.d4r)));
-        return html(res, 200, chartsPage(found, { ...filters, model: ['K', 'M', 'L'].includes(filters.model) ? filters.model : '' }, versions, groups(filters.d4r)));
+        return html(res, 200, chartsPage(found, { ...filters, model: ['K', 'M', 'L'].includes(filters.model) ? filters.model : '', all: asked('all') === '1' ? '1' : '' }, versions, groups(filters.d4r)));
       }
       if (path === '/privacy') return html(res, 200, privacyPage());
       if (path === '/style.css') return answer(res, 200, 'text/css; charset=utf-8', style, { 'Cache-Control': 'public, max-age=3600' });

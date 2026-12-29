@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { CODE, chartBars, codeOf, generation, gpuName, isPossible, quality, rdnaName, readReport, readResult, summarize } from '../lib.js';
+import { CODE, chartBars, chartsPage, codeOf, generation, gpuName, isPossible, quality, rdnaName, readReport, readResult, summarize, tablePage } from '../lib.js';
 import { createSite, openDatabase } from '../server.js';
 
 const result = (more = {}) => ({ v: 2, ticket: 'x'.repeat(40), id: randomUUID(), build: '0.2.2', os: 'linux', gpu: '747e:ff', driver: 'Mesa 26.3.2', preset: 'K', speed: 'exact',
@@ -21,6 +21,11 @@ after(() => { server.close(); server.closeAllConnections(); });
 const send = (path, body, address = '10.0.0.1') => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': address },
   body: typeof body === 'string' ? body : JSON.stringify(body) });
 const ticket = async (address) => (await (await send('/api/start', {}, address)).json()).ticket;
+// A table as lines: card, setting, then each model's cell, as "RX 7700 XT | 2560×1440 Quality Linux | 1.50 | –".
+const table = (text) => { const card = text.match(/<h1>DLSS times on ([^<]+)</)[1]; return [...text.matchAll(/<tr[^>]*><th scope="row">.*?<\/tr>/g)].map(([row]) => {
+  const own = row.match(/<div class="setting"><a [^>]*>([^<]+)<\/a> /);
+  const cells = [...row.replace(own?.[0], '').matchAll(/<t([dh])[^>]*>(.*?)<\/t\1>/g)].map((m) => m[2].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+  return [own?.[1] ?? card, ...cells].join(' | '); }); };
 const share = async (body, address) => { const own = await ticket(address); clock += 10_000; return send('/api/results', { ...body, ticket: own }, address); }; // as the plugin does
 
 test('the code comes from the ID, always the same way', () => {
@@ -68,7 +73,7 @@ test('sending, reading and deleting', async () => {
   assert.equal(page.status, 200);
   assert.equal(page.headers.get('x-robots-tag'), 'noindex');
   assert.match(page.headers.get('content-security-policy'), /default-src 'none'/);
-  assert.match(text, /1\.60 ms/); assert.match(text, /RX 7700 XT/);
+  assert.match(text, />1\.60</); assert.match(text, /RX 7700 XT <small>d4r 0\.2\.2, Linux, Mesa 26\.3\.2</);
   assert.ok(!text.includes(mine.id));
   assert.ok(!JSON.stringify(db.prepare('SELECT * FROM results').all()).includes(mine.id), 'the ID is not stored');
   assert.ok(!(await (await fetch(base)).text()).includes(code), 'the public table names no report');
@@ -116,12 +121,12 @@ test('the owner can take a report out of the public table', async () => {
   try {
     const mine = result({ median: 1.234 }), code = codeOf(mine.id), own = (await post('/api/start', {})).ticket;
     clock += 10_000; assert.deepEqual(await post('/api/results', { ...mine, ticket: own }), { report: code });
-    assert.match(await look(), /1\.23 ms/);
+    assert.match(await look(), /<b>1\.23</);
     assert.match(admin('list', '7700 xt'), new RegExp(`${code}  public .*1\\.234 ms`)); assert.match(admin('list', 'nothing like it'), /nothing found/);
     admin('hide', `https://d4r.ayois.gay/${code}`);
     assert.match(await look(), /Nobody has shared/); assert.match(admin('list'), /hidden/);
     assert.match(await (await fetch(`${at}/${code}`)).text(), /Hidden from the public table/);
-    admin('show', code); assert.match(await look(), /1\.23 ms/);
+    admin('show', code); assert.match(await look(), /<b>1\.23</);
     assert.throws(() => admin('hide', 'no-such-code')); assert.throws(() => admin('drop'));
     admin('hide', code); await post('/api/delete', { id: mine.id });
     assert.equal(other.prepare('SELECT COUNT(*) AS n FROM hidden').get().n, 0, 'deleting forgets that too');
@@ -152,21 +157,25 @@ test('the table counts people up and measures again', async () => {
   const look = async () => { clock += 61_000; return (await fetch(base)).text(); };
   await share(result({ median: 1.5 }), '10.1.0.1');
   let text = await look();
-  assert.match(text, /RX 7700 XT/); assert.match(text, /1\.50 ms<\/td><td class="n">–<\/td><td class="n">1</); assert.match(text, /<a href="\/\?model=K">K \(DLSS 4\)</);
+  assert.deepEqual(table(text), ['RX 7700 XT | 2560×1440 Quality Linux | 1.50']); assert.match(text, /<a href="\/\?model=K">K \(DLSS 4\)</);
   await share(result({ median: 1.6, build: '0.2.3' }), '10.1.0.2');
   text = await look();
-  assert.match(text, /1\.55 ms<\/td><td class="n">1\.52–1\.58<\/td><td class="n">2</); assert.equal(text.match(/<tr>/g).length, 2, 'a heading and one row');
+  assert.deepEqual(table(text), ['RX 7700 XT | 2560×1440 Quality Linux | 1.55']);
+  assert.deepEqual(table(await (await fetch(`${base}/?gpu=AMD+Radeon+RX+7700+XT`)).text()), ['RX 7700 XT | 2560×1440 Quality from 1706×960 Linux | 1.55 1.52–1.58, 2 people'], 'a card alone says more');
   assert.match(await (await fetch(`${base}/?model=M`)).text(), /Nothing matches/);
   await share(result({ gpu: '7550:c0' }), '10.1.0.3'); await share(result({ gpu: '150e:c1' }), '10.1.0.4'); clock += 61_000;
-  const names = async (query) => [...(await (await fetch(`${base}/${query}`)).text()).matchAll(/<tr><td>AMD Radeon ([^<]+) <small>/g)].map((m) => m[1]);
+  const names = async (query) => table(await (await fetch(`${base}/${query}`)).text()).map((line) => line.split(' | ')[0]);
   assert.equal((await names('')).length, 3); assert.equal((await names('?rdna=%3Cb%3E')).length, 3);
   assert.deepEqual([await names('?rdna=RDNA+3'), await names('?rdna=RDNA+4'), (await names('?rdna=RDNA+3.5')).length], [['RX 7700 XT'], ['RX 9070 XT'], 1]);
   assert.deepEqual(await names('?rdna=RDNA+4&gpu=AMD+Radeon+RX+7700+XT'), []);
   const both = await (await fetch(`${base}/?rdna=RDNA+3&gpu=AMD+Radeon+RX+7700+XT`)).text(); // a menu keeps what the others say
-  assert.match(both, /href="\/\?rdna=RDNA\+3&amp;gpu=AMD\+Radeon\+RX\+7700\+XT&amp;model=K"/); assert.match(both, /href="\/\?gpu=AMD\+Radeon\+RX\+7700\+XT">All</);
-  assert.match(both, /href="\/\?rdna=RDNA\+3&amp;gpu=AMD\+Radeon\+RX\+7700\+XT" aria-current="true">RDNA 3</);
+  assert.match(both, /href="\/\?rdna=RDNA\+3&amp;gpu=AMD\+Radeon\+RX\+7700\+XT&amp;model=K"/);
+  assert.match(await (await fetch(`${base}/charts?rdna=RDNA+3&gpu=AMD+Radeon+RX+7700+XT`)).text(), /href="\/charts\?gpu=AMD\+Radeon\+RX\+7700\+XT">All</);
+  assert.match(both, /href="\/\?rdna=RDNA\+3">All cards</, 'the way back keeps the rest');
+  assert.match(await (await fetch(`${base}/?rdna=RDNA+3&os=linux`)).text(), /href="\/\?os=linux">All cards<[^]*href="\/\?os=linux&amp;rdna=RDNA\+3" aria-current="true">RDNA 3</);
   await share(result({ os: 'windows', driver: 'AMD 32.0.32031.1' }), '10.1.0.5'); clock += 61_000;
-  assert.deepEqual([(await names('')).length, (await names('?os=linux')).length, await names('?os=windows'), (await names('?os=mac')).length], [4, 3, ['RX 7700 XT'], 4]);
+  assert.deepEqual([(await names('')).length, (await names('?os=linux')).length, await names('?os=windows'), (await names('?os=mac')).length], [3, 3, ['RX 7700 XT'], 3]);
+  assert.deepEqual(await names('?res=2560x1440&mode=Quality'), ['RX 9070 XT', '890M', 'RX 7700 XT'], 'always one row per card');
   assert.deepEqual(['73df:c1', '15bf:c4', '1586:c1', '7590:c0'].map(rdnaName), ['RDNA 2', 'RDNA 3', 'RDNA 3.5', 'RDNA 4']);
 });
 test('the chart: one bar per card next to NVIDIA, in the same mode only', async () => {
@@ -186,28 +195,73 @@ test('the chart: one bar per card next to NVIDIA, in the same mode only', async 
   db.exec('DELETE FROM results'); clock += 86_400_000;
   await share(result({ render: [1280, 720], median: 1.25 }), '10.4.0.1'); clock += 61_000;
   const page = async (query) => (await fetch(`${base}/${query}`)).text(), text = await page('charts');
-  assert.match(text, /K \(DLSS 4\), 2560×1440, Performance/); assert.match(text, /RX 7700 XT: 1\.25 ms \(Linux, 1 person\)/); assert.equal(text.match(/\(NVIDIA\)/g).length, 10); assert.ok(!text.includes('style="'));
+  assert.match(text, /<h2>2560×1440, Performance</); assert.match(text, /RX 7700 XT, K: 1\.25 ms \(Linux, 1 person\)/); assert.equal(text.match(/\(NVIDIA\)/g).length, 30); assert.ok(!text.includes('style="'));
   assert.match(await page('charts?res=3840x2160'), /No Radeon times for this yet/);
   await share(result({ median: 1.35 }), '10.4.0.2'); clock += 61_000;
-  assert.match(await page('charts?mode=Quality'), /RX 7700 XT: 1\.35 ms[^]*NVIDIA only publishes Performance mode/);
-  assert.equal((await page('charts?res=%3Cb%3E&mode=x&model=RR_F')).match(/\(NVIDIA\)/g).length, 10, 'an unknown filter is no filter');
+  assert.match(await page('charts?mode=Quality'), /RX 7700 XT, K: 1\.35 ms[^]*NVIDIA only publishes Performance mode/);
+  assert.equal((await page('charts?res=%3Cb%3E&mode=x&model=RR_F')).match(/\(NVIDIA\)/g).length, 30, 'an unknown filter is no filter');
   assert.ok(!(await page('')).includes('<svg'), 'the table has a page of its own');
   assert.match(await page('charts?os=linux'), /href="\/charts\?os=linux&amp;model=M&amp;res=2560x1440&amp;mode=Performance">M \(DLSS 4\.5\)</);
   db.exec('DELETE FROM results'); clock += 61_000; assert.match(await page('charts'), /No Radeon times[^]*DLSS guide/);
+});
+const pages = () => {
+  const row = (code, median, more) => ({ ...readResult(result({ median, worst: 90, ...more })), code, day: '2026-12-28' }), none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '' };
+  return { row, show: (rows, more) => tablePage(summarize(rows), { ...none, ...more }) };
+};
+test('the table: a row per card with its most shared setting, a column per model, the newest cards first', () => {
+  const { row, show } = pages(), windows = { os: 'windows', driver: 'AMD 32.0.32031.1' }, rdna4 = { gpu: '7550:c0', ...windows };
+  const rows = [row('a', 1.4), row('a', 5, { preset: 'M' }), row('b', 1.6, { render: [1705, 960], ...windows }), row('a', 1.2, { render: [1280, 720] }), row('a', 1.7, { render: [2560, 1440] }),
+    row('c', 0.9, rdna4), row('d', 0.7, { ...rdna4, speed: 'fast' }), row('d', 3, { ...rdna4, preset: 'RR_F' }), row('e', 8, { gpu: '150e:c1' }), row('e', 7, { gpu: '150e:c1', output: [1907, 1023], render: [1271, 682] })];
+  assert.deepEqual(table(show(rows)), ['RX 9070 XT | 2560×1440 Quality Windows | 0.90 | – | 3.00', '890M | 2560×1440 Quality Linux | 8.00 | – | –', 'RX 7700 XT | 2560×1440 Quality Linux | 1.40 | 5.00 | –']);
+  assert.deepEqual(table(show([...rows, row('f', 0.6, { ...rdna4, speed: 'fast' })], { rdna: 'RDNA 4' })), ['RX 9070 XT | 2560×1440 Quality Windows | 0.65 fast | 3.00'], 'what more people shared');
+  assert.deepEqual(table(show(rows, { gpu: 'AMD Radeon RX 9070 XT' })), ['RX 9070 XT | 2560×1440 Quality from 1706×960 Windows | 0.90 exact0.70 fast | 3.00'], 'both on its own page');
+  assert.deepEqual(table(show(rows, { gpu: 'AMD Radeon RX 7700 XT' })).map((line) => line.split(' | ').slice(1).join(' ')),
+    ['2560×1440 DLAA from 2560×1440 Linux 1.70 –', '2560×1440 Quality from 1706×960 Linux 1.40 5.00', '2560×1440 Quality from 1705×960 Windows 1.60 –', '2560×1440 Performance from 1280×720 Linux 1.20 –']);
+});
+test('however much is shared, the pages stay short', () => {
+  const { row, show } = pages(), usual = [[1920, 1080], [2560, 1440], [3440, 1440], [3840, 2160]], odd = Array.from({ length: 60 }, (_, i) => [1300 + 7 * i, 800 + 4 * i]), rows = [];
+  for (const gpu of ['747e:ff', '744c:c8', '7550:c0', '73df:c1']) {
+    for (const output of usual) for (const by of [1, 1.5, 2, 3]) for (const who of ['a', 'b']) rows.push(row(who + gpu, 2, { gpu, output, render: output.map((v) => Math.round(v / by)) }));
+    odd.forEach((output, i) => rows.push(row('odd' + i, 2, { gpu, output, render: output.map((v) => Math.round(v / 1.5)) })));
+    rows.push(row('scale', 2, { gpu, render: [1939, 1091] })); // 1.32x
+  }
+  const all = show(rows), card = show(rows, { gpu: 'AMD Radeon RX 7700 XT' }), [open, folded] = card.split('<details class="rest">');
+  assert.equal(table(all).length, 4, 'one row per card'); assert.equal(table(open).length, 16); assert.match(folded, /^<summary>61 less common settings</);
+  assert.equal(table(card).length, 77, 'nothing is lost'); assert.ok(!table(open).some((line) => line.includes('1.32x')));
+  assert.ok((all.match(/res=\d+x\d+/g)).length < 15, 'the menu has the sizes people use'); assert.ok(!all.includes('mode=1.32x'));
+  assert.match(show(rows, { res: '1307x804' }), /res=1307x804" aria-current="true">1307×804</, 'and the one that is picked');
+});
+test('the chart has K, M and L side by side on one scale', () => {
+  const { row } = pages(), perf = { render: [1280, 720] }, none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' }, rdna4 = { ...perf, gpu: '7550:c0' };
+  const text = chartsPage(summarize([row('a', 1.306, perf), row('a', 3.265, { ...perf, preset: 'M' }), row('b', 1.5, { ...perf, os: 'windows', driver: 'AMD 32.0.32031.1' }),
+    row('c', 1.2, { ...rdna4, preset: 'L' }), row('d', 1, { ...rdna4, preset: 'L', speed: 'fast' }), row('e', 1.1, { ...rdna4, preset: 'L', speed: 'fast' })]), none);
+  const wide = (title) => text.match(new RegExp(`title="${title}[^"]*"><svg width="([\\d.]+)%"`))[1]; // the slowest of all is the RTX 3060 with L, 6.53 ms
+  assert.deepEqual([wide('RTX 3060, L'), wide('RX 7700 XT, K: 1.31'), wide('RX 7700 XT, M')], ['100.00', '20.00', '50.00']);
+  const card = (name) => text.match(new RegExp(`<tbody class="amd"><tr><th[^>]*>${name}<.*?</tbody>`, 's'))[0];
+  assert.equal(card('RX 7700 XT').match(/<tr>/g).length, 2, 'a row per system'); assert.equal(card('RX 7700 XT').match(/<i>–</g).length, 3);
+  assert.match(card('RX 9070 XT'), /<b>1\.05<\/b> <small>fast</, 'exact or fast, what more people shared'); assert.ok(!card('RX 9070 XT').includes('1.20'));
+});
+test('a chart has the most shared cards until someone asks for all', () => {
+  const cards = Object.keys(JSON.parse(readFileSync(new URL('../gpus.json', import.meta.url)))).filter((pci) => generation(pci) === 2).slice(0, 60), windows = { os: 'windows', driver: 'AMD 32.0.32031.1' };
+  const rows = cards.flatMap((gpu) => [{}, windows].map((more) => ({ ...readResult(result({ gpu, render: [1280, 720], ...more })), code: 'a', day: '2026-12-28' }))), groups = summarize(rows);
+  const none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' }, bars = (text) => text.match(/<tbody class="amd"/g).length, some = chartsPage(groups, none), radeon = groups.size / 2;
+  assert.ok(radeon > 20); assert.equal(bars(some), 20); assert.ok(some.includes(`<a href="/charts?all=1">Show all ${radeon} Radeon cards</a>`));
+  assert.equal(some.match(/, 1 person\)"/g).length, 40, 'both systems in one place');
+  assert.equal(bars(chartsPage(groups, { ...none, all: '1' })), radeon); assert.equal(some.match(/<tbody class="nvidia"/g).length, 10);
 });
 test('one d4r version by itself', async () => {
   db.exec('DELETE FROM results'); clock += 86_400_000;
   const perf = { render: [1280, 720], worst: 3 }, mine = result({ ...perf, median: 1.8, build: '0.2.9' });
   await share(mine, '10.5.0.1'); clock += 86_400_000; await share({ ...mine, median: 1.4, build: '0.2.10' }, '10.5.0.1'); await share(result({ ...perf, median: 1.6, build: '0.2.10' }), '10.5.0.2');
-  clock += 61_000; const page = async (query) => (await fetch(`${base}/${query}`)).text(), cell = (time, people) => new RegExp(`${time} ms</td><td class="n">[^<]*</td><td class="n">${people}<`);
-  assert.match(await page(''), cell('1\\.50', 2)); assert.match(await page('?d4r=0.2.9'), cell('1\\.80', 1)); assert.match(await page('?d4r=0.2.10'), cell('1\\.50', 2));
-  assert.match(await page('?d4r=9.9'), cell('1\\.50', 2)); assert.match(await page('charts?d4r=0.2.9'), /RX 7700 XT: 1\.80 ms \(Linux, 1 person\)/);
-  assert.match(await page(''), /d4r=0\.2\.10">0\.2\.10<.*d4r=0\.2\.9">0\.2\.9</, 'the newest version first');
+  clock += 61_000; const page = async (query) => (await fetch(`${base}/${query}`)).text(), cell = (time, people) => new RegExp(`<b>${time}</b>${people > 1 ? ` <small>[^<]*${people}\u00a0people<` : '</span>'}`), own = '?gpu=AMD+Radeon+RX+7700+XT';
+  assert.match(await page(own), cell('1\\.50', 2)); assert.match(await page(own + '&d4r=0.2.9'), cell('1\\.80', 1)); assert.match(await page(own + '&d4r=0.2.10'), cell('1\\.50', 2));
+  assert.match(await page(own + '&d4r=9.9'), cell('1\\.50', 2)); assert.match(await page('charts?d4r=0.2.9'), /RX 7700 XT, K: 1\.80 ms \(Linux, 1 person\)/);
+  assert.match(await page(own), /d4r=0\.2\.10">0\.2\.10<.*d4r=0\.2\.9">0\.2\.9</, 'the newest version first');
 });
 test('sharing the same thing twice', async () => {
   db.exec('DELETE FROM results'); clock += 86_400_000;
   const mine = result({ median: 1.5 }), at = '10.3.0.1', rows = () => db.prepare('SELECT median FROM results').all().map((r) => r.median);
   await share(mine, at); await share({ ...mine, median: 1.4 }, at);
   assert.deepEqual(rows(), [1.4], 'the newer one replaces the older one');
-  clock += 61_000; assert.match(await (await fetch(base)).text(), /1\.40 ms<\/td><td class="n">–<\/td><td class="n">1</, 'still one person');
+  clock += 61_000; assert.match(await (await fetch(base)).text(), /<b>1\.40<\/b><\/span><\/td>/, 'still one person');
 });
