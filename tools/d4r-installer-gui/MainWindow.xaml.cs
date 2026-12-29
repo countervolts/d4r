@@ -269,8 +269,9 @@ public partial class MainWindow : Window
     {
         if (_env.NvidiaCached)
         {
+            long nvBytes = GetNvidiaCachedBytes();
             NvidiaLabel.Text = "NVIDIA DLSS 310.9.16 & NGX core (driver 621.47)";
-            NvidiaSizeText.Text = " (0 MB — cached)";
+            NvidiaSizeText.Text = nvBytes > 0 ? $" ({FormatBytes(nvBytes)} on disk)" : " (on disk)";
             NvidiaSubText.Text = "Already downloaded & verified — no re-acceptance needed.  ";
             NvidiaCachedBadge.Visibility = Visibility.Visible;
             DeleteNvidiaCacheButton.Visibility = Visibility.Visible;
@@ -286,8 +287,9 @@ public partial class MainWindow : Window
 
         if (_env.FsrRrCached)
         {
+            long fsrBytes = GetPathSizeBytes(Path.Combine(_env.CacheDir, "amd", "amd_fidelityfx_denoiser_dx12-1.2.1.4555.dll"));
             FsrRrLabel.Text = "AMD FSR Ray Regeneration denoiser";
-            FsrRrSizeText.Text = " (cached)  ";
+            FsrRrSizeText.Text = fsrBytes > 0 ? $" ({FormatBytes(fsrBytes)} on disk)  " : " (on disk)  ";
             FsrRrCachedBadge.Visibility = Visibility.Visible;
             DeleteFsrRrCacheButton.Visibility = Visibility.Visible;
             FsrRrOptionalBadge.Visibility = Visibility.Collapsed;
@@ -306,7 +308,8 @@ public partial class MainWindow : Window
             OptiPatcherRow.Visibility = Visibility.Visible;
             OptiPatcherCachedBadge.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
             DeleteOptiPatcherCacheButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
-            OptiPatcherSizeText.Text = _env.OptiPatcherCached ? " (cached)  " : " (~105 KB)  ";
+            long opBytes = _env.OptiPatcherCached ? GetPathSizeBytes(Path.Combine(_env.CacheDir, "optipatcher")) : 0;
+            OptiPatcherSizeText.Text = _env.OptiPatcherCached ? (opBytes > 0 ? $" ({FormatBytes(opBytes)} on disk)  " : " (on disk)  ") : " (~105 KB)  ";
         }
 
         if (_env.HasFrameGenSupport)
@@ -314,8 +317,17 @@ public partial class MainWindow : Window
             FrameGenRow.Visibility = Visibility.Visible;
             FrameGenCachedBadge.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
             DeleteFrameGenCacheButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
-            FrameGenSizeText.Text = _env.StreamlineCached ? " (cached)  " : " (~263 MB)  ";
+            long fgBytes = _env.StreamlineCached ? GetPathSizeBytes(Path.Combine(_env.CacheDir, "nvidia", "dlssg")) : 0;
+            FrameGenSizeText.Text = _env.StreamlineCached ? (fgBytes > 0 ? $" ({FormatBytes(fgBytes)} on disk)  " : " (on disk)  ") : " (~263 MB)  ";
         }
+    }
+
+    private long GetNvidiaCachedBytes()
+    {
+        string nvidiaDir = Path.Combine(_env.CacheDir, "nvidia");
+        return GetPathSizeBytes(Path.Combine(nvidiaDir, "nvngx_dlss.dll"))
+             + GetPathSizeBytes(Path.Combine(nvidiaDir, "nvngx_dlssd.dll"))
+             + GetPathSizeBytes(Path.Combine(nvidiaDir, "_nvngx.dll"));
     }
 
     private void ReloadEnvironmentAndRefresh()
@@ -1058,8 +1070,9 @@ public partial class MainWindow : Window
         }
         else if (matchesLocal && isCachedZip)
         {
-            UpdateCheckLabel.Text = $"{info.ShortLabel} — installed & saved in releases\\";
-            UpdateCheckSize.Text = "  (0 MB download)";
+            long diskBytes = GetPathSizeBytes(GetReleaseWorkDir(info));
+            UpdateCheckLabel.Text = $"{info.ShortLabel} — installed & saved locally";
+            UpdateCheckSize.Text = diskBytes > 0 ? $"  ({FormatBytes(diskBytes)} on disk)" : "";
         }
         else if (matchesLocal)
         {
@@ -1068,8 +1081,9 @@ public partial class MainWindow : Window
         }
         else if (isCachedZip)
         {
+            long diskBytes = GetPathSizeBytes(GetReleaseWorkDir(info));
             UpdateCheckLabel.Text = $"{info.ShortLabel} — downloaded locally, ready to install";
-            UpdateCheckSize.Text = "  (0 MB download)";
+            UpdateCheckSize.Text = diskBytes > 0 ? $"  ({FormatBytes(diskBytes)} on disk)" : "";
         }
         else
         {
@@ -1256,8 +1270,8 @@ public partial class MainWindow : Window
             VersionComboBox.Items.Add("v0.1.5a · 2026-11-28");
             VersionComboBox.SelectedIndex = 0;
             UpdateStatusText.Text = "Version:";
-            UpdateCheckLabel.Text = "v0.2.1 — installed & saved in releases\\";
-            UpdateCheckSize.Text = "  (0 MB download)";
+            UpdateCheckLabel.Text = "v0.2.1 — installed & saved locally";
+            UpdateCheckSize.Text = "  (420.0 MB on disk)";
             InstalledBadge.Visibility = Visibility.Visible;
             UpdateBadge.Visibility = Visibility.Visible;
             UpdateBadgeText.Text = "Cached";
@@ -2288,9 +2302,9 @@ public partial class MainWindow : Window
         GpuPill.Visibility = Visibility.Visible;
         GpuPillText.Text = "RDNA4";
         NvidiaCachedBadge.Visibility = Visibility.Visible;
-        NvidiaSizeText.Text = " (0 MB — cached)";
+        NvidiaSizeText.Text = " (106.5 MB on disk)";
         FsrRrCachedBadge.Visibility = Visibility.Visible;
-        FsrRrSizeText.Text = " (cached)  ";
+        FsrRrSizeText.Text = " (9.1 MB on disk)  ";
         PrimaryActionButton.IsEnabled = true;
 
         switch (mode)
