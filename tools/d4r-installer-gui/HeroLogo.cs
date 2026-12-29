@@ -17,14 +17,13 @@ namespace D4RInstaller;
 ///  - R (#ED1C24): AMD Radeon / FSR 2020+ geometric R with chamfered outer corners, squared counter & angled leg
 ///
 /// Six mutually exclusive effects (never overlap — if one is active, any other trigger is discarded):
-///  - Every 30 s, 50% chance to animate; if yes, 1/5 equal chance among:
+///  - Every 45 s, 50% chance to animate; if yes, 1/6 equal chance among:
 ///      1. Cyberpunk glitch -> "DLSS FOR RADEON" (~3.2–4.8 s)
-///      2. Realistic neon glass D fails (ballast flicker, arc flash, falling sparks/shards), replaced by a fresh D (~4.0–5.0 s)
-///      3. Stretch D & R apart and replace 4 with FOR -> "D FOR R" (4.5 s)
-///      4. Smooth D <-> R color swap (holds swapped 3–7 s, then swaps back)
-///      5. Cartoonish R eats D, then chases and eats fleeing 4 (~6.0 s)
-///  - Every 60 s, 50% chance:
-///      6. Ambient neon sign flicker (independent D/4/R tube buzz & glow, ~1.8–3.2 s)
+///      2. Ambient neon sign flicker (independent D/4/R tube buzz & glow, ~1.8–3.2 s)
+///      3. Realistic neon glass D fails (ballast flicker, arc flash, falling sparks/shards), replaced by a fresh D (~4.0–5.0 s)
+///      4. Stretch D & R apart and replace 4 with FOR -> "D FOR R" (4.5 s)
+///      5. Smooth D <-> R color swap (holds swapped 3–7 s, then swaps back)
+///      6. Cartoonish R eats D, chases and eats fleeing 4, sits enlarged for 2 s, then pops D and 4 out (~7.6 s)
 /// Clicking the logo picks uniformly at random among ALL 6 effects.
 /// </summary>
 public sealed class HeroLogo : Grid
@@ -78,7 +77,6 @@ public sealed class HeroLogo : Grid
     private readonly Ellipse _redGlow;
 
     private readonly DispatcherTimer _primaryCadenceTimer;
-    private readonly DispatcherTimer _neonCadenceTimer;
     private readonly DispatcherTimer _animTimer;
     private readonly Random _rng = new();
 
@@ -137,13 +135,11 @@ public sealed class HeroLogo : Grid
             if (value)
             {
                 _primaryCadenceTimer.Stop();
-                _neonCadenceTimer.Stop();
                 EndEffect();
             }
             else if (IsLoaded)
             {
                 if (!_primaryCadenceTimer.IsEnabled) _primaryCadenceTimer.Start();
-                if (!_neonCadenceTimer.IsEnabled) _neonCadenceTimer.Start();
             }
         }
     }
@@ -367,30 +363,13 @@ public sealed class HeroLogo : Grid
         };
         Children.Add(_scanlineBar);
 
-        // Primary 30 s cadence: 50% chance to animate; if yes, equal 1/5 chance among Glitch, BrokenD, DFORR, ColorSwap, PacRadeon
-        _primaryCadenceTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(30) };
+        // Unified 45 s cadence: 50% chance to animate; if yes, equal 1/6 chance among all 6 effects
+        _primaryCadenceTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(45) };
         _primaryCadenceTimer.Tick += (_, _) =>
         {
             if (_reducedMotion || _suppressEffects || _activeEffect != ActiveEffect.None) return;
             if (_rng.NextDouble() < 0.5)
-            {
-                switch (_rng.Next(5))
-                {
-                    case 0: TriggerGlitch(); break;
-                    case 1: TriggerBrokenD(); break;
-                    case 2: TriggerDForR(); break;
-                    case 3: TriggerColorSwap(); break;
-                    default: TriggerPacRadeon(); break;
-                }
-            }
-        };
-
-        // Secondary 60 s cadence: 50% chance for ambient Neon sign flicker
-        _neonCadenceTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(60) };
-        _neonCadenceTimer.Tick += (_, _) =>
-        {
-            if (!_reducedMotion && !_suppressEffects && _activeEffect == ActiveEffect.None && _rng.NextDouble() < 0.5)
-                TriggerNeonFlicker();
+                TriggerRandomEffect();
         };
 
         // Use Normal priority so animation ticks never starve or stall under WPF layout/render load
@@ -399,16 +378,12 @@ public sealed class HeroLogo : Grid
 
         Loaded += (_, _) =>
         {
-            if (!_reducedMotion)
-            {
-                if (!_primaryCadenceTimer.IsEnabled) _primaryCadenceTimer.Start();
-                if (!_neonCadenceTimer.IsEnabled) _neonCadenceTimer.Start();
-            }
+            if (!_reducedMotion && !_primaryCadenceTimer.IsEnabled)
+                _primaryCadenceTimer.Start();
         };
         Unloaded += (_, _) =>
         {
             _primaryCadenceTimer.Stop();
-            _neonCadenceTimer.Stop();
             _animTimer.Stop();
         };
 
@@ -416,16 +391,21 @@ public sealed class HeroLogo : Grid
         MouseLeftButtonUp += (_, _) =>
         {
             if (_reducedMotion || _suppressEffects || _activeEffect != ActiveEffect.None) return;
-            switch (_rng.Next(6))
-            {
-                case 0: TriggerGlitch(); break;
-                case 1: TriggerNeonFlicker(); break;
-                case 2: TriggerBrokenD(); break;
-                case 3: TriggerDForR(); break;
-                case 4: TriggerColorSwap(); break;
-                default: TriggerPacRadeon(); break;
-            }
+            TriggerRandomEffect();
         };
+    }
+
+    private void TriggerRandomEffect()
+    {
+        switch (_rng.Next(6))
+        {
+            case 0: TriggerGlitch(); break;
+            case 1: TriggerNeonFlicker(); break;
+            case 2: TriggerBrokenD(); break;
+            case 3: TriggerDForR(); break;
+            case 4: TriggerColorSwap(); break;
+            default: TriggerPacRadeon(); break;
+        }
     }
 
     public void SetWindowWidth(double windowWidth)
@@ -493,7 +473,6 @@ public sealed class HeroLogo : Grid
     public void ShowColorSwapSnapshot()
     {
         _primaryCadenceTimer.Stop();
-        _neonCadenceTimer.Stop();
         _animTimer.Stop();
         _pathD.Fill = RedBrush;
         _pathR.Fill = GreenBrush;
@@ -508,7 +487,6 @@ public sealed class HeroLogo : Grid
     public void ShowPacRadeonSnapshot(double? sec = null)
     {
         _primaryCadenceTimer.Stop();
-        _neonCadenceTimer.Stop();
         _animTimer.Stop();
         _chompD = true;
         _chomp4 = true;
@@ -521,7 +499,6 @@ public sealed class HeroLogo : Grid
     public void ShowGlitchSnapshot()
     {
         _primaryCadenceTimer.Stop();
-        _neonCadenceTimer.Stop();
         _animTimer.Stop();
         _d4rBox.Opacity = 0.0;
         _expandedText.Opacity = 1.0;
@@ -537,7 +514,6 @@ public sealed class HeroLogo : Grid
     public void ShowDForRSnapshot()
     {
         _primaryCadenceTimer.Stop();
-        _neonCadenceTimer.Stop();
         _animTimer.Stop();
         _dMove.X = -28;
         _rMove.X = 28;
