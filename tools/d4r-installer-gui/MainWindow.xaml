@@ -1,0 +1,1154 @@
+<Window x:Class="D4RInstaller.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:D4RInstaller"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="D4R Installer"
+        Icon="pack://application:,,,/d4r_installer.ico"
+        Background="{DynamicResource BgBase}"
+        Foreground="{DynamicResource TextPrimary}"
+        FontFamily="{StaticResource UiFont}"
+        WindowStyle="SingleBorderWindow"
+        ResizeMode="CanResize"
+        MinWidth="940"
+        MinHeight="680"
+        Width="1120"
+        Height="790"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="ClearType"
+        SnapsToDevicePixels="True"
+        Closing="Window_Closing"
+        SizeChanged="Window_SizeChanged"
+        SourceInitialized="Window_SourceInitialized"
+        DpiChanged="Window_DpiChanged"
+        Loaded="Window_Loaded">
+
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="46"
+                            ResizeBorderThickness="6"
+                            CornerRadius="0"
+                            GlassFrameThickness="0"
+                            UseAeroCaptionButtons="False"/>
+    </shell:WindowChrome.WindowChrome>
+
+    <Border x:Name="RootBorder" BorderBrush="#2E2424" BorderThickness="1">
+        <Border.Background>
+            <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
+                <GradientStop Color="#161212" Offset="0"/>
+                <GradientStop Color="#120F0F" Offset="0.45"/>
+                <GradientStop Color="#100D0D" Offset="1"/>
+            </LinearGradientBrush>
+        </Border.Background>
+        <Grid>
+            <Grid.LayoutTransform>
+                <ScaleTransform ScaleX="1.10" ScaleY="1.10"/>
+            </Grid.LayoutTransform>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="46"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="44"/>
+            </Grid.RowDefinitions>
+
+            <!-- Custom Minimal Title Bar -->
+            <Grid Grid.Row="0" Background="Transparent" Margin="20,0,8,0">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock VerticalAlignment="Center" FontSize="14.8" TextOptions.TextFormattingMode="Ideal">
+                        <Run Text="D4R" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}"/><Run Text=" Installer" Foreground="{DynamicResource TextMuted}"/><Run Text="  ·  by LorenzoKy" Foreground="{DynamicResource TextSecondary}"/>
+                    </TextBlock>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <Button Style="{StaticResource CaptionButtonStyle}"
+                            Click="Minimize_Click"
+                            ToolTip="Minimize">
+                        <Rectangle Width="10" Height="1.3" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                    </Button>
+                    <Button Style="{StaticResource CloseCaptionButtonStyle}"
+                            Click="Close_Click"
+                            ToolTip="Close">
+                        <Path Data="M 0,0 L 9,9 M 9,0 L 0,9"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.3"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"/>
+                    </Button>
+                </StackPanel>
+            </Grid>
+
+            <!-- Main Scrollable Centered Column (no scrollbar unless content expands on small heights) -->
+            <ScrollViewer Grid.Row="1"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          FocusVisualStyle="{x:Null}">
+                <Grid x:Name="ContentHost"
+                      VerticalAlignment="Center"
+                      HorizontalAlignment="Center"
+                      Width="830"
+                      Margin="0,6,0,30">
+                    <StackPanel>
+
+                        <!-- Hero Logo -->
+                        <local:HeroLogo x:Name="HeroLogoControl" HorizontalAlignment="Center" Margin="0,0,0,2"/>
+
+                        <!-- Centered GPU Architecture label (no "Arch", no oval) -->
+                        <StackPanel x:Name="GpuPill"
+                                    Visibility="Collapsed"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Margin="0,-2,0,16">
+                            <Rectangle Width="18" Height="2" RadiusX="1" RadiusY="1" Fill="{StaticResource RadeonRed}" Margin="0,0,10,0" VerticalAlignment="Center" Opacity="0.9"/>
+                            <TextBlock x:Name="GpuPillText"
+                                       FontFamily="{StaticResource MonoFont}"
+                                       FontSize="16"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecondary}"
+                                       VerticalAlignment="Center"/>
+                            <Rectangle Width="18" Height="2" RadiusX="1" RadiusY="1" Fill="{StaticResource RadeonRed}" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.9"/>
+                        </StackPanel>
+
+                        <!-- Quiet Release Channel & Version Selector Bar -->
+                        <Border x:Name="VersionBar"
+                                HorizontalAlignment="Center"
+                                Background="#191414"
+                                BorderBrush="#312626"
+                                BorderThickness="1"
+                                CornerRadius="11"
+                                Padding="6,5,7,5"
+                                Margin="0,0,0,22">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <RadioButton x:Name="ChannelStableRadio"
+                                             Content="Stable"
+                                             GroupName="ReleaseChannel"
+                                             IsChecked="True"
+                                             Style="{StaticResource ChannelTabStyle}"
+                                             Checked="Channel_Changed"/>
+                                <RadioButton x:Name="ChannelNightlyRadio"
+                                             Content="Nightly"
+                                             GroupName="ReleaseChannel"
+                                             Style="{StaticResource ChannelTabStyle}"
+                                             Checked="Channel_Changed"/>
+                                <RadioButton x:Name="ChannelCustomRadio"
+                                             Content="Custom"
+                                             GroupName="ReleaseChannel"
+                                             Style="{StaticResource ChannelTabStyle}"
+                                             Checked="Channel_Changed"/>
+                                <Border Width="1" Height="18" Background="{DynamicResource BorderControl}" Margin="10,0"/>
+                                <TextBlock x:Name="UpdateStatusText"
+                                           Text="Checking available Windows versions..."
+                                           FontSize="14.3"
+                                           Foreground="{DynamicResource TextSecondary}"
+                                           VerticalAlignment="Center"
+                                           Margin="2,0,0,0"/>
+                                <ComboBox x:Name="VersionComboBox"
+                                          Visibility="Collapsed"
+                                          Style="{StaticResource DarkComboBoxStyle}"
+                                          MinWidth="178"
+                                          MaxWidth="310"
+                                          Height="34"
+                                          Margin="8,0,0,0"
+                                          VerticalAlignment="Center"
+                                          ToolTip="Select a release version to install"
+                                          SelectionChanged="VersionComboBox_SelectionChanged"/>
+                                <Button x:Name="RefreshReleaseButton"
+                                        Width="36"
+                                        Padding="0"
+                                        Margin="8,0,0,0"
+                                        ToolTip="Reload available versions from GitHub"
+                                        Style="{StaticResource ToolbarButtonStyle}"
+                                        Click="RefreshRelease_Click">
+                                    <Path Data="M 13.5,8 A 5.5,5.5 0 1 1 11.8,4.0 M 12.2,1.6 L 12.2,4.4 L 9.4,4.4"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.75"
+                                          StrokeStartLineCap="Round"
+                                          StrokeEndLineCap="Round"
+                                          StrokeLineJoin="Round"
+                                          Width="16" Height="16"
+                                          Stretch="Uniform"/>
+                                </Button>
+                                <Button x:Name="ReleaseNotesButton"
+                                        Visibility="Collapsed"
+                                        Margin="6,0,0,0"
+                                        Padding="12,0"
+                                        ToolTip="Open release notes on GitHub"
+                                        Style="{StaticResource ToolbarButtonStyle}"
+                                        Click="OpenUrl_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="Notes" VerticalAlignment="Center"/>
+                                        <Path Data="M 3,11 L 11,3 M 5.5,3 L 11,3 L 11,8.5"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.6"
+                                              StrokeStartLineCap="Round"
+                                              StrokeEndLineCap="Round"
+                                              StrokeLineJoin="Round"
+                                              Width="11" Height="11"
+                                              Margin="6,1,0,0"
+                                              Stretch="Uniform"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Compact Custom Fork / Private Build Input Row (visible only on Custom tab) -->
+                        <Border x:Name="CustomSourceBar"
+                                Visibility="Collapsed"
+                                Background="{DynamicResource BgSurface}"
+                                BorderBrush="{DynamicResource BorderSubtle}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="8,6"
+                                Margin="0,-10,0,16">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="138"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid Grid.Column="0">
+                                    <TextBox x:Name="CustomSourceBox"
+                                             Background="{DynamicResource BgInset}"
+                                             Foreground="{DynamicResource TextPrimary}"
+                                             CaretBrush="{DynamicResource TextPrimary}"
+                                             BorderBrush="{DynamicResource BorderControl}"
+                                             BorderThickness="1"
+                                             Padding="11,7"
+                                             FontFamily="{StaticResource MonoFont}"
+                                             FontSize="14.3"
+                                             VerticalContentAlignment="Center"
+                                             ToolTip="GitHub fork (owner/repo), direct .zip URL, or local .zip / folder path"
+                                             TextChanged="CustomSourceBox_TextChanged"
+                                             KeyDown="CustomSourceBox_KeyDown"/>
+                                    <TextBlock x:Name="CustomSourcePlaceholder"
+                                               Text="owner/repo, .zip URL, or local path"
+                                               FontFamily="{StaticResource MonoFont}"
+                                               FontSize="13.8"
+                                               Foreground="{DynamicResource TextMuted}"
+                                               Margin="12,0,0,0"
+                                               VerticalAlignment="Center"
+                                               IsHitTestVisible="False"/>
+                                </Grid>
+                                <Grid Grid.Column="2">
+                                    <PasswordBox x:Name="CustomTokenBox"
+                                                 Background="{DynamicResource BgInset}"
+                                                 Foreground="{DynamicResource TextPrimary}"
+                                                 CaretBrush="{DynamicResource TextPrimary}"
+                                                 BorderBrush="{DynamicResource BorderControl}"
+                                                 BorderThickness="1"
+                                                 Padding="11,7"
+                                                 FontSize="14.3"
+                                                 VerticalContentAlignment="Center"
+                                                 ToolTip="Optional GitHub token (in-memory only). GH_TOKEN and gh CLI are auto-detected."
+                                                 PasswordChanged="CustomTokenBox_PasswordChanged"
+                                                 KeyDown="CustomSourceBox_KeyDown"/>
+                                    <TextBlock x:Name="CustomTokenPlaceholder"
+                                               Text="Token (optional)"
+                                               FontSize="13.8"
+                                               Foreground="{DynamicResource TextMuted}"
+                                               Margin="12,0,0,0"
+                                               VerticalAlignment="Center"
+                                               IsHitTestVisible="False"/>
+                                </Grid>
+                                <Button Grid.Column="4"
+                                        Content="Browse"
+                                        Height="38"
+                                        Padding="14,0"
+                                        FontSize="14.3"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="BrowseCustom_Click"/>
+                                <Button Grid.Column="6"
+                                        Content="Check"
+                                        Height="38"
+                                        Padding="14,0"
+                                        FontSize="14.3"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="CheckCustom_Click"/>
+                            </Grid>
+                        </Border>
+
+                        <!-- Error Banner (e.g. missing d4r\ folder or install.ps1) -->
+                        <Border x:Name="ErrorBanner"
+                                Visibility="Collapsed"
+                                Background="#1D1214"
+                                BorderBrush="#522328"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="14,10"
+                                Margin="0,0,0,16">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="!"
+                                           FontWeight="Bold"
+                                           FontSize="15.4"
+                                           Foreground="{StaticResource StatusError}"
+                                           Margin="0,0,10,0"
+                                           VerticalAlignment="Center"/>
+                                <TextBlock x:Name="ErrorBannerText"
+                                           Grid.Column="1"
+                                           TextWrapping="Wrap"
+                                           FontSize="15.4"
+                                           Foreground="#F5C2C5"/>
+                            </Grid>
+                        </Border>
+
+                        <!-- Disk Warning Banner -->
+                        <Border x:Name="DiskBanner"
+                                Visibility="Collapsed"
+                                Background="#1C1811"
+                                BorderBrush="#4E3B1D"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="14,9"
+                                Margin="0,0,0,14">
+                            <TextBlock x:Name="DiskBannerText"
+                                       TextWrapping="Wrap"
+                                       FontSize="14.8"
+                                       Foreground="#F5D394"/>
+                        </Border>
+
+                        <!-- Action Row: Models Multi-Select Dropdown + Compile CTA -->
+                        <Grid Margin="0,0,0,14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Multi-select Model Dropdown Toggle -->
+                            <ToggleButton x:Name="ModelsDropdownToggle"
+                                          Grid.Column="0"
+                                          Height="50"
+                                          Cursor="Hand"
+                                          FocusVisualStyle="{x:Null}"
+                                          Checked="ModelsDropdownToggle_Checked">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Bd"
+                                                Background="{DynamicResource BgSurface}"
+                                                BorderBrush="{DynamicResource BorderSubtle}"
+                                                BorderThickness="1"
+                                                CornerRadius="9"
+                                                Padding="16,0">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock x:Name="ModelsLabel"
+                                                           Text="{Binding Content, RelativeSource={RelativeSource TemplatedParent}}"
+                                                           Foreground="{DynamicResource TextPrimary}"
+                                                           FontSize="16.2"
+                                                           FontWeight="Medium"
+                                                           VerticalAlignment="Center"
+                                                           TextTrimming="CharacterEllipsis"/>
+                                                <Path Grid.Column="1"
+                                                      x:Name="Chevron"
+                                                      Data="M 0,0 L 4.5,4.5 L 9,0"
+                                                      Stroke="{DynamicResource TextSecondary}"
+                                                      StrokeThickness="1.5"
+                                                      StrokeStartLineCap="Round"
+                                                      StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"
+                                                      VerticalAlignment="Center"
+                                                      Margin="12,1,0,0"
+                                                      RenderTransformOrigin="0.5,0.5">
+                                                    <Path.RenderTransform>
+                                                        <RotateTransform x:Name="ChevronRotate" Angle="0"/>
+                                                    </Path.RenderTransform>
+                                                </Path>
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgElevated}"/>
+                                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderControlHover}"/>
+                                            </Trigger>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource TextMuted}"/>
+                                                <Setter TargetName="Chevron" Property="RenderTransform">
+                                                    <Setter.Value>
+                                                        <RotateTransform Angle="180"/>
+                                                    </Setter.Value>
+                                                </Setter>
+                                            </Trigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter TargetName="Bd" Property="Opacity" Value="0.5"/>
+                                                <Setter Property="Cursor" Value="Arrow"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+
+                            <!-- Multi-select Popup -->
+                            <Popup x:Name="ModelsPopup"
+                                   IsOpen="{Binding IsChecked, ElementName=ModelsDropdownToggle, Mode=TwoWay}"
+                                   PlacementTarget="{Binding ElementName=ModelsDropdownToggle}"
+                                   Placement="Bottom"
+                                   VerticalOffset="6"
+                                   StaysOpen="False"
+                                   AllowsTransparency="True"
+                                   PopupAnimation="Fade">
+                                <Border Width="{Binding ActualWidth, ElementName=ModelsDropdownToggle}"
+                                        MinWidth="340"
+                                        Background="{DynamicResource BgSurface}"
+                                        BorderBrush="{DynamicResource BorderControl}"
+                                        BorderThickness="1"
+                                        CornerRadius="12"
+                                        Padding="10,10,10,12">
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="24" ShadowDepth="8" Direction="270" Opacity="0.55" Color="#000000"/>
+                                    </Border.Effect>
+                                    <StackPanel>
+                                        <!-- Quick links header -->
+                                        <Grid Margin="6,2,6,8">
+                                            <TextBlock Text="ENGINE MODELS"
+                                                       FontSize="13.2"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       VerticalAlignment="Center"/>
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                                <Button Content="Select all" Style="{StaticResource LinkButtonStyle}" Click="SelectAllModels_Click" Margin="0,0,12,0"/>
+                                                <Button Content="Default" Style="{StaticResource LinkButtonStyle}" Click="SelectDefaultModels_Click" Margin="0,0,12,0"/>
+                                                <Button Content="Clear" Style="{StaticResource LinkButtonStyle}" Click="ClearModels_Click"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <Border Height="1" Background="{DynamicResource BorderSubtle}" Margin="2,0,2,8"/>
+
+                                        <ScrollViewer MaxHeight="300" VerticalScrollBarVisibility="Auto">
+                                            <StackPanel x:Name="ModelsListPanel">
+                                                <!-- Ray Reconstruction Group -->
+                                                <TextBlock x:Name="RrGroupHeader"
+                                                           Text="Ray Reconstruction"
+                                                           FontSize="13.8"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource TextSecondary}"
+                                                           Margin="8,2,8,4"/>
+                                                <ItemsControl x:Name="RrModelsControl">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="7" Padding="8,6" Margin="0,1" Background="Transparent" x:Name="RowBd">
+                                                                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                                                          Style="{StaticResource DarkCheckBoxStyle}"
+                                                                          HorizontalContentAlignment="Stretch"
+                                                                          Checked="ModelCheck_Changed"
+                                                                          Unchecked="ModelCheck_Changed">
+                                                                    <Grid>
+                                                                        <Grid.ColumnDefinitions>
+                                                                            <ColumnDefinition Width="Auto"/>
+                                                                            <ColumnDefinition Width="Auto"/>
+                                                                            <ColumnDefinition Width="*"/>
+                                                                        </Grid.ColumnDefinitions>
+                                                                        <TextBlock Text="{Binding DisplayName}" FontSize="15.6" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+                                                                        <Border Grid.Column="1" Margin="9,0,0,0" Padding="7,2" CornerRadius="4" Background="{DynamicResource BgControl}" VerticalAlignment="Center">
+                                                                            <TextBlock Text="{Binding Id}" FontFamily="{StaticResource MonoFont}" FontSize="12.6" Foreground="{DynamicResource TextSecondary}"/>
+                                                                        </Border>
+                                                                        <TextBlock Grid.Column="2" Text="{Binding Hint}" FontSize="13.8" Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                                    </Grid>
+                                                                </CheckBox>
+                                                            </Border>
+                                                            <DataTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="RowBd" Property="Background" Value="{DynamicResource BgElevated}"/>
+                                                                </Trigger>
+                                                            </DataTemplate.Triggers>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+
+                                                <!-- Super Resolution Group -->
+                                                <TextBlock x:Name="SrGroupHeader"
+                                                           Text="Super Resolution"
+                                                           FontSize="13.8"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource TextSecondary}"
+                                                           Margin="8,10,8,4"/>
+                                                <ItemsControl x:Name="SrModelsControl">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="7" Padding="8,6" Margin="0,1" Background="Transparent" x:Name="RowBd">
+                                                                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                                                          Style="{StaticResource DarkCheckBoxStyle}"
+                                                                          HorizontalContentAlignment="Stretch"
+                                                                          Checked="ModelCheck_Changed"
+                                                                          Unchecked="ModelCheck_Changed">
+                                                                    <Grid>
+                                                                        <Grid.ColumnDefinitions>
+                                                                            <ColumnDefinition Width="Auto"/>
+                                                                            <ColumnDefinition Width="Auto"/>
+                                                                            <ColumnDefinition Width="*"/>
+                                                                        </Grid.ColumnDefinitions>
+                                                                        <TextBlock Text="{Binding DisplayName}" FontSize="15.6" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+                                                                        <Border Grid.Column="1" Margin="9,0,0,0" Padding="7,2" CornerRadius="4" Background="{DynamicResource BgControl}" VerticalAlignment="Center">
+                                                                            <TextBlock Text="{Binding Id}" FontFamily="{StaticResource MonoFont}" FontSize="12.6" Foreground="{DynamicResource TextSecondary}"/>
+                                                                        </Border>
+                                                                        <TextBlock Grid.Column="2" Text="{Binding Hint}" FontSize="13.8" Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                                    </Grid>
+                                                                </CheckBox>
+                                                            </Border>
+                                                            <DataTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="RowBd" Property="Background" Value="{DynamicResource BgElevated}"/>
+                                                                </Trigger>
+                                                            </DataTemplate.Triggers>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+                                        </ScrollViewer>
+                                    </StackPanel>
+                                </Border>
+                            </Popup>
+
+                            <!-- Primary Action Button (Compile / Cancel / Done) -->
+                            <Button x:Name="PrimaryActionButton"
+                                    Grid.Column="2"
+                                    Content="Compile"
+                                    Style="{StaticResource PrimaryCtaStyle}"
+                                    Click="PrimaryAction_Click"/>
+
+                            <!-- Quiet Reinstall / Recompile secondary actions shown after completion -->
+                            <StackPanel x:Name="SecondaryActionsPanel"
+                                        Grid.Column="3"
+                                        Orientation="Horizontal"
+                                        Visibility="Collapsed"
+                                        VerticalAlignment="Center"
+                                        Margin="12,0,2,0">
+                                <Button x:Name="ReinstallButton"
+                                        Content="Reinstall"
+                                        FontSize="15"
+                                        Foreground="{DynamicResource TextSecondary}"
+                                        ToolTip="Run local installer again without downloading an update"
+                                        Style="{StaticResource LinkButtonStyle}"
+                                        Click="ReinstallLocal_Click"/>
+                                <TextBlock Text="·" Margin="8,0" FontSize="15" Foreground="{DynamicResource TextMuted}"/>
+                                <Button x:Name="RecompileButton"
+                                        Content="Recompile"
+                                        FontSize="15"
+                                        Foreground="{DynamicResource TextSecondary}"
+                                        ToolTip="Rebuild engine models from scratch (-RebuildEngine)"
+                                        Style="{StaticResource LinkButtonStyle}"
+                                        Click="Recompile_Click"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- RDNA2 hint (shown only when list-models returns none) -->
+                        <TextBlock x:Name="Rdna2Hint"
+                                   Visibility="Collapsed"
+                                   Text="Your GPU uses the ZLUDA path, so no native engine models need to be compiled."
+                                   FontSize="15"
+                                   Foreground="{DynamicResource TextMuted}"
+                                   Margin="2,-4,0,14"/>
+
+                        <!-- Subtle Consent Checkboxes Card -->
+                        <Border Background="{DynamicResource BgSurface}"
+                                BorderBrush="{DynamicResource BorderSubtle}"
+                                BorderThickness="1"
+                                CornerRadius="12"
+                                Padding="18,14"
+                                Margin="0,0,0,6">
+                            <StackPanel>
+                                <!-- Selected Version Real Disk Status (no confusing extra checkbox) -->
+                                <Border x:Name="UpdateRow"
+                                        Visibility="Collapsed"
+                                        Background="#151111"
+                                        BorderBrush="#2C2222"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="12,9"
+                                        Margin="0,0,0,12">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <WrapPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="UpdateCheckLabel"
+                                                       Text="Selected version"
+                                                       Foreground="{DynamicResource TextPrimary}"
+                                                       FontSize="15"
+                                                       FontWeight="Medium"/>
+                                            <TextBlock x:Name="UpdateCheckSize"
+                                                       Text=""
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       FontSize="14.2"
+                                                       VerticalAlignment="Center"/>
+                                        </WrapPanel>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                                            <Border x:Name="InstalledBadge"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource StatusChipStyle}"
+                                                    Background="#14291E"
+                                                    BorderBrush="#245339"
+                                                    Margin="0,0,6,0">
+                                                <TextBlock Text="Installed"
+                                                           FontSize="12.6"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{StaticResource StatusOk}"/>
+                                            </Border>
+                                            <Border x:Name="UpdateBadge"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource StatusChipStyle}"
+                                                    Background="#162230"
+                                                    BorderBrush="#2B4666">
+                                                <TextBlock x:Name="UpdateBadgeText"
+                                                           Text="Cached"
+                                                           FontSize="12.6"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="#79B8FF"/>
+                                            </Border>
+                                            <Button x:Name="DeleteReleaseCacheButton"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource TrashIconButtonStyle}"
+                                                    Margin="6,0,0,0"
+                                                    ToolTip="Delete downloaded archive and extracted folder for this version"
+                                                    Click="DeleteReleaseCache_Click"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Required: NVIDIA DLSS & NGX (license agreement required before first download) -->
+                                <Border x:Name="NvidiaRowCard"
+                                        Background="Transparent"
+                                        BorderBrush="Transparent"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="8,7"
+                                        Margin="-8,2,-8,8">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <CheckBox x:Name="NvidiaCheck"
+                                                  IsChecked="False"
+                                                  Style="{StaticResource DarkCheckBoxStyle}"
+                                                  Checked="ConsentCheck_Changed"
+                                                  Unchecked="ConsentCheck_Changed">
+                                            <StackPanel>
+                                                <WrapPanel VerticalAlignment="Center">
+                                                    <TextBlock x:Name="NvidiaLabel"
+                                                               Text="I accept NVIDIA's DLSS &amp; Driver licenses (DLSS 310.9.16 &amp; driver 621.47 NGX)"
+                                                               Foreground="{DynamicResource TextPrimary}"
+                                                               FontSize="15.4"/>
+                                                    <TextBlock x:Name="NvidiaSizeText"
+                                                               Text=" (~1.1 GB)"
+                                                               Foreground="{DynamicResource TextMuted}"
+                                                               FontSize="14.5"/>
+                                                </WrapPanel>
+                                                <WrapPanel Margin="0,3,0,0">
+                                                    <TextBlock x:Name="NvidiaSubText"
+                                                               Text="Required on first download — driver archive is extracted only, never installed.  "
+                                                               FontSize="13.5"
+                                                               Foreground="{DynamicResource TextMuted}"/>
+                                                    <Button Content="DLSS License"
+                                                            Style="{StaticResource LinkButtonStyle}"
+                                                            Tag="https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt"
+                                                            Click="OpenUrl_Click"/>
+                                                    <TextBlock Text=" · " FontSize="13.5" Foreground="{DynamicResource TextMuted}"/>
+                                                    <Button Content="Driver License"
+                                                            Style="{StaticResource LinkButtonStyle}"
+                                                            Tag="https://www.nvidia.com/en-us/drivers/nvidia-license/"
+                                                            Click="OpenUrl_Click"/>
+                                                </WrapPanel>
+                                            </StackPanel>
+                                        </CheckBox>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                                            <Border x:Name="NvidiaLicenseBadge"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource StatusChipStyle}"
+                                                    Background="#2A1F12"
+                                                    BorderBrush="#5C401C">
+                                                <TextBlock x:Name="NvidiaLicenseBadgeText"
+                                                           Text="License required"
+                                                           FontSize="12.6"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{StaticResource StatusWarn}"/>
+                                            </Border>
+                                            <Border x:Name="NvidiaCachedBadge"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource StatusChipStyle}"
+                                                    Background="#14291E"
+                                                    BorderBrush="#245339">
+                                                <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
+                                            </Border>
+                                            <Button x:Name="DeleteNvidiaCacheButton"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource TrashIconButtonStyle}"
+                                                    Margin="6,0,0,0"
+                                                    ToolTip="Delete cached NVIDIA DLSS &amp; NGX DLLs"
+                                                    Click="DeleteNvidiaCache_Click"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Optional: AMD FSR Ray Regeneration -->
+                                <Grid x:Name="FsrRrRow" Margin="0,4,0,2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <CheckBox x:Name="FsrRrCheck"
+                                              IsChecked="False"
+                                              Style="{StaticResource DarkCheckBoxStyle}"
+                                              Checked="ConsentCheck_Changed"
+                                              Unchecked="ConsentCheck_Changed">
+                                        <WrapPanel VerticalAlignment="Center">
+                                            <TextBlock x:Name="FsrRrLabel"
+                                                       Text="I accept AMD's license — AMD FSR Ray Regeneration denoiser"
+                                                       Foreground="{DynamicResource TextPrimary}"
+                                                       FontSize="15.4"/>
+                                            <TextBlock x:Name="FsrRrSizeText"
+                                                       Text=" (~9 MB)  "
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       FontSize="14.5"/>
+                                            <Button Content="AMD License"
+                                                    Style="{StaticResource LinkButtonStyle}"
+                                                    VerticalAlignment="Center"
+                                                    Tag="https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md"
+                                                    Click="OpenUrl_Click"/>
+                                        </WrapPanel>
+                                    </CheckBox>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                                        <Border x:Name="FsrRrOptionalBadge"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource StatusChipStyle}"
+                                                Background="{DynamicResource BgControl}"
+                                                BorderBrush="{DynamicResource BorderControl}">
+                                            <TextBlock x:Name="FsrRrOptionalBadgeText"
+                                                       Text="Optional"
+                                                       FontSize="12.6"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextSecondary}"/>
+                                        </Border>
+                                        <Border x:Name="FsrRrCachedBadge"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource StatusChipStyle}"
+                                                Background="#14291E"
+                                                BorderBrush="#245339">
+                                            <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
+                                        </Border>
+                                        <Button x:Name="DeleteFsrRrCacheButton"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource TrashIconButtonStyle}"
+                                                Margin="6,0,0,0"
+                                                ToolTip="Delete cached AMD FSR Ray Regeneration denoiser"
+                                                Click="DeleteFsrRrCache_Click"/>
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- Optional: OptiPatcher (non-universal w/ OptiScaler.ini) -->
+                                <Grid x:Name="OptiPatcherRow" Visibility="Collapsed" Margin="0,10,0,2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <CheckBox x:Name="OptiPatcherCheck"
+                                              IsChecked="False"
+                                              Style="{StaticResource DarkCheckBoxStyle}">
+                                        <WrapPanel VerticalAlignment="Center">
+                                            <TextBlock Text="OptiPatcher v0.42"
+                                                       Foreground="{DynamicResource TextPrimary}"
+                                                       FontSize="15.4"/>
+                                            <TextBlock x:Name="OptiPatcherSizeText"
+                                                       Text=" (~105 KB)  "
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       FontSize="14.5"/>
+                                            <Button Content="MIT / GitHub"
+                                                    Style="{StaticResource LinkButtonStyle}"
+                                                    VerticalAlignment="Center"
+                                                    Tag="https://github.com/optiscaler/OptiPatcher"
+                                                    Click="OpenUrl_Click"/>
+                                        </WrapPanel>
+                                    </CheckBox>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                                        <Border x:Name="OptiPatcherCachedBadge"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource StatusChipStyle}"
+                                                Background="#14291E"
+                                                BorderBrush="#245339">
+                                            <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
+                                        </Border>
+                                        <Button x:Name="DeleteOptiPatcherCacheButton"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource TrashIconButtonStyle}"
+                                                Margin="6,0,0,0"
+                                                ToolTip="Delete cached OptiPatcher plugin"
+                                                Click="DeleteOptiPatcherCache_Click"/>
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- Optional: Streamline / DLSS Frame Generation -->
+                                <Grid x:Name="FrameGenRow" Visibility="Collapsed" Margin="0,10,0,2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <CheckBox x:Name="FrameGenCheck"
+                                              IsChecked="False"
+                                              Style="{StaticResource DarkCheckBoxStyle}">
+                                        <WrapPanel VerticalAlignment="Center">
+                                            <TextBlock Text="DLSS Frame Generation / Streamline 2.14.16"
+                                                       Foreground="{DynamicResource TextPrimary}"
+                                                       FontSize="15.4"/>
+                                            <TextBlock x:Name="FrameGenSizeText"
+                                                       Text=" (~263 MB)  "
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       FontSize="14.5"/>
+                                            <Button Content="License"
+                                                    Style="{StaticResource LinkButtonStyle}"
+                                                    VerticalAlignment="Center"
+                                                    Tag="https://github.com/NVIDIA-RTX/Streamline/blob/main/license.txt"
+                                                    Click="OpenUrl_Click"/>
+                                        </WrapPanel>
+                                    </CheckBox>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                                        <Border x:Name="FrameGenCachedBadge"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource StatusChipStyle}"
+                                                Background="#14291E"
+                                                BorderBrush="#245339">
+                                            <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
+                                        </Border>
+                                        <Button x:Name="DeleteFrameGenCacheButton"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource TrashIconButtonStyle}"
+                                                Margin="6,0,0,0"
+                                                ToolTip="Delete cached Streamline / Frame Generation files"
+                                                Click="DeleteFrameGenCache_Click"/>
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Required hint if NVIDIA unchecked & not cached -->
+                        <TextBlock x:Name="RequiredHint"
+                                   Visibility="Collapsed"
+                                   Text="Check to download required files."
+                                   FontSize="14.3"
+                                   Foreground="{StaticResource StatusWarn}"
+                                   Margin="4,4,0,0"/>
+
+                        <!-- Liquid Progress Section (Revealed when Compile starts) -->
+                        <StackPanel x:Name="ProgressSection"
+                                    Visibility="Collapsed"
+                                    Opacity="0"
+                                    Margin="0,18,0,0">
+                            <StackPanel.RenderTransform>
+                                <TranslateTransform x:Name="ProgressSlide" Y="8"/>
+                            </StackPanel.RenderTransform>
+
+                            <Grid Margin="2,0,2,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="StatusTooltipText"
+                                           Text="Preparing installer..."
+                                           FontSize="15.6"
+                                           Foreground="{DynamicResource TextSecondary}"
+                                           TextTrimming="CharacterEllipsis"/>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="14,0,0,0">
+                                    <TextBlock x:Name="ProgressPercentText"
+                                               Text="0%"
+                                               FontFamily="{StaticResource MonoFont}"
+                                               FontSize="15.2"
+                                               FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextPrimary}"/>
+                                    <TextBlock x:Name="ElapsedText"
+                                               Text=" · 00:00"
+                                               FontFamily="{StaticResource MonoFont}"
+                                               FontSize="14.3"
+                                               Foreground="{DynamicResource TextMuted}"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <local:LiquidProgressBar x:Name="LiquidBar" Height="20"/>
+
+                            <Grid Margin="2,8,2,0">
+                                <Button x:Name="DetailsToggleButton"
+                                        HorizontalAlignment="Right"
+                                        Content="▸ View details"
+                                        Style="{StaticResource LinkButtonStyle}"
+                                        Click="DetailsToggle_Click"/>
+                            </Grid>
+
+                            <!-- Collapsible Raw Stdout/Stderr Drawer -->
+                            <Border x:Name="LogDrawer"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource BgInset}"
+                                    BorderBrush="{DynamicResource BorderSubtle}"
+                                    BorderThickness="1"
+                                    CornerRadius="10"
+                                    Padding="10,8"
+                                    Margin="0,8,0,0">
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="*"/>
+                                    </Grid.RowDefinitions>
+                                    <Grid Margin="2,0,2,6">
+                                        <TextBlock Text="INSTALLER OUTPUT"
+                                                   FontSize="12.6"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextMuted}"
+                                                   VerticalAlignment="Center"/>
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                            <Button x:Name="OpenGuiLogButton"
+                                                    Content="Open GUI log"
+                                                    Margin="0,0,12,0"
+                                                    Style="{StaticResource LinkButtonStyle}"
+                                                    Click="OpenGuiLog_Click"/>
+                                            <Button x:Name="CopyLogButton"
+                                                    Content="Copy log"
+                                                    Style="{StaticResource LinkButtonStyle}"
+                                                    Click="CopyLog_Click"/>
+                                        </StackPanel>
+                                    </Grid>
+                                    <TextBox x:Name="LogTextBox"
+                                             Grid.Row="1"
+                                             MaxHeight="185"
+                                             MinHeight="90"
+                                             IsReadOnly="True"
+                                             BorderThickness="0"
+                                             Background="Transparent"
+                                             Foreground="{DynamicResource TextSecondary}"
+                                             FontFamily="{StaticResource MonoFont}"
+                                             FontSize="13.8"
+                                             TextWrapping="Wrap"
+                                             VerticalScrollBarVisibility="Auto"
+                                             HorizontalScrollBarVisibility="Disabled"/>
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- Post-Compile OptiScaler Activation Preview Card -->
+                        <Border x:Name="CompletionCard"
+                                Visibility="Collapsed"
+                                Opacity="0"
+                                Background="{DynamicResource BgSurface}"
+                                BorderBrush="{DynamicResource BorderSubtle}"
+                                BorderThickness="1"
+                                CornerRadius="12"
+                                Padding="18,16"
+                                Margin="0,18,0,0">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="CompletionSlide" Y="10"/>
+                            </Border.RenderTransform>
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                    <Border Width="24" Height="24" CornerRadius="6" Background="#14291E" BorderBrush="#245339" BorderThickness="1" Margin="0,0,10,0">
+                                        <TextBlock Text="✓" FontSize="14.3" FontWeight="Bold" Foreground="{StaticResource StatusOk}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <TextBlock x:Name="CompletionHeading"
+                                               Text="Activate D4R in OptiScaler"
+                                               FontSize="17"
+                                               FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextPrimary}"
+                                               VerticalAlignment="Center"/>
+                                </StackPanel>
+
+                                <Grid Margin="0,0,0,16">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="0.95*"/>
+                                        <ColumnDefinition Width="18"/>
+                                        <ColumnDefinition Width="1.25*"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Left: Mini folder tree preview -->
+                                    <Border Grid.Column="0"
+                                            Background="{DynamicResource BgInset}"
+                                            BorderBrush="{DynamicResource BorderSubtle}"
+                                            BorderThickness="1"
+                                            CornerRadius="9"
+                                            Padding="14,12">
+                                        <StackPanel>
+                                            <TextBlock x:Name="FolderTreeText"
+                                                       Text="OptiScaler\&#x0a;└── plugins\&#x0a;    ├── d4r.asi&#x0a;    └── d4r.ini"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="14.3"
+                                                       LineHeight="22"
+                                                       Foreground="{DynamicResource TextPrimary}"/>
+                                            <TextBlock x:Name="FolderCaptionText"
+                                                       Text="Merge next to your game's .exe"
+                                                       FontSize="13.8"
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       Margin="0,8,0,0"
+                                                       TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Right: 3-step activation preview -->
+                                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                        <TextBlock x:Name="Step1Text"
+                                                   Text="1.  Start the game and press Insert for OptiScaler's menu."
+                                                   FontSize="15"
+                                                   Foreground="{DynamicResource TextSecondary}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,0,0,7"/>
+                                        <TextBlock Text="2.  Confirm D4R is active in OptiScaler.ini:"
+                                                   FontSize="15"
+                                                   Foreground="{DynamicResource TextSecondary}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,0,0,5"/>
+                                        <Border Background="{DynamicResource BgInset}"
+                                                BorderBrush="{DynamicResource BorderSubtle}"
+                                                BorderThickness="1"
+                                                CornerRadius="6"
+                                                Padding="10,6"
+                                                Margin="16,0,0,8">
+                                            <TextBlock Text="Dx12Upscaler = D4R  ·  LoadAsiPlugins = true"
+                                                       FontFamily="{StaticResource MonoFont}"
+                                                       FontSize="13.4"
+                                                       Foreground="#B8E068"/>
+                                        </Border>
+                                        <TextBlock Text="3.  Pick DLSS in the game's graphics settings."
+                                                   FontSize="15"
+                                                   Foreground="{DynamicResource TextSecondary}"
+                                                   TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal">
+                                    <Button x:Name="CopyFolderButton"
+                                            Content="Copy OptiScaler folder"
+                                            Style="{StaticResource PrimaryCtaStyle}"
+                                            Height="44"
+                                            MinWidth="208"
+                                            FontSize="15.4"
+                                            Padding="20,0"
+                                            Click="CopyFolder_Click"/>
+                                    <Button x:Name="OpenFolderButton"
+                                            Content="Open folder"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Margin="10,0,0,0"
+                                            Click="OpenFolder_Click"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                    </StackPanel>
+                </Grid>
+            </ScrollViewer>
+
+            <!-- Footer Bar: by countervolts + clickable repos + quick theme toggle -->
+            <Border x:Name="FooterBar"
+                    Grid.Row="2"
+                    BorderBrush="#241C1C"
+                    BorderThickness="0,1,0,0"
+                    Background="#100D0D"
+                    Padding="20,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                        <TextBlock VerticalAlignment="Center" FontSize="13.2" Margin="0,0,12,0">
+                            <Run Text="D4R by " Foreground="{DynamicResource TextMuted}"/><Run Text="countervolts" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}"/>
+                        </TextBlock>
+                        <Button Style="{StaticResource FooterRepoButtonStyle}"
+                                Tag="https://github.com/countervolts/d4r"
+                                ToolTip="Open Stable repository (github.com/countervolts/d4r)"
+                                Click="OpenUrl_Click"
+                                Margin="0,0,8,0">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Data="M8,0 C3.58,0 0,3.58 0,8 C0,11.54 2.29,14.53 5.47,15.59 C5.87,15.66 6.02,15.42 6.02,15.21 C6.02,15.02 6.01,14.39 6.01,13.72 C4,14.09 3.48,13.23 3.32,12.78 C3.23,12.55 2.84,11.84 2.5,11.65 C2.22,11.5 1.82,11.13 2.49,11.12 C3.12,11.11 3.57,11.7 3.72,11.94 C4.44,13.15 5.59,12.81 6.05,12.6 C6.12,12.08 6.33,11.73 6.56,11.53 C4.78,11.33 2.92,10.64 2.92,7.58 C2.92,6.71 3.23,5.99 3.74,5.43 C3.66,5.23 3.38,4.41 3.82,3.31 C3.82,3.31 4.49,3.1 6.02,4.13 C6.66,3.95 7.34,3.86 8.02,3.86 C8.7,3.86 9.38,3.95 10.02,4.13 C11.55,3.09 12.22,3.31 12.22,3.31 C12.66,4.41 12.38,5.23 12.3,5.43 C12.81,5.99 13.12,6.7 13.12,7.58 C13.12,10.65 11.25,11.33 9.47,11.53 C9.76,11.78 10.01,12.26 10.01,13.01 C10.01,14.08 10,14.94 10,15.21 C10,15.42 10.15,15.67 10.55,15.59 C13.71,14.53 16,11.53 16,8 C16,3.58 12.42,0 8,0 Z"
+                                      Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      Width="13" Height="13"
+                                      Stretch="Uniform"
+                                      Margin="0,0,7,0"/>
+                                <TextBlock Text="Stable" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource FooterRepoButtonStyle}"
+                                Tag="https://github.com/countervolts/d4r-nightly"
+                                ToolTip="Open Nightly repository (github.com/countervolts/d4r-nightly)"
+                                Click="OpenUrl_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Data="M8,0 C3.58,0 0,3.58 0,8 C0,11.54 2.29,14.53 5.47,15.59 C5.87,15.66 6.02,15.42 6.02,15.21 C6.02,15.02 6.01,14.39 6.01,13.72 C4,14.09 3.48,13.23 3.32,12.78 C3.23,12.55 2.84,11.84 2.5,11.65 C2.22,11.5 1.82,11.13 2.49,11.12 C3.12,11.11 3.57,11.7 3.72,11.94 C4.44,13.15 5.59,12.81 6.05,12.6 C6.12,12.08 6.33,11.73 6.56,11.53 C4.78,11.33 2.92,10.64 2.92,7.58 C2.92,6.71 3.23,5.99 3.74,5.43 C3.66,5.23 3.38,4.41 3.82,3.31 C3.82,3.31 4.49,3.1 6.02,4.13 C6.66,3.95 7.34,3.86 8.02,3.86 C8.7,3.86 9.38,3.95 10.02,4.13 C11.55,3.09 12.22,3.31 12.22,3.31 C12.66,4.41 12.38,5.23 12.3,5.43 C12.81,5.99 13.12,6.7 13.12,7.58 C13.12,10.65 11.25,11.33 9.47,11.53 C9.76,11.78 10.01,12.26 10.01,13.01 C10.01,14.08 10,14.94 10,15.21 C10,15.42 10.15,15.67 10.55,15.59 C13.71,14.53 16,11.53 16,8 C16,3.58 12.42,0 8,0 Z"
+                                      Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      Width="13" Height="13"
+                                      Stretch="Uniform"
+                                      Margin="0,0,7,0"/>
+                                <TextBlock Text="Nightly" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <Button x:Name="ThemeToggleButton"
+                            Grid.Column="1"
+                            Style="{StaticResource FooterRepoButtonStyle}"
+                            ToolTip="Switch theme (Warm → Black → Slate)"
+                            Click="ThemeToggle_Click"
+                            VerticalAlignment="Center"
+                            Padding="9,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse x:Name="ThemeSwatch"
+                                     Width="10" Height="10"
+                                     Fill="#1B1616"
+                                     Stroke="#6F5E5E"
+                                     StrokeThickness="1.2"
+                                     Margin="0,0,7,0"/>
+                            <TextBlock x:Name="ThemeLabel" Text="Warm" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+            </Border>
+
+            <!-- Compact Dark Confirm Exit Modal -->
+            <Grid x:Name="ExitModalOverlay"
+                  Grid.Row="0" Grid.RowSpan="3"
+                  Visibility="Collapsed"
+                  Background="#B00D0909">
+                <Border Width="410"
+                        Background="{DynamicResource BgSurface}"
+                        BorderBrush="{DynamicResource BorderControl}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="24,22"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="28" ShadowDepth="8" Direction="270" Opacity="0.6" Color="#000000"/>
+                    </Border.Effect>
+                    <StackPanel>
+                        <TextBlock Text="Cancel compilation and exit?"
+                                   FontSize="18.6"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimary}"
+                                   Margin="0,0,0,7"/>
+                        <TextBlock Text="Closing now cleanly stops all running downloads and compiler processes."
+                                   FontSize="15.4"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,18"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button Content="Keep running"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Click="KeepRunning_Click"
+                                    Margin="0,0,10,0"/>
+                            <Button Content="Cancel &amp; exit"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Background="#35181C"
+                                    BorderBrush="#6D282F"
+                                    Foreground="#FF9DA1"
+                                    Click="ConfirmExit_Click"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>
