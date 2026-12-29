@@ -818,6 +818,28 @@ class FrameGenerationTests(PluginCase):
 
 
 @unittest.skipUnless(WINDOWS, 'Windows PowerShell installer')
+class CheckTests(PluginCase):
+    """packaging/d4r-check.ps1, d4r's check of an install of the full release"""
+    def test_ngx_route(self):
+        """the shim or, with frame generation set up, the DLSS-G host is right for NvngxPath, and nothing else"""
+        game = self.game(ini=None)
+        script = write(game / 'd4r/d4r-check.ps1', (ROOT / 'packaging/d4r-check.ps1').read_bytes())
+        host = write(game / 'd4r/fg/dlssg/nvngx.dll_dlssg_host.dll', b'')
+        shim_ok, host_ok, wrong = r'ok .*\(d4r shim\)', r'ok .*\(DLSS-G host, then the d4r shim\)', 'CONFIG .*NGX routing'
+        for path, line in ((game / 'd4r/nvngx.dll', shim_ok), (host, host_ok), ('d4r/fg/dlssg/nvngx.dll_dlssg_host.dll', host_ok),
+                           ('d4r\\ngx\\_nvngx.dll', wrong), (self.tmp / host.name, wrong)):
+            with self.subTest(path):
+                write(game / 'OptiScaler.ini', f'[Libraries]\r\nNvngxPath={path}\r\n')
+                out = self.run_script(script, ok=False)     # the dummy install lacks other files
+                self.assertRegex(out, line)
+                self.assertEqual('CONFIG' in out, line == wrong, out)
+                self.assertNotRegex(out, 'MISSING .*dlssg_host')
+        host.unlink()
+        write(game / 'OptiScaler.ini', f'[Libraries]\r\nNvngxPath={host}\r\n')
+        self.assertRegex(self.run_script(script, ok=False), r'MISSING .*dlssg_host.*run install.cmd again')
+
+
+@unittest.skipUnless(WINDOWS, 'Windows PowerShell installer')
 class BundledPythonTests(PluginCase):
     """install.ps1's Get-Python with the release's archives (small stand-ins: a real python.exe is not needed here)"""
     def archive(self, files):
