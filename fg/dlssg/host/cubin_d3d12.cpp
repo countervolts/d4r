@@ -1807,6 +1807,7 @@ struct Chain {
     ID3D12Resource* dxSpanRes = nullptr;
     ID3D12PipelineState* dxPso = nullptr;
     std::vector<ID3D12Resource*> dxCleared;   // resources cleared back-to-back without intervening launches
+    std::vector<D3D12_RESOURCE_BARRIER> dxHeld;   // DLSS-G's state changes since the last launch (holdBarriers)
     D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     BoundState state;
     std::vector<Batch*> batches;   // batches[k] runs after part k-1 (part -1 = the list itself)
@@ -1889,20 +1890,56 @@ RootArg& arg(Chain* c, int gfx, UINT i)
 // present, aliasing) may make the driver touch the memory and ends the batch as any other recording does.
 // Exact=1 / Barriers=split restores splitting at every barrier.
 bool g_splitBarriers = false;
-// the UAV barrier (all UAVs) between the DXIL route's launches and the game's own work: the DXIL route's bindings
-// stay set across consecutive launches (leaveDx restores the game's), one barrier before each launch that follows
-// another and one when the game's work resumes
-void dxUavBarrier(List* t, ID3D12Resource*)
-{
-    D3D12_RESOURCE_BARRIER ub{};
-    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    orig<void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*)>(t, 26)(t, 1, &ub);
-}
 bool shaderOnly(D3D12_RESOURCE_STATES s)
 {
     const D3D12_RESOURCE_STATES ok = D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     return s != 0 && (s & ~ok) == 0;
+}
+// The DXIL route's barriers. Its bindings stay set across consecutive launches (leaveDx restores the game's); one UAV
+// barrier for all UAVs goes before each launch that follows another, and one before the game's work resumes. DLSS-G
+// records its own between the launches, one call for UAVs and one per state change, and the GPU goes idle at each of them.
+// They wait in dxHeld for the next launch's barrier instead, so there is one wait per launch: that one covers their UAVs,
+// and a change that is taken back before the next launch is dropped. False: not only UAV barriers and changes among shader
+// states, the caller records them (after flushHeld).
+bool holdBarriers(Chain* c, UINT n, const D3D12_RESOURCE_BARRIER* b)
+{
+    for (UINT i = 0; i < n; i++) {
+        if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) continue;
+        if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b[i].Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE ||
+            !shaderOnly(b[i].Transition.StateBefore) || !shaderOnly(b[i].Transition.StateAfter))
+            return false;
+    }
+    for (UINT i = 0; i < n; i++) {
+        c->dxNeedsBarrier = true;
+        if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) continue;
+        const D3D12_RESOURCE_TRANSITION_BARRIER& now = b[i].Transition;
+        auto same = std::find_if(c->dxHeld.begin(), c->dxHeld.end(), [&](const D3D12_RESOURCE_BARRIER& h) {
+            return h.Transition.pResource == now.pResource && h.Transition.Subresource == now.Subresource;
+        });
+        if (same == c->dxHeld.end() || same->Transition.StateAfter != now.StateBefore) c->dxHeld.push_back(b[i]);
+        else if (same->Transition.StateBefore == now.StateAfter) c->dxHeld.erase(same);
+        else same->Transition.StateAfter = now.StateAfter;
+    }
+    return true;
+}
+// records the held changes in one call, with the UAV barrier first and the parameter chunk `cb` (null: none) last
+void flushHeld(Chain* c, List* t, bool uav, ID3D12Resource* cb = nullptr)
+{
+    if (uav) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        c->dxHeld.insert(c->dxHeld.begin(), b);
+    }
+    if (cb) {   // (a buffer is COMMON at a list's start and becomes COPY_DEST by the copy)
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {cb, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+        c->dxHeld.push_back(b);
+    }
+    if (c->dxHeld.empty()) return;
+    orig<void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*)>(t, 26)(t, (UINT)c->dxHeld.size(), c->dxHeld.data());
+    c->dxHeld.clear();
 }
 // A transition between a shader state and COPY_SOURCE / COPY_DEST around a copy that runs on the kernels' queue
 // (recordCopy): it changes nothing the kernels see either, and goes into the next D3D12 part with the other barriers.
@@ -1933,12 +1970,8 @@ void STDMETHODCALLTYPE sResourceBarrier(List* self, UINT n, const D3D12_RESOURCE
     if (Chain* c = stateChain(self, t)) {
         c->slotCalls[26]++;
         if (c->dxBound) {
-            for (UINT i = 0; i < n; i++) {
-                if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && b[i].UAV.pResource == nullptr) {
-                    c->dxNeedsBarrier = false;
-                    break;
-                }
-            }
+            if (holdBarriers(c, n, b)) return;
+            flushHeld(c, t, false);
         }
         bool harmless = !g_splitBarriers;
         for (UINT i = 0; i < n && harmless; i++) {
@@ -2053,7 +2086,6 @@ void leaveDx(Chain* c, List* t)
         if (!t) t = c->list.load(std::memory_order_acquire);
     }
     const bool needBar = c->dxNeedsBarrier;
-    ID3D12Resource* heap = c->dxSpanRes;
     c->dxBound = false;
     c->dxNeedsBarrier = false;
     c->dxSpan = 0;
@@ -2062,9 +2094,10 @@ void leaveDx(Chain* c, List* t)
     c->dxPso = nullptr;
     c->dxCleared.clear();
     if (t) {
-        if (needBar) dxUavBarrier(t, heap);
+        flushHeld(c, t, needBar);
         replay(c, t);
     }
+    c->dxHeld.clear();
 }
 
 // ------------------------------------------------------------------------------------------------ batches, parts
@@ -2354,6 +2387,7 @@ Chain* chainFor(List* list, bool create)
         c.dxSpanSize = 0;
         c.dxPso = nullptr;
         c.dxCleared.clear();
+        c.dxHeld.clear();
         c.type = list->GetType();
         c.state = BoundState{};
         c.batches.clear();
@@ -2376,6 +2410,7 @@ void finishChain(Chain* c)
     c->dxSpanSize = 0;
     c->dxPso = nullptr;
     c->dxCleared.clear();
+    c->dxHeld.clear();
     c->list.store(nullptr, std::memory_order_release);
     c->target.store(nullptr);
     c->batches.clear();
@@ -3486,7 +3521,6 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
         g.dxInfoGen = g.infoGen;
     }
     using Copy = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
-    using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
     const uint32_t cbBytes = (32 + psize + 255) & ~255u;
     ID3D12Resource* cbNew = nullptr;
     if (!c->dxBound || c->dxCbUsed + cbBytes > kCbChunk) {
@@ -3510,14 +3544,7 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
     using SetPso = void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
     using SetView = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
     using Disp = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
-    D3D12_RESOURCE_BARRIER before[2] = {};
-    UINT barriers = 0;
-    if (!c->dxBound || c->dxNeedsBarrier) before[barriers++].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    if (cbNew) {   // (a buffer is COMMON at a list's start and becomes COPY_DEST by the copy)
-        before[barriers].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        before[barriers++].Transition = {cbNew, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
-    }
-    if (barriers) orig<Barrier>(t, 26)(t, barriers, before);
+    flushHeld(c, t, !c->dxBound || c->dxNeedsBarrier, cbNew);
     if (!c->dxBound) {
         if (g_cfg.kernelTiming) dxStamp(t, nullptr);
         ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
@@ -4337,7 +4364,6 @@ bool dxRecordClear(Chain* c, List* t, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Res
     if (!pso) return false;
 
     using Copy = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
-    using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
     using SetPso = void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
     using SetView = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
     using Disp = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
@@ -4362,14 +4388,7 @@ bool dxRecordClear(Chain* c, List* t, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Res
     // Consecutive clears of distinct resources can run in parallel without an intervening UAV barrier
     const bool consecutiveDistinct = !c->dxCleared.empty() &&
                                      std::find(c->dxCleared.begin(), c->dxCleared.end(), res) == c->dxCleared.end();
-    D3D12_RESOURCE_BARRIER before[2] = {};
-    UINT barriers = 0;
-    if (c->dxNeedsBarrier && !consecutiveDistinct) before[barriers++].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    if (cbNew) {
-        before[barriers].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        before[barriers++].Transition = {cbNew, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
-    }
-    if (barriers) orig<Barrier>(t, 26)(t, barriers, before);
+    flushHeld(c, t, c->dxNeedsBarrier && !consecutiveDistinct, cbNew);
     if (pso != c->dxPso) {
         orig<SetPso>(t, 25)(t, pso);
         c->dxPso = pso;

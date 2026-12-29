@@ -100,6 +100,9 @@ The frames are the same bit for bit. Only BlendCandidatesFused of 310.7.0 still 
 multiply-add, and it needs one). When the GPU is idle between frames it lowers its clock
 (one frame in flight, 2 rounds): Full gains the same, Lite 4x goes from 4.02 to 3.87 ms, but Lite 2x from 3.02 to 3.19 ms.
 
+On Windows, RX 9070 XT (undervolted, memory overclocked), DLSS-G 310.9.16, same sizes, recorded game frames: Full 2x 1.41 ms, 4x 2.81 ms;
+Lite 2x 0.91 ms, 4x 1.20 ms per real frame.
+
 ## Build and test
 
 `scripts/build_dlssg.sh` builds the host and the layer; `scripts/package_release.sh` stages them into
