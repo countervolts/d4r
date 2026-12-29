@@ -64,6 +64,12 @@ NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.
   folder, so the folder can be copied between games unchanged. With OptiScaler's `FlipMeterFG_Dx12`, which calls NGX
   directly with `DLSSG.IsRecording = 1`, the host adapts its inputs (see `EvalFixup` in `host/dlssg_host.cpp`);
   `FlipMeterBridge=0` in `dlssg_host.ini` turns that off.
+- That output tells DLSS-G where the camera is, but not how it moved (`ClipToPrevClip` is always an identity). The host builds
+  the motion from the camera's place and axes in two frames in a row. Games may put anything into those fields, so the host first
+  checks them against the motion vectors, and uses them once they have explained a turn to the side, one up or down and a change
+  of place; `dlssg_host.log` says so. Generated frames of recorded Cyberpunk 2077 scenes came 0.1 to 0.8 dB closer to the real
+  ones, as close as with the game's own matrices. `CameraMotion=0` in `dlssg_host.ini` turns it off, `CameraMotion=2` skips the
+  check.
 - A frame that cannot be generated is not shown as one: when DLSS-G refuses an evaluate, or one of its kernels did not run,
   the host writes 1 into the caller's `DLSSG.OutputDisableInterpolation` buffer and the real frame into the output. The
   next real frame starts DLSS-G's history anew, so it is shown without generated frames as well. Kernels that did not run

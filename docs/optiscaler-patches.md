@@ -26,3 +26,8 @@ zeros or arbitrary numbers in CameraViewToClip and ClipToCameraView, an infinite
 byte-identical frames, also with a turning camera in ClipToPrevClip, which did change them. So the ghosting 0004 describes is
 not explained by these matrices in that version. Other DLSS-G versions, and what Streamline does with such values before
 DLSS-G sees them, were not tested.
+
+ClipToPrevClip is the matrix that matters, and OptiScaler's own frame generation outputs never fill it: an identity from the
+flip meter, zeros from the DLSSG output. For the flip meter the host builds it from the camera's place and axes
+(`fg/dlssg/README.md`). Behind the DLSSG output it does not: there it cannot tell which states the depth and motion textures are
+in, so it cannot check the camera's fields against them. The Upscaler input has no camera to build from.

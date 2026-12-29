@@ -1608,3 +1608,31 @@ them in one call with its own, before the next launch.
   with 310.9.16 and (Full 2x) 310.9.1, on the harness's scene and on recorded frames.
 - Little more to gain there: without any barrier (wrong frames) Full takes 8% less at 2x and 11% less at 4x than before.
 - Not measured on RDNA 3, which takes the same code. D3D12's debug layer was not installed, so it has not seen the new calls.
+
+### The camera's motion behind OptiScaler's flip meter output
+
+The flip meter output passes an identity as ClipToPrevClip and PrevClipToClip, so DLSS-G takes a turning camera for a still one.
+It does pass the camera's place, axes, near and far plane and field of view, and two frames of those give both matrices
+(`camera_fix.h`). Measured against real frames: every other frame of five recorded Cyberpunk 2077 scenes was left out and
+generated, nine a scene (1706x960 to 2560x1440). dB to the frame that was left out:
+
+| | clip01 | clip02 | clip03 | clip04 | clip05 | mean |
+|---|---:|---:|---:|---:|---:|---:|
+| Full, the game's matrices | 31.80 | 32.81 | 41.77 | 38.10 | 30.74 | 35.04 |
+| Full, identity (before) | 30.97 | 32.49 | 41.48 | 37.88 | 30.60 | 34.68 |
+| Full, rebuilt (after) | 31.80 | 32.80 | 41.76 | 38.10 | 30.73 | 35.04 |
+| Lite, the game's matrices | 31.37 | 32.51 | 40.03 | 37.65 | 30.56 | 34.42 |
+| Lite, identity (before) | 30.43 | 32.42 | 39.78 | 37.45 | 30.34 | 34.08 |
+| Lite, rebuilt (after) | 31.37 | 32.50 | 40.02 | 37.65 | 30.56 | 34.42 |
+
+In the twentieth of the picture that differs most the loss is larger: 21.30 to 19.97 dB for Full in clip01.
+
+- **Kept, behind a check.** Games may put anything into those fields: DLSS-G computes the same frames whatever they hold. So
+  the host copies 27 rows of depth and motion vectors now and then and looks 128 evaluates later what the rebuilt motion leaves
+  of the picture's. In these scenes that is 0.01 to 0.08 of 4 to 22 pixels. The same camera mirrored, upside down or always in
+  one place has to leave more than a fifth in at least one of the pictures, or nothing is used.
+- What the check refused with recorded frames: right, up or forward axis the other way round, a near plane ten times too far, a
+  place that never changes. The first version asked for vertical motion instead of ruling out the upside-down camera; a walk
+  over a floor has that too, and the camera passed (`test_dlssg_camera.py`).
+- Callers with matrices of their own get the same frames as before, bit for bit.
+- Not covered: OptiScaler's DLSSG output (the textures' states are not known there), and callers without a camera.
