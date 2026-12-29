@@ -616,9 +616,10 @@ bool KNetwork::create(VkDevice device, PFN_vkGetDeviceProcAddr proc, const VkPhy
     // so the chains end at enc4 and start at dec4. Only when the windows start changes: the outputs are the same.
     // A boundary chains when both of its layers are built for it: a package may leave a layer on its barrier build
     // (a block's flag waits for its stores, which costs the many-round enc0 more than its boundary saves).
-    // D4R_VKHIP_K_CHAIN=0 keeps a barrier after every layer.
+    // Off unless D4R_VKHIP_K_CHAIN=1: a barrier after every layer instead. It saves about 0.05 ms at 1440p (RX 7700 XT,
+    // estimated from the layers' own times). Turned off while GPU hangs in a game were looked into (2026-12-28).
     const char* chainEnv = std::getenv("D4R_VKHIP_K_CHAIN");
-    const bool chainOn = !chainEnv || std::atoi(chainEnv) != 0;
+    const bool chainOn = chainEnv && std::atoi(chainEnv) != 0;
     bool flow[11];
     for (uint32_t i = 0; i < 11; ++i) flow[i] = chainOn && i != 5 && global32(modules[i], "d4r_dataflow", 0) == 1;
     // producers: enc0 - enc3 and dec4 - dec1, where the next layer waits

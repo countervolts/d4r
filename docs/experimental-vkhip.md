@@ -121,7 +121,9 @@ Preset K's layers chain the same way: `D4R_VKHIP_LAYERS=1 kernels/build.sh k DIR
 `D4R_PREFER_ACCURACY=1`, the accuracy twin ACCDIR), packaged with `compile_k.py --hip DIR --hip-accuracy ACCDIR`.
 vkhip chains a boundary when both layers export `d4r_dataflow`. dec5 never does, and enc0 only in the half-wave build
 below: in the others its flags, set once its stores land, cost more than its overlap with enc1 saves.
-`D4R_VKHIP_K_CHAIN=0` restores the barriers. Releases build
+For K the chain is off by default since 2026-12-28 and every layer ends with a barrier: `D4R_VKHIP_K_CHAIN=1` turns it on.
+It was turned off while GPU hangs in a game were looked into (RX 7700 XT; one came with it off too). The chain saves
+about 0.05 ms at 1440p there (estimated from the layers' own times). Releases build
 these sets as `kernels/<target>-swin-hip`, `kernels/<target>-pwin-hip` and `kernels/accuracy/<target>-pwin-hip`, and
 `build-engine-models.sh` packages them when present. Every chained set gives the same bytes as the barrier build.
 
