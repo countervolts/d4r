@@ -22,6 +22,14 @@ public partial class App : Application
                 demoMode = "glitch";
             else if (arg.Equals("--demo-dforr", StringComparison.OrdinalIgnoreCase))
                 demoMode = "dforr";
+            else if (arg.Equals("--demo-colorswap", StringComparison.OrdinalIgnoreCase))
+                demoMode = "colorswap";
+            else if (arg.Equals("--demo-pacradeon", StringComparison.OrdinalIgnoreCase))
+                demoMode = "pacradeon";
+            else if (arg.Equals("--demo-pacradeon-hold", StringComparison.OrdinalIgnoreCase))
+                demoMode = "pacradeon-hold";
+            else if (arg.Equals("--demo-pacradeon-eject", StringComparison.OrdinalIgnoreCase))
+                demoMode = "pacradeon-eject";
             else if (arg.Equals("--demo-warn", StringComparison.OrdinalIgnoreCase))
                 demoMode = "warn";
             else if (arg.Equals("--demo-update", StringComparison.OrdinalIgnoreCase))

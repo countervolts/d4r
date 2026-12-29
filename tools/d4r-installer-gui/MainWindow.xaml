@@ -608,10 +608,16 @@
                                                            FontWeight="SemiBold"
                                                            Foreground="#79B8FF"/>
                                             </Border>
+                                            <Button x:Name="OpenReleaseFolderButton"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource FolderIconButtonStyle}"
+                                                    Margin="6,0,0,0"
+                                                    ToolTip="Open folder for this cached version"
+                                                    Click="OpenReleaseFolder_Click"/>
                                             <Button x:Name="DeleteReleaseCacheButton"
                                                     Visibility="Collapsed"
                                                     Style="{StaticResource TrashIconButtonStyle}"
-                                                    Margin="6,0,0,0"
+                                                    Margin="5,0,0,0"
                                                     ToolTip="Delete downloaded archive and extracted folder for this version"
                                                     Click="DeleteReleaseCache_Click"/>
                                         </StackPanel>
@@ -683,10 +689,16 @@
                                                     BorderBrush="#245339">
                                                 <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
                                             </Border>
+                                            <Button x:Name="OpenNvidiaFolderButton"
+                                                    Visibility="Collapsed"
+                                                    Style="{StaticResource FolderIconButtonStyle}"
+                                                    Margin="6,0,0,0"
+                                                    ToolTip="Open cached NVIDIA DLSS &amp; NGX folder"
+                                                    Click="OpenNvidiaFolder_Click"/>
                                             <Button x:Name="DeleteNvidiaCacheButton"
                                                     Visibility="Collapsed"
                                                     Style="{StaticResource TrashIconButtonStyle}"
-                                                    Margin="6,0,0,0"
+                                                    Margin="5,0,0,0"
                                                     ToolTip="Delete cached NVIDIA DLSS &amp; NGX DLLs"
                                                     Click="DeleteNvidiaCache_Click"/>
                                         </StackPanel>
@@ -739,10 +751,16 @@
                                                 BorderBrush="#245339">
                                             <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
                                         </Border>
+                                        <Button x:Name="OpenFsrRrFolderButton"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource FolderIconButtonStyle}"
+                                                Margin="6,0,0,0"
+                                                ToolTip="Open cached AMD FSR Ray Regeneration folder"
+                                                Click="OpenFsrRrFolder_Click"/>
                                         <Button x:Name="DeleteFsrRrCacheButton"
                                                 Visibility="Collapsed"
                                                 Style="{StaticResource TrashIconButtonStyle}"
-                                                Margin="6,0,0,0"
+                                                Margin="5,0,0,0"
                                                 ToolTip="Delete cached AMD FSR Ray Regeneration denoiser"
                                                 Click="DeleteFsrRrCache_Click"/>
                                     </StackPanel>
@@ -780,10 +798,16 @@
                                                 BorderBrush="#245339">
                                             <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
                                         </Border>
+                                        <Button x:Name="OpenOptiPatcherFolderButton"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource FolderIconButtonStyle}"
+                                                Margin="6,0,0,0"
+                                                ToolTip="Open cached OptiPatcher folder"
+                                                Click="OpenOptiPatcherFolder_Click"/>
                                         <Button x:Name="DeleteOptiPatcherCacheButton"
                                                 Visibility="Collapsed"
                                                 Style="{StaticResource TrashIconButtonStyle}"
-                                                Margin="6,0,0,0"
+                                                Margin="5,0,0,0"
                                                 ToolTip="Delete cached OptiPatcher plugin"
                                                 Click="DeleteOptiPatcherCache_Click"/>
                                     </StackPanel>
@@ -821,10 +845,16 @@
                                                 BorderBrush="#245339">
                                             <TextBlock Text="Cached" FontSize="12.6" FontWeight="SemiBold" Foreground="{StaticResource StatusOk}"/>
                                         </Border>
+                                        <Button x:Name="OpenFrameGenFolderButton"
+                                                Visibility="Collapsed"
+                                                Style="{StaticResource FolderIconButtonStyle}"
+                                                Margin="6,0,0,0"
+                                                ToolTip="Open cached Streamline / Frame Generation folder"
+                                                Click="OpenFrameGenFolder_Click"/>
                                         <Button x:Name="DeleteFrameGenCacheButton"
                                                 Visibility="Collapsed"
                                                 Style="{StaticResource TrashIconButtonStyle}"
-                                                Margin="6,0,0,0"
+                                                Margin="5,0,0,0"
                                                 ToolTip="Delete cached Streamline / Frame Generation files"
                                                 Click="DeleteFrameGenCache_Click"/>
                                     </StackPanel>
@@ -1095,12 +1125,16 @@
                             VerticalAlignment="Center"
                             Padding="9,0">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse x:Name="ThemeSwatch"
-                                     Width="10" Height="10"
-                                     Fill="#1B1616"
-                                     Stroke="#6F5E5E"
-                                     StrokeThickness="1.2"
-                                     Margin="0,0,7,0"/>
+                            <Path x:Name="ThemeIcon"
+                                  Data="M 8,5.1 A 2.9,2.9 0 1 1 7.99,5.1 M 8,1.2 L 8,3.0 M 8,13.0 L 8,14.8 M 1.2,8 L 3.0,8 M 13.0,8 L 14.8,8 M 3.2,3.2 L 4.45,4.45 M 11.55,11.55 L 12.8,12.8 M 12.8,3.2 L 11.55,4.45 M 4.45,11.55 L 3.2,12.8"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.35"
+                                  StrokeStartLineCap="Round"
+                                  StrokeEndLineCap="Round"
+                                  Width="13.5" Height="13.5"
+                                  Stretch="Uniform"
+                                  VerticalAlignment="Center"
+                                  Margin="0,0,6,0"/>
                             <TextBlock x:Name="ThemeLabel" Text="Warm" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>

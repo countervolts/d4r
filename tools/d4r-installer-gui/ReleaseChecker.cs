@@ -120,41 +120,49 @@ internal static partial class ReleaseChecker
         return client;
     }
 
+    private static readonly object ReleasesCacheLock = new();
+
     public static void SaveReleasesCache(string cacheDir, ReleaseChannel channel, IReadOnlyList<ReleaseInfo> releases)
     {
         if (channel == ReleaseChannel.Custom || releases.Count == 0) return;
-        try
+        lock (ReleasesCacheLock)
         {
-            Directory.CreateDirectory(cacheDir);
-            string path = Path.Combine(cacheDir, ReleasesCacheFileName);
-            var map = new Dictionary<string, List<ReleaseInfo>>(StringComparer.OrdinalIgnoreCase);
-            if (File.Exists(path))
+            try
             {
-                try
+                Directory.CreateDirectory(cacheDir);
+                string path = Path.Combine(cacheDir, ReleasesCacheFileName);
+                var map = new Dictionary<string, List<ReleaseInfo>>(StringComparer.OrdinalIgnoreCase);
+                if (File.Exists(path))
                 {
-                    map = JsonSerializer.Deserialize<Dictionary<string, List<ReleaseInfo>>>(File.ReadAllText(path))
-                          ?? new Dictionary<string, List<ReleaseInfo>>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        map = JsonSerializer.Deserialize<Dictionary<string, List<ReleaseInfo>>>(File.ReadAllText(path))
+                              ?? new Dictionary<string, List<ReleaseInfo>>(StringComparer.OrdinalIgnoreCase);
+                    }
+                    catch { /* overwrite corrupted cache */ }
                 }
-                catch { /* overwrite corrupted cache */ }
+                map[channel.ToString()] = releases.ToList();
+                File.WriteAllText(path, JsonSerializer.Serialize(map));
             }
-            map[channel.ToString()] = releases.ToList();
-            File.WriteAllText(path, JsonSerializer.Serialize(map));
+            catch { /* non-fatal */ }
         }
-        catch { /* non-fatal */ }
     }
 
     public static IReadOnlyList<ReleaseInfo> LoadReleasesCache(string cacheDir, ReleaseChannel channel)
     {
         if (channel == ReleaseChannel.Custom) return [];
-        try
+        lock (ReleasesCacheLock)
         {
-            string path = Path.Combine(cacheDir, ReleasesCacheFileName);
-            if (!File.Exists(path)) return [];
-            var map = JsonSerializer.Deserialize<Dictionary<string, List<ReleaseInfo>>>(File.ReadAllText(path));
-            if (map != null && map.TryGetValue(channel.ToString(), out var list) && list != null)
-                return list;
+            try
+            {
+                string path = Path.Combine(cacheDir, ReleasesCacheFileName);
+                if (!File.Exists(path)) return [];
+                var map = JsonSerializer.Deserialize<Dictionary<string, List<ReleaseInfo>>>(File.ReadAllText(path));
+                if (map != null && map.TryGetValue(channel.ToString(), out var list) && list != null)
+                    return list;
+            }
+            catch { /* ignore */ }
         }
-        catch { /* ignore */ }
         return [];
     }
 
@@ -233,8 +241,8 @@ internal static partial class ReleaseChecker
             {
                 int cmp = latestVer.CompareTo(localVer);
                 if (cmp != 0) return cmp > 0;
-                bool latestPre = !string.IsNullOrEmpty(latestSuffix);
-                bool localPre = !string.IsNullOrEmpty(localSuffix);
+                bool latestPre = IsPreReleaseSuffix(latestSuffix);
+                bool localPre = IsPreReleaseSuffix(localSuffix);
                 if (latestPre != localPre) return !latestPre;
                 return string.Compare(latestSuffix, localSuffix, StringComparison.OrdinalIgnoreCase) > 0;
             }
@@ -248,6 +256,11 @@ internal static partial class ReleaseChecker
 
         return true;
     }
+
+    private static bool IsPreReleaseSuffix(string suffix) =>
+        !string.IsNullOrEmpty(suffix) &&
+        (suffix.StartsWith('-') || suffix.Contains("alpha", StringComparison.OrdinalIgnoreCase) ||
+         suffix.Contains("beta", StringComparison.OrdinalIgnoreCase) || suffix.Contains("rc", StringComparison.OrdinalIgnoreCase));
 
     private static bool TryParseVersion(string text, out Version version, out string suffix)
     {

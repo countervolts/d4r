@@ -28,6 +28,19 @@ internal sealed record GpuInfo(
     public bool IsZLUDAOnly => Generation == RdnaGeneration.Rdna2;
     public bool IsUnsupported => Generation is RdnaGeneration.Rdna1 or RdnaGeneration.Older;
     public string PciIdText => $"0x{VendorId:X4}:0x{DeviceId:X4}";
+    public string ShortModelName
+    {
+        get
+        {
+            string n = Name ?? "";
+            n = Regex.Replace(n, @"^AMD\s+", "", RegexOptions.IgnoreCase);
+            n = Regex.Replace(n, @"^Radeon\s*(\(TM\)|™)?\s*", "", RegexOptions.IgnoreCase);
+            n = Regex.Replace(n, @"\s+Graphics$", "", RegexOptions.IgnoreCase);
+            return n.Trim();
+        }
+    }
+    public string DisplayLabel =>
+        string.IsNullOrEmpty(ShortModelName) ? Label : $"{Label} {ShortModelName}";
     public string TooltipText =>
         string.IsNullOrEmpty(ArchHint)
             ? $"{Name} ({PciIdText})"

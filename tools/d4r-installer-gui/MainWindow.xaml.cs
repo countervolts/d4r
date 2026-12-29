@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _updateCts;
     private string? _activeTempUpdateDir;
     private ReleaseInfo? _activeDownloadedRelease;
+    private bool _activeRunIsUniversal;
     private sealed record VersionListItem(ReleaseInfo Release, bool IsLatest, string Label)
     {
         public override string ToString() => Label;
@@ -235,9 +236,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Probe real GPU-supported models & latest GitHub releases asynchronously so startup stays < 1s
+        // Probe real GPU-supported models & check GitHub for D4R updates on launch
+        InstallerLogger.Write("NET", "Checking D4R updates on launch...");
         var modelTask = ProbeGpuModelsAsync();
-        var releaseTask = RefreshReleasesAsync(force: false);
+        var releaseTask = RefreshReleasesAsync(force: true);
         await Task.WhenAll(modelTask, releaseTask);
 
         if (!string.IsNullOrEmpty(_capturePath))
@@ -274,6 +276,7 @@ public partial class MainWindow : Window
             NvidiaSizeText.Text = nvBytes > 0 ? $" ({FormatBytes(nvBytes)} on disk)" : " (on disk)";
             NvidiaSubText.Text = "Already downloaded & verified — no re-acceptance needed.  ";
             NvidiaCachedBadge.Visibility = Visibility.Visible;
+            OpenNvidiaFolderButton.Visibility = Visibility.Visible;
             DeleteNvidiaCacheButton.Visibility = Visibility.Visible;
         }
         else
@@ -282,6 +285,7 @@ public partial class MainWindow : Window
             NvidiaSizeText.Text = " (~1.1 GB)";
             NvidiaSubText.Text = "Required on first download — driver archive is extracted only, never installed.  ";
             NvidiaCachedBadge.Visibility = Visibility.Collapsed;
+            OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
             DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
         }
 
@@ -291,6 +295,7 @@ public partial class MainWindow : Window
             FsrRrLabel.Text = "AMD FSR Ray Regeneration denoiser";
             FsrRrSizeText.Text = fsrBytes > 0 ? $" ({FormatBytes(fsrBytes)} on disk)  " : " (on disk)  ";
             FsrRrCachedBadge.Visibility = Visibility.Visible;
+            OpenFsrRrFolderButton.Visibility = Visibility.Visible;
             DeleteFsrRrCacheButton.Visibility = Visibility.Visible;
             FsrRrOptionalBadge.Visibility = Visibility.Collapsed;
         }
@@ -299,6 +304,7 @@ public partial class MainWindow : Window
             FsrRrLabel.Text = "I accept AMD's license — AMD FSR Ray Regeneration denoiser";
             FsrRrSizeText.Text = " (~9 MB)  ";
             FsrRrCachedBadge.Visibility = Visibility.Collapsed;
+            OpenFsrRrFolderButton.Visibility = Visibility.Collapsed;
             DeleteFsrRrCacheButton.Visibility = Visibility.Collapsed;
             FsrRrOptionalBadge.Visibility = Visibility.Visible;
         }
@@ -307,6 +313,7 @@ public partial class MainWindow : Window
         {
             OptiPatcherRow.Visibility = Visibility.Visible;
             OptiPatcherCachedBadge.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
+            OpenOptiPatcherFolderButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
             DeleteOptiPatcherCacheButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
             long opBytes = _env.OptiPatcherCached ? GetPathSizeBytes(Path.Combine(_env.CacheDir, "optipatcher")) : 0;
             OptiPatcherSizeText.Text = _env.OptiPatcherCached ? (opBytes > 0 ? $" ({FormatBytes(opBytes)} on disk)  " : " (on disk)  ") : " (~105 KB)  ";
@@ -316,6 +323,7 @@ public partial class MainWindow : Window
         {
             FrameGenRow.Visibility = Visibility.Visible;
             FrameGenCachedBadge.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
+            OpenFrameGenFolderButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
             DeleteFrameGenCacheButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
             long fgBytes = _env.StreamlineCached ? GetPathSizeBytes(Path.Combine(_env.CacheDir, "nvidia", "dlssg")) : 0;
             FrameGenSizeText.Text = _env.StreamlineCached ? (fgBytes > 0 ? $" ({FormatBytes(fgBytes)} on disk)  " : " (on disk)  ") : " (~263 MB)  ";
@@ -357,6 +365,45 @@ public partial class MainWindow : Window
         if (bytes >= 1024) return $"{bytes / 1024.0:F0} KB";
         return $"{bytes} B";
     }
+
+    private void OpenDirectoryInExplorer(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            else
+                MessageBox.Show(this, $"Folder not found:\n{dir}", "Open folder", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Could not open folder:\n{ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void OpenReleaseFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var info = GetSelectedRelease();
+        if (info == null) return;
+        string dir = info.Kind == ReleaseKind.LocalFolder
+            ? info.DownloadUrl
+            : info.Kind == ReleaseKind.LocalZip
+                ? (Path.GetDirectoryName(info.DownloadUrl) ?? info.DownloadUrl)
+                : GetReleaseWorkDir(info);
+        OpenDirectoryInExplorer(dir);
+    }
+
+    private void OpenNvidiaFolder_Click(object sender, RoutedEventArgs e) =>
+        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "nvidia"));
+
+    private void OpenFsrRrFolder_Click(object sender, RoutedEventArgs e) =>
+        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "amd"));
+
+    private void OpenOptiPatcherFolder_Click(object sender, RoutedEventArgs e) =>
+        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "optipatcher"));
+
+    private void OpenFrameGenFolder_Click(object sender, RoutedEventArgs e) =>
+        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "nvidia", "dlssg"));
 
     private void DeleteReleaseCache_Click(object sender, RoutedEventArgs e)
     {
@@ -521,7 +568,7 @@ public partial class MainWindow : Window
     private void ApplyDetectedGpuUi(GpuInfo gpu)
     {
         GpuPill.Visibility = Visibility.Visible;
-        GpuPillText.Text = gpu.Label;
+        GpuPillText.Text = gpu.DisplayLabel;
         GpuPill.ToolTip = gpu.TooltipText;
 
         if (gpu.IsZLUDAOnly)
@@ -612,14 +659,14 @@ public partial class MainWindow : Window
                 if (_isUnsupportedGpu && _detectedGpu != null)
                 {
                     ModelsDropdownToggle.Content = $"{_detectedGpu.Label} (unsupported — no WMMA)";
-                    GpuPillText.Text = _detectedGpu.Label;
+                    GpuPillText.Text = _detectedGpu.DisplayLabel;
                 }
                 else
                 {
                     ModelsDropdownToggle.Content = "ZLUDA mode (no engine models needed)";
                     Rdna2Hint.Foreground = (Brush)FindResource("TextMuted");
                     Rdna2Hint.Text = "Your RDNA2 GPU uses the ZLUDA path, so no native D3D12 engine models need to be compiled.";
-                    GpuPillText.Text = _detectedGpu?.Label ?? "RDNA2";
+                    GpuPillText.Text = _detectedGpu?.DisplayLabel ?? "RDNA2";
                 }
                 return;
             }
@@ -641,10 +688,10 @@ public partial class MainWindow : Window
                 PopulateModels(ids);
                 GpuPill.Visibility = Visibility.Visible;
 
-                // Prefer DXGI-classified exact label (distinguishes RDNA3 vs RDNA3.5, RDNA2, RDNA4).
+                // Prefer DXGI-classified exact label + model name (distinguishes RDNA3 vs RDNA3.5, RDNA2, RDNA4).
                 if (_detectedGpu is { Generation: RdnaGeneration.Rdna4 or RdnaGeneration.Rdna35 or RdnaGeneration.Rdna3 or RdnaGeneration.Rdna2 })
                 {
-                    GpuPillText.Text = _detectedGpu.Label;
+                    GpuPillText.Text = _detectedGpu.DisplayLabel;
                     GpuPill.ToolTip = _detectedGpu.TooltipText;
                 }
                 else
@@ -744,6 +791,7 @@ public partial class MainWindow : Window
         if (!nvidiaCached)
         {
             NvidiaCachedBadge.Visibility = Visibility.Collapsed;
+            OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
             DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
             NvidiaLicenseBadge.Visibility = Visibility.Visible;
             if (NvidiaCheck.IsChecked == true)
@@ -1057,6 +1105,12 @@ public partial class MainWindow : Window
             ReleaseNotesButton.Visibility = Visibility.Collapsed;
         }
 
+        bool isUpdateAvailable = _selectedChannel != ReleaseChannel.Custom &&
+                                 IsSelectedReleaseLatest() &&
+                                 !matchesLocal &&
+                                 !string.IsNullOrWhiteSpace(_localVersion.Version) &&
+                                 ReleaseChecker.IsNewerThanLocal(info, _localVersion);
+
         UpdateRow.Visibility = Visibility.Visible;
         if (info.Kind == ReleaseKind.LocalFolder)
         {
@@ -1082,12 +1136,16 @@ public partial class MainWindow : Window
         else if (isCachedZip)
         {
             long diskBytes = GetPathSizeBytes(GetReleaseWorkDir(info));
-            UpdateCheckLabel.Text = $"{info.ShortLabel} — downloaded locally, ready to install";
+            UpdateCheckLabel.Text = isUpdateAvailable
+                ? $"Update available: {info.ShortLabel} — downloaded locally, ready to install"
+                : $"{info.ShortLabel} — downloaded locally, ready to install";
             UpdateCheckSize.Text = diskBytes > 0 ? $"  ({FormatBytes(diskBytes)} on disk)" : "";
         }
         else
         {
-            UpdateCheckLabel.Text = $"{channelName} {info.ShortLabel} — ready to download";
+            UpdateCheckLabel.Text = isUpdateAvailable
+                ? $"Update available: {channelName} {info.ShortLabel}"
+                : $"{channelName} {info.ShortLabel} — ready to download";
             UpdateCheckSize.Text = info.SizeMb > 0 ? $"  (~{info.SizeMb:F0} MB)" : "";
         }
 
@@ -1099,6 +1157,7 @@ public partial class MainWindow : Window
             UpdateBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x2B, 0x46, 0x66));
             UpdateBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(0x79, 0xB8, 0xFF));
             UpdateBadgeText.Text = "Local";
+            OpenReleaseFolderButton.Visibility = Visibility.Visible;
             DeleteReleaseCacheButton.Visibility = Visibility.Collapsed;
         }
         else if (isCachedZip)
@@ -1107,7 +1166,8 @@ public partial class MainWindow : Window
             UpdateBadge.Background = new SolidColorBrush(Color.FromRgb(0x16, 0x22, 0x30));
             UpdateBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x2B, 0x46, 0x66));
             UpdateBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(0x79, 0xB8, 0xFF));
-            UpdateBadgeText.Text = "Cached";
+            UpdateBadgeText.Text = isUpdateAvailable ? "Update · Cached" : "Cached";
+            OpenReleaseFolderButton.Visibility = Visibility.Visible;
             DeleteReleaseCacheButton.Visibility = Visibility.Visible;
             long cachedSz = GetPathSizeBytes(GetReleaseWorkDir(info));
             DeleteReleaseCacheButton.ToolTip = cachedSz > 0
@@ -1120,7 +1180,8 @@ public partial class MainWindow : Window
             UpdateBadge.Background = new SolidColorBrush(Color.FromRgb(0x24, 0x1C, 0x16));
             UpdateBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x4A, 0x37, 0x28));
             UpdateBadgeText.Foreground = (Brush)FindResource("StatusWarn");
-            UpdateBadgeText.Text = info.IsPrivateAuth ? "Private" : "Online";
+            UpdateBadgeText.Text = isUpdateAvailable ? "Update available" : (info.IsPrivateAuth ? "Private" : "Online");
+            OpenReleaseFolderButton.Visibility = Visibility.Collapsed;
             DeleteReleaseCacheButton.Visibility = Visibility.Collapsed;
         }
 
@@ -1424,7 +1485,7 @@ public partial class MainWindow : Window
     private void ApplyTheme(string theme)
     {
         Color bgTop, bgMid, bgBot, bgSurface, bgElevated, bgInset, bgControl, bgControlHover, borderSubtle, borderControl, borderControlHover, textPrimary, textSecondary, textMuted;
-        Color rootBorder, footerBg, footerBorder, barBg, barBorder, rowBg, rowBorder, swatchFill, swatchStroke;
+        Color rootBorder, footerBg, footerBorder, barBg, barBorder, rowBg, rowBorder;
         string label;
 
         if (theme == "pitch")
@@ -1451,8 +1512,6 @@ public partial class MainWindow : Window
             barBorder = Color.FromRgb(0x2A, 0x2A, 0x2F);
             rowBg = Color.FromRgb(0x0D, 0x0D, 0x0F);
             rowBorder = Color.FromRgb(0x26, 0x26, 0x2B);
-            swatchFill = Color.FromRgb(0x0A, 0x0A, 0x0B);
-            swatchStroke = Color.FromRgb(0x85, 0x85, 0x8D);
             label = "Black";
         }
         else if (theme == "slate")
@@ -1479,8 +1538,6 @@ public partial class MainWindow : Window
             barBorder = Color.FromRgb(0x2E, 0x36, 0x47);
             rowBg = Color.FromRgb(0x14, 0x18, 0x21);
             rowBorder = Color.FromRgb(0x29, 0x30, 0x3F);
-            swatchFill = Color.FromRgb(0x2B, 0x37, 0x4E);
-            swatchStroke = Color.FromRgb(0x88, 0x98, 0xB5);
             label = "Slate";
         }
         else
@@ -1506,8 +1563,6 @@ public partial class MainWindow : Window
             barBorder = Color.FromRgb(0x31, 0x26, 0x26);
             rowBg = Color.FromRgb(0x15, 0x11, 0x11);
             rowBorder = Color.FromRgb(0x2C, 0x22, 0x22);
-            swatchFill = Color.FromRgb(0x1B, 0x16, 0x16);
-            swatchStroke = Color.FromRgb(0x6F, 0x5E, 0x5E);
             label = "Warm";
         }
 
@@ -1541,8 +1596,6 @@ public partial class MainWindow : Window
         VersionBar.BorderBrush = new SolidColorBrush(barBorder);
         UpdateRow.Background = new SolidColorBrush(rowBg);
         UpdateRow.BorderBrush = new SolidColorBrush(rowBorder);
-        ThemeSwatch.Fill = new SolidColorBrush(swatchFill);
-        ThemeSwatch.Stroke = new SolidColorBrush(swatchStroke);
         ThemeLabel.Text = label;
     }
 
@@ -1619,6 +1672,7 @@ public partial class MainWindow : Window
         _isRunning = true;
         _isFinished = false;
         _activeDownloadedRelease = null;
+        _activeRunIsUniversal = false;
         _state = RunState.Running;
         _runStarted = DateTime.UtcNow;
         _targetProgress = 1;
@@ -1812,6 +1866,8 @@ public partial class MainWindow : Window
 
         entrypoint ??= InstallerEntrypoint.Discover(folderArg, _env.CacheDir)
                        ?? new InstallerEntrypoint(InstallerScriptKind.PowerShell, scriptPath, folderArg, null);
+
+        _activeRunIsUniversal = useUniversal;
 
         string cleanFolderArg = folderArg.Length == 3 && folderArg[1] == ':' && (folderArg[2] == '\\' || folderArg[2] == '/')
             ? folderArg
@@ -2096,9 +2152,14 @@ public partial class MainWindow : Window
         LiquidBar.IsActive = false;
         ModelsDropdownToggle.IsEnabled = !_isRdna2;
 
-        if (exitCode == 0 && _activeDownloadedRelease != null)
+        if (exitCode == 0 && _activeDownloadedRelease != null && _activeRunIsUniversal)
         {
             ReleaseChecker.SaveLocalVersion(_env.CacheDir, _activeDownloadedRelease);
+            ReloadEnvironmentAndRefresh();
+        }
+        else if (exitCode == 0 && _activeDownloadedRelease != null)
+        {
+            InstallerLogger.Write("GUI", $"Skipping global .d4r-version update for non-Universal install ({_activeDownloadedRelease.Tag}).");
             ReloadEnvironmentAndRefresh();
         }
         else
@@ -2106,6 +2167,7 @@ public partial class MainWindow : Window
             ReloadEnvironmentAndRefresh();
         }
         _activeDownloadedRelease = null;
+        _activeRunIsUniversal = false;
         CleanupTempUpdate();
 
         if (_isCancelling)
@@ -2300,7 +2362,7 @@ public partial class MainWindow : Window
     private void ApplyDemoMode(string mode)
     {
         GpuPill.Visibility = Visibility.Visible;
-        GpuPillText.Text = "RDNA4";
+        GpuPillText.Text = "RDNA4 RX 9060 XT";
         NvidiaCachedBadge.Visibility = Visibility.Visible;
         NvidiaSizeText.Text = " (106.5 MB on disk)";
         FsrRrCachedBadge.Visibility = Visibility.Visible;
@@ -2326,8 +2388,11 @@ public partial class MainWindow : Window
                 UpdateRow.Visibility = Visibility.Visible;
                 NvidiaCheck.IsChecked = true;
                 FsrRrCheck.IsChecked = true;
+                OpenReleaseFolderButton.Visibility = Visibility.Visible;
                 DeleteReleaseCacheButton.Visibility = Visibility.Visible;
+                OpenNvidiaFolderButton.Visibility = Visibility.Visible;
                 DeleteNvidiaCacheButton.Visibility = Visibility.Visible;
+                OpenFsrRrFolderButton.Visibility = Visibility.Visible;
                 DeleteFsrRrCacheButton.Visibility = Visibility.Visible;
                 ApplyDemoChannel();
                 PrimaryActionButton.Content = "Reinstall v0.2.1";
@@ -2337,8 +2402,10 @@ public partial class MainWindow : Window
             case "firsttime":
                 UpdateRow.Visibility = Visibility.Visible;
                 NvidiaCachedBadge.Visibility = Visibility.Collapsed;
+                OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
                 DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
                 FsrRrCachedBadge.Visibility = Visibility.Collapsed;
+                OpenFsrRrFolderButton.Visibility = Visibility.Collapsed;
                 DeleteFsrRrCacheButton.Visibility = Visibility.Collapsed;
                 NvidiaLabel.Text = "I accept NVIDIA's DLSS & Driver licenses (DLSS 310.9.16 & driver 621.47 NGX)";
                 NvidiaSizeText.Text = " (~1.1 GB)";
@@ -2407,6 +2474,22 @@ public partial class MainWindow : Window
 
             case "dforr":
                 HeroLogoControl.ShowDForRSnapshot();
+                break;
+
+            case "colorswap":
+                HeroLogoControl.ShowColorSwapSnapshot();
+                break;
+
+            case "pacradeon":
+                HeroLogoControl.ShowPacRadeonSnapshot(1.45);
+                break;
+
+            case "pacradeon-hold":
+                HeroLogoControl.ShowPacRadeonSnapshot(4.80);
+                break;
+
+            case "pacradeon-eject":
+                HeroLogoControl.ShowPacRadeonSnapshot(6.70);
                 break;
 
             case "glitch":
