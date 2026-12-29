@@ -33,7 +33,7 @@ bool engine_k_refused()
 // Preset M with its native layers inside the game's command list (engine/vkhip) and FP8-free stages around them, on
 // RDNA3, with [Engine] ExperimentalVkHip (D4R_ENGINE_M_VKHIP=0 turns off M and L). A model without the HIP network, a
 // GPU or driver vkhip refuses, and PreferAccuracy stay on the CUDA backend's kernels. L's stages are native too.
-static bool engine_m_vkhip()
+bool engine_m_vkhip()
 {
     return g_vk.matrixF16 && !g_vk.float8 && env_uint("D4R_ENGINE_VKHIP", 1) != 0 && env_uint("D4R_ENGINE_M_VKHIP", 1) != 0 &&
            env_uint("D4R_PREFER_ACCURACY", 0) == 0 && env_string("D4R_ENGINE_M_NETWORK") != "dot2";
@@ -43,7 +43,7 @@ static bool engine_m_vkhip()
 // without the f16 matrix tuple (RDNA2), where the CUDA backend's M and L kernels are translated. RDNA3 keeps its
 // native kernels unless D4R_ENGINE_M_NETWORK=dot2.
 
-static bool engine_m_dot2()
+bool engine_m_dot2()
 {
     return !g_vk.float8 && (!g_vk.matrixF16 || env_string("D4R_ENGINE_M_NETWORK") == "dot2");
 }

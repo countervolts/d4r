@@ -3,6 +3,7 @@
 // exit: the last frame is submitted and the process exits at once, without NGX shutdown.
 // D4R_HARNESS_PAN=N: a textured scene scrolling N output pixels right per frame, with matching motion vectors
 // (render-resolution, NGX convention: the offset to the pixel's previous position), in place of flat colours.
+// D4R_HARNESS_CREATE_FLAGS without 2 (MVLowRes): the motion texture is output-sized and in output pixels.
 // D4R_HARNESS_RR=1: Ray Reconstruction (feature 13) with flat normals, roughness and albedo guides and a camera.
 #define VK_NO_PROTOTYPES
 #include <windows.h>
@@ -223,6 +224,8 @@ int main(int argc, char** argv)
     d4r_ngx_set_int(params,"PerfQualityValue",2);
     d4r_ngx_set_int(params,"DLSS.Feature.Create.Flags",createFlags ? static_cast<int>(std::strtol(createFlags,nullptr,0)) : 0x6b);
     const bool rr = std::getenv("D4R_HARNESS_RR") != nullptr;
+    const bool displayMotion = createFlags && (std::strtol(createFlags,nullptr,0) & 2) == 0;
+    const uint32_t MW = displayMotion ? OW : W, MH = displayMotion ? OH : H;
     Handle* handle = nullptr; ngx(CreateFeature(VK_NULL_HANDLE,rr ? 13 : 1,params,&handle),"create");
     VkDeviceMemory allocations[4];
     // D4R_HARNESS_R11_OUTPUT=1: an R11G11B10F output, as Indiana Jones's; read back widened to RGBA16F
@@ -236,7 +239,7 @@ int main(int argc, char** argv)
     const unsigned outputBytes = std::getenv("D4R_HARNESS_VK_OUTPUT_BYTES") ? std::atoi(std::getenv("D4R_HARNESS_VK_OUTPUT_BYTES"))
                                                                             : r11Output ? 4 : 8;
     NgxVkResource images[] = {make_image(W,H,vk_format("D4R_HARNESS_VK_COLOR",VK_FORMAT_R16G16B16A16_SFLOAT),allocations[0]),
-        make_image(W,H,VK_FORMAT_R32_SFLOAT,allocations[1]), make_image(W,H,vk_format("D4R_HARNESS_VK_MOTION",VK_FORMAT_R16G16_SFLOAT),allocations[2]),
+        make_image(W,H,VK_FORMAT_R32_SFLOAT,allocations[1]), make_image(MW,MH,vk_format("D4R_HARNESS_VK_MOTION",VK_FORMAT_R16G16_SFLOAT),allocations[2]),
         make_image(OW,OH,outputFormat,allocations[3])};
     const char* names[] = {"Color","Depth","MotionVectors","Output"};
     // D4R_HARNESS_DEPTH_ASPECT=1: label the R32F depth image with the depth aspect, as Indiana Jones
@@ -278,7 +281,7 @@ int main(int argc, char** argv)
     VkQueue queue; vkGetDeviceQueue(device,family,0,&queue);
     const int pan = std::getenv("D4R_HARNESS_PAN") ? std::atoi(std::getenv("D4R_HARNESS_PAN")) : 0;
     // the scene's colour (RGBA16F) and motion (RG16F) uploads, one pair per frame in flight
-    const VkDeviceSize sceneBytes = VkDeviceSize(W)*H*8 + VkDeviceSize(W)*H*4;
+    const VkDeviceSize sceneBytes = VkDeviceSize(W)*H*8 + VkDeviceSize(MW)*MH*4;
     VkBuffer scene = VK_NULL_HANDLE; VkDeviceMemory sceneMemory = VK_NULL_HANDLE; uint8_t* sceneData = nullptr;
     if (pan) {
         VkBufferCreateInfo si = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; si.size=sceneBytes*inFlight; si.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -319,7 +322,7 @@ int main(int argc, char** argv)
     const unsigned checkEvery = std::max(1, std::getenv("D4R_HARNESS_CHECK_EVERY") ? std::atoi(std::getenv("D4R_HARNESS_CHECK_EVERY")) : 1);
     // D4R_HARNESS_PAN_CANVAS=1: a pan by a whole number of render pixels per frame is one wide canvas uploaded once; each frame copies its window
     // on the GPU instead of the CPU drawing the pattern again (the same scene, rounded once per canvas column).
-    const uint32_t panStep = std::getenv("D4R_HARNESS_PAN_CANVAS") && pan > 0 && (uint64_t(pan) * W) % OW == 0 ? uint32_t(uint64_t(pan) * W / OW) : 0;
+    const uint32_t panStep = std::getenv("D4R_HARNESS_PAN_CANVAS") && !displayMotion && pan > 0 && (uint64_t(pan) * W) % OW == 0 ? uint32_t(uint64_t(pan) * W / OW) : 0;
     const uint32_t canvasWidth = W + (frames ? frames - 1 : 0) * panStep;
     VkBuffer canvas = VK_NULL_HANDLE; VkDeviceMemory canvasMemory = VK_NULL_HANDLE;
     if (panStep) {
@@ -397,10 +400,10 @@ int main(int argc, char** argv)
                         color[(y*W+x)*4+c] = half(c==3 ? 1.0f : pattern((x+0.5f)*OW/W - shift, (y+0.5f)*OH/H, c));
                 } else {
                     auto* motion = reinterpret_cast<uint16_t*>(base + VkDeviceSize(W)*H*8);
-                    for (uint32_t j=0;j<W*H;++j) { motion[j*2] = half(n ? -float(pan)*W/OW : 0.0f); motion[j*2+1] = 0; }
+                    for (uint32_t j=0;j<MW*MH;++j) { motion[j*2] = half(n ? -float(pan)*MW/OW : 0.0f); motion[j*2+1] = 0; }
                 }
                 VkBufferImageCopy up={}; up.bufferOffset = sceneBytes*slot + (i == 2 ? VkDeviceSize(W)*H*8 : 0);
-                up.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; up.imageExtent={W,H,1};
+                up.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; up.imageExtent={i == 2 ? MW : W,i == 2 ? MH : H,1};
                 vkCmdCopyBufferToImage(cmd,scene,b.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&up);
             } else {
             VkClearColorValue clear={};

@@ -262,6 +262,8 @@ void init_engine_backend();
 void init_engine_backend_ldr();
 void prepare_engine_view(Feature& feature, ID3D12GraphicsCommandList* list, uint32_t frame, ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc, d4r::GameImage& image, bool isOutput, bool originSupported, D3D12_RESOURCE_STATES& state);
 void init_engine_backend_m_variant(bool presetL, bool ldr);
+bool engine_m_vkhip();   // M and L on RDNA3: the f16 stages around the native layers
+bool engine_m_dot2();    // M and L on their v_dot2 stages (RDNA2)
 bool initialize_ngx_gpu_wait(Feature& feature);
 bool record_gpu_completion_wait(Feature& feature, ID3D12GraphicsCommandList* list, uint32_t frame);
 bool record_ngx_input_ready(Feature& feature, ID3D12GraphicsCommandList* list, int slotIndex, uint32_t frame);

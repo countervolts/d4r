@@ -667,6 +667,13 @@ class Builder:
             # RX 7700 XT; on an RX 9070 XT without it Vulkan M fell back to CUDA staging (29.6 ms) and L crashed
             swin = self.runtime / 'kernels' / f'{self.arch}-swin-hip'
             hip = ['--hip', swin] if self.arch.startswith(('gfx110', 'gfx120')) and (swin / 'rrlite_enc1_4x4.hsaco').is_file() else []
+            # L's own input and expansion stages, which Vulkan games need on RDNA 3, are in the main kernel folder
+            stages = [self.runtime / 'kernels' / self.arch / f'rrlite_{s}_net.hsaco' for s in ('enc0l', 'dec0l')]
+            if hip and base == 'l' and all(f.is_file() for f in stages):
+                layers = self.work / f'{name}-hip'
+                shutil.copytree(swin, layers, dirs_exist_ok=True)
+                for f in stages: shutil.copy(f, layers)
+                hip = ['--hip', layers]
             self.python(f'{name}.log', engine / 'compile_m.py', w, out, '--dxil', 'yes', *ldr, *hip)
         self.place(name, out)
 

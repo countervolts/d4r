@@ -348,6 +348,20 @@ dispatches"). RX 7700 XT, 26.10.1, vulkan_dlss_harness, interleaved, same packag
 panning frames (the layers' arithmetic, as on RDNA4). The packages built before this (any K package with the
 released gfx1101 layers) keep the Vulkan network; rebuild the models to pick the new layers up.
 
+## M and L in native Vulkan games on RDNA3 (AMD's Windows driver, 2026-12-29)
+
+The native Vulkan frontend only ran M and L on GPUs with FP8. On RDNA3 it ran K instead and said so only in the log
+("preset 13 cannot run in engine-only mode"). It now takes the route vkd3d-proton games have: the f16 stages around the
+native layers, `create_engine_vkhip_k` with `presetM`. A new render size rebuilds the network and restarts the history.
+On RDNA2 it runs the v_dot2 stages (tested on an RX 7700 XT with `D4R_ENGINE_M_NETWORK=dot2`, not on RDNA2).
+
+L also needs `rrlite_enc0l_net` and `rrlite_dec0l_net` with their weights. The Windows model builder did not package them, so
+L models built before this run K until they are rebuilt. L has no output-size motion vectors here, and `PreferAccuracy` has
+no M or L layers without FP8: both run K.
+
+RX 7700 XT, driver 32.0.32031.5009, vulkan_dlss_harness, 1280x720 -> 2560x1440: M 3.20 ms, L 5.05 ms. At 640x360 ->
+1280x720 both are 45 dB from the v_dot2 stages.
+
 ## RDNA2 on native Windows (unofficial, 2026-11-02)
 
 Untested on RDNA2 hardware. Preset K takes vkhip on gfx1030-gfx1036 through AMD's driver only
