@@ -172,6 +172,7 @@ public:
     bool uploadRecorded() const;
     bool hasExternalNetworkStages() const; // the model directory has the plane-layout input and expansion stages
     bool hasRgb10Output() const;
+    bool isFast() const; // the shaders without NVIDIA's binary16 roundings run ([DLSS] Speed = fast, RDNA4 only)
     bool hasR11G11B10Output() const;   // a packaged R11G11B10F final-store variant (down_m_r11g11b10.spv)
     bool hasDirectOutput(VkFormat format) const; // the final store can write a borrowed output of this format
     bool hasWideStages() const; // the f16 stage set around a vkhip network (RDNA3)

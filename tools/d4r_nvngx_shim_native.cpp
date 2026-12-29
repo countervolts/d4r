@@ -880,7 +880,7 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
     if (color == output || depth == output || motion == output)
         return refuse("input/output texture aliasing is not supported");
     d4r::GameFrameM game;
-    game.profile = engine_stage_profile(frame, name);
+    game.profile = engine_stage_profile(frame, name, model->isFast());
     using Source = EngineFrameSource;
     const auto inputState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_INPUT_STATE", 0x40));
     const auto depthState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_DEPTH_STATE", 0x40));
@@ -1658,7 +1658,7 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         if (input == output)
             return refuse("input/output texture aliasing is not supported");
     d4r::GameFrameR game;
-    game.profile = engine_stage_profile(frame, feature.preset == 6 ? "RR_F" : (feature.preset == 4 ? "RR_D" : "RR_E"));
+    game.profile = engine_stage_profile(frame, feature.preset == 6 ? "RR_F" : (feature.preset == 4 ? "RR_D" : "RR_E"), slot == 6);
     using Source = EngineFrameSource;
     const auto inputState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_INPUT_STATE", 0x40));
     const auto depthState = static_cast<D3D12_RESOURCE_STATES>(env_uint("D4R_SHIM_DEPTH_STATE", 0x40));

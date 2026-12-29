@@ -47,6 +47,10 @@ def child(asi, saved, clicks):
             return True
         return False
 
+    def button(label):
+        frame.append(['button', label.decode()])
+        return bool(click[0] and click[0][0] == label.decode())
+
     def get_string(plugin, key, buffer, size, default):
         value = out['saved'].get(key.decode())
         C.memmove(buffer, (value.encode() if value is not None else default) + b'\0', len(value or default.decode()) + 1)
@@ -60,7 +64,7 @@ def child(asi, saved, clicks):
            'Section': lambda t: frame.append(['section', t.decode()]),
            'TextDisabled': lambda t: frame.append(['text', t.decode()]),
            'ItemTooltip': lambda t: frame.append(['tooltip', t.decode()]),
-           'Combo': combo, 'Checkbox': checkbox, 'GetString': get_string, 'GetFloat': lambda p, k, d: d,
+           'Text': lambda t: frame.append(['text', t.decode()]), 'Button': button, 'Combo': combo, 'Checkbox': checkbox, 'GetString': get_string, 'GetFloat': lambda p, k, d: d,
            'SetString': lambda p, k, v: out['saved'].__setitem__(k.decode(), v.decode()), 'ReInitUpscalers': reinit,
            'RegisterProvider': lambda p, n, k, g, u: bool(out['provider_names'].append(n.decode()) or out['providers'].append(k)) or True}
     types = [(name, C.CFUNCTYPE(*signature)) for name, *signature in FIELDS]
@@ -93,6 +97,7 @@ def child(asi, saved, clicks):
 class PluginTabTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.site = 'http://127.0.0.1:1'   # nothing answers there: a test never talks to the real site
         self.addCleanup(shutil.rmtree, self.tmp, True)
         (self.tmp / 'd4r' / 'fg' / 'dlssg').mkdir(parents=True)
         shutil.copy(ASI, self.tmp / 'd4r.asi')
@@ -103,6 +108,8 @@ class PluginTabTests(unittest.TestCase):
 
     def draw(self, saved={}, clicks=[]):
         environment = {k: v for k, v in os.environ.items() if not k.startswith('D4R_')}
+        environment['LOCALAPPDATA'] = str(self.tmp)   # where sharing keeps its ID
+        environment['D4R_SHARE_URL'] = self.site
         result = subprocess.run([sys.executable, __file__, str(self.tmp / 'd4r.asi'), json.dumps(saved), json.dumps(clicks)],
                                 env=environment, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -115,7 +122,7 @@ class PluginTabTests(unittest.TestCase):
         out = self.draw()
         frame = out['frames'][0]
         self.assertEqual([item[1] for item in frame if item[0] == 'section'],
-                         ['Super Resolution', 'Ray Reconstruction', "Frame Generation (D4R's DLSS-G)", 'Logging & Status', 'Contributors'])
+                         ['Super Resolution', 'Ray Reconstruction', "Frame Generation (D4R's DLSS-G)", 'Share Performance', 'Logging & Status', 'Contributors'])
         widgets = self.widgets(frame)
         self.assertTrue({'DLSS Model', 'RR Model', 'FG Model', 'FG Speed', 'FG Maximum', "Write D4R's log"} <= set(widgets))
         self.assertFalse([label for label in widgets if 'Linear' in label])
@@ -137,6 +144,21 @@ class PluginTabTests(unittest.TestCase):
         start = self.draw(saved=out['saved'])['start']
         self.assertEqual((start['D4R_FG_MODEL'], start['D4R_FG_EXACT'], start['D4R_FG_MULTI_FRAME_MAX']), ('lite', 'true', '3'))
         self.assertIsNone(self.draw(saved=out['saved'], clicks=[['FG Model', 0]])['end']['D4R_FG_MODEL'])
+
+    def test_sharing_needs_a_press(self):
+        share_id, link = self.tmp / 'd4r' / 'share-id', 'Your report: http://127.0.0.1:1/'
+        frame = self.draw()['frames'][0]
+        self.assertIn(['button', 'Share my DLSS times'], frame)
+        self.assertIn(['button', 'Privacy'], frame)
+        self.assertIn(['text', 'Nothing is measured or sent unless you press the button.'], frame)
+        frame = self.draw(clicks=[['Share my DLSS times', True]])['frames'][-1]
+        self.assertTrue([item for item in frame if item[0] == 'text' and item[1].startswith(('Asking the site', 'Not started'))])
+        self.assertFalse([item for item in frame if item[1].startswith(link)])
+        self.assertFalse(share_id.exists())   # no model runs here, so nothing was sent
+        share_id.write_text('id=00000000-0000-4000-8000-000000000000\n')
+        frame = self.draw()['frames'][0]
+        self.assertIn(['text', link + '7ccs3-q558-znry-pzb4w'], frame)
+        self.assertIn(['button', 'Delete my results'], frame)
 
     def test_logging(self):
         self.assertTrue(self.widgets(self.draw()['frames'][0])["Write D4R's log"][2])

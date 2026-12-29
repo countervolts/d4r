@@ -97,7 +97,7 @@ NUMPY_WHEEL="$(d4r_python_archive "$D4R_NUMPY_URL" "$D4R_NUMPY_SHA256" "$D4R_PYT
 
 # D4R_SKIP_BUILD=1 packages the shim and bridge already in build/ (e.g. the binaries that were tested)
 if [[ "${D4R_SKIP_BUILD:-0}" != 1 ]]; then
-  "$ROOT/scripts/build_d4r_nvngx_shim.sh" >/dev/null
+  D4R_VERSION="$VERSION" "$ROOT/scripts/build_d4r_nvngx_shim.sh" >/dev/null
   "$ROOT/scripts/build_wine_nvcuda_bridge.sh" >/dev/null
   "$ROOT/scripts/build_d4r_boot.sh" >/dev/null
   [[ ! -d "$ROOT/fg/dlssg" ]] || "$ROOT/scripts/build_dlssg.sh" >/dev/null

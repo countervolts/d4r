@@ -323,6 +323,8 @@ AmdGeneration amd_render_generation(ID3D12Device* renderDevice)
             {
                 render = found;
                 renderId = device;
+                const wchar_t* const revision = std::wcsstr(ids, L"&REV_");
+                g_renderPciId = device << 8 | (revision ? std::wcstoul(revision + 5, nullptr, 16) & 0xff : 0);
                 // the render GPU's driver version ("32.0.32015.7029" is AMD Software 26.10.1), from its PnP driver key:
                 // the real one, whatever DXGI reports to a game OptiScaler spoofs
                 if (const HKEY key = SetupDiOpenDevRegKey(set, &data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
@@ -717,10 +719,13 @@ static const char* const kEngineDxStagesRRHip[] = {"front", "external_network_wa
 // Returns the slot for this evaluation's boundaries (-1: not profiled); labels[i] names the stage ending at boundary
 // i + 1 and must outlive the sample (string literals).
 
-static int engine_dx_timing(EngineDxFeature& state, uint32_t frame, const char* preset, const char* const* labels,
+static int engine_dx_timing(EngineDxFeature& state, uint32_t frame, const char* preset, bool fast, const char* const* labels,
                             uint32_t stages, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh)
 {
-    if (!profile_enabled() || !g_engineDx.hooks || stages >= EngineDxFeature::TimingQueries) return -1;
+    if (std::strncmp(preset, "RR_", 3) != 0) g_srRunsFast.store(fast, std::memory_order_relaxed);
+    if (!g_engineDx.hooks || stages >= EngineDxFeature::TimingQueries) return -1;
+    const bool share = share_wants(preset);
+    if (!profile_enabled() && !share) return -1;
     constexpr uint32_t Q = EngineDxFeature::TimingQueries;
     if (!state.queries)
     {
@@ -745,7 +750,8 @@ static int engine_dx_timing(EngineDxFeature& state, uint32_t frame, const char* 
         auto& t = state.timings[i];
         if (!t.busy || !t.fence || t.fence->GetCompletedValue() < t.value) continue;
         void* mapped = nullptr; D3D12_RANGE range{size_t(i) * Q * 8, size_t(i + 1) * Q * 8};
-        if (t.frequency && profile_log_frame(t.frame) && SUCCEEDED(state.readback->Map(0, &range, &mapped)))
+        const bool logged = !t.totalOnly && profile_log_frame(t.frame);
+        if (t.frequency && (logged || t.share) && SUCCEEDED(state.readback->Map(0, &range, &mapped)))
         {
             uint64_t stamps[Q]; std::memcpy(stamps, static_cast<char*>(mapped) + range.Begin, sizeof(stamps));
             D3D12_RANGE none{0, 0}; state.readback->Unmap(0, &none);
@@ -761,7 +767,9 @@ static int engine_dx_timing(EngineDxFeature& state, uint32_t frame, const char* 
                 stagesText += field;
                 previous = boundary;
             }
-            if ((t.written & 1u) && previous > 0)
+            if (t.share && (t.written & 1u) && previous > 0)
+                share_sample(t.preset, t.fast, t.rw, t.rh, t.ow, t.oh, ms(0, previous));
+            if (logged && (t.written & 1u) && previous > 0)
                 logf("D4R_ENGINE_STAGE_PROFILE preset=%s gpu_frame=%u render=%ux%u output=%ux%u gpu_eval=%.3f%s "
                      "cpu_record=%.3f game_interval=%.3f", t.preset, t.frame, t.rw, t.rh, t.ow, t.oh, ms(0, previous),
                      stagesText.c_str(), t.cpuRecord, t.gameInterval);
@@ -775,7 +783,7 @@ static int engine_dx_timing(EngineDxFeature& state, uint32_t frame, const char* 
         if (!state.timings[i].busy)
         {
             auto& t = state.timings[i];
-            t.busy = true; t.frame = frame; t.preset = preset; t.labels = labels; t.stages = stages; t.written = 0;
+            t.busy = true; t.fast = fast; t.share = share; t.totalOnly = !profile_enabled(); t.frame = frame; t.preset = preset; t.labels = labels; t.stages = stages; t.written = 0;
             t.rw = rw; t.rh = rh; t.ow = ow; t.oh = oh;
             t.cpuRecord = -1; t.gameInterval = interval;
             state.profileRecordAt = now;
@@ -788,7 +796,7 @@ void engine_dx_mark(EngineDxFeature& state, int slot, ID3D12GraphicsCommandList*
 {
     if (slot < 0) return;
     auto& t = state.timings[slot];
-    if (boundary > t.stages) return;
+    if (boundary > t.stages || (t.totalOnly && boundary != 0 && boundary != t.stages)) return;
     list->EndQuery(state.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, uint32_t(slot) * EngineDxFeature::TimingQueries + boundary);
     t.written |= 1u << boundary;
 }
@@ -984,7 +992,7 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
                 s.motionOffset[0] = (p.jitterX - state.committedJitter[0]) / p.mvScaleX;
                 s.motionOffset[1] = (p.jitterY - state.committedJitter[1]) / p.mvScaleY;
             }
-            timing = engine_dx_timing(state, frame, presetL ? "L" : "M", kEngineDxStagesMRdna3,
+            timing = engine_dx_timing(state, frame, presetL ? "L" : "M", false, kEngineDxStagesMRdna3,
                                       stage_count(kEngineDxStagesMRdna3), p.renderWidth, p.renderHeight,
                                       feature.outWidth, feature.outHeight);
             marks.slot = timing;
@@ -1336,7 +1344,7 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
         EngineDxMarks marks{&state, -1, 0};
         {
             std::lock_guard<std::mutex> lock(state.mutex);
-            timing = engine_dx_timing(state, frame, presetL ? "L" : "M", hip ? kEngineDxStagesMHip : kEngineDxStagesM,
+            timing = engine_dx_timing(state, frame, presetL ? "L" : "M", model->isFast(), hip ? kEngineDxStagesMHip : kEngineDxStagesM,
                                       hip ? stage_count(kEngineDxStagesMHip) : stage_count(kEngineDxStagesM),
                                       p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight);
             marks.slot = timing;
@@ -1693,9 +1701,10 @@ static bool engine_evaluate_d3d12_rr(Feature &feature, ID3D12GraphicsCommandList
                 return false;
             }
             const char *name = feature.preset == 6 ? "RR_F" : (feature.preset == 4 ? "RR_D" : "RR_E");
-            timing = hip ? engine_dx_timing(state, frame, name, kEngineDxStagesRRHip, stage_count(kEngineDxStagesRRHip),
+            const bool fast = model == g_engineDx.rrModel[3].get();
+            timing = hip ? engine_dx_timing(state, frame, name, fast, kEngineDxStagesRRHip, stage_count(kEngineDxStagesRRHip),
                                             p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight)
-                         : engine_dx_timing(state, frame, name, kEngineDxStagesRR, stage_count(kEngineDxStagesRR),
+                         : engine_dx_timing(state, frame, name, fast, kEngineDxStagesRR, stage_count(kEngineDxStagesRR),
                                             p.renderWidth, p.renderHeight, feature.outWidth, feature.outHeight);
             EngineDxMarks marks{&state, timing, 0};
             engine_dx_mark(state, timing, list, 0);
@@ -1996,7 +2005,7 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         int timing = -1;
         EngineDxMarks marks{&state, -1, 0};
         auto startTiming = [&](const char* const* stages, uint32_t count) {
-            timing = engine_dx_timing(state, frame, "K", stages, count, p.renderWidth, p.renderHeight,
+            timing = engine_dx_timing(state, frame, "K", model->isFast(), stages, count, p.renderWidth, p.renderHeight,
                                       feature.outWidth, feature.outHeight);
             marks.slot = timing;
             engine_dx_mark(state, timing, list, 0);

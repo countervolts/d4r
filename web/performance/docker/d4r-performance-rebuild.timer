@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly rebuild of d4r.ayois.gay
+
+[Timer]
+OnCalendar=Mon 05:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

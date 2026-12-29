@@ -72,6 +72,8 @@
 #include "optiscaler_plugin.h"
 #include "windows/driver_profile.h"
 
+void share_draw_tab(const OptiPluginApi* api); // d4r_nvngx_shim_share.cpp
+
 bool d4r_plugin_rr_fallback();
 
 // --- logging -----------------------------------------------------------------
@@ -212,11 +214,15 @@ bool profile_log_frame(uint32_t frame)
     return profile_log_enabled() && (frame <= 5 || frame % profile_log_every() == 0);
 }
 
-d4r::GameProfile engine_stage_profile(uint32_t frame, const char* name)
+d4r::GameProfile engine_stage_profile(uint32_t frame, const char* name, bool fast)
 {
-    if (!profile_enabled() || env_uint("D4R_PROFILE_GPU_TIMESTAMPS", 1) == 0)
+    if (std::strncmp(name, "RR_", 3) != 0) g_srRunsFast.store(fast, std::memory_order_relaxed);
+    const bool profile = profile_enabled() && env_uint("D4R_PROFILE_GPU_TIMESTAMPS", 1) != 0;
+    const bool share = share_wants(name);
+    if (!profile && !share)
         return {};
-    return {[](const char* line) { logf("%s", line); }, name, frame, profile_log_frame(frame)};
+    return {[](const char* line) { logf("%s", line); }, name, frame, profile && profile_log_frame(frame),
+            share ? &share_sample : nullptr, !profile, fast};
 }
 
 double profile_ms(ProfileClock::time_point start, ProfileClock::time_point end)
@@ -3873,7 +3879,7 @@ void plugin_draw_tab(void*)
             char line[192];
             std::snprintf(line, sizeof(line), "Active SR: Preset %s (%ux%u -> %ux%u, %s%s)",
                           plugin_preset_label(srP), srW, srH, srOW, srOH,
-                          activeFast ? "fast" : "exact",
+                          g_srRunsFast.load(std::memory_order_relaxed) ? "fast" : "exact",
                           (g_srSpeedKnown.load(std::memory_order_relaxed) && pendingFast != activeFast)
                               ? ", restart pending"
                               : "");
@@ -4056,6 +4062,8 @@ void plugin_draw_tab(void*)
         if (OPTI_API_HAS(&api, TextDisabled))
             api.TextDisabled("Press Save Settings, then restart the game to apply these.");
     }
+
+    share_draw_tab(g_opti);
 
     if (OPTI_API_HAS(&api, Section))
         api.Section("Logging & Status");

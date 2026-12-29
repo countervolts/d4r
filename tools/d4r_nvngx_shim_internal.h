@@ -159,7 +159,13 @@ std::string env_string(const char* name);
 bool profile_enabled();
 bool profile_log_enabled();
 bool profile_log_frame(uint32_t frame);
-d4r::GameProfile engine_stage_profile(uint32_t frame, const char* name);
+// fast: what the loaded model runs, whatever the setting says
+d4r::GameProfile engine_stage_profile(uint32_t frame, const char* name, bool fast = false);
+inline std::atomic<bool> g_srRunsFast {false}; // the same for the running Super Resolution model, for the tab
+// d4r_nvngx_shim_share.cpp: whether this frame's GPU time is wanted, and the time
+bool share_wants(const char* preset);
+void share_fsr_rr_frame(); // FSR Ray Regeneration ran: nothing is shared, not even the DLSS model that upscales behind it
+void share_sample(const char* preset, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms);
 double profile_ms(ProfileClock::time_point start, ProfileClock::time_point end);
 bool denoiser_has_preset_f();
 double profile_thread_cpu_ms();
@@ -1180,6 +1186,7 @@ bool native_engine_m_present(bool ldr, bool presetL = false);
 enum class AmdGeneration { Unknown, Older, Rdna3, Rdna4 }; // ordered: newer compares greater
 // The render GPU's driver version as four 16-bit fields (a.b.c.d), 0 when unknown; set by amd_render_generation.
 inline uint64_t g_renderDriverVersion = 0;
+inline uint32_t g_renderPciId = 0; // native Windows: the render GPU's PCI device << 8 | revision
 AmdGeneration amd_render_generation(ID3D12Device* renderDevice);
 std::string render_adapter_pci_address(ID3D12Device* device);
 d4r::dx::MModel* native_engine_m(bool ldr, bool presetL = false);
@@ -1767,6 +1774,7 @@ struct EngineDxFeature
         uint64_t value = 0, frequency = 0;
         uint32_t frame = 0;
         bool busy = false;
+        bool fast = false, share = false, totalOnly = false; // share_wants; without D4R_PROFILE only the first and last boundary
         const char* preset = "";
         const char* const* labels = nullptr; // labels[i]: the stage that ends at boundary i + 1
         uint32_t stages = 0, written = 0;    // written: a bit per boundary that has a timestamp

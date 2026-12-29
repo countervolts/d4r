@@ -1,0 +1,18 @@
+# The d4r.ayois.gay container may answer, but not connect to anything: not to this server, its network or other containers.
+# Matches only the container's own bridge (compose.yaml). Loaded at boot by d4r-performance-firewall.service.
+# An answer comes from the site's port and is not the packet that opens a connection. Written without connection tracking
+# ("ct state"), whose module cannot load between a kernel update and the restart.
+table inet d4r_performance
+delete table inet d4r_performance
+table inet d4r_performance {
+	chain input {
+		type filter hook input priority -5; policy accept;
+		iifname "d4r-perf0" tcp sport 8083 tcp flags & (syn | ack) != syn counter accept
+		iifname "d4r-perf0" counter drop
+	}
+	chain forward {
+		type filter hook forward priority -5; policy accept;
+		iifname "d4r-perf0" tcp sport 8083 tcp flags & (syn | ack) != syn counter accept
+		iifname "d4r-perf0" counter drop
+	}
+}

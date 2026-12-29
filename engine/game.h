@@ -22,6 +22,10 @@ struct GameProfile {
     const char* name = "K";
     uint32_t frame = 0;
     bool sampled = false;
+    // Gets the frame's whole GPU time in ms. totalOnly: just the timestamps around the frame, none at the stages.
+    void (*total)(const char* name, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms) = nullptr;
+    bool totalOnly = false;
+    bool fast = false; // the model's faster, approximate version runs
 };
 struct GameFrame {
     GameImage color, depth, motion, output;

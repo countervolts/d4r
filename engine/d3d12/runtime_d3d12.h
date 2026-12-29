@@ -69,6 +69,7 @@ public:
     // Records with `commands` into a list of the Model's own, executes it on a direct queue of its own and waits for
     // it (one-off setup, such as the upload and an Engine's recordInitialize, outside the host's lists).
     void execute(const std::function<void(ID3D12GraphicsCommandList*)>& commands);
+    bool isFast() const; // [DLSS] Speed = fast and the package has an exact set too
     bool hasAutoExposure() const;
     bool hasRegularDepth() const;
     bool hasDisplayMotion() const;

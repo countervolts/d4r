@@ -547,6 +547,7 @@ VkDeviceSize MEngine::lStageBufferBytes(uint32_t renderWidth, uint32_t renderHei
 bool MModel::hasDynamicResolution() const { return impl->dynamicResolution; }
 bool MModel::hasDisplayMotion() const { return impl->displayMotion; }
 bool MModel::isPresetL() const { return impl->presetL; }
+bool MModel::isFast() const { return impl->fast; }
 bool MModel::dot2Network() const { return impl->dot2; }
 void MModel::recordUpload(VkCommandBuffer cb) {
     auto& m = *impl;

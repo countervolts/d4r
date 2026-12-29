@@ -90,7 +90,7 @@ export D4R_BUNDLE_DLSSD="${D4R_BUNDLE_DLSSD:-$NVIDIA_CACHE/nvngx_dlssd.dll}"
 export D4R_DLSS_DLLS="$(cygpath -u "$D4R_BUNDLE_DLSS")"   # a colon-separated list: no drive letter
 
 if [[ "${D4R_SKIP_BUILD:-0}" != 1 ]]; then
-  "$ROOT/scripts/build_d4r_nvngx_shim.sh" >/dev/null
+  D4R_VERSION="$VERSION" "$ROOT/scripts/build_d4r_nvngx_shim.sh" >/dev/null
   "$ROOT/scripts/build_windows_nvcuda_bridge.sh" >/dev/null
   "$ROOT/scripts/build_windows_nvapi.sh" >/dev/null
   "$ROOT/scripts/build_vulkan_dlss_harness.sh" >/dev/null

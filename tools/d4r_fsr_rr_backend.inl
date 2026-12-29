@@ -675,6 +675,7 @@ static NgxResult fsr_rr_evaluate(Feature& feature, ID3D12GraphicsCommandList* li
                                  ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* output,
                                  ID3D12Resource* exposure, void* parameters, const FrameParams& p, uint32_t frame)
 {
+    share_fsr_rr_frame();
     d4r_fsr4_identity::OriginalIdentityScope originalIdentity;
     FsrRrFeature& fsr = *feature.fsr;
     const bool profile = profile_enabled();

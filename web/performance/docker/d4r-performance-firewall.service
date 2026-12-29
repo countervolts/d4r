@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep the d4r.ayois.gay container away from this server and its network
+Before=docker.service
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/d4r-performance/firewall.nft
+ExecStop=/usr/bin/nft delete table inet d4r_performance
+
+[Install]
+WantedBy=multi-user.target

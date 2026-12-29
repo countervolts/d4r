@@ -125,7 +125,10 @@ mkdir -p "$SHIM_OBJ_DIR"
 if [[ ! -f "$SHIM_ID_FILE" || "$(cat "$SHIM_ID_FILE")" != "$BUILD_ID" ]]; then
   printf '%s\n' "$BUILD_ID" > "$SHIM_ID_FILE"
 fi
-shim_flags="${SHIM_FLAGS[*]}"
+# The version shared DLSS times are listed under: a package's own, else marked as a development build.
+SHARE_VERSION="${D4R_VERSION:-$(cat "$ROOT/packaging/VERSION")-dev}"
+[[ "$SHARE_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$ ]] || { echo 'invalid D4R_VERSION' >&2; exit 2; }
+shim_flags="${SHIM_FLAGS[*]} $SHARE_VERSION"
 if [[ ! -f "$SHIM_FLAGS_FILE" || "$(cat "$SHIM_FLAGS_FILE")" != "$shim_flags" ]]; then
   printf '%s\n' "$shim_flags" > "$SHIM_FLAGS_FILE"
 fi
@@ -156,6 +159,7 @@ for source in "${SHIM_SOURCES[@]}"; do
   fi
   args=("${SHIM_FLAGS[@]}")
   [[ "$source" == "$SHIM_CORE" ]] && args+=("-DD4R_RUNTIME_BUILD_ID=\"$BUILD_ID\"")
+  [[ "$source" == */d4r_nvngx_shim_share.cpp ]] && args+=("-DD4R_SHARE_VERSION=\"$SHARE_VERSION\"")
   while (( $(jobs -rp | wc -l) >= SHIM_JOBS )); do wait -n; done
   "$MINGW_CXX" "${args[@]}" -c "$source" -o "$object" &
   shim_compiled=$((shim_compiled + 1))

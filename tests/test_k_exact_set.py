@@ -48,7 +48,8 @@ class StageTests(unittest.TestCase):
             self.assertEqual('-DK_CHAIN=1' in flags, stem.endswith('_chain'), stem)
         self.assertIn('const std::string set = m.exact ? "_x64" : "";', RUNTIME)
         # the split layers have no whole one: D4R_K_NO_SPLIT=1 takes the fast network, which has
-        self.assertIn('m.exact = allowSplit && ', RUNTIME)
+        self.assertIn('const bool exactSet = allowSplit && ', RUNTIME)
+        self.assertIn('m.exact = exactSet && ', RUNTIME)
 
     def test_other_builds_have_none(self):
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_k.shader_pool, 'run') as run:

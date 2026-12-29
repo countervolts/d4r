@@ -1,0 +1,7 @@
+[Unit]
+Description=Rebuild d4r.ayois.gay on the newest Node image
+
+[Service]
+Type=oneshot
+ExecStart=%h/website/d4r.ayois.gay/docker/rebuild.sh
+TimeoutStartSec=15min

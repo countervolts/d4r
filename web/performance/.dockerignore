@@ -1,0 +1,6 @@
+data
+test
+docker
+node_modules
+*.md
+demo.js

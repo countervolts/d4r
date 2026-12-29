@@ -36,11 +36,15 @@ class StageProfile {
             if (!s.pending || vkGetEventStatus(device, s.done) != VK_EVENT_SET) continue;
             const uint32_t count = uint32_t(s.labels.size()) + 1;
             std::array<uint64_t, Queries> ticks{};
-            if (vkGetQueryPoolResults(device, queries, i * Queries, count, count * sizeof(uint64_t),
-                                      ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) continue;
+            auto read = [&](unsigned first, unsigned n) {
+                return vkGetQueryPoolResults(device, queries, i * Queries + first, n, n * sizeof(uint64_t),
+                                             &ticks[first], sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+            };
+            if (s.settings.totalOnly ? !read(0, 1) || !read(count - 1, 1) : !read(0, count)) continue;
             s.pending = false;
-            if (!s.settings.sampled) continue;
             auto ms = [&](unsigned a, unsigned b) { return double((ticks[b] - ticks[a]) & mask) * nsPerTick / 1e6; };
+            if (s.settings.total) s.settings.total(s.settings.name, s.settings.fast, s.rw, s.rh, s.ow, s.oh, ms(0, count - 1));
+            if (!s.settings.sampled) continue;
             char line[256];
             std::snprintf(line, sizeof(line), "D4R_ENGINE_STAGE_PROFILE preset=%s gpu_frame=%u render=%ux%u output=%ux%u gpu_eval=%.3f",
                           s.settings.name, s.settings.frame, s.rw, s.rh, s.ow, s.oh, ms(0, count - 1));
@@ -114,12 +118,14 @@ public:
         }
         // All slots are in flight: skip instrumentation rather than waiting or resetting live queries.
     }
-    VkQueryPool pool() const { return active < 0 ? VK_NULL_HANDLE : queries; }
+    VkQueryPool pool() const { return active < 0 || slots[active].settings.totalOnly ? VK_NULL_HANDLE : queries; }
     uint32_t first(uint32_t offset = 1) const { return active < 0 ? 0 : uint32_t(active) * Queries + offset; }
     void mark(VkCommandBuffer cb, uint32_t boundary) {
-        if (active >= 0) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, queries, first(boundary));
+        if (active < 0 || (slots[active].settings.totalOnly && boundary && boundary != slots[active].labels.size())) return;
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, queries, first(boundary));
     }
     FrameProfiler callback() {
+        if (active < 0 || slots[active].settings.totalOnly) return {};
         return {[](VkCommandBuffer cb, uint32_t boundary, void* user) {
             static_cast<StageProfile*>(user)->mark(cb, boundary + 1);
         }, this};

@@ -239,6 +239,7 @@ struct Model::Impl {
     ComPtr<ID3D12Resource> weights, lut, upload;
     // the network with every rounding of NVIDIA's kernels (<layer>_x64*.dxil, compile_k.py exact_layers) instead of the fast one
     bool exact = false;
+    bool fast = false; // [DLSS] Speed = fast, where the package has both sets
     // layer_k_stream.hlsl's and layer_k_x64.hlsl's layers: their weights in the order of use, in a buffer of their own that the
     // shaders could write (they never do: AMD's compiler keeps the loads of such a buffer where they are, between barriers)
     ComPtr<ID3D12Resource> stream;
@@ -366,8 +367,9 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     // (layer_k_groups.hlsl) on the other GPUs. Those have not been run on RDNA 4, which keeps the portable whole layers
     const auto on = [](const char* name) { const char* v = std::getenv(name); return v && !std::strcmp(v, "1"); };
     const bool allowSplit = gfx12Wmma != portable && !on("D4R_K_NO_SPLIT");
-    m.exact = allowSplit && !portable && m.compactHead && fileExists(directory + "/weights_x64_d3d12.bin") &&
-              (!on("D4R_ENGINE_K_FAST") || on("D4R_PREFER_ACCURACY"));
+    const bool exactSet = allowSplit && !portable && m.compactHead && fileExists(directory + "/weights_x64_d3d12.bin");
+    m.exact = exactSet && (!on("D4R_ENGINE_K_FAST") || on("D4R_PREFER_ACCURACY"));
+    m.fast = exactSet && !m.exact; // elsewhere there is one set, and the setting changes nothing
     const std::string set = m.exact ? "_x64" : "";      // of the network's files
     const std::string streamPath = directory + (m.exact ? "/weights_x64_d3d12.bin" : "/weights_stream_d3d12.bin");
     if (m.dxilNetwork && fileExists(streamPath)) {
@@ -497,6 +499,7 @@ void Model::execute(const std::function<void(ID3D12GraphicsCommandList*)>& comma
     if (FAILED(m.device->GetDeviceRemovedReason())) throw std::runtime_error("the device was removed during setup");
 }
 bool Model::hasAutoExposure() const { return impl->hasExposure; }
+bool Model::isFast() const { return impl->fast; }
 bool Model::hasRegularDepth() const { return impl->data.hasRegularDepth; }
 bool Model::hasDisplayMotion() const { return impl->data.hasDisplayMotion; }
 bool Model::hasGameExposure() const { return impl->data.hasGameExposure; }

@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { CODE, chartBars, codeOf, generation, gpuName, isPossible, quality, rdnaName, readReport, readResult, summarize } from '../lib.js';
+import { createSite, openDatabase } from '../server.js';
+
+const result = (more = {}) => ({ v: 2, ticket: 'x'.repeat(40), id: randomUUID(), build: '0.2.2', os: 'linux', gpu: '747e:ff', driver: 'Mesa 26.3.2', preset: 'K', speed: 'exact',
+  render: [1706, 960], output: [2560, 1440], frames: 600, median: 1.56, worst: 1.71, ...more });
+let clock = Date.UTC(2026, 11, 28, 12), db, server, base;
+before(async () => {
+  db = openDatabase(':memory:');
+  server = createSite(db, { now: () => clock });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+after(() => { server.close(); server.closeAllConnections(); });
+const send = (path, body, address = '10.0.0.1') => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': address },
+  body: typeof body === 'string' ? body : JSON.stringify(body) });
+const ticket = async (address) => (await (await send('/api/start', {}, address)).json()).ticket;
+const share = async (body, address) => { const own = await ticket(address); clock += 10_000; return send('/api/results', { ...body, ticket: own }, address); }; // as the plugin does
+
+test('the code comes from the ID, always the same way', () => {
+  assert.equal(codeOf('00000000-0000-4000-8000-000000000000'), codeOf('00000000-0000-4000-8000-000000000000'));
+  for (let i = 0; i < 200; ++i) assert.match(codeOf(randomUUID()), CODE);
+});
+test('only exact results are accepted', () => {
+  assert.ok(readResult(result()));
+  for (const wrong of [{ gpu: '<b>' }, { gpu: '747E:FF' }, { driver: 'Mesa 26 <script>' }, { driver: 'NVIDIA 600' }, { build: '' }, { build: 'a'.repeat(41) },
+    { preset: '__proto__' }, { preset: 'Z' }, { speed: 'x' }, { os: 'mac' }, { render: [1706] }, { render: [3000, 960] }, { output: ['2560', 1440] }, { frames: 5 },
+    { median: '1.5' }, { median: NaN }, { median: 0 }, { worst: 1 }, { phase: 'later' }, { id: 'x' }, { id: '00000000-0000-1000-8000-000000000000' }, { v: 1 }, { ticket: undefined }, { ticket: 'short' }, { ticket: '<'.repeat(40) }, { more: 1 }])
+    assert.equal(readResult({ ...result(), ...wrong }), null, JSON.stringify(wrong));
+  for (const wrong of [null, [], 'x', 1, {}]) assert.equal(readResult(wrong), null);
+});
+test('names and modes', () => {
+  assert.equal(gpuName('747e:ff'), 'AMD Radeon RX 7700 XT');
+  assert.equal(gpuName('ffff:00'), 'AMD GPU ffff:00');
+  assert.equal(quality({ ow: 2560, rw: 1706 }), 'Quality');
+  assert.equal(quality({ ow: 2560, rw: 2560 }), 'DLAA');
+});
+test('a row starts with one person, who has one vote with their newest result', () => {
+  const row = (code, median, more) => ({ ...readResult(result({ median, worst: 9 })), code, day: '2026-12-28', ...more });
+  const only = (rows) => { const groups = [...summarize(rows).values()]; assert.equal(groups.length, 1); return groups[0]; };
+  const one = only([row('a', 1.5)]);
+  assert.deepEqual([one.people, one.typical, one.low, one.high], [1, 1.5, 1.5, 1.5]);
+  const five = only([1, 1.1, 1.2, 1.3, 1.4].map((median, i) => row('p' + i, median)));
+  assert.equal(five.people, 5);
+  for (const [name, want] of [['typical', 1.2], ['low', 1.1], ['high', 1.3]]) assert.ok(Math.abs(five[name] - want) < 1e-9, name);
+  const updated = only([row('a', 2, { build: '0.2.10' }), row('a', 3, { build: '0.2.9' }), row('b', 4)]);
+  assert.deepEqual([updated.people, updated.typical], [2, 3], 'versions share a row; 0.2.10 is newer than 0.2.9');
+  assert.equal(only([row('a', 2, { build: '0.2.10' }), row('a', 3, { build: '0.2.9', day: '2026-12-29' })]).typical, 3, 'went back to an older version');
+  assert.equal(summarize([row('a', 1), row('b', 1, { os: 'windows' }), row('c', 1, { gpu: '7550:c0' }), row('d', 1, { preset: 'M' })]).size, 4);
+});
+test('a report says when a card is slower than others like it', () => {
+  const rows = [1, 1, 1, 1, 1, 1.4].map((median, i) => ({ ...readResult(result({ median, worst: 9 })), code: 'p' + i, day: '2026-12-28' })), groups = summarize(rows);
+  assert.deepEqual(readReport([rows[5]], groups)[0].notes, ['slower-than-card']); assert.deepEqual(readReport([rows[0]], groups)[0].notes, []);
+  assert.equal(readReport([rows[0]], summarize([rows[0]]))[0].typical, null, 'nobody to compare with');
+});
+test('sending, reading and deleting', async () => {
+  const mine = result(), code = codeOf(mine.id);
+  assert.equal((await fetch(`${base}/${code}`)).status, 404);
+  assert.deepEqual(await (await share(mine)).json(), { report: code });
+  await share({ ...mine, median: 1.6 }); // again: replaces, never adds
+  const page = await fetch(`${base}/${code}`), text = await page.text();
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('x-robots-tag'), 'noindex');
+  assert.match(page.headers.get('content-security-policy'), /default-src 'none'/);
+  assert.match(text, /1\.60 ms/); assert.match(text, /RX 7700 XT/);
+  assert.ok(!text.includes(mine.id));
+  assert.ok(!JSON.stringify(db.prepare('SELECT * FROM results').all()).includes(mine.id), 'the ID is not stored');
+  assert.ok(!(await (await fetch(base)).text()).includes(code), 'the public table names no report');
+  assert.equal((await send('/api/delete', { id: code })).status, 400, 'the link cannot delete');
+  assert.deepEqual(await (await send('/api/delete', { id: mine.id })).json(), { deleted: 1 });
+  assert.equal((await fetch(`${base}/${code}`)).status, 404);
+});
+test('a result needs a ticket, time to measure, and one person', async () => {
+  const at = '10.2.0.1', mine = result(), status = async (body) => (await send('/api/results', body, at)).status;
+  assert.equal(await status(mine), 409, 'a made-up ticket');
+  const own = await ticket(at);
+  assert.equal(await status({ ...mine, ticket: own }), 409, 'too soon');
+  clock += 9_900; assert.equal(await status({ ...mine, ticket: own }), 409, 'still too soon');
+  clock += 100;
+  const [time, random, signature] = own.split('.');
+  assert.equal(await status({ ...mine, ticket: `${(parseInt(time, 36) - 5000).toString(36)}.${random}.${signature}` }), 409, 'a changed time');
+  assert.equal(await status({ ...mine, ticket: `${time}.${random}.${'A'.repeat(signature.length)}` }), 409, 'a wrong signature');
+  assert.equal(await status({ ...mine, ticket: own }), 200);
+  assert.equal(await status({ ...mine, ticket: own }), 409, 'the same again');
+  assert.equal(await status({ ...mine, ticket: own, preset: 'RR_F' }), 200, 'another model of the same press');
+  assert.equal(await status({ ...result({ preset: 'M' }), ticket: own }), 409, 'another person');
+  const late = await ticket(at); clock += 180_001;
+  assert.equal(await status({ ...mine, ticket: late }), 409, 'too late');
+  await send('/api/delete', { id: mine.id }, at);
+});
+test('only cards and models d4r runs', async () => {
+  for (const [gpu, want] of [['747e:ff', 3], ['744c:c8', 3], ['150e:c1', 3], ['73df:c1', 2], ['163f:ae', 2], ['7550:c0', 4], ['7590:c0', 4], ['731f:c1', 0], ['74a1:00', 0], ['1234:00', 0]])
+    assert.equal(generation(gpu), want, gpu);
+  assert.deepEqual([gpuName('163f:ae'), gpuName('1681:01'), gpuName('1114:c1')], ['Steam Deck LCD', 'AMD Radeon 660M / 680M', 'AMD Radeon 840M / 860M']);
+  const windows = { os: 'windows', driver: 'AMD 32.0.32031.1' }, fast = { speed: 'fast' }, rdna4 = { gpu: '7550:c0' };
+  const possible = (more) => isPossible(readResult(result(more)));
+  for (const real of [{}, windows, { ...fast, preset: 'RR_F' }, { ...fast, ...windows, ...rdna4 }, { ...fast, ...rdna4, preset: 'M' }, { ...fast, ...rdna4, ...windows, preset: 'L' },
+    { preset: 'E' }, { preset: 'RR_D' }, { gpu: '73df:c1' }, { gpu: '1435:ae' }]) assert.ok(possible(real), JSON.stringify(real));
+  for (const wrong of [{ gpu: '1234:00' }, { gpu: '731f:c1' }, { gpu: '7550:99' }, { gpu: '7555:00' }, fast, { ...fast, ...rdna4 }, { ...fast, ...windows }, { ...fast, preset: 'M' },
+    { ...fast, preset: 'E' }, { ...fast, preset: 'RR_E' }, { ...windows, driver: 'Mesa 26.3.2' }]) assert.ok(!possible(wrong), JSON.stringify(wrong));
+  assert.equal((await share(result(fast), '10.2.0.2')).status, 422);
+});
+test('the owner can take a report out of the public table', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'd4r-site-')), file = join(folder, 'results.sqlite');
+  const admin = (...words) => execFileSync(process.execPath, ['admin.js', ...words], { cwd: new URL('..', import.meta.url), env: { ...process.env, DATABASE: file }, encoding: 'utf8', stdio: 'pipe' });
+  const other = openDatabase(file), site = createSite(other, { now: () => clock });
+  await new Promise((done) => site.listen(0, '127.0.0.1', done));
+  const at = `http://127.0.0.1:${site.address().port}`, post = async (path, body) => (await fetch(at + path, { method: 'POST', body: JSON.stringify(body) })).json();
+  const look = async () => { clock += 61_000; return (await fetch(at)).text(); };
+  try {
+    const mine = result({ median: 1.234 }), code = codeOf(mine.id), own = (await post('/api/start', {})).ticket;
+    clock += 10_000; assert.deepEqual(await post('/api/results', { ...mine, ticket: own }), { report: code });
+    assert.match(await look(), /1\.23 ms/);
+    assert.match(admin('list', '7700 xt'), new RegExp(`${code}  public .*1\\.234 ms`)); assert.match(admin('list', 'nothing like it'), /nothing found/);
+    admin('hide', `https://d4r.ayois.gay/${code}`);
+    assert.match(await look(), /Nobody has shared/); assert.match(admin('list'), /hidden/);
+    assert.match(await (await fetch(`${at}/${code}`)).text(), /Hidden from the public table/);
+    admin('show', code); assert.match(await look(), /1\.23 ms/);
+    assert.throws(() => admin('hide', 'no-such-code')); assert.throws(() => admin('drop'));
+    admin('hide', code); await post('/api/delete', { id: mine.id });
+    assert.equal(other.prepare('SELECT COUNT(*) AS n FROM hidden').get().n, 0, 'deleting forgets that too');
+  } finally { site.close(); site.closeAllConnections(); other.close(); rmSync(folder, { recursive: true }); }
+});
+test('bad requests', async () => {
+  assert.equal((await send('/api/results', '{', '10.0.0.2')).status, 400);
+  assert.equal((await send('/api/results', 'x'.repeat(3000), '10.0.0.2')).status, 413);
+  assert.equal((await send('/api/results', result({ gpu: '<b>' }), '10.0.0.2')).status, 400);
+  assert.equal((await fetch(`${base}/api/results`)).status, 405); assert.equal((await fetch(`${base}/api/start`)).status, 405);
+  assert.equal((await fetch(base, { method: 'PUT' })).status, 405);
+  for (const path of ['/../server.js', '/server.js', '/results.sqlite', '/%2e%2e/etc/passwd', '/.env', '/@fs/etc/passwd']) assert.equal((await fetch(base + path)).status, 404, path);
+  const page = await (await fetch(`${base}/?gpu=%3Cscript%3E&model=%22%3E`)).text();
+  assert.ok(!page.includes('<script'));
+});
+test('limits per address', async () => {
+  const statuses = [];
+  for (let i = 0; i < 6; ++i) statuses.push((await share(result(), '2001:db8:1:2::' + i)).status);
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429], 'five new reports a day per household');
+  for (let i = 0; i < 40; ++i) await send('/api/results', '{', '10.0.0.9');
+  assert.equal((await send('/api/results', result(), '10.0.0.9')).status, 429);
+  clock += 86_400_000;
+  assert.equal((await share(result(), '10.0.0.9')).status, 200);
+});
+test('the table counts people up and measures again', async () => {
+  db.exec('DELETE FROM results'); clock += 86_400_000;
+  assert.match(await (await fetch(base)).text(), /Nobody has shared/);
+  const look = async () => { clock += 61_000; return (await fetch(base)).text(); };
+  await share(result({ median: 1.5 }), '10.1.0.1');
+  let text = await look();
+  assert.match(text, /RX 7700 XT/); assert.match(text, /1\.50 ms<\/td><td class="n">–<\/td><td class="n">1</); assert.match(text, /<a href="\/\?model=K">K \(DLSS 4\)</);
+  await share(result({ median: 1.6, build: '0.2.3' }), '10.1.0.2');
+  text = await look();
+  assert.match(text, /1\.55 ms<\/td><td class="n">1\.52–1\.58<\/td><td class="n">2</); assert.equal(text.match(/<tr>/g).length, 2, 'a heading and one row');
+  assert.match(await (await fetch(`${base}/?model=M`)).text(), /Nothing matches/);
+  await share(result({ gpu: '7550:c0' }), '10.1.0.3'); await share(result({ gpu: '150e:c1' }), '10.1.0.4'); clock += 61_000;
+  const names = async (query) => [...(await (await fetch(`${base}/${query}`)).text()).matchAll(/<tr><td>AMD Radeon ([^<]+) <small>/g)].map((m) => m[1]);
+  assert.equal((await names('')).length, 3); assert.equal((await names('?rdna=%3Cb%3E')).length, 3);
+  assert.deepEqual([await names('?rdna=RDNA+3'), await names('?rdna=RDNA+4'), (await names('?rdna=RDNA+3.5')).length], [['RX 7700 XT'], ['RX 9070 XT'], 1]);
+  assert.deepEqual(await names('?rdna=RDNA+4&gpu=AMD+Radeon+RX+7700+XT'), []);
+  const both = await (await fetch(`${base}/?rdna=RDNA+3&gpu=AMD+Radeon+RX+7700+XT`)).text(); // a menu keeps what the others say
+  assert.match(both, /href="\/\?rdna=RDNA\+3&amp;gpu=AMD\+Radeon\+RX\+7700\+XT&amp;model=K"/); assert.match(both, /href="\/\?gpu=AMD\+Radeon\+RX\+7700\+XT">All</);
+  assert.match(both, /href="\/\?rdna=RDNA\+3&amp;gpu=AMD\+Radeon\+RX\+7700\+XT" aria-current="true">RDNA 3</);
+  await share(result({ os: 'windows', driver: 'AMD 32.0.32031.1' }), '10.1.0.5'); clock += 61_000;
+  assert.deepEqual([(await names('')).length, (await names('?os=linux')).length, await names('?os=windows'), (await names('?os=mac')).length], [4, 3, ['RX 7700 XT'], 4]);
+  assert.deepEqual(['73df:c1', '15bf:c4', '1586:c1', '7590:c0'].map(rdnaName), ['RDNA 2', 'RDNA 3', 'RDNA 3.5', 'RDNA 4']);
+});
+test('the chart: one bar per card next to NVIDIA, in the same mode only', async () => {
+  const row = (code, median, more) => ({ ...readResult(result({ render: [1280, 720], median, worst: 9, ...more })), code, day: '2026-12-28' });
+  const windows = { os: 'windows', driver: 'AMD 32.0.32031.1' }, none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '' };
+  const all = [...summarize([row('a', 1.4), row('b', 1.6), row('c', 1.9, windows), row('d', 0.9, { gpu: '7550:c0', ...windows }), row('d', 0.8, { gpu: '7550:c0', ...windows, speed: 'fast' }),
+    row('e', 1.7, { render: [1705, 960] }), row('f', 1.9, { render: [1706, 960] }), row('g', 5, { preset: 'M' }), row('h', 9, { preset: 'RR_F' })]).values()];
+  const bars = (more) => chartBars(all, { ...none, ...more }), own = (found) => found.bars.filter((b) => !b.nvidia).map((b) => [b.name, b.more, +b.time.toFixed(3), b.people]);
+  const first = bars({});
+  assert.deepEqual([first.preset, first.size, first.mode, first.nvidia], ['K', '2560x1440', 'Performance', 10]);
+  assert.deepEqual(own(first), [['RX 9070 XT', 'Windows, fast', 0.8, 1], ['RX 9070 XT', 'Windows', 0.9, 1], ['RX 7700 XT', 'Linux', 1.5, 2], ['RX 7700 XT', 'Windows', 1.9, 1]]);
+  assert.deepEqual(first.bars.map((b) => b.time), first.bars.map((b) => b.time).sort((a, b) => a - b), 'fastest first');
+  assert.equal(first.bars.find((b) => b.name === 'RTX 5070').time, 1.02); assert.equal(bars({ model: 'L', res: '3840x2160' }).bars.find((b) => b.name === 'RTX 3060').time, 13.81);
+  assert.equal(bars({ model: 'M' }).bars.find((b) => b.name === 'RTX 4090').time, 0.64);
+  assert.deepEqual([own(bars({ mode: 'Quality' })), bars({ mode: 'Quality' }).nvidia], [[['RX 7700 XT', 'Linux', 1.8, 2]], 0], '1705 and 1706 wide are one mode, and NVIDIA has none of it');
+  assert.equal(own(bars({ gpu: 'AMD Radeon RX 9070 XT' })).length, 2); assert.equal(own(bars({ rdna: 'RDNA 3', os: 'linux' })).length, 1);
+  db.exec('DELETE FROM results'); clock += 86_400_000;
+  await share(result({ render: [1280, 720], median: 1.25 }), '10.4.0.1'); clock += 61_000;
+  const page = async (query) => (await fetch(`${base}/${query}`)).text(), text = await page('charts');
+  assert.match(text, /K \(DLSS 4\), 2560×1440, Performance/); assert.match(text, /RX 7700 XT: 1\.25 ms \(Linux, 1 person\)/); assert.equal(text.match(/\(NVIDIA\)/g).length, 10); assert.ok(!text.includes('style="'));
+  assert.match(await page('charts?res=3840x2160'), /No Radeon times for this yet/);
+  await share(result({ median: 1.35 }), '10.4.0.2'); clock += 61_000;
+  assert.match(await page('charts?mode=Quality'), /RX 7700 XT: 1\.35 ms[^]*NVIDIA only publishes Performance mode/);
+  assert.equal((await page('charts?res=%3Cb%3E&mode=x&model=RR_F')).match(/\(NVIDIA\)/g).length, 10, 'an unknown filter is no filter');
+  assert.ok(!(await page('')).includes('<svg'), 'the table has a page of its own');
+  assert.match(await page('charts?os=linux'), /href="\/charts\?os=linux&amp;model=M&amp;res=2560x1440&amp;mode=Performance">M \(DLSS 4\.5\)</);
+  db.exec('DELETE FROM results'); clock += 61_000; assert.match(await page('charts'), /No Radeon times[^]*DLSS guide/);
+});
+test('one d4r version by itself', async () => {
+  db.exec('DELETE FROM results'); clock += 86_400_000;
+  const perf = { render: [1280, 720], worst: 3 }, mine = result({ ...perf, median: 1.8, build: '0.2.9' });
+  await share(mine, '10.5.0.1'); clock += 86_400_000; await share({ ...mine, median: 1.4, build: '0.2.10' }, '10.5.0.1'); await share(result({ ...perf, median: 1.6, build: '0.2.10' }), '10.5.0.2');
+  clock += 61_000; const page = async (query) => (await fetch(`${base}/${query}`)).text(), cell = (time, people) => new RegExp(`${time} ms</td><td class="n">[^<]*</td><td class="n">${people}<`);
+  assert.match(await page(''), cell('1\\.50', 2)); assert.match(await page('?d4r=0.2.9'), cell('1\\.80', 1)); assert.match(await page('?d4r=0.2.10'), cell('1\\.50', 2));
+  assert.match(await page('?d4r=9.9'), cell('1\\.50', 2)); assert.match(await page('charts?d4r=0.2.9'), /RX 7700 XT: 1\.80 ms \(Linux, 1 person\)/);
+  assert.match(await page(''), /d4r=0\.2\.10">0\.2\.10<.*d4r=0\.2\.9">0\.2\.9</, 'the newest version first');
+});
+test('sharing the same thing twice', async () => {
+  db.exec('DELETE FROM results'); clock += 86_400_000;
+  const mine = result({ median: 1.5 }), at = '10.3.0.1', rows = () => db.prepare('SELECT median FROM results').all().map((r) => r.median);
+  await share(mine, at); await share({ ...mine, median: 1.4 }, at);
+  assert.deepEqual(rows(), [1.4], 'the newer one replaces the older one');
+  clock += 61_000; assert.match(await (await fetch(base)).text(), /1\.40 ms<\/td><td class="n">–<\/td><td class="n">1</, 'still one person');
+});
