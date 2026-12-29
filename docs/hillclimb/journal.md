@@ -1636,3 +1636,10 @@ In the twentieth of the picture that differs most the loss is larger: 21.30 to 1
   over a floor has that too, and the camera passed (`test_dlssg_camera.py`).
 - Callers with matrices of their own get the same frames as before, bit for bit.
 - Not covered: OptiScaler's DLSSG output (the textures' states are not known there), and callers without a camera.
+
+### The game's own camera motion (OptiScaler patch 0010)
+
+Phantom Blade Zero hands its camera's motion to Streamline, and OptiScaler's flip meter output dropped it. With 0010 DLSS-G gets
+it. 24 recorded scenes of 16 real frames in a row (2560x1440 HDR10 from 1280x720), every other frame left out and generated:
+30.94 to 30.99 dB on average against the frames left out, 0.46 and 0.27 dB more in two quick turns, 0.03 dB less at worst. It
+ran in the game for five minutes.

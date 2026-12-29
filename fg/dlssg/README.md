@@ -69,7 +69,7 @@ NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.
   checks them against the motion vectors, and uses them once they have explained a turn to the side, one up or down and a change
   of place; `dlssg_host.log` says so. Generated frames of recorded Cyberpunk 2077 scenes came 0.1 to 0.8 dB closer to the real
   ones, as close as with the game's own matrices. `CameraMotion=0` in `dlssg_host.ini` turns it off, `CameraMotion=2` skips the
-  check.
+  check. The full Windows release's OptiScaler hands over the game's own matrices where it has them (patch 0010).
 - A frame that cannot be generated is not shown as one: when DLSS-G refuses an evaluate, or one of its kernels did not run,
   the host writes 1 into the caller's `DLSSG.OutputDisableInterpolation` buffer and the real frame into the output. The
   next real frame starts DLSS-G's history anew, so it is shown without generated frames as well. Kernels that did not run
