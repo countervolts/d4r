@@ -10,7 +10,8 @@ export const SLOWER_THAN_CARD = 1.25; // times the typical time
 export const ENOUGH_PEOPLE = 5;
 const GPUS = JSON.parse(readFileSync(new URL('./gpus.json', import.meta.url), 'utf8'));
 const NVIDIA = JSON.parse(readFileSync(new URL('./nvidia.json', import.meta.url), 'utf8'));
-const STYLE = createHash('sha256').update(readFileSync(new URL('./style.css', import.meta.url))).digest('hex').slice(0, 8); // cache key
+const STYLE = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+export const STYLE_HASH = createHash('sha256').update(STYLE).digest('base64'); // for the CSP
 const ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'; // no 0/o, 1/l/i
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const CODE = /^[2-9a-hjkmnp-z]{5}-[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{5}$/;
@@ -136,7 +137,7 @@ function page(title, main, { hidden = false } = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 ${hidden ? '<meta name="robots" content="noindex">\n' : ''}<title>${escape(title)}</title>
-<link rel="stylesheet" href="/style.css?${STYLE}">
+<style>${STYLE}</style>
 </head>
 <body>
 <header><a href="/">d4r performance</a><nav><a href="/charts">Charts</a><a href="https://github.com/countervolts/d4r">d4r on GitHub</a><a href="/privacy">What is stored</a></nav></header>

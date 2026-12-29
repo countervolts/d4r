@@ -1,15 +1,17 @@
 // d4r.ayois.gay: requests, limits and the database.
 import { createServer } from 'node:http';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { CODE, chartsPage, choicesOf, codeOf, isId, isPossible, missingPage, privacyPage, rdnaName, readReport, readResult, reportPage, summarize, tablePage } from './lib.js';
+import { CODE, STYLE_HASH, chartsPage, choicesOf, codeOf, isId, isPossible, missingPage, privacyPage, rdnaName, readReport, readResult, reportPage, summarize, tablePage } from './lib.js';
 
 const BODY = 2048;          // bytes
 const ROWS = 300;           // results per report
 const POSTS = 40, REPORTS = 5; // per address: requests per 10 min, new reports per day
 const TABLE_AGE = 60_000;   // ms
+const PAGES = 100;          // built pages kept that long
+const FRESH = { 'Cache-Control': 'public, max-age=60' };
+const RULES = JSON.stringify({ prerender: [{ where: { href_matches: '/*' }, eagerness: 'moderate' }] }); // load a link on hover
 const MEASURING = 10_000, TICKET_AGE = 180_000; // ms: allowed ticket age
 
 export function openDatabase(file) {
@@ -72,7 +74,6 @@ class Tickets {
 }
 
 export function createSite(db, { now = Date.now } = {}) {
-  const style = readFileSync(new URL('./style.css', import.meta.url));
   const limits = new Limits(now), tickets = new Tickets(now);
   const known = db.prepare('SELECT COUNT(*) AS rows FROM results WHERE code = ?');
   const save = db.prepare(`INSERT OR REPLACE INTO results (code, build, os, gpu, driver, preset, speed, rw, rh, ow, oh, phase, frames, median, worst, day)
@@ -82,25 +83,34 @@ export function createSite(db, { now = Date.now } = {}) {
   const all = db.prepare('SELECT * FROM results WHERE code NOT IN (SELECT code FROM hidden)');
   const isHidden = db.prepare('SELECT 1 FROM hidden WHERE code = ?');
   const unhide = db.prepare('DELETE FROM hidden WHERE code = ?');
-  let rows = [], versions = [], tables = new Map(), tableAt = -Infinity;
+  let rows = [], versions = [], tables = new Map(), pages = new Map(), choices, tableAt = -Infinity;
   const groups = (version = '') => {
     if (now() - tableAt > TABLE_AGE) {
-      rows = all.all(); tables = new Map(); tableAt = now();
+      rows = all.all(); tables = new Map(); pages = new Map(); choices = undefined; tableAt = now();
       versions = [...new Set(rows.map((r) => r.build))].sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
     }
     if (!tables.has(version)) tables.set(version, summarize(version ? rows.filter((r) => r.build === version) : rows));
     return tables.get(version);
   };
+  const choicesIn = (found) => { // filter values that exist
+    const each = [...found.values()], of = (get) => [...new Set(each.map(get))];
+    return { ...choicesOf(each), os: of((g) => g.os), rdna: of((g) => rdnaName(g.gpu)), gpu: of((g) => g.name), d4r: versions };
+  };
 
   function answer(res, status, type, body, extra = {}) {
     res.writeHead(status, {
       'Content-Type': type, 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store',
-      'Content-Security-Policy': "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      'Content-Security-Policy': `default-src 'none'; style-src 'sha256-${STYLE_HASH}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
       'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', ...extra,
     });
     res.end(res.req.method === 'HEAD' ? undefined : body);
   }
-  const html = (res, status, body, extra) => answer(res, status, 'text/html; charset=utf-8', body, extra);
+  const html = (res, status, body, extra) => answer(res, status, 'text/html; charset=utf-8', body, { 'Speculation-Rules': '"/rules.json"', ...extra });
+  const kept = (key, make) => {
+    const page = pages.get(key) ?? Buffer.from(make());
+    if (pages.size < PAGES) pages.set(key, page);
+    return page;
+  };
   const json = (res, status, value) => answer(res, status, 'application/json', JSON.stringify(value));
 
   function post(req, res, url) {
@@ -151,16 +161,15 @@ export function createSite(db, { now = Date.now } = {}) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'GET only' });
     try {
       if (path === '/' || path === '/charts') {
-        const found = groups(), all = [...found.values()], choices = choicesOf(all), asked = (name) => url.searchParams.get(name) ?? '';
-        const one = (name, has) => { const value = asked(name); return all.some((g) => has(g) === value) ? value : ''; };
-        const listed = (name) => (choices[name].includes(asked(name)) ? asked(name) : '');
-        const filters = { os: one('os', (g) => g.os), rdna: one('rdna', (g) => rdnaName(g.gpu)), gpu: one('gpu', (g) => g.name),
-          model: listed('model'), res: listed('res'), mode: listed('mode'), d4r: versions.includes(asked('d4r')) ? asked('d4r') : '' };
-        if (path === '/') return html(res, 200, tablePage(found, filters, versions, groups(filters.d4r)));
-        return html(res, 200, chartsPage(found, { ...filters, model: ['K', 'M', 'L'].includes(filters.model) ? filters.model : '', all: asked('all') === '1' ? '1' : '' }, versions, groups(filters.d4r)));
+        const found = groups(), asked = (name) => url.searchParams.get(name) ?? '';
+        choices ??= choicesIn(found);
+        const filters = Object.fromEntries(['os', 'rdna', 'gpu', 'model', 'res', 'mode', 'd4r'].map((name) => [name, choices[name].includes(asked(name)) ? asked(name) : '']));
+        const key = path + JSON.stringify(filters) + (asked('all') === '1');
+        if (path === '/') return html(res, 200, kept(key, () => tablePage(found, filters, versions, groups(filters.d4r))), FRESH);
+        return html(res, 200, kept(key, () => chartsPage(found, { ...filters, model: ['K', 'M', 'L'].includes(filters.model) ? filters.model : '', all: asked('all') === '1' ? '1' : '' }, versions, groups(filters.d4r))), FRESH);
       }
-      if (path === '/privacy') return html(res, 200, privacyPage());
-      if (path === '/style.css') return answer(res, 200, 'text/css; charset=utf-8', style, { 'Cache-Control': 'public, max-age=3600' });
+      if (path === '/privacy') return html(res, 200, privacyPage(), FRESH);
+      if (path === '/rules.json') return answer(res, 200, 'application/speculationrules+json', RULES, { 'Cache-Control': 'public, max-age=3600' });
       if (path === '/healthz') { known.get(''); return answer(res, 200, 'text/plain', 'ok'); }
       const code = path.slice(1);
       if (CODE.test(code)) {

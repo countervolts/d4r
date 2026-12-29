@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -141,6 +141,16 @@ test('bad requests', async () => {
   for (const path of ['/../server.js', '/server.js', '/results.sqlite', '/%2e%2e/etc/passwd', '/.env', '/@fs/etc/passwd']) assert.equal((await fetch(base + path)).status, 404, path);
   const page = await (await fetch(`${base}/?gpu=%3Cscript%3E&model=%22%3E`)).text();
   assert.ok(!page.includes('<script'));
+});
+test('pages are quick to come back, reports are never kept', async () => {
+  const list = await fetch(base), text = await list.text(), style = text.match(/<style>([^]*?)<\/style>/)[1];
+  assert.ok(list.headers.get('content-security-policy').includes(`style-src 'sha256-${createHash('sha256').update(style).digest('base64')}'`), 'the page allows its own style only');
+  assert.equal(list.headers.get('cache-control'), 'public, max-age=60'); assert.equal((await fetch(`${base}/no-such-page`)).headers.get('cache-control'), 'no-store');
+  const mine = result(), code = codeOf(mine.id); await share(mine, '10.7.0.1');
+  assert.equal((await fetch(`${base}/${code}`)).headers.get('cache-control'), 'no-store');
+  await send('/api/delete', { id: mine.id }, '10.7.0.1');
+  const rules = await fetch(base + JSON.parse(list.headers.get('speculation-rules')));
+  assert.equal(rules.headers.get('content-type'), 'application/speculationrules+json'); assert.ok((await rules.json()).prerender);
 });
 test('limits per address', async () => {
   const statuses = [];
