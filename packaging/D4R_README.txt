@@ -51,7 +51,7 @@ What you need
 
 Install
 -------
-If you already use OptiScaler, take the separate -asi.zip instead: it adds d4r to your
+If you already use OptiScaler, take the separate -linux-asi.zip instead: it adds d4r to your
 OptiScaler nightly as a plugin and keeps your OptiScaler and its other settings. Extract it
 anywhere, run bash install.sh and pick the game; its d4r/README.txt has the details.
 

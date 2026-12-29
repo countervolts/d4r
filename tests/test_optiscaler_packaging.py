@@ -241,7 +241,7 @@ class OptiScalerConfigTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     name = f'd4r-{version}' + ('-nonvidia' if bundled == '0' else '')
                     if mode == 'asi':
-                        name += '-asi'
+                        name += '-linux-asi'
                     with zipfile.ZipFile(repo / 'dist' / (name + '.zip')) as archive:
                         self.assertIsNone(archive.testzip())
                         if mode == 'proxy':

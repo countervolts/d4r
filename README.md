@@ -20,7 +20,7 @@ There are two packages. The **plugin** (`-asi` zip) adds d4r to a stock OptiScal
 
 **Linux (Proton), plugin**
 
-1. Extract `d4r-<version>-asi.zip` anywhere.
+1. Extract `d4r-<version>-linux-asi.zip` anywhere.
 2. Run `bash install.sh` there and pick the game, or give its folder (needs curl, sha256sum and 7-Zip; no Python, sudo or ROCm). If the game has no OptiScaler, it offers to download the version d4r was tested with.
 3. Pick a Proton version in Steam (tested: GE-Proton11-17). No launch options needed.
 

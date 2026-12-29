@@ -6,7 +6,7 @@ d4r runs NVIDIA's DLSS on AMD Radeon GPUs. This package adds d4r to OptiScaler a
 download OptiScaler for a game that does not have it. If the plugin does not work in your game,
 take d4r's full release instead.
 
-There are two packages: d4r-<version>-windows-asi.zip for Windows and d4r-<version>-asi.zip for
+There are two packages: d4r-<version>-windows-asi.zip for Windows and d4r-<version>-linux-asi.zip for
 Linux (Proton). Use the one for your system; their d4r folders are not the same.
 
 

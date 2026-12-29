@@ -68,7 +68,7 @@ NAME="d4r-$VERSION"
 INSTALL_MODE="${D4R_INSTALL_MODE:-proxy}"
 case "$INSTALL_MODE" in
   proxy) ;;
-  asi) NAME="$NAME-asi" ;;
+  asi) NAME="$NAME-linux-asi" ;;
   *) echo "D4R_INSTALL_MODE must be proxy or asi" >&2; exit 2 ;;
 esac
 STAGE="$OUT/$NAME"

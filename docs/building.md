@@ -145,7 +145,7 @@ v10 archive or extracted folder. To name a nightly without changing the stable
 version file, set `D4R_VERSION=0.1.5-nightly.20261024`. The layout and installer
 are the same as the normal release; `ExperimentalVkHip` is true by default.
 
-Set `D4R_INSTALL_MODE=asi` to build `d4r-<version>-asi.zip`: d4r as a plugin for a stock
+Set `D4R_INSTALL_MODE=asi` to build `d4r-<version>-linux-asi.zip`: d4r as a plugin for a stock
 OptiScaler nightly (nightly-20261224 or newer) that the user already has. Its top-level entries
 are `d4r.asi`, `d4r/`, `install.sh` and `uninstall.sh`. It holds nothing of OptiScaler and does
 not need `D4R_OPTISCALER`. The zip can be extracted anywhere. `install.sh` calls
