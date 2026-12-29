@@ -872,7 +872,10 @@ def plugin_keys(ini: Ini, rows, plugin_dir: Path):
 
 
 def own_dlssg(game: Path, opti: Path) -> bool:
-    """the game drives DLSS-G itself: the full release's search, in d4r-features.py"""
+    """whether to leave FG to the game's own DLSS-G (the full release's search, in d4r-features.py). Only when asked for:
+    Subliminal (UE 5.8, Proton) once stayed on a black screen with that route, and starts with OptiScaler's"""
+    if os.environ.get('D4R_OWN_DLSSG') != '1':
+        return False
     spec = importlib.util.spec_from_file_location('d4r_features', Path(__file__).resolve().with_name('d4r-features.py'))
     features = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(features)

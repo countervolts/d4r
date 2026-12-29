@@ -12,10 +12,10 @@ Linux (Proton). Use the one for your system; their d4r folders are not the same.
 
 What has been tested
 --------------------
-New: one tester has played it so far, Marvel's Spider-Man 2 on an RX 9060 XT with a stock
-OptiScaler nightly on Windows: Super Resolution K and Ray Reconstruction F ran. On Linux the plugin
-has not been tested in a game yet. DLSS Frame Generation through the plugin, DirectX 11 games and
-Vulkan games are untested. Please report how it runs. Do not use it in games with anti-cheat: it can
+New, and played by few people so far. One tester ran Marvel's Spider-Man 2 on an RX 9060 XT with a stock
+OptiScaler nightly on Windows: Super Resolution K and Ray Reconstruction F ran. On Linux it has been
+played in Subliminal on an RX 7700 XT. DirectX 11 games and Vulkan games are untested. Please report
+how it runs. Do not use it in games with anti-cheat: it can
 get an account banned.
 
 
@@ -118,8 +118,8 @@ What install.sh does:
   it (about 263 MB, once). If you have not picked another frame generation, it also sets [FrameGen]
   FGNvngxReplacement=D4R, FGInput=Upscaler, FGOutput=DLSSG and Enabled=true, and [Spoofing]
   SpoofHAGS=true, and adds NVIDIA's Streamline DLLs to OptiScaler/streamline. Streamline files of
-  your own stay. In a game with its own DLSS Frame Generation (it has a sl.dlss_g.dll) it sets
-  FGInput=nvngxfg, FGOutput=nofg and Enabled=false instead, and you turn it on in the game's settings;
+  your own stay. You turn it on in OptiScaler's menu (Insert), also in a game with its own DLSS Frame
+  Generation: the game's own setting has no effect then;
 - on RDNA3 and RDNA4, offers AMD's FSR Ray Regeneration, a second denoiser for Ray Reconstruction;
 - offers OptiPatcher, another OptiScaler plugin, which helps some games offer DLSS.
 

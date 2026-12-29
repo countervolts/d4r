@@ -469,7 +469,9 @@ def main():
                              'release; nothing changed. install.sh in that folder sets up DLSS Frame Generation (OptiScaler '
                              'nightlies, not 0.9); other frame generation is chosen in OptiScaler\'s menu.')
         if args.fg == 'dlssg':
-            optifg = (args.plugin or args.streamline is not None) and not game_streamline(args.game.resolve(), args.opti_dir)
+            # the plugin takes OptiScaler's route in every game, unless D4R_OWN_DLSSG=1 (d4r_asi_install.py own_dlssg)
+            optifg = (args.plugin and os.environ.get('D4R_OWN_DLSSG') != '1') or \
+                ((args.plugin or args.streamline is not None) and not game_streamline(args.game.resolve(), args.opti_dir))
             dll, arch, cache = setup_dlssg(args.game.resolve(), runtime.resolve(), args.dll, args.exact, args.lite,
                                            args.force, args.plugin)
             if args.plugin:
@@ -495,8 +497,8 @@ def main():
         print(f'Hardware GPU scheduling set in {prefix} (backup {hags}).' if hags else
               'Hardware GPU scheduling already set in the prefix.' if prefix else
               'Proton prefix not found: if the game hides DLSS-G, launch it once, then run this again.')
-        print('The game has no DLSS-G of its own: OptiScaler generates the frames (DLSS in the game, FG in OptiScaler\'s '
-              'menu).' if optifg else
+        print(('' if args.plugin else 'The game has no DLSS-G of its own: ') + 'OptiScaler generates the frames (DLSS in the game, '
+              'FG in OptiScaler\'s menu).' if optifg else
               'Start the game and enable DLSS Frame Generation (2x/3x/4x) in its settings; no launch options needed.')
         if args.plugin:
             return

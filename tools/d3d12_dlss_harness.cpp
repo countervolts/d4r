@@ -4109,6 +4109,94 @@ int main(int argc, char** argv)
     if (verifyRecreation && recreateCycles >= 4)
         lifecycle_report("RECREATE coherence: repeated render sizes match byte-for-byte");
 
+    // D4R_HARNESS_SWITCH_OUTPUT=WxH[,N]: a second feature for output WxH while the first still lives, as a game makes when
+    // its resolution changes (Subliminal: 2560x1440 -> 3840x2160), then N evaluations (default 60) with up to three lists
+    // on the queue. The first feature is released halfway, between two lists.
+    if (const char* target = std::getenv("D4R_HARNESS_SWITCH_OUTPUT"))
+    {
+        UINT width = 0, height = 0;
+        int count = 60;
+        if (std::sscanf(target, "%ux%u,%d", &width, &height, &count) < 2 || width == 0 || height == 0 || count < 2)
+        {
+            std::fprintf(stderr, "D4R_HARNESS_SWITCH_OUTPUT is WxH[,N]\n");
+            return 2;
+        }
+        constexpr int kLists = 3;
+        ID3D12CommandAllocator* allocators[kLists] = {};
+        ID3D12GraphicsCommandList* lists[kLists] = {};
+        UINT64 fences[kLists] = {};
+        const D3D12_COMMAND_LIST_TYPE type = g_list->GetType();
+        for (int index = 0; index < kLists; ++index)
+        {
+            if (!check(g_device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocators[index])), "Create switch allocator") ||
+                !check(g_device->CreateCommandList(0, type, allocators[index], nullptr, IID_PPV_ARGS(&lists[index])), "Create switch list"))
+                return 1;
+            lists[index]->Close();
+        }
+        const D3D12_RESOURCE_DESC desc = outputTexture->GetDesc();
+        ID3D12Resource* const switched = create_texture(width, height, desc.Format, desc.Flags);
+        if (switched == nullptr)
+            return 1;
+        const size_t texel = rgba8 ? 4 : packed ? packedTexel : 8;
+        const std::vector<uint8_t> blank(static_cast<size_t>(width) * height * texel, 0);
+        upload(switched, blank.data(), static_cast<UINT>(width * texel), outputState);
+        NgxHandle* const old = feature;
+        feature = nullptr;
+        d4r_ngx_set_uint(parameters, "Width", inWidth);
+        d4r_ngx_set_uint(parameters, "Height", inHeight);
+        d4r_ngx_set_uint(parameters, "DLSS.Render.Subrect.Dimensions.Width", inWidth);
+        d4r_ngx_set_uint(parameters, "DLSS.Render.Subrect.Dimensions.Height", inHeight);
+        d4r_ngx_set_uint(parameters, "OutWidth", width);
+        d4r_ngx_set_uint(parameters, "OutHeight", height);
+        d4r_ngx_set_d3d12_resource(parameters, "Output", switched);
+        const auto wait = [&](UINT64 value) {
+            if (g_fence->GetCompletedValue() >= value)
+                return;
+            g_fence->SetEventOnCompletion(value, g_event);
+            if (WaitForSingleObject(g_event, 8000) != WAIT_OBJECT_0)
+            {
+                std::fprintf(stderr, "SWITCH: GPU stuck at fence %llu of %llu, device 0x%08lx\n", g_fence->GetCompletedValue(),
+                             value, g_device->GetDeviceRemovedReason());
+                std::fflush(stderr);
+                std::_Exit(124);
+            }
+        };
+        for (int frame = 0; frame < count; ++frame)
+        {
+            const int index = frame % kLists;
+            wait(fences[index]);
+            allocators[index]->Reset();
+            lists[index]->Reset(allocators[index], nullptr);
+            if (frame == 0 && createFeature(lists[index], featureId, parameters, &feature) != NGX_SUCCESS)
+                return 1;
+            d4r_ngx_set_int(parameters, "Reset", frame == 0 ? 1 : 0);
+            if (evaluate(lists[index], feature, parameters, nullptr) != NGX_SUCCESS)
+                return 1;
+            if (!check(lists[index]->Close(), "Close switch list"))
+                return 1;
+            ID3D12CommandList* const submitted[] = {lists[index]};
+            g_queue->ExecuteCommandLists(1, submitted);
+            g_queue->Signal(g_fence, ++g_fenceValue);
+            fences[index] = g_fenceValue;
+            if (frame == count / 2 && release(old) != NGX_SUCCESS)
+                return 1;
+        }
+        wait(g_fenceValue);
+        const std::vector<uint8_t> pixels = read_back(switched, outputState, static_cast<UINT>(width * texel));
+        if (FILE* file = std::fopen((std::string(argv[2]) + ".switch").c_str(), "wb"))
+        {
+            std::fwrite(pixels.data(), 1, pixels.size(), file);
+            std::fclose(file);
+        }
+        for (int index = 0; index < kLists; ++index)
+        {
+            lists[index]->Release();
+            allocators[index]->Release();
+        }
+        std::printf("SWITCH %ux%u -> %ux%u: %d frames done, device 0x%08lx\n", outWidth, outHeight, width, height, count,
+                    g_device->GetDeviceRemovedReason());
+    }
+
     std::fflush(stdout);
     std::fflush(stderr);
     g_safeExitCode = 0;

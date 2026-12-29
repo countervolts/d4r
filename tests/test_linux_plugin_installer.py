@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from platform_support import WINDOWS
 
@@ -554,9 +555,15 @@ class FeatureTests(PluginCase):
                 self.assertIn("in OptiScaler's menu", self.install(package, '--game', game, *self.ARGS))
                 self.assertEqual(self.ini(game), replaced(INI, {**LINUX_KEYS, **LINUX_FG_KEYS}))   # what every game got before
                 dll = write(self.tmp / dlls / 'sl.dlss_g.dll', b'')
-                for _ in range(2):
-                    self.assertIn('This game has its own', self.install(package, '--game', game, *self.ARGS))
-                    self.assertEqual(self.ini(game), replaced(INI, {**LINUX_KEYS, **LINUX_NATIVE_KEYS}))
+                self.assertIn("in OptiScaler's menu", self.install(package, '--game', game, *self.ARGS))
+                self.assertEqual(self.ini(game), replaced(INI, {**LINUX_KEYS, **LINUX_FG_KEYS}))   # the same route
+                with mock.patch.object(self, 'environment', lambda env=self.environment(): {**env, 'D4R_OWN_DLSSG': '1'}):
+                    for _ in range(2):
+                        self.assertIn('This game has its own', self.install(package, '--game', game, *self.ARGS))
+                        self.assertEqual(self.ini(game), replaced(INI, {**LINUX_KEYS, **LINUX_NATIVE_KEYS}))
+                # an install of 2026-12-28 has the game's route: an update moves it back
+                self.assertIn("in OptiScaler's menu", self.install(package, '--game', game, *self.ARGS))
+                self.assertEqual(self.ini(game), replaced(INI, {**LINUX_KEYS, **LINUX_FG_KEYS}))
                 self.uninstall(game / 'OptiScaler/plugins/d4r')
                 dll.unlink()
                 self.assertEqual(self.files(game), before)
