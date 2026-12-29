@@ -4,7 +4,8 @@
 #            Python for the model builder, the DLSS-G kernels) stays, so other games with d4r keep working and
 #            installing again is quick.
 #   full     the same, plus that cache. Other games with d4r then need install.cmd again for Frame Generation (their
-#            d4r.ini points at kernels in it).
+#            d4r.ini points at kernels in it). Its share-id stays: without it, times shared from the D4R tab could
+#            not be deleted any more.
 # What is d4r's: d4r\ as a whole; beside it, the files listed with their SHA-256 in d4r\package-files.sha256 (the
 # release zip) and d4r\installed-files.sha256 (what install.cmd added), each removed only while it still has that
 # content. OptiScaler.ini, which OptiScaler and install.cmd rewrite, goes with the OptiScaler that came with d4r.
@@ -228,6 +229,9 @@ if (-not $Full -and -not $Partial -and (Interactive) -and $Caches.Count) {
     }
 }
 if ($Kind -ne 'full') { $Caches.Clear() }
+$ShareId = Join-Path $env:LOCALAPPDATA 'd4r\share-id'   # the plugin's (d4r_nvngx_shim_share.cpp), wherever the cache is
+$KeepId = (Test-Path -LiteralPath $ShareId) -and @($Caches | Where-Object { Inside $ShareId $_ }).Count
+if ($KeepId) { $Notes.Add("$ShareId stays: it is the key to the times you shared (D4R tab: Delete my results). Delete it yourself if you do not need it") }
 Write-Host ''
 if ($Remove.Count) { Write-Host 'Remove:'; foreach ($p in $Remove) { Write-Host "  $p" } }
 foreach ($r in $Restore) { Write-Host "Restore the game's own $($r[1])"; Write-Host "  from $($r[0])" }
@@ -279,7 +283,12 @@ foreach ($d in @($Dirs | Sort-Object Length -Descending)) {
     }
 }
 foreach ($c in $Caches) {
-    try { Remove-Item -LiteralPath $c -Recurse -Force; Write-Host "Removed the shared cache: $c" }
+    try {
+        if ($KeepId -and (Inside $ShareId $c)) {
+            Get-ChildItem -LiteralPath $c -Force | Where-Object { $_.FullName -ne $ShareId } | Remove-Item -Recurse -Force
+        } else { Remove-Item -LiteralPath $c -Recurse -Force }
+        Write-Host "Removed the shared cache: $c"
+    }
     catch { $failed++; Write-Host "Could not remove $c ($($_.Exception.Message))" -ForegroundColor Yellow }
 }
 Write-Host ''

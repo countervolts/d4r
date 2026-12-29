@@ -233,6 +233,7 @@ d4r_share::System find_system()
         }
         return system;
     }
+    amd_render_generation(nullptr); // a Vulkan or vkd3d-proton game has not looked its card up yet
     if (g_renderPciId == 0 || g_renderDriverVersion == 0) return system;
     std::snprintf(text, sizeof(text), "%04x:%02x", g_renderPciId >> 8 & 0xffff, g_renderPciId & 0xff);
     system.gpu = text;

@@ -1180,7 +1180,7 @@ static bool native_vk_engine_rr(NativeVkFeature& owner, VkCommandBuffer cmd, voi
     const bool roughnessPacked = params.auxScalar[AuxRoughnessMode] == 1 &&
         (slot == 2 || slot == 6 || resource("GBuffer.Roughness") == nullptr);
     d4r::GameFrameR game;
-    game.profile = engine_stage_profile(frame, slot == 2 || slot == 6 ? "RR_F" : slot == 1 ? "RR_E" : "RR_D");
+    game.profile = engine_stage_profile(frame, slot == 2 || slot == 6 ? "RR_F" : slot == 1 ? "RR_E" : "RR_D", slot == 6);
     const NgxVkResource* const normals = resource("GBuffer.Normals");
     struct Input { const NgxVkResource* resource; d4r::GameImage* image; bool required; };
     const Input inputs[] = {
@@ -1490,7 +1490,7 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
         if (presetM)
         {
             d4r::GameFrameM game;
-            game.profile = engine_stage_profile(frame, name);
+            game.profile = engine_stage_profile(frame, name, modelM->isFast());
             game.color = color; game.depth = depth; game.motion = motion; game.output = output;
             if (color.x || color.y || depth.x || depth.y || motion.x || motion.y)
                 return releaseEvent(), refuse("input rectangles must start at the origin");

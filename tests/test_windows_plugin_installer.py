@@ -159,7 +159,7 @@ class PluginCase(unittest.TestCase):
         command = ['cmd.exe', '/d', '/c', 'call', str(script), *map(str, args)] if cmd else \
             [shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script), *map(str, args)]
         environment = {k: v for k, v in os.environ.items() if not k.startswith('D4R_') and k.upper() != 'PSMODULEPATH'}
-        environment.update(D4R_CACHE_DIR=str(self.cache), LOCALAPPDATA=str(self.tmp / 'local'), **(env or {}))
+        environment.update({'D4R_CACHE_DIR': str(self.cache), 'LOCALAPPDATA': str(self.tmp / 'local'), **(env or {})})
         result = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, capture_output=True, cwd=str(script.parent))
         out = (result.stdout + result.stderr).decode('utf-8', 'replace')
         # the console's line width breaks long error lines only in redirected 5.1 errors, not in Write-Host's output
@@ -218,6 +218,22 @@ class InstallTests(PluginCase):
                 self.assertTrue(plugins.is_dir())   # OptiScaler's own folder
                 self.assertTrue((self.cache / 'nvidia/nvngx_dlss.dll').is_file())
                 self.assertTrue((package / 'd4r.asi').is_file())
+
+    def test_full_uninstall_keeps_the_key_to_shared_times(self):
+        local = self.tmp / 'local/d4r'   # the default cache, which is also where the plugin keeps share-id
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                game = self.game(f'game{shared}')
+                for name, data in self.nvidia.items():
+                    write(local / 'nvidia' / name, data)
+                self.install(self.package(self.tmp / f'package{shared}'), '-Game', game, env={'D4R_CACHE_DIR': ''})
+                if shared:
+                    write(local / 'share-id', 'id=00000000-0000-4000-8000-000000000000\n')
+                uninstall = game / 'OptiScaler/plugins/d4r/uninstall.ps1'
+                out = self.run_script(uninstall, '-Yes', '-Full', env={'D4R_CACHE_DIR': ''})
+                self.assertEqual('share-id stays' in out, shared)
+                self.assertEqual(set(tree(local)) if local.exists() else None, {'share-id'} if shared else None)
+                shutil.rmtree(local, ignore_errors=True)
 
     def test_command_files_and_special_paths(self):
         game = self.game('Gäme [GOTY] ελ 日本 & (x) 100%')

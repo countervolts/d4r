@@ -245,14 +245,14 @@ static AmdGeneration amd_generation(unsigned device)
 // The render adapter's PCI address through the kernel thunks (D3DKMTOpenAdapterFromLuid, KMTQAITYPE_ADAPTERADDRESS):
 // DXGI reports OptiScaler's NVIDIA identity to every caller in the game, but not a different LUID or bus address.
 
-static bool render_adapter_address(ID3D12Device* device, DWORD& bus, DWORD& address)
+static bool render_adapter_address(const LUID& luid, DWORD& bus, DWORD& address)
 {
     struct OpenFromLuid { LUID luid; UINT adapter; };
     struct Query { UINT adapter; UINT type; void* data; UINT size; };
     struct Address { UINT bus, device, function; };
     struct Close { UINT adapter; };
     const HMODULE gdi = GetModuleHandleW(L"gdi32.dll") != nullptr ? GetModuleHandleW(L"gdi32.dll") : LoadLibraryW(L"gdi32.dll");
-    if (device == nullptr || gdi == nullptr)
+    if (gdi == nullptr)
         return false;
     const auto open = reinterpret_cast<LONG(WINAPI*)(OpenFromLuid*)>(
         reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")));
@@ -262,8 +262,7 @@ static bool render_adapter_address(ID3D12Device* device, DWORD& bus, DWORD& addr
         reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTCloseAdapter")));
     if (open == nullptr || query == nullptr || close == nullptr)
         return false;
-    OpenFromLuid adapter{};
-    device->GetAdapterLuid(&adapter.luid);
+    OpenFromLuid adapter{luid, 0};
     if (open(&adapter) != 0)
         return false;
     Address location{};
@@ -282,7 +281,11 @@ static bool render_adapter_address(ID3D12Device* device, DWORD& bus, DWORD& addr
 std::string render_adapter_pci_address(ID3D12Device* device)
 {
     DWORD bus = 0, address = 0;
-    if (!render_adapter_address(device, bus, address))
+    LUID luid{};
+    if (device == nullptr)
+        return {};
+    device->GetAdapterLuid(&luid);
+    if (!render_adapter_address(luid, bus, address))
         return {};
     char text[32];
     std::snprintf(text, sizeof(text), "0000:%02x:%02x.%x", static_cast<unsigned>(bus & 0xff),
@@ -292,65 +295,93 @@ std::string render_adapter_pci_address(ID3D12Device* device)
 
 // The architecture of the AMD GPU the game renders on, from the PnP tree's PCI ids. When the render adapter's
 // address cannot be read, the newest AMD GPU installed (an iGPU beside a Radeon card is the older one).
-// Unknown: no AMD GPU found, or the PnP tree could not be read.
+// Unknown: no AMD GPU found, or the PnP tree could not be read. luid: the render adapter's, null while no device is known.
+
+static AmdGeneration find_amd_render_generation(const LUID* luid)
+{
+    DWORD renderBus = 0, renderAddress = 0;
+    const bool located = luid != nullptr && render_adapter_address(*luid, renderBus, renderAddress);
+    const HDEVINFO set = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return AmdGeneration::Unknown;
+    AmdGeneration newest = AmdGeneration::Unknown, render = AmdGeneration::Unknown;
+    unsigned renderId = 0;
+    SP_DEVINFO_DATA data{};
+    data.cbSize = sizeof(data);
+    for (DWORD index = 0; SetupDiEnumDeviceInfo(set, index, &data); ++index)
+    {
+        wchar_t ids[512] = {};
+        unsigned vendor = 0, device = 0;
+        if (!SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_HARDWAREID, nullptr, reinterpret_cast<PBYTE>(ids),
+                                               sizeof(ids) - sizeof(wchar_t), nullptr) ||
+            std::swscanf(ids, L"PCI\\VEN_%4x&DEV_%4x", &vendor, &device) != 2 || vendor != 0x1002)
+            continue;
+        const AmdGeneration found = amd_generation(device);
+        newest = std::max(newest, found);
+        DWORD bus = 0, address = 0;
+        if (located &&
+            SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_BUSNUMBER, nullptr, reinterpret_cast<PBYTE>(&bus), sizeof(bus), nullptr) &&
+            SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_ADDRESS, nullptr, reinterpret_cast<PBYTE>(&address), sizeof(address), nullptr) &&
+            bus == renderBus && address == renderAddress)
+        {
+            render = found;
+            renderId = device;
+            const wchar_t* const revision = std::wcsstr(ids, L"&REV_");
+            g_renderPciId = device << 8 | (revision ? std::wcstoul(revision + 5, nullptr, 16) & 0xff : 0);
+            // the render GPU's driver version ("32.0.32015.7029" is AMD Software 26.10.1), from its PnP driver key:
+            // the real one, whatever DXGI reports to a game OptiScaler spoofs
+            if (const HKEY key = SetupDiOpenDevRegKey(set, &data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
+                key != INVALID_HANDLE_VALUE)
+            {
+                wchar_t text[64] = {};
+                DWORD size = sizeof(text) - sizeof(wchar_t);
+                unsigned v[4] = {};
+                if (RegQueryValueExW(key, L"DriverVersion", nullptr, nullptr, reinterpret_cast<LPBYTE>(text), &size) == ERROR_SUCCESS &&
+                    std::swscanf(text, L"%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]) == 4)
+                    g_renderDriverVersion = (uint64_t(v[0]) << 48) | (uint64_t(v[1]) << 32) | (uint64_t(v[2]) << 16) | v[3];
+                RegCloseKey(key);
+            }
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    const char* names[] = {"unknown", "older than RDNA 3", "RDNA 3", "RDNA 4"};
+    if (render != AmdGeneration::Unknown)
+        logf("render GPU: AMD 1002:%04x (%s), driver %u.%u.%u.%u", renderId, names[int(render)],
+             unsigned(g_renderDriverVersion >> 48), unsigned(g_renderDriverVersion >> 32 & 0xffff),
+             unsigned(g_renderDriverVersion >> 16 & 0xffff), unsigned(g_renderDriverVersion & 0xffff));
+    else
+        logf("render GPU: not identified (%s); the newest AMD GPU installed is %s",
+             located ? "no PnP device at its PCI address" : luid ? "no kernel adapter address" : "no game device yet",
+             names[int(newest)]);
+    return render != AmdGeneration::Unknown ? render : newest;
+}
+
+// Looked up once the render adapter is known: the game's device, or for a Vulkan game (no D3D12 device) the LUID its
+// frontend noted for the CUDA bridge. A game may ask for DLSS's requirements before it has a device: that answer is not
+// kept, or the card and its driver would stay unknown.
 
 AmdGeneration amd_render_generation(ID3D12Device* renderDevice)
 {
-    static const AmdGeneration generation = [renderDevice] {
-        DWORD renderBus = 0, renderAddress = 0;
-        const bool located = render_adapter_address(renderDevice, renderBus, renderAddress);
-        const HDEVINFO set = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
-        if (set == INVALID_HANDLE_VALUE) return AmdGeneration::Unknown;
-        AmdGeneration newest = AmdGeneration::Unknown, render = AmdGeneration::Unknown;
-        unsigned renderId = 0;
-        SP_DEVINFO_DATA data{};
-        data.cbSize = sizeof(data);
-        for (DWORD index = 0; SetupDiEnumDeviceInfo(set, index, &data); ++index)
-        {
-            wchar_t ids[512] = {};
-            unsigned vendor = 0, device = 0;
-            if (!SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_HARDWAREID, nullptr, reinterpret_cast<PBYTE>(ids),
-                                                   sizeof(ids) - sizeof(wchar_t), nullptr) ||
-                std::swscanf(ids, L"PCI\\VEN_%4x&DEV_%4x", &vendor, &device) != 2 || vendor != 0x1002)
-                continue;
-            const AmdGeneration found = amd_generation(device);
-            newest = std::max(newest, found);
-            DWORD bus = 0, address = 0;
-            if (located &&
-                SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_BUSNUMBER, nullptr, reinterpret_cast<PBYTE>(&bus), sizeof(bus), nullptr) &&
-                SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_ADDRESS, nullptr, reinterpret_cast<PBYTE>(&address), sizeof(address), nullptr) &&
-                bus == renderBus && address == renderAddress)
-            {
-                render = found;
-                renderId = device;
-                const wchar_t* const revision = std::wcsstr(ids, L"&REV_");
-                g_renderPciId = device << 8 | (revision ? std::wcstoul(revision + 5, nullptr, 16) & 0xff : 0);
-                // the render GPU's driver version ("32.0.32015.7029" is AMD Software 26.10.1), from its PnP driver key:
-                // the real one, whatever DXGI reports to a game OptiScaler spoofs
-                if (const HKEY key = SetupDiOpenDevRegKey(set, &data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
-                    key != INVALID_HANDLE_VALUE)
-                {
-                    wchar_t text[64] = {};
-                    DWORD size = sizeof(text) - sizeof(wchar_t);
-                    unsigned v[4] = {};
-                    if (RegQueryValueExW(key, L"DriverVersion", nullptr, nullptr, reinterpret_cast<LPBYTE>(text), &size) == ERROR_SUCCESS &&
-                        std::swscanf(text, L"%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]) == 4)
-                        g_renderDriverVersion = (uint64_t(v[0]) << 48) | (uint64_t(v[1]) << 32) | (uint64_t(v[2]) << 16) | v[3];
-                    RegCloseKey(key);
-                }
-            }
-        }
-        SetupDiDestroyDeviceInfoList(set);
-        const char* names[] = {"unknown", "older than RDNA 3", "RDNA 3", "RDNA 4"};
-        if (render != AmdGeneration::Unknown)
-            logf("render GPU: AMD 1002:%04x (%s), driver %u.%u.%u.%u", renderId, names[int(render)],
-                 unsigned(g_renderDriverVersion >> 48), unsigned(g_renderDriverVersion >> 32 & 0xffff),
-                 unsigned(g_renderDriverVersion >> 16 & 0xffff), unsigned(g_renderDriverVersion & 0xffff));
-        else
-            logf("render GPU: not identified (%s); the newest AMD GPU installed is %s",
-                 located ? "no PnP device at its PCI address" : "no kernel adapter address", names[int(newest)]);
-        return render != AmdGeneration::Unknown ? render : newest;
-    }();
+    static std::atomic<int> known{-1};
+    if (const int value = known.load(std::memory_order_acquire); value >= 0) return AmdGeneration(value);
+    static std::mutex mutex;
+    static int early = -1;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (const int value = known.load(std::memory_order_acquire); value >= 0) return AmdGeneration(value);
+    LUID luid{};
+    bool haveLuid = renderDevice != nullptr;
+    if (haveLuid)
+        renderDevice->GetAdapterLuid(&luid);
+    else if (const std::string low = env_string("D4R_CUDA_LUID_LOW"), high = env_string("D4R_CUDA_LUID_HIGH");
+             !low.empty() && !high.empty())
+    {
+        luid.LowPart = std::strtoul(low.c_str(), nullptr, 0);
+        luid.HighPart = static_cast<LONG>(std::strtoul(high.c_str(), nullptr, 0));
+        haveLuid = true;
+    }
+    if (!haveLuid && early >= 0) return AmdGeneration(early);
+    const AmdGeneration generation = find_amd_render_generation(haveLuid ? &luid : nullptr);
+    if (haveLuid) known.store(int(generation), std::memory_order_release);
+    else early = int(generation);
     return generation;
 }
 
