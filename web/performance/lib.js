@@ -309,7 +309,7 @@ ${all.length === 0 ? '' : `${gpu ? '' : generationPicker(all, filters)}
 <div class="menus">${cardMenu('/', rdna ? all.filter((g) => rdnaName(g.gpu) === rdna) : all, filters)}${modelMenu('/', choicesOf(all), filters)}${settingMenus('/', usual(all, choicesOf(all), filters), filters)}${systemMenu('/', all, filters)}${versionMenu('/', versions, filters)}</div>`}
 ${body}
 <h2>Add yours</h2>
-<p>Press “Share my DLSS times” in OptiScaler's D4R tab. Needs the next d4r version.</p>`);
+<p>Press “Share my DLSS times” in OptiScaler's D4R tab.</p>`);
 }
 
 const NOTES = {
