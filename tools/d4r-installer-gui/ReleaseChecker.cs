@@ -419,18 +419,25 @@ internal static partial class ReleaseChecker
                         continue;
 
                     if (channel == ReleaseChannel.Custom &&
-                        name.Contains("linux", StringComparison.OrdinalIgnoreCase) &&
-                        !name.Contains("win", StringComparison.OrdinalIgnoreCase))
+                        !name.Contains("win", StringComparison.OrdinalIgnoreCase) &&
+                        (name.Contains("linux", StringComparison.OrdinalIgnoreCase) ||
+                         name.Contains("macos", StringComparison.OrdinalIgnoreCase) ||
+                         name.Contains("darwin", StringComparison.OrdinalIgnoreCase) ||
+                         name.Contains("osx", StringComparison.OrdinalIgnoreCase) ||
+                         name.Contains("source", StringComparison.OrdinalIgnoreCase)))
                         continue;
 
                     if (channel == ReleaseChannel.Custom && size < 1024 * 1024)
                         continue;
 
+                    bool isArm64 = name.Contains("arm64", StringComparison.OrdinalIgnoreCase);
+                    bool chosenIsArm64 = chosenName?.Contains("arm64", StringComparison.OrdinalIgnoreCase) == true;
                     bool isAsi = name.Contains("-asi", StringComparison.OrdinalIgnoreCase);
                     bool isWin = name.Contains("win", StringComparison.OrdinalIgnoreCase);
                     bool better = chosenName == null ||
                                   (isWin && !chosenName.Contains("win", StringComparison.OrdinalIgnoreCase)) ||
-                                  (isAsi && !chosenIsAsi && isWin);
+                                  (!isArm64 && chosenIsArm64) ||
+                                  (isAsi && !chosenIsAsi && isWin && !isArm64);
 
                     if (better)
                     {

@@ -645,7 +645,7 @@
                                             <StackPanel>
                                                 <WrapPanel VerticalAlignment="Center">
                                                     <TextBlock x:Name="NvidiaLabel"
-                                                               Text="I accept NVIDIA's DLSS &amp; Driver licenses (DLSS 310.9.16 &amp; driver 621.47 NGX)"
+                                                               Text="I agree to download licensed NVIDIA files"
                                                                Foreground="{DynamicResource TextPrimary}"
                                                                FontSize="15.4"/>
                                                     <TextBlock x:Name="NvidiaSizeText"
@@ -658,12 +658,14 @@
                                                                Text="Required on first download — driver archive is extracted only, never installed.  "
                                                                FontSize="13.5"
                                                                Foreground="{DynamicResource TextMuted}"/>
-                                                    <Button Content="DLSS License"
+                                                    <Button x:Name="DlssLicenseLink"
+                                                            Content="DLSS License"
                                                             Style="{StaticResource LinkButtonStyle}"
-                                                            Tag="https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt"
+                                                            Tag="https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt"
                                                             Click="OpenUrl_Click"/>
                                                     <TextBlock Text=" · " FontSize="13.5" Foreground="{DynamicResource TextMuted}"/>
-                                                    <Button Content="Driver License"
+                                                    <Button x:Name="DriverLicenseLink"
+                                                            Content="Driver License"
                                                             Style="{StaticResource LinkButtonStyle}"
                                                             Tag="https://www.nvidia.com/en-us/drivers/nvidia-license/"
                                                             Click="OpenUrl_Click"/>
@@ -718,17 +720,18 @@
                                               Unchecked="ConsentCheck_Changed">
                                         <WrapPanel VerticalAlignment="Center">
                                             <TextBlock x:Name="FsrRrLabel"
-                                                       Text="I accept AMD's license — AMD FSR Ray Regeneration denoiser"
+                                                       Text="I agree to download licensed AMD files — FSR Ray Regeneration"
                                                        Foreground="{DynamicResource TextPrimary}"
                                                        FontSize="15.4"/>
                                             <TextBlock x:Name="FsrRrSizeText"
                                                        Text=" (~9 MB)  "
                                                        Foreground="{DynamicResource TextMuted}"
                                                        FontSize="14.5"/>
-                                            <Button Content="AMD License"
+                                            <Button x:Name="FsrRrLicenseLink"
+                                                    Content="AMD License"
                                                     Style="{StaticResource LinkButtonStyle}"
                                                     VerticalAlignment="Center"
-                                                    Tag="https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md"
+                                                    Tag="https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK"
                                                     Click="OpenUrl_Click"/>
                                         </WrapPanel>
                                     </CheckBox>
@@ -776,7 +779,8 @@
                                               IsChecked="False"
                                               Style="{StaticResource DarkCheckBoxStyle}">
                                         <WrapPanel VerticalAlignment="Center">
-                                            <TextBlock Text="OptiPatcher v0.42"
+                                            <TextBlock x:Name="OptiPatcherLabel"
+                                                       Text="OptiPatcher"
                                                        Foreground="{DynamicResource TextPrimary}"
                                                        FontSize="15.4"/>
                                             <TextBlock x:Name="OptiPatcherSizeText"
@@ -823,14 +827,16 @@
                                               IsChecked="False"
                                               Style="{StaticResource DarkCheckBoxStyle}">
                                         <WrapPanel VerticalAlignment="Center">
-                                            <TextBlock Text="DLSS Frame Generation / Streamline 2.14.16"
+                                            <TextBlock x:Name="StreamlineLabel"
+                                                       Text="DLSS Frame Generation / Streamline"
                                                        Foreground="{DynamicResource TextPrimary}"
                                                        FontSize="15.4"/>
                                             <TextBlock x:Name="FrameGenSizeText"
                                                        Text=" (~263 MB)  "
                                                        Foreground="{DynamicResource TextMuted}"
                                                        FontSize="14.5"/>
-                                            <Button Content="License"
+                                            <Button x:Name="StreamlineLicenseLink"
+                                                    Content="License"
                                                     Style="{StaticResource LinkButtonStyle}"
                                                     VerticalAlignment="Center"
                                                     Tag="https://github.com/NVIDIA-RTX/Streamline/blob/main/license.txt"

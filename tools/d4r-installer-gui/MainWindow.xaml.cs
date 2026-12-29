@@ -32,6 +32,9 @@ public partial class MainWindow : Window
     private string? _activeTempUpdateDir;
     private ReleaseInfo? _activeDownloadedRelease;
     private bool _activeRunIsUniversal;
+    private DependencyManifest _deps = DependencyManifest.Empty;
+    private string? _lastNvidiaGuardrailKey;
+    private string? _lastFsrGuardrailKey;
     private sealed record VersionListItem(ReleaseInfo Release, bool IsLatest, string Label)
     {
         public override string ToString() => Label;
@@ -267,21 +270,82 @@ public partial class MainWindow : Window
         UpdateConsentGate();
     }
 
+    private void RefreshDependencyManifest()
+    {
+        string? selectedDir = null;
+        var sel = GetSelectedRelease();
+        if (sel != null)
+        {
+            if (sel.Kind == ReleaseKind.LocalFolder && Directory.Exists(sel.DownloadUrl))
+            {
+                selectedDir = sel.DownloadUrl;
+            }
+            else if (sel.Kind != ReleaseKind.LocalZip)
+            {
+                string workDir = GetReleaseWorkDir(sel);
+                string pkgDir = Path.Combine(workDir, "pkg");
+                if (Directory.Exists(pkgDir)) selectedDir = pkgDir;
+                else if (Directory.Exists(workDir)) selectedDir = workDir;
+            }
+        }
+
+        _deps = DependencyManifest.Resolve(_env, selectedDir);
+
+        // Update-proof consent guardrail: if a different release changes driver/DLSS/AMD versions,
+        // reset any previously ticked acceptance so the user explicitly confirms the updated files.
+        if (_lastNvidiaGuardrailKey != null &&
+            !string.Equals(_lastNvidiaGuardrailKey, _deps.NvidiaGuardrailKey, StringComparison.OrdinalIgnoreCase) &&
+            NvidiaCheck.IsChecked == true)
+        {
+            NvidiaCheck.IsChecked = false;
+            InstallerLogger.Write("GUI", $"NVIDIA dependency version changed ({_lastNvidiaGuardrailKey} -> {_deps.NvidiaGuardrailKey}); reset consent.");
+        }
+        if (_lastFsrGuardrailKey != null &&
+            !string.Equals(_lastFsrGuardrailKey, _deps.FsrRrGuardrailKey, StringComparison.OrdinalIgnoreCase) &&
+            FsrRrCheck.IsChecked == true)
+        {
+            FsrRrCheck.IsChecked = false;
+            InstallerLogger.Write("GUI", $"AMD FSR RR dependency version changed ({_lastFsrGuardrailKey} -> {_deps.FsrRrGuardrailKey}); reset consent.");
+        }
+
+        _lastNvidiaGuardrailKey = _deps.NvidiaGuardrailKey;
+        _lastFsrGuardrailKey = _deps.FsrRrGuardrailKey;
+
+        DlssLicenseLink.Tag = _deps.DlssLicenseUrl;
+        DriverLicenseLink.Tag = _deps.DriverLicenseUrl;
+        FsrRrLicenseLink.Tag = _deps.FsrRrLicenseUrl;
+        StreamlineLicenseLink.Tag = _deps.StreamlineLicenseUrl;
+    }
+
     private void RefreshCacheVisuals()
     {
-        if (_env.NvidiaCached)
+        RefreshDependencyManifest();
+        string nvDetails = _deps.FormatNvidiaDetails();
+        string fsrDetails = _deps.FormatFsrRrDetails();
+        bool needNvidiaConsent = !_env.NvidiaCached || _deps.HasUpdatedDlssVersion;
+
+        if (!needNvidiaConsent)
         {
             long nvBytes = GetNvidiaCachedBytes();
-            NvidiaLabel.Text = "NVIDIA DLSS 310.9.16 & NGX core (driver 621.47)";
+            NvidiaLabel.Text = $"NVIDIA licensed files{nvDetails}";
             NvidiaSizeText.Text = nvBytes > 0 ? $" ({FormatBytes(nvBytes)} on disk)" : " (on disk)";
             NvidiaSubText.Text = "Already downloaded & verified — no re-acceptance needed.  ";
             NvidiaCachedBadge.Visibility = Visibility.Visible;
             OpenNvidiaFolderButton.Visibility = Visibility.Visible;
             DeleteNvidiaCacheButton.Visibility = Visibility.Visible;
         }
+        else if (_deps.HasUpdatedDlssVersion)
+        {
+            NvidiaLabel.Text = $"I agree to download updated licensed NVIDIA files{nvDetails}";
+            NvidiaSizeText.Text = " (update)";
+            NvidiaSubText.Text = $"Cached DLSS {_deps.CachedDlssVersion} differs from selected release ({_deps.DlssVersion}) — confirm to update.  ";
+            NvidiaCachedBadge.Visibility = Visibility.Collapsed;
+            OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
+            DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
+        }
         else
         {
-            NvidiaLabel.Text = "I accept NVIDIA's DLSS & Driver licenses (DLSS 310.9.16 & driver 621.47 NGX)";
+            NvidiaLabel.Text = $"I agree to download licensed NVIDIA files{nvDetails}";
             NvidiaSizeText.Text = " (~1.1 GB)";
             NvidiaSubText.Text = "Required on first download — driver archive is extracted only, never installed.  ";
             NvidiaCachedBadge.Visibility = Visibility.Collapsed;
@@ -289,10 +353,11 @@ public partial class MainWindow : Window
             DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
         }
 
-        if (_env.FsrRrCached)
+        string? fsrCachedFile = InstallEnvironment.FindFsrRrCachedFile(_env.CacheDir);
+        if (_env.FsrRrCached && fsrCachedFile != null)
         {
-            long fsrBytes = GetPathSizeBytes(Path.Combine(_env.CacheDir, "amd", "amd_fidelityfx_denoiser_dx12-1.2.1.4555.dll"));
-            FsrRrLabel.Text = "AMD FSR Ray Regeneration denoiser";
+            long fsrBytes = GetPathSizeBytes(fsrCachedFile);
+            FsrRrLabel.Text = $"AMD FSR Ray Regeneration denoiser{fsrDetails}";
             FsrRrSizeText.Text = fsrBytes > 0 ? $" ({FormatBytes(fsrBytes)} on disk)  " : " (on disk)  ";
             FsrRrCachedBadge.Visibility = Visibility.Visible;
             OpenFsrRrFolderButton.Visibility = Visibility.Visible;
@@ -301,7 +366,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            FsrRrLabel.Text = "I accept AMD's license — AMD FSR Ray Regeneration denoiser";
+            FsrRrLabel.Text = $"I agree to download licensed AMD files — FSR Ray Regeneration{fsrDetails}";
             FsrRrSizeText.Text = " (~9 MB)  ";
             FsrRrCachedBadge.Visibility = Visibility.Collapsed;
             OpenFsrRrFolderButton.Visibility = Visibility.Collapsed;
@@ -309,33 +374,44 @@ public partial class MainWindow : Window
             FsrRrOptionalBadge.Visibility = Visibility.Visible;
         }
 
+        OptiPatcherLabel.Text = !string.IsNullOrWhiteSpace(_deps.OptiPatcherVersion)
+            ? $"OptiPatcher v{_deps.OptiPatcherVersion}"
+            : "OptiPatcher";
         if (_env.HasOptiScalerIni)
         {
             OptiPatcherRow.Visibility = Visibility.Visible;
             OptiPatcherCachedBadge.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
             OpenOptiPatcherFolderButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
             DeleteOptiPatcherCacheButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
-            long opBytes = _env.OptiPatcherCached ? GetPathSizeBytes(Path.Combine(_env.CacheDir, "optipatcher")) : 0;
+            long opBytes = _env.OptiPatcherCached ? GetPathSizeBytes(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "optipatcher")) : 0;
             OptiPatcherSizeText.Text = _env.OptiPatcherCached ? (opBytes > 0 ? $" ({FormatBytes(opBytes)} on disk)  " : " (on disk)  ") : " (~105 KB)  ";
         }
 
+        StreamlineLabel.Text = !string.IsNullOrWhiteSpace(_deps.StreamlineVersion)
+            ? $"DLSS Frame Generation / Streamline {_deps.StreamlineVersion}"
+            : "DLSS Frame Generation / Streamline";
         if (_env.HasFrameGenSupport)
         {
             FrameGenRow.Visibility = Visibility.Visible;
             FrameGenCachedBadge.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
             OpenFrameGenFolderButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
             DeleteFrameGenCacheButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
-            long fgBytes = _env.StreamlineCached ? GetPathSizeBytes(Path.Combine(_env.CacheDir, "nvidia", "dlssg")) : 0;
+            long fgBytes = _env.StreamlineCached ? GetPathSizeBytes(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia", "dlssg")) : 0;
             FrameGenSizeText.Text = _env.StreamlineCached ? (fgBytes > 0 ? $" ({FormatBytes(fgBytes)} on disk)  " : " (on disk)  ") : " (~263 MB)  ";
         }
     }
 
     private long GetNvidiaCachedBytes()
     {
-        string nvidiaDir = Path.Combine(_env.CacheDir, "nvidia");
-        return GetPathSizeBytes(Path.Combine(nvidiaDir, "nvngx_dlss.dll"))
-             + GetPathSizeBytes(Path.Combine(nvidiaDir, "nvngx_dlssd.dll"))
-             + GetPathSizeBytes(Path.Combine(nvidiaDir, "_nvngx.dll"));
+        string nvidiaDir = InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia");
+        try
+        {
+            if (!Directory.Exists(nvidiaDir)) return 0;
+            // Count top-level NVIDIA DLLs (excluding dlssg/ Streamline subfolder so sizes stay separate).
+            return Directory.GetFiles(nvidiaDir, "*.dll", SearchOption.TopDirectoryOnly)
+                .Sum(f => { try { return new FileInfo(f).Length; } catch { return 0L; } });
+        }
+        catch { return 0; }
     }
 
     private void ReloadEnvironmentAndRefresh()
@@ -394,16 +470,16 @@ public partial class MainWindow : Window
     }
 
     private void OpenNvidiaFolder_Click(object sender, RoutedEventArgs e) =>
-        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "nvidia"));
+        OpenDirectoryInExplorer(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia"));
 
     private void OpenFsrRrFolder_Click(object sender, RoutedEventArgs e) =>
-        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "amd"));
+        OpenDirectoryInExplorer(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "amd"));
 
     private void OpenOptiPatcherFolder_Click(object sender, RoutedEventArgs e) =>
-        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "optipatcher"));
+        OpenDirectoryInExplorer(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "optipatcher"));
 
     private void OpenFrameGenFolder_Click(object sender, RoutedEventArgs e) =>
-        OpenDirectoryInExplorer(Path.Combine(_env.CacheDir, "nvidia", "dlssg"));
+        OpenDirectoryInExplorer(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia", "dlssg"));
 
     private void DeleteReleaseCache_Click(object sender, RoutedEventArgs e)
     {
@@ -438,17 +514,15 @@ public partial class MainWindow : Window
     private void DeleteNvidiaCache_Click(object sender, RoutedEventArgs e)
     {
         if (_isRunning) return;
-        string nvidiaDir = Path.Combine(_env.CacheDir, "nvidia");
-        string[] files =
-        [
-            Path.Combine(nvidiaDir, "nvngx_dlss.dll"),
-            Path.Combine(nvidiaDir, "nvngx_dlssd.dll"),
-            Path.Combine(nvidiaDir, "_nvngx.dll")
-        ];
+        string nvidiaDir = InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia");
+        string[] files = Directory.Exists(nvidiaDir)
+            ? Directory.GetFiles(nvidiaDir, "*.dll", SearchOption.TopDirectoryOnly)
+            : [];
+        if (files.Length == 0) return;
         long size = files.Sum(GetPathSizeBytes);
         var confirm = MessageBox.Show(
             this,
-            $"Delete cached NVIDIA DLSS & NGX DLLs ({FormatBytes(size)})?\n\nNext install will require accepting NVIDIA's licenses and re-downloading (~1.1 GB).",
+            $"Delete cached NVIDIA licensed files ({FormatBytes(size)})?\n\nNext install will ask you to agree to download licensed NVIDIA files again (~1.1 GB).",
             "Delete NVIDIA cache",
             MessageBoxButton.YesNo,
             MessageBoxImage.Question,
@@ -472,8 +546,8 @@ public partial class MainWindow : Window
     private void DeleteFsrRrCache_Click(object sender, RoutedEventArgs e)
     {
         if (_isRunning) return;
-        string path = Path.Combine(_env.CacheDir, "amd", "amd_fidelityfx_denoiser_dx12-1.2.1.4555.dll");
-        if (!File.Exists(path)) return;
+        string? path = InstallEnvironment.FindFsrRrCachedFile(_env.CacheDir);
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
         long size = GetPathSizeBytes(path);
         var confirm = MessageBox.Show(
             this,
@@ -500,7 +574,7 @@ public partial class MainWindow : Window
     private void DeleteOptiPatcherCache_Click(object sender, RoutedEventArgs e)
     {
         if (_isRunning) return;
-        string dir = Path.Combine(_env.CacheDir, "optipatcher");
+        string dir = InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "optipatcher");
         if (!Directory.Exists(dir)) return;
         long size = GetPathSizeBytes(dir);
         if (MessageBox.Show(this, $"Delete cached OptiPatcher ({FormatBytes(size)})?", "Delete OptiPatcher cache",
@@ -522,7 +596,7 @@ public partial class MainWindow : Window
     private void DeleteFrameGenCache_Click(object sender, RoutedEventArgs e)
     {
         if (_isRunning) return;
-        string dir = Path.Combine(_env.CacheDir, "nvidia", "dlssg");
+        string dir = InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia", "dlssg");
         if (!Directory.Exists(dir)) return;
         long size = GetPathSizeBytes(dir);
         if (MessageBox.Show(this, $"Delete cached Streamline / Frame Generation files ({FormatBytes(size)})?", "Delete Streamline cache",
@@ -780,10 +854,15 @@ public partial class MainWindow : Window
         var selectedRelease = GetSelectedRelease();
         bool hasSource = _env.HasPackage || selectedRelease != null || !string.IsNullOrEmpty(_demoMode);
         bool isDemoFirstTime = string.Equals(_demoMode, "firsttime", StringComparison.OrdinalIgnoreCase);
-        bool nvidiaCached = !isDemoFirstTime && _env.NvidiaCached;
+        bool hasUpdatedDlss = !isDemoFirstTime && _deps.HasUpdatedDlssVersion;
+        bool nvidiaCached = !isDemoFirstTime && _env.NvidiaCached && !hasUpdatedDlss;
         bool fsrCached = !isDemoFirstTime && _env.FsrRrCached;
         bool needNvidia = !nvidiaCached && NvidiaCheck.IsChecked != true;
-        RequiredHint.Text = needNvidia ? "Action required: accept NVIDIA's license agreement above before Install can start." : "";
+        RequiredHint.Text = needNvidia
+            ? (hasUpdatedDlss
+                ? $"Action required: confirm download of updated licensed NVIDIA files ({_deps.DlssVersion}) before Install can start."
+                : "Action required: agree to download licensed NVIDIA files above before Install can start.")
+            : "";
         RequiredHint.Visibility = needNvidia ? Visibility.Visible : Visibility.Collapsed;
         PrimaryActionButton.IsEnabled = hasSource && !needNvidia;
 
@@ -1021,6 +1100,8 @@ public partial class MainWindow : Window
         if (_updatingVersionCombo || VersionComboBox.SelectedItem is not VersionListItem item) return;
         _selectedRelease[_selectedChannel] = item.Release;
         _isFinished = false;
+        if (string.IsNullOrEmpty(_demoMode))
+            RefreshCacheVisuals();
         ApplyReleaseChannelUi();
     }
 
@@ -2407,10 +2488,11 @@ public partial class MainWindow : Window
                 FsrRrCachedBadge.Visibility = Visibility.Collapsed;
                 OpenFsrRrFolderButton.Visibility = Visibility.Collapsed;
                 DeleteFsrRrCacheButton.Visibility = Visibility.Collapsed;
-                NvidiaLabel.Text = "I accept NVIDIA's DLSS & Driver licenses (DLSS 310.9.16 & driver 621.47 NGX)";
+                RefreshDependencyManifest();
+                NvidiaLabel.Text = $"I agree to download licensed NVIDIA files{_deps.FormatNvidiaDetails()}";
                 NvidiaSizeText.Text = " (~1.1 GB)";
                 NvidiaSubText.Text = "Required on first download — driver archive is extracted only, never installed.  ";
-                FsrRrLabel.Text = "I accept AMD's license — AMD FSR Ray Regeneration denoiser";
+                FsrRrLabel.Text = $"I agree to download licensed AMD files — FSR Ray Regeneration{_deps.FormatFsrRrDetails()}";
                 FsrRrSizeText.Text = " (~9 MB)  ";
                 NvidiaCheck.IsChecked = false;
                 FsrRrCheck.IsChecked = false;

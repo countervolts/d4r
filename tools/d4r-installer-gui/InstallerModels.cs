@@ -339,15 +339,15 @@ internal sealed partial class InstallEnvironment
         bool hasOptiIni = !isUniversal && File.Exists(Path.Combine(gameDir, "OptiScaler.ini"));
         bool hasFg = hasOptiIni && File.Exists(Path.Combine(runtime, "fg", "dlssg", "nvngx.dll_dlssg_host.dll"));
 
-        string nvidiaDir = Path.Combine(cache, "nvidia");
+        string nvidiaDir = ResolveSubCacheDir(cache, "nvidia");
         bool nvidiaCached =
             IsNonEmpty(Path.Combine(nvidiaDir, "nvngx_dlss.dll")) &&
             IsNonEmpty(Path.Combine(nvidiaDir, "nvngx_dlssd.dll")) &&
             IsNonEmpty(Path.Combine(nvidiaDir, "_nvngx.dll"));
 
-        bool fsrRrCached = IsNonEmpty(Path.Combine(cache, "amd", "amd_fidelityfx_denoiser_dx12-1.2.1.4555.dll"));
-        bool optiPatcherCached = IsNonEmpty(Path.Combine(cache, "optipatcher", "OptiPatcher_v0.42.asi"));
-        string dlssgDir = Path.Combine(nvidiaDir, "dlssg");
+        bool fsrRrCached = FindFsrRrCachedFile(cache) != null;
+        bool optiPatcherCached = FindOptiPatcherCachedFile(cache) != null;
+        string dlssgDir = ResolveSubCacheDir(cache, "nvidia", "dlssg");
         bool streamlineCached =
             IsNonEmpty(Path.Combine(dlssgDir, "nvngx_dlssg.dll")) &&
             IsNonEmpty(Path.Combine(dlssgDir, "sl.interposer.dll")) &&
@@ -385,6 +385,61 @@ internal sealed partial class InstallEnvironment
             MissingReason = missingReason,
             FreeDiskGb = freeGb
         };
+    }
+
+    public static string ResolveSubCacheDir(string cacheDir, params string[] relativeParts)
+    {
+        string direct = Path.Combine([cacheDir, .. relativeParts]);
+        try
+        {
+            if (Directory.Exists(direct) && Directory.EnumerateFileSystemEntries(direct).Any())
+                return direct;
+        }
+        catch { /* ignore */ }
+        string nested = Path.Combine([cacheDir, "cache", .. relativeParts]);
+        try
+        {
+            if (Directory.Exists(nested) && Directory.EnumerateFileSystemEntries(nested).Any())
+                return nested;
+        }
+        catch { /* ignore */ }
+        return Directory.Exists(nested) ? nested : direct;
+    }
+
+    public static string? FindFsrRrCachedFile(string cacheDir)
+    {
+        foreach (string amdDir in new[] { Path.Combine(cacheDir, "amd"), Path.Combine(cacheDir, "cache", "amd") })
+        {
+            try
+            {
+                if (!Directory.Exists(amdDir)) continue;
+                string? hit = Directory.GetFiles(amdDir, "amd_fidelityfx_denoiser_dx12*.dll")
+                    .Where(IsNonEmpty)
+                    .OrderByDescending(File.GetLastWriteTimeUtc)
+                    .FirstOrDefault();
+                if (hit != null) return hit;
+            }
+            catch { /* ignore */ }
+        }
+        return null;
+    }
+
+    public static string? FindOptiPatcherCachedFile(string cacheDir)
+    {
+        foreach (string dir in new[] { Path.Combine(cacheDir, "optipatcher"), Path.Combine(cacheDir, "cache", "optipatcher") })
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) continue;
+                string? hit = Directory.GetFiles(dir, "OptiPatcher*.asi")
+                    .Where(IsNonEmpty)
+                    .OrderByDescending(File.GetLastWriteTimeUtc)
+                    .FirstOrDefault();
+                if (hit != null) return hit;
+            }
+            catch { /* ignore */ }
+        }
+        return null;
     }
 
     private static string FindInstallerRoot(string startDir, string cache)
@@ -875,4 +930,262 @@ internal static partial class StageTranslator
 
     [GeneratedRegex(@"^([A-Za-z0-9_.-]+\.(?:dll|exe))\s+[\d.]+\s+MiB\s+/\s+[\d.]+\s+MiB\s+\((\d+)%\)", RegexOptions.IgnoreCase)]
     private static partial Regex LegacyDownloadPctRegex();
+}
+
+internal sealed partial record DependencyManifest(
+    string? DlssVersion,
+    string DlssLicenseUrl,
+    string? DriverVersion,
+    string DriverLicenseUrl,
+    string? FsrRrVersion,
+    string? FsrRrSdkTag,
+    string FsrRrLicenseUrl,
+    string? OptiPatcherVersion,
+    string? StreamlineVersion,
+    string StreamlineLicenseUrl,
+    string? CachedDlssVersion,
+    string? CachedFsrRrVersion)
+{
+    public const string DefaultDlssLicenseUrl = "https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt";
+    public const string DefaultDriverLicenseUrl = "https://www.nvidia.com/en-us/drivers/nvidia-license/";
+    public const string DefaultFsrRrLicenseUrl = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK";
+    public const string DefaultStreamlineLicenseUrl = "https://github.com/NVIDIA-RTX/Streamline/blob/main/license.txt";
+
+    public static readonly DependencyManifest Empty = new(
+        null, DefaultDlssLicenseUrl,
+        null, DefaultDriverLicenseUrl,
+        null, null, DefaultFsrRrLicenseUrl,
+        null,
+        null, DefaultStreamlineLicenseUrl,
+        null, null);
+
+    public string NvidiaGuardrailKey => $"{DlssVersion ?? "unknown"}|{DriverVersion ?? "unknown"}";
+    public string FsrRrGuardrailKey => $"{FsrRrSdkTag ?? "unknown"}|{FsrRrVersion ?? "unknown"}";
+
+    /// <summary>
+    /// True when the selected release declares a different DLSS binary version than the cached nvngx_dlss.dll.
+    /// Does not falsely flag compatible cached NGX driver cores that the installer script reuses.
+    /// </summary>
+    public bool HasUpdatedDlssVersion =>
+        !string.IsNullOrWhiteSpace(DlssVersion) &&
+        !string.IsNullOrWhiteSpace(CachedDlssVersion) &&
+        !string.Equals(NormalizeVer(DlssVersion), NormalizeVer(CachedDlssVersion), StringComparison.OrdinalIgnoreCase);
+
+    public string FormatNvidiaDetails()
+    {
+        var parts = new List<string>(2);
+        string? dlss = DlssVersion ?? CachedDlssVersion;
+        if (!string.IsNullOrWhiteSpace(dlss)) parts.Add($"DLSS {dlss}");
+        if (!string.IsNullOrWhiteSpace(DriverVersion)) parts.Add($"driver {DriverVersion} NGX");
+        return parts.Count > 0 ? $" ({string.Join(" · ", parts)})" : "";
+    }
+
+    public string FormatFsrRrDetails()
+    {
+        string? ver = FsrRrVersion ?? CachedFsrRrVersion;
+        if (!string.IsNullOrWhiteSpace(ver)) return $" ({ver})";
+        if (!string.IsNullOrWhiteSpace(FsrRrSdkTag)) return $" (FidelityFX {FsrRrSdkTag.TrimStart('v', 'V')})";
+        return "";
+    }
+
+    public static DependencyManifest Resolve(InstallEnvironment env, string? selectedReleaseDir = null)
+    {
+        string? dlssVer = null;
+        string? dlssLic = null;
+        string? driverVer = null;
+        string? driverLic = null;
+        string? fsrVer = null;
+        string? fsrSdk = null;
+        string? fsrLic = null;
+        string? optiVer = null;
+        string? slVer = null;
+        string? slLic = null;
+
+        // Inspect candidate scripts in priority order: selected cached release first, then local package script.
+        var candidateScripts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(selectedReleaseDir) && Directory.Exists(selectedReleaseDir))
+        {
+            var ep = InstallerEntrypoint.Discover(selectedReleaseDir, env.CacheDir);
+            if (ep != null && File.Exists(ep.ScriptPath))
+                candidateScripts.Add(ep.ScriptPath);
+        }
+        if (!string.IsNullOrWhiteSpace(env.InstallScriptPath) && File.Exists(env.InstallScriptPath))
+            candidateScripts.Add(env.InstallScriptPath);
+
+        foreach (string path in candidateScripts)
+        {
+            string text;
+            try { text = File.ReadAllText(path); }
+            catch { continue; }
+
+            if (driverVer == null)
+            {
+                var m = DriverUrlVerRegex().Match(text);
+                if (m.Success)
+                    driverVer = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+            }
+            if (driverLic == null)
+            {
+                var m = DriverLicVarRegex().Match(text);
+                if (m.Success) driverLic = m.Groups[1].Value;
+            }
+            if (dlssVer == null)
+            {
+                var m = DlssUrlVerRegex().Match(text);
+                if (m.Success) dlssVer = m.Groups[1].Value;
+                else
+                {
+                    var mc = DlssCommentVerRegex().Match(text);
+                    if (mc.Success) dlssVer = mc.Groups[1].Value;
+                }
+            }
+            if (dlssLic == null)
+            {
+                var m = DlssLicVarRegex().Match(text);
+                if (m.Success) dlssLic = m.Groups[1].Value;
+            }
+            if (fsrSdk == null)
+            {
+                var m = FsrSdkVerRegex().Match(text);
+                if (m.Success) fsrSdk = m.Groups[1].Value;
+            }
+            if (fsrVer == null)
+            {
+                var m = FsrVerCommentRegex().Match(text);
+                if (m.Success) fsrVer = m.Groups[1].Value;
+            }
+            if (fsrLic == null)
+            {
+                var m = FsrLicVarRegex().Match(text);
+                if (m.Success) fsrLic = m.Groups[1].Value;
+            }
+            if (optiVer == null)
+            {
+                var m = OptiPatcherVerVarRegex().Match(text);
+                if (m.Success) optiVer = m.Groups[1].Value;
+                else
+                {
+                    var mu = OptiPatcherUrlVerRegex().Match(text);
+                    if (mu.Success) optiVer = mu.Groups[1].Value;
+                }
+            }
+            if (slVer == null)
+            {
+                var m = StreamlineUrlVerRegex().Match(text);
+                if (m.Success) slVer = m.Groups[1].Value;
+            }
+            if (slLic == null)
+            {
+                var m = StreamlineLicVarRegex().Match(text);
+                if (m.Success) slLic = m.Groups[1].Value;
+            }
+        }
+
+        string runtimeDlss = Path.Combine(env.RuntimeDir, "nvngx_dlss.dll");
+        string cachedNvidiaDir = InstallEnvironment.ResolveSubCacheDir(env.CacheDir, "nvidia");
+        string? cachedDlssVer = ReadDllVersion(runtimeDlss) ?? ReadDllVersion(Path.Combine(cachedNvidiaDir, "nvngx_dlss.dll"));
+        string? cachedFsrFile = InstallEnvironment.FindFsrRrCachedFile(env.CacheDir);
+        string? cachedFsrVer = null;
+        if (cachedFsrFile != null)
+        {
+            var fm = FsrFileNameVerRegex().Match(Path.GetFileName(cachedFsrFile));
+            cachedFsrVer = fm.Success ? fm.Groups[1].Value : ReadDllVersion(cachedFsrFile);
+        }
+        if (optiVer == null)
+        {
+            string? cachedOp = InstallEnvironment.FindOptiPatcherCachedFile(env.CacheDir);
+            if (cachedOp != null)
+            {
+                var om = OptiPatcherFileNameVerRegex().Match(Path.GetFileName(cachedOp));
+                if (om.Success) optiVer = om.Groups[1].Value;
+            }
+        }
+
+        // If script did not spell out DLSS version (e.g. pinned commit SHA URL), fall back to cached DLL version.
+        dlssVer ??= cachedDlssVer;
+        string finalDlssLic = dlssLic
+            ?? (!string.IsNullOrWhiteSpace(dlssVer)
+                ? $"https://github.com/NVIDIA/DLSS/blob/v{dlssVer.TrimStart('v', 'V')}/LICENSE.txt"
+                : DefaultDlssLicenseUrl);
+        string finalFsrLic = fsrLic
+            ?? (!string.IsNullOrWhiteSpace(fsrSdk)
+                ? $"https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/{fsrSdk}/Kits/FidelityFX/docs/license.md"
+                : DefaultFsrRrLicenseUrl);
+
+        return new DependencyManifest(
+            DlssVersion: dlssVer,
+            DlssLicenseUrl: finalDlssLic,
+            DriverVersion: driverVer,
+            DriverLicenseUrl: driverLic ?? DefaultDriverLicenseUrl,
+            FsrRrVersion: fsrVer ?? cachedFsrVer,
+            FsrRrSdkTag: fsrSdk,
+            FsrRrLicenseUrl: finalFsrLic,
+            OptiPatcherVersion: optiVer,
+            StreamlineVersion: slVer,
+            StreamlineLicenseUrl: slLic ?? DefaultStreamlineLicenseUrl,
+            CachedDlssVersion: cachedDlssVer,
+            CachedFsrRrVersion: cachedFsrVer);
+    }
+
+    private static string? ReadDllVersion(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var vi = System.Diagnostics.FileVersionInfo.GetVersionInfo(path);
+            string raw = !string.IsNullOrWhiteSpace(vi.ProductVersion) ? vi.ProductVersion : (vi.FileVersion ?? "");
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            // Convert Windows comma-separated versions ("310,9,16,0") into clean dotted versions ("310.9.16").
+            string normalized = raw.Replace(',', '.').Trim();
+            var parts = normalized.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length >= 4 && parts[3] == "0") return string.Join(".", parts.Take(3));
+            if (parts.Length >= 3) return string.Join(".", parts.Take(Math.Min(parts.Length, 4)));
+            return normalized;
+        }
+        catch { return null; }
+    }
+
+    private static string NormalizeVer(string v) => v.Trim().TrimStart('v', 'V').Replace(',', '.');
+
+    [GeneratedRegex(@"download\.nvidia\.com/[^'""\s]*/Windows/(\d+\.\d+(?:\.\d+)?)/|(\d{3}\.\d{2}(?:\.\d+)?)-desktop-win", RegexOptions.IgnoreCase)]
+    private static partial Regex DriverUrlVerRegex();
+
+    [GeneratedRegex(@"(?:\$DriverLicense|DRIVER_LICENSE)\s*=\s*['""](https?://[^'""]+)['""]", RegexOptions.IgnoreCase)]
+    private static partial Regex DriverLicVarRegex();
+
+    [GeneratedRegex(@"github\.com/NVIDIA/DLSS/(?:blob/)?v(\d+\.\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase)]
+    private static partial Regex DlssUrlVerRegex();
+
+    [GeneratedRegex(@"\bDLSS\s+(\d+\.\d+\.\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex DlssCommentVerRegex();
+
+    [GeneratedRegex(@"(?:\$DlssLicense|DLSS_LICENSE)\s*=\s*['""](https?://[^'""]+)['""]", RegexOptions.IgnoreCase)]
+    private static partial Regex DlssLicVarRegex();
+
+    [GeneratedRegex(@"FidelityFX-SDK/(?:blob/)?(v?\d+\.\d+\.\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex FsrSdkVerRegex();
+
+    [GeneratedRegex(@"signed binary\s+(\d+\.\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase)]
+    private static partial Regex FsrVerCommentRegex();
+
+    [GeneratedRegex(@"(?:\$FsrRrLicense|FSR_RR_LICENSE)\s*=\s*['""](https?://[^'""]+)['""]", RegexOptions.IgnoreCase)]
+    private static partial Regex FsrLicVarRegex();
+
+    [GeneratedRegex(@"(?:\$OptiPatcherVersion|OPTIPATCHER_VERSION)\s*=\s*['""]([0-9.]+)['""]", RegexOptions.IgnoreCase)]
+    private static partial Regex OptiPatcherVerVarRegex();
+
+    [GeneratedRegex(@"OptiPatcher/releases/download/v([0-9.]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex OptiPatcherUrlVerRegex();
+
+    [GeneratedRegex(@"Streamline/releases/download/v([0-9.]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamlineUrlVerRegex();
+
+    [GeneratedRegex(@"(?:\$StreamlineLicense|STREAMLINE_LICENSE)\s*=\s*['""](https?://[^'""]+)['""]", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamlineLicVarRegex();
+
+    [GeneratedRegex(@"denoiser_dx12-(\d+\.\d+\.\d+(?:\.\d+)?)\.dll", RegexOptions.IgnoreCase)]
+    private static partial Regex FsrFileNameVerRegex();
+
+    [GeneratedRegex(@"OptiPatcher_v?([0-9.]+)\.asi", RegexOptions.IgnoreCase)]
+    private static partial Regex OptiPatcherFileNameVerRegex();
 }
