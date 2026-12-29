@@ -115,7 +115,7 @@ class PluginTabTests(unittest.TestCase):
         out = self.draw()
         frame = out['frames'][0]
         self.assertEqual([item[1] for item in frame if item[0] == 'section'],
-                         ['Super Resolution', 'Ray Reconstruction', "Frame Generation (D4R's DLSS-G)", 'Logging & Status'])
+                         ['Super Resolution', 'Ray Reconstruction', "Frame Generation (D4R's DLSS-G)", 'Logging & Status', 'Contributors'])
         widgets = self.widgets(frame)
         self.assertTrue({'DLSS Model', 'RR Model', 'FG Model', 'FG Speed', 'FG Maximum', "Write D4R's log"} <= set(widgets))
         self.assertFalse([label for label in widgets if 'Linear' in label])

@@ -4115,6 +4115,31 @@ void plugin_draw_tab(void*)
                           (g.engineOnly ? " Engine-only mode: no NGX core or CUDA fallback." : ""))
                              .c_str());
     }
+
+    // Everyone whose work is in d4r, by GitHub name, in the maintainer's order.
+    // Down each column, then on from the top of the next: OptiScaler's menu font is monospaced, so spaces line them up
+    if (OPTI_API_HAS(&api, Text))
+    {
+        if (OPTI_API_HAS(&api, Section))
+            api.Section("Contributors");
+        static constexpr const char* kNames[] = {
+            "countervolts", "woutermans", "SousaTrashBin", "sinceritylol", "HoppCX",
+            "Tk-Glitch", "donglingsui-del", "realdody", "xdfnx-dev", "dhaern",
+            "piotqek", "crazyhan11", "lunar-me"};
+        constexpr size_t kRows = 5;
+        for (size_t row = 0; row < kRows; ++row)
+        {
+            std::string line;
+            for (size_t i = row; i < std::size(kNames); i += kRows)
+            {
+                line.resize(i / kRows * 20, ' ');
+                line += kNames[i];
+            }
+            api.Text(line.c_str());
+        }
+        if (OPTI_API_HAS(&api, TextDisabled))
+            api.TextDisabled("Thank you, and thanks to everyone who tests builds and reports bugs.");
+    }
 }
 } // namespace
 
