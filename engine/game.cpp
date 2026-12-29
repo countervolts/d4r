@@ -169,6 +169,7 @@ void GameUpscaler::Impl::result(VkCommandBuffer cb, const GameFrame& frame) {
     if (game_detail::directOutput(frame.output, frame.color, frame.motion, frame.depth, g.model.hasDirectOutput(frame.output.format))) return;
     (g.engine.outputCopyIsRaw() ? game_detail::copyOutputRaw : game_detail::copyOutput)(cb, g.engine.outputImage(), frame.output, g.shape.outputWidth, g.shape.outputHeight);
 }
+void GameUpscaler::releaseView(VkImageView view) { impl->engine.releaseView(view); }
 void GameUpscaler::record(VkCommandBuffer cb, const GameFrame& frame) {
     auto& g = *impl;
     g.profile.begin(cb, frame.profile, frame.settings.renderWidth, frame.settings.renderHeight,

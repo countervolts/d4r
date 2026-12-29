@@ -2156,7 +2156,7 @@ bool engine_evaluate(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Re
         source.image->x = source.x;
         source.image->y = source.y;
         const bool isOutput = source.image == &game.output;
-        prepare_engine_view(feature, source.resource, desc, *source.image, isOutput,
+        prepare_engine_view(feature, list, frame, source.resource, desc, *source.image, isOutput,
                             (source.x == 0 && source.y == 0) || model->hasDirectOrigins(), source.copyState);
         g_vk.interop->GetVulkanImageLayout(source.resource, source.copyState, &source.image->layout);
     }

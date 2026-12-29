@@ -69,6 +69,7 @@ void GameUpscalerM::Impl::result(VkCommandBuffer cb, const GameFrameM& frame) {
         !frame.output.x && !frame.output.y) return;
     (g.engine.outputCopyIsRaw() ? game_detail::copyOutputRaw : game_detail::copyOutput)(cb, g.engine.outputImage(), frame.output, g.outputWidth, g.outputHeight);
 }
+void GameUpscalerM::releaseView(VkImageView view) { impl->engine.releaseView(view); }
 void GameUpscalerM::record(VkCommandBuffer cb, const GameFrameM& frame) {
     auto& g = *impl;
     g.profile.begin(cb, frame.profile, frame.renderWidth ? frame.renderWidth : g.width,

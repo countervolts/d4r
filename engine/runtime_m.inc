@@ -604,13 +604,15 @@ struct MEngine::Impl {
         VkDescriptorSet exposure = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
     };
     std::vector<Bindings> bindings;
+    std::vector<Bindings> spare; // releaseView: idle descriptor sets, rewritten for the next new combination
     float prevJitter[2] = {0, 0};
     unsigned current = 0, frame = 0;
     bool initialized = false, frameSet = false, external = false, frontDone = false, quality = false, compact = false;
     Impl(MModel::Impl& m) : model(m) {}
     ~Impl() {
         auto dev = model.device.handle;
-        for (auto& binding : bindings) if (binding.pool) vkDestroyDescriptorPool(dev, binding.pool, nullptr);
+        for (auto* list : {&bindings, &spare})
+            for (auto& binding : *list) if (binding.pool) vkDestroyDescriptorPool(dev, binding.pool, nullptr);
         if (pool) vkDestroyDescriptorPool(dev, pool, nullptr);
         if (nearest) vkDestroySampler(dev, nearest, nullptr);
         if (linear) vkDestroySampler(dev, linear, nullptr);
@@ -790,6 +792,9 @@ void MEngine::recordInitialize(VkCommandBuffer cb) {
     memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     e.initialized = true;
 }
+void MEngine::releaseView(VkImageView view) {
+    recycleBindings(impl->bindings, impl->spare, view);
+}
 void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, FrameOutput finalOutput) {
     auto& e = *impl;
     if (!images.color || !images.motion || !images.depth) throw std::runtime_error("frame has a null image view");
@@ -852,8 +857,12 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
     });
     if (found == e.bindings.end()) {
         Impl::Bindings b;
+        const bool recycled = !e.spare.empty();
+        if (recycled) { b = e.spare.back(); e.spare.pop_back(); }
         b.images = images; b.finalOutput = finalOutput;
-        if (e.bindings.empty()) {
+        if (recycled) {
+            // its sets are allocated and no pending command buffer uses them: they are only rewritten
+        } else if (e.bindings.empty()) {
             b.input = e.enc0Sets; b.post = e.postSets; b.exposure = e.expSets[0]; b.down = e.downSet;
         } else {
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40},
@@ -862,8 +871,9 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
             info.maxSets = 8; info.poolSizeCount = 3; info.pPoolSizes = sizes;
             VKCHECK(vkCreateDescriptorPool(dev, &info, nullptr, &b.pool));
         }
+        const bool allocate = b.pool && !recycled;
         try {
-            if (b.pool) {
+            if (allocate) {
                 b.exposure = descriptorSet(dev, b.pool, m.exposure[0].descriptors);
                 b.down = descriptorSet(dev, b.pool, m.down.descriptors);
             }
@@ -872,7 +882,7 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
             bindBuffer(dev, b.down, 0, e.downP); bindImage(dev, b.down, 1, images.color, e.nearest, images.colorLayout);
             bindImage(dev, b.down, 2, finalOutput.view ? finalOutput.view : e.outputCopy->view); bindBuffer(dev, b.down, 3, e.packed);
             for (unsigned i = 0; i < 2; ++i) {
-                if (b.pool) {
+                if (allocate) {
                     b.input[i] = descriptorSet(dev, b.pool, (e.external ? m.inputPlanes : m.input).descriptors);
                     b.post[i] = descriptorSet(dev, b.pool, m.post.descriptors);
                 }
@@ -910,7 +920,8 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
                 if (m.fused[0][MModel::Impl::FusedHalf].handle || m.fused[1][MModel::Impl::FusedHalf].handle) {
                     // the post stage's bindings, the downsample's parameters and the output (postdown_m.comp)
                     const Pipeline& layout = m.fused[0][MModel::Impl::FusedHalf].handle ? m.fused[0][MModel::Impl::FusedHalf] : m.fused[1][MModel::Impl::FusedHalf];
-                    const VkDescriptorSet f = b.fused[i] = descriptorSet(dev, b.pool ? b.pool : e.pool, layout.descriptors);
+                    if (!b.fused[i]) b.fused[i] = descriptorSet(dev, b.pool ? b.pool : e.pool, layout.descriptors);
+                    const VkDescriptorSet f = b.fused[i];
                     bindBuffer(dev, f, 0, e.postP); bindImage(dev, f, 1, images.color, e.nearest, images.colorLayout);
                     bindImage(dev, f, 2, e.mix.view, e.nearest); bindImage(dev, f, 3, e.gates.view, e.nearest);
                     bindImage(dev, f, 4, e.cov.view, e.nearest); bindImage(dev, f, 5, e.hist[1 - i].view, e.linear);
@@ -923,7 +934,8 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
             }
             e.bindings.push_back(b);
         } catch (...) {
-            if (b.pool) vkDestroyDescriptorPool(dev, b.pool, nullptr);
+            if (recycled) e.spare.push_back(b);
+            else if (b.pool) vkDestroyDescriptorPool(dev, b.pool, nullptr);
             throw;
         }
         found = e.bindings.end() - 1;

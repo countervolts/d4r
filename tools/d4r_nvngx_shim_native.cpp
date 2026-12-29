@@ -200,10 +200,66 @@ void init_engine_backend_ldr()
     }
 }
 
-// K and M borrow compatible views through the same bounded, resource-owning cache.
+EngineBorrowedView::EngineBorrowedView() { ++g.resourceOwners; }
 
-void prepare_engine_view(Feature& feature, ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc,
-                                d4r::GameImage& image, bool isOutput, bool originSupported,
+EngineBorrowedView::~EngineBorrowedView()
+{
+    if (view) d4r::vkTable.DestroyImageView(device, view, nullptr);
+    if (resource) resource->Release();
+    --g.resourceOwners;
+}
+
+HRESULT STDMETHODCALLTYPE EngineBorrowedView::QueryInterface(REFIID iid, void** out)
+{
+    if (out == nullptr) return E_POINTER;
+    *out = nullptr;
+    if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+    *out = static_cast<IUnknown*>(this);
+    AddRef();
+    return S_OK;
+}
+
+ULONG STDMETHODCALLTYPE EngineBorrowedView::Release()
+{
+    const ULONG remaining = --refs_;
+    if (remaining == 0)
+        g.cleanup.post([this] {
+            delete this;
+            finish_shutdown();
+        });
+    return remaining;
+}
+
+void EngineBorrowedView::Owner::operator()(EngineBorrowedView* view) const
+{
+    if (--view->refs_ == 0)
+        delete view; // the feature's DeferredResources finishes a pending shutdown
+}
+
+// Lets an idle view go: the engines first forget the descriptor sets that name it.
+static void drop_engine_view(Feature& feature, std::unique_ptr<EngineBorrowedView, EngineBorrowedView::Owner> view)
+{
+    if (feature.engine) feature.engine->releaseView(view->view);
+    if (feature.engineM) feature.engineM->releaseView(view->view);
+    if (feature.engineMDynamic) feature.engineMDynamic->releaseView(view->view);
+    if (!feature.engineViewsReplaced)
+    {
+        feature.engineViewsReplaced = true;
+        logf("engine views: the game replaces its textures; views it no longer uses are released once the GPU is done with them");
+    }
+    view.release()->Release(); // on the cleanup thread: freeing a texture's memory can take a while
+}
+
+// Presets E/F and Ray Reconstruction remember view handles in caches of their own, so their views stay until the feature goes.
+static bool engine_views_can_go(const Feature& feature)
+{
+    return feature.engineE == nullptr && feature.engineR == nullptr;
+}
+
+// K, M, L, E, F and Ray Reconstruction borrow compatible views through the same bounded, resource-owning cache.
+
+void prepare_engine_view(Feature& feature, ID3D12GraphicsCommandList* list, uint32_t frame, ID3D12Resource* resource,
+                                const D3D12_RESOURCE_DESC& desc, d4r::GameImage& image, bool isOutput, bool originSupported,
                                 D3D12_RESOURCE_STATES& state)
 {
     if (image.format == VK_FORMAT_D32_SFLOAT || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
@@ -225,24 +281,22 @@ void prepare_engine_view(Feature& feature, ID3D12Resource* resource, const D3D12
             (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT));
     if (!enabled || !compatible)
         return;
-    auto found = std::find_if(feature.engineViews.begin(), feature.engineViews.end(), [&](const auto& view) {
-        return view->resource == resource && view->format == image.format && view->aspect == image.aspect &&
-            view->usage == usage;
+    const bool canGo = engine_views_can_go(feature);
+    const auto drop = [&](auto view) { drop_engine_view(feature, std::move(view)); };
+    if (canGo)
+        feature.engineViews.trim(frame, drop);
+    EngineBorrowedView* found = feature.engineViews.find([&](const EngineBorrowedView& view) {
+        return view.resource == resource && view.format == image.format && view.aspect == image.aspect && view.usage == usage;
     });
-    if (found == feature.engineViews.end())
+    if (found == nullptr)
     {
         VkMemoryRequirements memory{};
         d4r::vkTable.GetImageMemoryRequirements(g_vk.device, image.image, &memory);
-        constexpr uint64_t cacheBudget = 512ull * 1024 * 1024;
-        // Exposure has no copy path, so a game that cycles its render targets must not cost it a view: tiny images
-        // sit outside the budget, which then only limits the textures that can fall back to copies.
-        const bool tiny = memory.size <= 64 * 1024;
-        if (tiny ? feature.engineSmallViews < 1024 :
-            feature.engineViews.size() - feature.engineSmallViews < 64 && memory.size <= cacheBudget - feature.engineViewBytes)
+        if (feature.engineViews.reserve(memory.size, frame, canGo, drop))
         {
-            auto view = std::make_unique<EngineBorrowedView>();
+            std::unique_ptr<EngineBorrowedView, EngineBorrowedView::Owner> view(new EngineBorrowedView);
             view->device = g_vk.device; view->format = image.format;
-            view->aspect = image.aspect; view->usage = usage;
+            view->aspect = image.aspect; view->usage = usage; view->bytes = memory.size;
             VkImageViewUsageCreateInfo restricted{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO}; restricted.usage = usage;
             VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &restricted};
             info.image = image.image; info.viewType = VK_IMAGE_VIEW_TYPE_2D; info.format = view->format;
@@ -250,21 +304,20 @@ void prepare_engine_view(Feature& feature, ID3D12Resource* resource, const D3D12
             if (d4r::vkTable.CreateImageView(g_vk.device, &info, nullptr, &view->view) == VK_SUCCESS)
             {
                 resource->AddRef(); view->resource = resource;
-                feature.engineViews.push_back(std::move(view));
-                if (tiny) ++feature.engineSmallViews;
-                else feature.engineViewBytes += memory.size;
-                found = feature.engineViews.end() - 1;
+                found = feature.engineViews.add(std::move(view));
             }
         }
         else if (!feature.engineViewBudgetReported)
         {
             feature.engineViewBudgetReported = true;
-            logf("engine view cache budget reached; new textures use copies until feature retirement");
+            logf("engine view cache budget reached; new textures use copies until older views are released");
         }
     }
-    if (found != feature.engineViews.end())
+    // The list holds the view before anything is recorded with it; without that hold the frame copies the texture.
+    if (found != nullptr && SUCCEEDED(g_vk.lifetime->RetainExternalResources(list, found)))
     {
-        image.view = (*found)->view;
+        found->lastFrame = frame;
+        image.view = found->view;
         state = isOutput ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     }
 }
@@ -853,7 +906,7 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
         source.image->image = reinterpret_cast<VkImage>(handle);
         source.image->x = source.x;
         source.image->y = source.y;
-        prepare_engine_view(feature, source.resource, desc, *source.image, source.image == &game.output,
+        prepare_engine_view(feature, list, frame, source.resource, desc, *source.image, source.image == &game.output,
                             source.x == 0 && source.y == 0, source.copyState);
         g_vk.interop->GetVulkanImageLayout(source.resource, source.copyState, &source.image->layout);
     }
@@ -1151,7 +1204,7 @@ bool engine_evaluate_e(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
         source.image->image = reinterpret_cast<VkImage>(handle);
         source.image->x = source.x;
         source.image->y = source.y;
-        prepare_engine_view(feature, source.resource, desc, *source.image, source.image == &game.output,
+        prepare_engine_view(feature, list, frame, source.resource, desc, *source.image, source.image == &game.output,
                             source.x == 0 && source.y == 0, source.copyState);
         g_vk.interop->GetVulkanImageLayout(source.resource, source.copyState, &source.image->layout);
     }
@@ -1678,7 +1731,7 @@ bool engine_evaluate_rr(Feature& feature, ID3D12GraphicsCommandList* list, ID3D1
         // The stages sample inputs with normalized coordinates over the whole view: a texture larger than the render
         // size (dynamic resolution, padded targets) goes through the copy into an exactly sized plane instead.
         const bool exact = source.image == &game.output || (desc.Width == source.width && desc.Height == source.height);
-        prepare_engine_view(feature, source.resource, desc, *source.image, source.image == &game.output,
+        prepare_engine_view(feature, list, frame, source.resource, desc, *source.image, source.image == &game.output,
                             source.x == 0 && source.y == 0 && exact, source.copyState);
         if (optionalGuide(source.image) && source.image->aspect == VK_IMAGE_ASPECT_DEPTH_BIT && source.image->view == VK_NULL_HANDLE)
         {

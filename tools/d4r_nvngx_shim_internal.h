@@ -43,6 +43,7 @@
 #include "d4r_render_presets.h"
 #include "d4r_win32_wait.h"
 #include "d4r_vkd3d_interop.h"
+#include "d4r_view_cache.h"
 #include <bcrypt.h>
 #include "d4r_fsr_rr.h"
 #include "d4r_fsr_rr_identity.h"
@@ -253,7 +254,7 @@ void detect_engine_matrices(PFN_vkGetInstanceProcAddr instanceProc, VkInstance i
 void init_engine_vulkan();
 void init_engine_backend();
 void init_engine_backend_ldr();
-void prepare_engine_view(Feature& feature, ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc, d4r::GameImage& image, bool isOutput, bool originSupported, D3D12_RESOURCE_STATES& state);
+void prepare_engine_view(Feature& feature, ID3D12GraphicsCommandList* list, uint32_t frame, ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc, d4r::GameImage& image, bool isOutput, bool originSupported, D3D12_RESOURCE_STATES& state);
 void init_engine_backend_m_variant(bool presetL, bool ldr);
 bool initialize_ngx_gpu_wait(Feature& feature);
 bool record_gpu_completion_wait(Feature& feature, ID3D12GraphicsCommandList* list, uint32_t frame);
@@ -1627,7 +1628,11 @@ struct OutputSlot
     std::atomic<uint32_t> producedFrame{0};
 };
 // Views and their D3D12 image owners survive every command list recorded by this feature.
-struct EngineBorrowedView
+// A view of one of the game's textures, and the reference that keeps the texture. The feature's cache holds one count,
+// and every command list the view is recorded into holds another (RetainExternalResources), which vkd3d-proton gives back
+// when the list's allocator is reset or destroyed, so after the GPU has finished with it. With only the cache's left, the
+// view is idle on the GPU.
+struct EngineBorrowedView final : IUnknown
 {
     ID3D12Resource* resource = nullptr;
     VkDevice device = VK_NULL_HANDLE;
@@ -1635,11 +1640,20 @@ struct EngineBorrowedView
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = 0;
     VkImageUsageFlags usage = 0;
-    ~EngineBorrowedView()
+    uint64_t bytes = 0;
+    uint32_t lastFrame = 0;
+    EngineBorrowedView();
+    bool idle() const { return refs_.load() == 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override;
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override; // the last one destroys on the cleanup thread, never under allocator locks
+    struct Owner // the cache's count, given back where the feature is destroyed: the cleanup thread
     {
-        if (view) d4r::vkTable.DestroyImageView(device, view, nullptr);
-        if (resource) resource->Release();
-    }
+        void operator()(EngineBorrowedView* view) const;
+    };
+private:
+    ~EngineBorrowedView();
+    std::atomic<ULONG> refs_{1};
 };
 struct FsrRrFeature;
 // d3dhip's bridge (d4r_hip_net.dll, engine/d3d12/hip_net_bridge.cpp): the native HIP network behind a C table,
@@ -1931,10 +1945,9 @@ struct Feature
     uint32_t evaluatedFrames = 0; // worker only
     // D4R_ENGINE: d4r's own inference, recorded into the game's command lists (game thread only). Recorded
     // lists retain `resources`, so this is destroyed only once the GPU has finished with them.
-    uint64_t engineViewBytes = 0;
-    size_t engineSmallViews = 0; // views outside the byte and count budget
     bool engineViewBudgetReported = false;
-    std::vector<std::unique_ptr<EngineBorrowedView>> engineViews; // destroyed after engine descriptor pools
+    bool engineViewsReplaced = false; // the game replaces its textures (logged once)
+    D4rViewCache<EngineBorrowedView, EngineBorrowedView::Owner> engineViews; // destroyed after engine descriptor pools
     std::unique_ptr<vkhip::KNetwork> engineVkHip; // buffers outlive the adapter's descriptor sets
     unsigned engineHeadValues = 40; // the smallest head the K model's output stages read: vkhip loads the dec0 that writes it
     std::unique_ptr<d4r::GameUpscaler> engine;

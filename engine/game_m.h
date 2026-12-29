@@ -31,6 +31,7 @@ public:
     // between the two on the GPU; the caller orders them (the shim splits the game's command list there).
     void recordFront(VkCommandBuffer command, const GameFrameM& frame);
     void recordBack(VkCommandBuffer command, const GameFrameM& frame);
+    void releaseView(VkImageView view); // as GameUpscaler::releaseView
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

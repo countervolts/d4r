@@ -117,14 +117,18 @@ public:
     void recordInitialize(VkCommandBuffer command);
     // Parameters and window shifts are recorded into the command buffer by recordFrame, so frames may be recorded
     // while earlier ones are still queued. Each image/view/layout combination gets immutable cached descriptors.
-    // Borrowed images and views must stay alive until Engine destruction and be on the recording queue family.
+    // Borrowed images and views must stay alive until releaseView or Engine destruction and be on the recording queue family.
     // Images must be sampleable and in the supplied descriptor layouts (GENERAL by default).
     // Window shifts may change each frame; dimensions stay fixed for the lifetime of this Engine.
     // Optional borrowed RGBA16F or RGB10A2 storage view in GENERAL, covering outOrigin + outSize.
-    // Views must outlive the Engine: immutable bindings allow rotation while earlier frames remain queued.
+    // Immutable bindings allow rotation while earlier frames remain queued.
     void setFrame(const FrameImages& images, const InputParams& input, const OutputParams& output,
                   const std::array<LayerShape, KLayers>* windows = nullptr, const ExposureControl* exposure = nullptr,
                   FrameOutput finalOutput = {});
+    // Forgets a borrowed view so that the caller may destroy it. Every frame recorded with it must have completed on
+    // the GPU (or been discarded): the descriptor sets that name it are reused for later frames. Not between
+    // setFrame and the end of that frame's recording.
+    void releaseView(VkImageView view);
     // Thirteen dispatches (up to two more with automatic exposure), with GPU dependencies. No submission, allocation, host wait or readback.
     // A reset frame clears history first. Records are stateful: submit each recorded frame exactly once in order.
     void recordFrame(VkCommandBuffer command);
@@ -202,8 +206,9 @@ public:
     MEngine& operator=(const MEngine&) = delete;
     void recordInitialize(VkCommandBuffer command);
     // Sampleable render-resolution views with the supplied layouts. A borrowed finalOutput writes
-    // RGBA16F or RGB10A2 directly in GENERAL at origin zero. Views must outlive this engine.
+    // RGBA16F or RGB10A2 directly in GENERAL at origin zero. Views must outlive this engine or their releaseView.
     void setFrame(const FrameImages& images, const MFrameSettings& settings, FrameOutput finalOutput = {});
+    void releaseView(VkImageView view); // as Engine::releaseView
     // With a timestamp query pool, seven stamps are written from query `first`: start, after exposure, input,
     // network, expansion, reconstruction and downsample.
     void recordFrame(VkCommandBuffer command, VkQueryPool stamps = VK_NULL_HANDLE, uint32_t first = 0);

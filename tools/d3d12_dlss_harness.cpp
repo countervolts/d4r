@@ -2781,9 +2781,129 @@ int main(int argc, char** argv)
     int rrFlickerFrames = 0;
     size_t rrNonFiniteTotal = 0;
 
+    // D4R_HARNESS_REPLACE_TEXTURES=N: the game's side of a real frame loop instead of one that waits for each frame: three
+    // frames in flight on allocators of their own, and new colour, depth, motion and output textures every N frames (0:
+    // the same ones throughout), as Unreal's pool hands them out. The content is the same for every N, and so must the
+    // printed hashes of the output be.
+    const char* const replaceSetting = std::getenv("D4R_HARNESS_REPLACE_TEXTURES");
+    if (replaceSetting != nullptr)
+    {
+        const int replaceEvery = std::max(0, std::atoi(replaceSetting));
+        struct InFlight { ID3D12CommandAllocator* allocator = nullptr; UINT64 fence = 0; std::vector<ID3D12Resource*> old; };
+        std::array<InFlight, 3> flight;
+        flight[0].allocator = g_allocator;
+        for (size_t index = 1; index < flight.size(); ++index)
+            if (!check(g_device->CreateCommandAllocator(g_list->GetType(), __uuidof(ID3D12CommandAllocator),
+                                                        reinterpret_cast<void**>(&flight[index].allocator)), "replace allocator"))
+                return 1;
+        const D3D12_RESOURCE_STATES source = D3D12_RESOURCE_STATE_COPY_SOURCE, target = D3D12_RESOURCE_STATE_COPY_DEST;
+        const auto same_kind = [&](ID3D12Resource* texture) {
+            D3D12_RESOURCE_DESC desc;
+            texture->GetDesc(&desc);
+            return create_texture(static_cast<UINT>(desc.Width), desc.Height, desc.Format, desc.Flags);
+        };
+        // what the "game" renders: four pictures, so a frame that read another frame's texture shows in the hash
+        const uint8_t* const pixels = static_cast<const uint8_t*>(colorOther ? converted_color() : rgba8
+            ? static_cast<const void*>(color8.data()) : static_cast<const void*>(color.data()));
+        std::array<ID3D12Resource*, 4> pictures{};
+        for (size_t index = 0; index < pictures.size(); ++index)
+        {
+            std::vector<uint8_t> rolled(static_cast<size_t>(colorRowBytes) * inHeight);
+            const size_t shift = static_cast<size_t>(colorRowBytes) * (inHeight / 8 * index);
+            std::copy(pixels + shift, pixels + rolled.size(), rolled.begin());
+            std::copy(pixels, pixels + shift, rolled.end() - static_cast<std::ptrdiff_t>(shift));
+            pictures[index] = same_kind(colorTexture);
+            upload(pictures[index], rolled.data(), colorRowBytes, source);
+        }
+        ID3D12Resource* const depthSource = same_kind(depthTexture);
+        upload(depthSource, depth.data(), resourceWidth * 4, source);
+        ID3D12Resource* const motionSource = same_kind(motionTexture);
+        upload(motionSource, motion_rows(motion.data()), motionRowBytes, source);
+        for (int frame = 1; frame <= frames; ++frame)
+        {
+            stage_quiet("replaced textures", frame);
+            const size_t slot = static_cast<size_t>(frame - 1) % flight.size();
+            if (frame > 1) // the list was closed with the last frame
+            {
+                if (g_fence->GetCompletedValue() < flight[slot].fence)
+                {
+                    check(g_fence->SetEventOnCompletion(flight[slot].fence, g_event), "replace fence");
+                    if (WaitForSingleObject(g_event, 20000) != WAIT_OBJECT_0)
+                    {
+                        std::fprintf(stderr, "REPLACE frame %d: the GPU did not finish (device 0x%08lx)\n", frame,
+                                     g_device->GetDeviceRemovedReason());
+                        std::fflush(stderr);
+                        std::_Exit(124);
+                    }
+                }
+                g_allocator = flight[slot].allocator;
+                if (!check(g_allocator->Reset(), "replace allocator reset") ||
+                    !check(g_list->Reset(g_allocator, nullptr), "replace list reset"))
+                    return 1;
+                for (ID3D12Resource* texture : flight[slot].old)
+                    texture->Release();
+                flight[slot].old.clear();
+            }
+            const struct { ID3D12Resource** texture; ID3D12Resource* content; const char* name; D3D12_RESOURCE_STATES state; } bound[] = {
+                {&colorTexture, pictures[static_cast<size_t>(frame) % pictures.size()], "Color", srv},
+                {&depthTexture, depthSource, "Depth", srv},
+                {&motionTexture, motionSource, "MotionVectors", srv},
+                {&outputTexture, nullptr, "Output", outputState},
+            };
+            for (const auto& [texture, content, name, state] : bound)
+            {
+                if (replaceEvery != 0 && (frame - 1) % replaceEvery == 0)
+                {
+                    // earlier frames still read the old one: it goes once this slot's frame has completed
+                    flight[slot].old.push_back(*texture);
+                    *texture = same_kind(*texture);
+                    if (content == nullptr) barrier(*texture, target, state);
+                    d4r_ngx_set_d3d12_resource(parameters, name, *texture);
+                }
+                else if (content != nullptr)
+                    barrier(*texture, state, target);
+                if (content != nullptr)
+                {
+                    g_list->CopyResource(*texture, content);
+                    barrier(*texture, target, state);
+                }
+            }
+            d4r_ngx_set_int(parameters, "Reset", frame == 1);
+            result = evaluate(g_list, feature, parameters, nullptr);
+            if (result != NGX_SUCCESS)
+            {
+                std::fprintf(stderr, "REPLACE frame %d: EvaluateFeature 0x%08x\n", frame, static_cast<unsigned>(result));
+                return 1;
+            }
+            if (frame % std::max(1, frames / 8) == 0 || frame == frames)
+            {
+                uint64_t hash = 0xcbf29ce484222325ull;
+                for (uint8_t value : read_back(outputTexture, outputState, outWidth * (rgba8 ? 4 : packed ? packedTexel : 8)))
+                    hash = (hash ^ value) * 0x100000001b3ull;
+                std::printf("REPLACE frame %d: output %016llx\n", frame, static_cast<unsigned long long>(hash));
+                report_vram("replaced textures");
+            }
+            if (!check(g_list->Close(), "replace list close"))
+                return 1;
+            ID3D12CommandList* const lists[] = {g_list};
+            g_queue->ExecuteCommandLists(1, lists);
+            check(g_queue->Signal(g_fence, ++g_fenceValue), "replace signal");
+            flight[slot].fence = g_fenceValue;
+        }
+        check(g_fence->SetEventOnCompletion(g_fenceValue, g_event), "replace drain");
+        WaitForSingleObject(g_event, 20000);
+        for (InFlight& each : flight)
+        {
+            each.allocator->Reset();
+            for (ID3D12Resource* texture : each.old)
+                texture->Release();
+        }
+        g_list->Reset(g_allocator, nullptr);
+    }
+
     stage("frame loop", 0);
     std::vector<double> gpuFrameUs;
-    for (int frame = 1; frame <= frames; ++frame)
+    for (int frame = replaceSetting != nullptr ? frames + 1 : 1; frame <= frames; ++frame)
     {
         stage_quiet("frame inputs", frame);
         // D4R_HARNESS_RENDER_SHRINK_AT=N: from frame N the render size is 3/4 of the feature's (dynamic resolution)

@@ -53,6 +53,8 @@ public:
     // caller orders them (the shim splits the game's command list there).
     void recordFront(VkCommandBuffer command, const GameFrame& frame);
     void recordBack(VkCommandBuffer command, const GameFrame& frame);
+    // Before destroying a view that recorded frames used (all of them completed or discarded); between frames only.
+    void releaseView(VkImageView view);
     // Debug: copies the three histories each of the first `frames` evaluations writes (at most 8) into host memory and
     // writes them as DIR/hist-{color,luma,feature}-N.bin when this object is destroyed.
     void enableHistoryDump(const std::string& directory, uint32_t frames);

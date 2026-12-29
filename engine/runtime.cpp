@@ -2,6 +2,7 @@
 #include "rr_binding_cache.h"
 #include "m_shared.h"
 #include "vk_dispatch.h"
+#include "view_bindings.h"
 #include "rr_camera.h"
 #include "vkhip/vkhip.h"
 #include <atomic>
@@ -1002,11 +1003,13 @@ struct Engine::Impl {
         VkDescriptorSet exposureUpdate = VK_NULL_HANDLE; // the exposure state update (pass 1), per binding
     };
     std::vector<Bindings> bindings;
+    std::vector<Bindings> spare; // releaseView: idle descriptor sets, rewritten for the next new combination
     VkDeviceSize activations = 0;
     Impl(Model::Impl& m, const Shape& s) : model(m), shape(s) {}
     ~Impl() {
         auto dev = model.device.handle;
-        for (auto& binding : bindings) if (binding.pool) vkDestroyDescriptorPool(dev, binding.pool, nullptr);
+        for (auto* list : {&bindings, &spare})
+            for (auto& binding : *list) if (binding.pool) vkDestroyDescriptorPool(dev, binding.pool, nullptr);
         if (pool) vkDestroyDescriptorPool(dev, pool, nullptr);
         if (nearest) vkDestroySampler(dev, nearest, nullptr);
         if (linear) vkDestroySampler(dev, linear, nullptr);
@@ -1279,8 +1282,12 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
     });
     if (found == e.bindings.end()) {
         Impl::Bindings binding;
+        const bool recycled = !e.spare.empty();
+        if (recycled) { binding = e.spare.back(); e.spare.pop_back(); }
         binding.images = images; binding.finalOutput = finalOutput;
-        if (e.bindings.empty()) {
+        if (recycled) {
+            // its sets are allocated and no pending command buffer uses them: they are only rewritten
+        } else if (e.bindings.empty()) {
             binding.input = e.inputSets; binding.output = e.outputSets; binding.exposure = e.exposureSets[0];
             binding.exposureUpdate = e.exposureSets[1];
         } else {
@@ -1290,10 +1297,11 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
             info.maxSets = 6; info.poolSizeCount = 3; info.pPoolSizes = sizes;
             VKCHECK(vkCreateDescriptorPool(dev, &info, nullptr, &binding.pool));
         }
-        // Only new descriptor sets are written. Existing command buffers retain their original textures.
+        const bool allocate = binding.pool && !recycled;
+        // Only new or idle descriptor sets are written. Existing command buffers retain their original textures.
         try {
             if (e.model.hasExposure) {
-                if (binding.pool) {
+                if (allocate) {
                     binding.exposure = descriptorSet(dev, binding.pool, e.model.exposure[0].descriptors);
                     binding.exposureUpdate = descriptorSet(dev, binding.pool, e.model.exposure[1].descriptors);
                 }
@@ -1310,7 +1318,7 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
                 bindImage(dev, binding.exposureUpdate, 5, game ? images.exposure : images.color, e.nearest, game ? images.exposureLayout : images.colorLayout);
             }
             for (unsigned i = 0; i < 2; ++i) {
-                if (binding.pool) {
+                if (allocate) {
                     binding.input[i] = descriptorSet(dev, binding.pool, e.model.input.descriptors);
                     binding.output[i] = descriptorSet(dev, binding.pool, e.model.output.descriptors);
                 }
@@ -1334,7 +1342,8 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
             }
             e.bindings.push_back(binding);
         } catch (...) {
-            if (binding.pool) vkDestroyDescriptorPool(dev, binding.pool, nullptr);
+            if (recycled) e.spare.push_back(binding);
+            else if (binding.pool) vkDestroyDescriptorPool(dev, binding.pool, nullptr);
             throw;
         }
         found = e.bindings.end() - 1;
@@ -1345,6 +1354,9 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
     e.finalStore = finalOutput.view ? e.model.outputFor(finalOutput.format) : ownStore.store ? ownStore.store : &e.model.output;
     e.reset = (input.flags & FrameFlagReset) != 0; e.frameSet = true;
     e.f16Inputs = (input.flags & (FrameFlagCanonicalColor | FrameFlagCanonicalMotion)) == 0;
+}
+void Engine::releaseView(VkImageView view) {
+    recycleBindings(impl->bindings, impl->spare, view);
 }
 void Engine::recordFrame(VkCommandBuffer cb) {
     recordFrame(cb, {});
