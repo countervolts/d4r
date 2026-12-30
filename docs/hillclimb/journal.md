@@ -1704,6 +1704,56 @@ Reconstruction F at Quality, 64 s a run, one to four runs each; steps against th
   pacing 211 shown fps and 10.1 %, or a steady 180 and 7.6 % with OptiScaler's `FramerateLimit=180`. The normal pacing was not
   tried there.
 
+### The HUD
+
+DLSS-G's full model has a second way to work, for pictures with a HUD ("UI recomposition", chosen when the feature is made). It
+wants to know how much of the scene the HUD covers. Phantom Blade Zero and Cyberpunk 2077 do not say, but hand over their
+picture without the HUD. `hud_coverage.h` works the coverage out from that: where the HUD stays as it is, the finished picture
+changes by "through" times what the picture without the HUD does. The scenes above, the last four of the eight frames, dB to the
+frame left out and pixels more than 16 of 255 off:
+
+| Phantom Blade Zero, 12 fights and runs | the HUD (2.3 % of the screen) | 20 px around it | the rest | all |
+|---|---:|---:|---:|---:|
+| before | 30.31, 6.76 % | 26.46, 18.90 % | 27.98, 12.02 % | 27.96 |
+| **coverage from two frames (after)** | 32.41, 4.23 % | 27.68, 14.85 % | 27.99, 12.00 % | 28.03 |
+| the least coverage the colours of one frame allow | 27.87, 12.54 % | 27.69, 14.83 % | 27.99 | 27.96 |
+| the HUD taken out before DLSS-G and laid over its frames | 31.81, 4.86 % | 27.55, 15.27 % | 27.99 | 28.02 |
+
+| Cyberpunk 2077 with a made-up HUD, 11 frames | letters | grey box | see-through map | 20 px around | all |
+|---|---:|---:|---:|---:|---:|
+| before | 38.77 | 52.10 | 42.58 | 27.14, 6.55 % | 37.35 |
+| **after** | 55.46 | 70.47 | 50.90 | 29.25, 0.78 % | 38.17 |
+
+| 3x and 4x, six of the scenes, the HUD | 3x, frames 1, 2 | 4x, frames 1, 2, 3 |
+|---|---:|---:|
+| before | 27.41, 27.73 | 27.15, 26.97, 27.16 |
+| **after** | 28.37, 28.66 | 27.95, 27.49, 28.11 |
+
+- **Kept, on by default, behind a check.** All twelve scenes gain. The other twelve gain 0.8 dB in the HUD and 0.7 dB around it on
+  average once the check has passed; a menu over the whole screen (66 dB before, 65 after) and one that closes (53 dB or more) look
+  as before.
+- GPU time per real frame at 2x: 1.472 ms before, 1.493 after (medians of 2500 frames with two under way, four rounds in turns).
+  The pass takes 0.05 ms where nothing else runs.
+- The check: with the right picture without the HUD, 22 of the 24 scenes passed in every frame. With one that is a frame old, no
+  scene passed twice in a row; it asks for eight. The notes of the last HUD must be from the frame before for that: with older ones
+  the wrong pictures passed up to seven in a row. Once it has passed, 40 % of the HUD and 1 % of the screen may change from frame
+  to frame (before: a quarter, and 0.2 %): numbers count, icons light up. Wrong pictures from then on still passed once at most.
+- DLSS-G takes the HUD's colour from the two pictures: with its colour, its coverage or both the frames are the same bit for bit.
+  Without a HUD, or without the picture without it, they are those of the other model. The host uses that for games whose pictures
+  show no HUD for 300 real frames.
+- **It must not come and go.** DLSS-G starts anew when the coverage or the picture without the HUD appears or goes away, and shows
+  the real frame in place of the generated one: the scene fell from 27.78 to 23.10 dB in the frame in which the check passed. So
+  both are there from the first frame, as a coverage of 0 and the finished picture twice, which gives the frames without any HUD
+  inputs bit for bit. Now that frame has 27.78 dB, in both directions. When the check fails, the coverage stays for one more
+  frame, or DLSS-G draws the HUD half transparent in it (19.58 instead of 30.00 dB there): it still has the picture without the
+  HUD of the frame before.
+- **Rejected: taking the HUD out and laying it over the generated frames.** What stands still is exact, but names and marks that
+  follow the scene stay behind. Leaving those to DLSS-G does not work either: it spreads what it still has of the HUD about 20
+  pixels into the area without one, and see-through parts get dark patches.
+- Not covered: Lite, which has no such model, FP16 pictures, and games without a picture without the HUD. Proton has not been
+  tried. D3D12's debug layer was not installed, so it has not seen the pass; `tests/windows/test_dlssg_hud.py` runs it on Windows'
+  software device.
+
 ### Tried without a gain, and what is left
 
 - **Rejected: OptiScaler's `[FrameGen] Overlap`** (`aftercapture`: the game's next frame starts while the generated one is still

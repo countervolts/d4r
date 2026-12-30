@@ -162,7 +162,7 @@ if [[ -d "$ROOT/fg/dlssg" ]]; then
   cp -r "$SRCFG/translator" "$SRCFG/t1" "$FG/"
   find "$FG" -name __pycache__ -prune -exec rm -rf {} +
   cp "$SRCFG/LICENSE" "$SRCFG/NOTICE" "$SRCFG/README.md" "$FG/"
-  cp "$SRCFG/host/dlssg_host.cpp" "$SRCFG/host/camera_fix.h" "$SRCFG/host/build.sh" "$FG/source/host/"
+  cp "$SRCFG/host/dlssg_host.cpp" "$SRCFG/host/camera_fix.h" "$SRCFG/host/hud_coverage.h" "$SRCFG/host/build.sh" "$FG/source/host/"
   cp "$SRCFG/nvxrt/"*.cpp "$SRCFG/nvxrt/"*.h "$SRCFG/nvxrt/Makefile" "$SRCFG/nvxrt/nvxrt_layer.json" "$FG/source/nvxrt/"
   "$ROOT/scripts/check_glibc_compat.sh" "${D4R_MAX_GLIBC:-2.41}" "$FG/layer/libVkLayer_nvxrt.so"
 fi
