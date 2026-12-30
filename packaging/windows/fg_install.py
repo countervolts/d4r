@@ -12,12 +12,16 @@ release (install.ps1 runs it after the engine models; the Windows counterpart of
     settings frame generation was set up and run with on RDNA3 (Ghost of Tsushima, 2026-11-03). A game that ships
     Streamline's DLSS-G (sl.dlss_g.dll) drives it itself: there OptiScaler's own frame generation stays off, the game
     sees an RTX 50 GPU, and its own Frame Generation setting is the switch (as d4r-features.py does under Proton).
+--frame-pacing driver (RDNA4, a game with its own DLSS-G): AMD's driver times the generated frames instead of the game's
+Streamline, through OptiScaler's flip meter output, which gets a copy of the host as its provider "d4r"
+(custom\\d4r\\dlssg in OptiScaler's folder; with d4r.asi, already a provider, only OptiScaler.ini differs). normal goes
+back; without the option it stays as the last setup left it.
 --check only reports whether this GPU can run it (install.ps1 asks before downloading NVIDIA's DLLs).
 --plugin --opti-dir DIR --game GAME: for d4r.asi, a plugin of the user's own OptiScaler, whose DLLs are in DIR. d4r.asi
 hands OptiScaler the DLSS-G host itself, so there is no NGX route and no next core, and OptiScaler.ini is left to install.ps1
 (d4r\\plugin.settings). Streamline files that are already in DIR\\streamline stay, unless d4r's installer put them there.
-Exit codes: 0 set up (or supported), 4 set up with --plugin for a game with its own DLSS-G, 3 not an RDNA3/RDNA4 GPU
-(nothing changed), 1 failure (reason printed)."""
+Exit codes: 0 set up (or supported), 4 set up with --plugin for a game with its own DLSS-G, 5 the same with the frames
+timed by AMD's driver, 3 not an RDNA3/RDNA4 GPU (nothing changed), 1 failure (reason printed)."""
 import argparse
 import configparser
 import filecmp
@@ -30,6 +34,9 @@ import subprocess
 import sys
 
 HOST = 'nvngx.dll_dlssg_host.dll'
+# The host as OptiScaler's own provider: DLSS-G only takes callers with nvngx.dll in their path, and OptiScaler's load hook
+# leaves only _nvngx.dll alone
+PROVIDER, PROVIDER_INI = '_nvngx.dll_dlssg_host.dll', 'dlssg_host.ini'
 STREAMLINE = ('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll')
 # OptiScaler.ini values DLSS-G ran with on RDNA3 (OptiScaler generates the frames from its upscaler's inputs through its
 # DLSS-G output; Streamline needs Reflex, which OptiScaler's fakenvapi provides, and hardware scheduling, spoofed)
@@ -53,6 +60,13 @@ OPTISCALER_GAME = [('FrameGen', 'Enabled', 'false'), ('FrameGen', 'FGInput', 'no
                    # such a game has DLSS itself, so its FSR and XeSS settings stay what they say (OptiScaler would run DLSS)
                    ('Inputs', 'EnableXeSSInputs', 'false'), ('Inputs', 'EnableFsr2Inputs', 'false'),
                    ('Inputs', 'EnableFsr3Inputs', 'false'), ('Inputs', 'EnableFfxInputs', 'false')]
+# The same with the frames timed by AMD's driver (--frame-pacing driver). Enabled auto follows the game's own switch. Anti-Lag 2
+# (output 3): 32 ms from the game to the screen in a test program at 60 real frames per second, against 64 ms with
+# LatencyFlex and 46 ms on the route above; the driver shows one generated frame per real one, so its 200 ms stops do not
+# come up. RX 9070 XT, 1440p.
+DRIVER_PACING = {'Enabled': 'auto', 'FGInput': 'dlssg', 'FGOutput': 'flipmeter', 'FGNvngxReplacement': 'd4r',
+                 'LowLatencyOutput': '3'}
+OPTISCALER_DRIVER = [(section, key, DRIVER_PACING.get(key, value)) for section, key, value in OPTISCALER_GAME]
 # The adapter those games see, only where the user has not chosen one: OptiScaler's default, an RTX 4090, makes games
 # offer 2x only (Phantom Blade Zero, #71); DLSS-G itself gets Blackwell from the host in any case.
 SPOOFED_GPU = [('SpoofedDeviceId', '0x2C05'), ('SpoofedGPUName', 'NVIDIA GeForce RTX 5070 Ti')]
@@ -214,6 +228,38 @@ def place_streamline(runtime, source, destination):
     place(source, destination)
 
 
+def provider_folder(opti_dir):
+    return opti_dir / 'custom' / 'd4r' / 'dlssg'
+
+
+def driver_paced(opti_dir):
+    """whether the last setup chose --frame-pacing driver"""
+    ini = provider_folder(opti_dir) / PROVIDER_INI
+    return ini.is_file() and re.search(rb'(?mi)^\s*FramePacing\s*=\s*driver\s*$', ini.read_bytes()) is not None
+
+
+def place_provider(host, opti_dir):
+    """the host for OptiScaler's flip meter output; without a next core, since the shim serves DLSS SR and RR itself"""
+    folder = provider_folder(opti_dir)
+    place(host, folder / PROVIDER)
+    ini = folder / PROVIDER_INI
+    text = ini.read_bytes().decode('utf-8-sig') if ini.is_file() else ''
+    write_text(ini, update_ini(text, [('Host', 'Next', 'none'), ('Installer', 'FramePacing', 'driver')]))
+
+
+def remove_provider(opti_dir):
+    """only what this setup put there, and what the host wrote beside it"""
+    if not driver_paced(opti_dir):
+        return
+    folder = provider_folder(opti_dir)
+    for name in (PROVIDER, 'dlssg_host.log', 'nvxrt.log', PROVIDER_INI):
+        (folder / name).unlink(missing_ok=True)
+    for empty in (folder, folder.parent, folder.parent.parent):
+        if any(empty.iterdir()):
+            break
+        empty.rmdir()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('runtime', type=Path, help='the game\'s d4r folder')
@@ -221,6 +267,9 @@ def main():
     parser.add_argument('--full', type=Path, help='nvngx_dlssg.dll for the full model (install.ps1: DLSS-G 310.9.16)')
     parser.add_argument('--lite', type=Path, help='nvngx_dlssg.dll for FG Lite (DLSS-G 310.9.16 or newer)')
     parser.add_argument('--streamline', type=Path, help='folder with Streamline 2.14.16\'s DLLs')
+    parser.add_argument('--frame-pacing', choices=('normal', 'driver'),
+                        help='who times the generated frames: the game (normal) or AMD\'s driver (RDNA4, a game with its own '
+                             'DLSS-G); default: as the last setup left it')
     parser.add_argument('--plugin', action='store_true', help='d4r is a plugin of the user\'s OptiScaler (d4r.asi)')
     parser.add_argument('--opti-dir', type=Path, help='--plugin: OptiScaler\'s folder of DLLs ([Libraries] OptiDllPath)')
     parser.add_argument('--game', type=Path, help='--plugin: the folder of the game\'s .exe')
@@ -294,26 +343,42 @@ def main():
         print('DLSS Frame Generation: compiling its kernels...', flush=True)
         compile_kernels(runtime, ['full'] if filecmp.cmp(a.full, a.lite, shallow=False) else ['full', 'lite'])
     own = game_streamline(game, opti_dir)
+    driver = a.frame_pacing == 'driver' or not a.frame_pacing and not a.plugin and driver_paced(opti_dir)
+    if driver and (arch != 'gfx12' or not own):
+        driver = False
+        print('DLSS Frame Generation: normal frame pacing; AMD\'s driver can time the frames on RDNA4 only, and only in a game '
+              'with its own DLSS Frame Generation.')
     if not a.plugin:
         # OptiScaler: NGX through the DLSS-G host, and its DLSS-G output on. The path is absolute: OptiScaler builds
         # without patches/optiscaler/0006 test a relative NvngxPath against the process's working directory, which is
         # not the executable's folder for every game (Phantom Blade Zero runs PBZ.exe from ...\PBZ\platform\steam with
         # the working directory ...\PBZ, issue #71), and DLSS then silently falls back to FSR.
-        route = str(fg / HOST)
+        route = fg / HOST
         settings = list(OPTISCALER)
         if own:
             settings = OPTISCALER_GAME + [('Spoofing', key, value) for key, value in SPOOFED_GPU
                                           if parsed.get('Spoofing', key, fallback='auto').strip().lower() in ('', 'auto')]
-        write_text(ini, update_ini(text, settings + [('Libraries', 'NvngxPath', route)]))
+        if driver:
+            # OptiScaler loads the host itself, so NGX goes to d4r's shim
+            place_provider(route, opti_dir)
+            route = runtime / 'nvngx.dll'
+            settings = OPTISCALER_DRIVER + settings[len(OPTISCALER_GAME):]
+        write_text(ini, update_ini(text, settings + [('Libraries', 'NvngxPath', str(route))]))
+        if not driver:
+            remove_provider(opti_dir)
     print(f'DLSS Frame Generation: ready ({"full model" if arch == "gfx12" else "Lite"} by default; kernels in {cache}).')
     if own:
         print(f'  This game has its own DLSS Frame Generation ({own}): select DLSS and turn it on in the game\'s settings.')
     else:
         print('  Select DLSS in the game, then turn frame generation on in OptiScaler\'s menu (Insert).')
+    if driver:
+        print('  AMD\'s driver times the frames, one generated per real one (new; install.cmd -FramePacing normal goes back). '
+              'Play in full screen or borderless full screen, with V-Sync off and no overlay over the game: elsewhere only the '
+              'game\'s own frames are shown.')
     print('  d4r\\d4r.ini [FrameGeneration]: Model = auto / full / lite, Backend = off turns it off.')
     if arch == 'gfx12':
         print('  RDNA4 frame generation on Windows is new and untested: please report how it runs.')
-    return 4 if a.plugin and own else 0
+    return (5 if driver else 4) if a.plugin and own else 0
 
 
 if __name__ == '__main__':

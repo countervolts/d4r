@@ -53,6 +53,42 @@ version; 3.x DLLs (encrypted PTX) are refused, as are newer 310.x builds the tra
 changing anything (`--dll` can point at a 310.9.16 copy). Cost at 2560x1440: RDNA4 2.2 ms per real frame for 2x
 (upstream, RX 9070); RDNA3 5.4 ms for 2x and 11.7 ms for 4x (RX 7700 XT, harness; Ghost of Tsushima 4x: 10.1 ms). Details: [fg/dlssg/README.md](../fg/dlssg/README.md).
 
+### Frame pacing by AMD's driver (Windows, RDNA4)
+
+In a game with its own DLSS Frame Generation, Streamline sends the generated and the real frames at even times, but each one
+appears when the GPU gets to it. AMD's driver can hold a frame back until its time has come instead; OptiScaler offers that
+as its FG output **Flip Meter**. d4r's Windows installer sets it up, in the full release and in the plugin:
+
+```bat
+install.cmd -FramePacing driver
+install.cmd -FramePacing normal
+```
+
+The second one goes back, and without the option an install keeps what it has. DLSS-G still makes the frames, and the
+game's own Frame Generation setting is still the switch.
+
+| RX 9070 XT, test program, 2560x1440, 60 real / 120 shown fps | normal | driver |
+|---|---:|---:|
+| time between two shown frames, average distance from even (8.3 ms) | 1.0 to 4.3 ms | 0.03 to 0.08 ms |
+| the same while a program on a second screen keeps drawing | 1.4 to 3.9 ms | 0.2 to 0.9 ms |
+| from the start of the game's frame to the screen | 46 to 51 ms | 32 to 35 ms |
+
+It has run in two games on that card. In Cyberpunk 2077's benchmark (path tracing, 47 real / 94 shown fps) the shown frames
+were 13 to 15 % off even with the normal pacing and 2 % with the driver's, at the same frame rate, and a real frame took 53
+instead of 61 ms to the screen. Phantom Blade Zero, held at 180 shown fps, was 8 % off, against 13 % without frame generation.
+Please report how other games run. What it needs:
+
+- An RDNA4 card and a game with its own DLSS Frame Generation. Otherwise the installer keeps the normal pacing and says so.
+- Full screen or borderless full screen, V-Sync off, and nothing over the game: in a window, or with an overlay or another
+  window on top, AMD's driver does not time the frames, and only the game's own ones are shown. OptiScaler's menu (Insert)
+  says so under **Flip Meter Settings**.
+- 2x. A game that asks for 3x or 4x gets 2x. For more, AMD's driver wants a value in the registry
+  (`[FlipMeter] InterpolationCount` in OptiScaler.ini says which); d4r does not set it, and it is untested.
+
+Besides the route, the installer picks Anti-Lag 2 for the game's Reflex (`[fakenvapi] LowLatencyOutput=3`). With LatencyFlex,
+which the normal pacing uses, the driver's took 64 ms to the screen. A change you make to these keys in OptiScaler's menu
+stays, as everywhere.
+
 ## Latency and GPU identity
 
 v10 integrates Fakenvapi and hooks latency interfaces on the system NVAPI. Keep

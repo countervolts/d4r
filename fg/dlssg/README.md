@@ -61,7 +61,10 @@ NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.
   it `_nvngx.dll_dlssg_host.dll`. `nvngx_dlssg.dll` only accepts callers whose path contains `nvngx.dll` (else
   `0xBAD00002`), and OptiScaler's load hook takes over any path containing `nvngx.dll` unless it contains `_nvngx.dll`.
   The host looks for `d4r.ini` and resolves relative `FG`/`Next` paths next to itself first, then in the game's
-  folder, so the folder can be copied between games unchanged. With OptiScaler's `FlipMeterFG_Dx12`, which calls NGX
+  folder, so the folder can be copied between games unchanged. Without `FG` it takes DLSS-G from `fg\dlssg` beside that
+  `d4r.ini`, before the game's own, and the compiler from `tools\models\bin`. On Windows `install.cmd -FramePacing driver`
+  sets the folder up for the full release, with `Next=none`, since OptiScaler hands DLSS SR and RR to the shim
+  ([docs/frame-generation.md](../../docs/frame-generation.md)). With OptiScaler's `FlipMeterFG_Dx12`, which calls NGX
   directly with `DLSSG.IsRecording = 1`, the host adapts its inputs (see `EvalFixup` in `host/dlssg_host.cpp`);
   `FlipMeterBridge=0` in `dlssg_host.ini` turns that off.
 - That output tells DLSS-G where the camera is, but not how it moved (`ClipToPrevClip` is always an identity). The host builds

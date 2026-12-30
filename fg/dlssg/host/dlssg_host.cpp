@@ -192,6 +192,9 @@ unsigned iniUInt(const wchar_t* key, unsigned def)
 // The player's settings: d4r.ini [FrameGeneration] (Backend, Model, Exact, KernelCache; env D4R_FG_BACKEND,
 // D4R_FG_MODEL, D4R_FG_EXACT). dlssg_host.ini [Host] keys are developer overrides and win when present.
 std::wstring g_d4rIni;
+// d4r's folder: a copy of this DLL in OptiScaler's custom\d4r\dlssg finds DLSS-G's DLLs and dxc there
+std::wstring d4rDir() { return g_d4rIni.substr(0, g_d4rIni.find_last_of(L"\\/") + 1); }
+bool isFile(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 std::wstring d4rString(const wchar_t* key, const wchar_t* env, const wchar_t* def)
 {
     wchar_t buf[1024] = {};
@@ -331,8 +334,8 @@ void setupCubin(const std::wstring& dir)
         else c.copyFmt = 0;
     }
     std::wstring dxc = dir + L"dxc\\dxc.exe";
-    if (GetFileAttributesW(dxc.c_str()) == INVALID_FILE_ATTRIBUTES)
-        dxc = dir + L"..\\..\\tools\\models\\bin\\dxc.exe";   // the release: d4r\tools\models\bin
+    if (!isFile(dxc)) dxc = dir + L"..\\..\\tools\\models\\bin\\dxc.exe";   // the release: d4r\tools\models\bin
+    if (!isFile(dxc) && !g_d4rIni.empty()) dxc = d4rDir() + L"tools\\models\\bin\\dxc.exe";
     c.dxc = iniString(L"Dxc", dxc.c_str());
     c.dxilKernels = iniString(L"DxilKernels", L"");
     c.dxilCompare = iniString(L"DxilCompare", L"");
@@ -390,7 +393,8 @@ void load()
         if (g_d4rIni.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) g_d4rIni = p;
     // Model: full (DLSS-G's full model) or lite (NVIDIA FG Lite, DLSS-G >= 310.9.16); auto: Lite on RDNA3, full on
     // RDNA4 (as on Linux), by the GPU in the PnP tree, else by the kernel cache's generation. Each model has its DLL:
-    // fg\dlssg\<model>\nvngx_dlssg.dll (install.ps1 downloads them), else the game's own nvngx_dlssg.dll.
+    // fg\dlssg\<model>\nvngx_dlssg.dll (install.ps1 downloads them), beside this DLL or in d4r's folder, else the
+    // game's own nvngx_dlssg.dll.
     std::wstring model = d4rString(L"Model", L"D4R_FG_MODEL", L"auto");
     const int generation = gpuGeneration();
     const bool autoRdna4 = generation >= 3 ? generation == 4 : fgCacheRdna4(fgCacheDir());
@@ -398,8 +402,10 @@ void load()
     logf("GPU: %s; Model auto would be %s", generation == 4 ? "RDNA4" : generation == 3 ? "RDNA 3" :
          generation == 2 ? "AMD, older than RDNA 3" : "not identified (by the kernel cache instead)",
          autoRdna4 ? "full" : "lite");
-    std::wstring modelDll = dir + (lite ? L"lite\\nvngx_dlssg.dll" : L"full\\nvngx_dlssg.dll");
-    if (GetFileAttributesW(modelDll.c_str()) == INVALID_FILE_ATTRIBUTES) modelDll = L"nvngx_dlssg.dll";
+    const std::wstring modelFile = lite ? L"lite\\nvngx_dlssg.dll" : L"full\\nvngx_dlssg.dll";
+    std::wstring modelDll = dir + modelFile;
+    if (!isFile(modelDll) && !g_d4rIni.empty()) modelDll = d4rDir() + L"fg\\dlssg\\" + modelFile;
+    if (!isFile(modelDll)) modelDll = L"nvngx_dlssg.dll";
     std::wstring fg = resolve(iniString(L"FG", modelDll.c_str()));
     std::wstring backend = d4rString(L"Backend", L"D4R_FG_BACKEND", L"dlssg");
     g_fgEnabled = iniUInt(L"FGEnabled", _wcsicmp(backend.c_str(), L"off") ? 1 : 0) != 0;

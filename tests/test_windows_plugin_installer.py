@@ -83,6 +83,9 @@ NATIVE_KEYS = {'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R', 'FGInput=aut
                'SpoofedDeviceId=auto': 'SpoofedDeviceId=0x2C05',
                'SpoofedGPUName=auto': 'SpoofedGPUName=NVIDIA GeForce RTX 5070 Ti', 'ForceReflex=auto': 'ForceReflex=0',
                'LowLatencyOutput=auto': 'LowLatencyOutput=2', 'LatencyFlex1Mode=auto': 'LatencyFlex1Mode=2'}
+# such a game with AMD's driver timing the frames; Enabled stays auto
+DRIVER_KEYS = {**{k: v for k, v in NATIVE_KEYS.items() if 'Enabled' not in k}, 'FGInput=auto': 'FGInput=dlssg',
+               'FGOutput=auto': 'FGOutput=flipmeter', 'LowLatencyOutput=auto': 'LowLatencyOutput=3'}
 WINDOWS_ONLY = ('ForceReflex', 'LowLatencyOutput', 'LatencyFlex1Mode', 'Spoofed')
 UNREAL = 'Engine/Plugins/Runtime/Nvidia/StreamlineCore/Binaries/ThirdParty/Win64'
 
@@ -649,6 +652,44 @@ class FrameGenerationTests(PluginCase):
                 self.keys(game, package, 'fg')
                 self.assertEqual(self.ini(game).decode(), replaced(INI, FG_KEYS))
 
+    def test_driver_pacing_keys(self):
+        """the group of a first run; what the user or OptiScaler's menu did after it; the next run's group; the ini after it"""
+        native, driver = replaced(INI, NATIVE_KEYS), replaced(INI, DRIVER_KEYS)
+        saved = {'ForceReflex=0': 'ForceReflex=auto', '0x2C05': '0x2c05'}   # OptiScaler saves its own defaults as auto
+        picked = {'FGInput=nvngxfg': 'FGInput=dlssg', 'FGOutput=nofg': 'FGOutput=flipmeter'}
+        other = {'FGInput=auto': 'FGInput=fsrfg', 'FGOutput=auto': 'FGOutput=xefg'}
+        for number, (first, changes, group, expected, told) in enumerate((
+                (None, {}, 'driver', driver, False),
+                (None, other, 'driver', replaced(INI, {**other, 'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R'}), True),
+                ('native', {}, 'driver', driver, False),
+                ('native', {**saved, 'FGOutput=nofg': 'FGOutput=auto'}, 'driver', replaced(driver, saved), False),
+                ('native', picked, 'driver', driver, False),   # in OptiScaler's menu: the rest is still the other route's
+                ('native', {'LowLatencyOutput=2': 'LowLatencyOutput=8'}, 'driver',
+                 driver.replace('LowLatencyOutput=3', 'LowLatencyOutput=8'), False),
+                ('fg', {}, 'driver', driver, False),
+                ('driver', saved, 'driver', replaced(driver, saved), False),
+                ('driver', {'FGOutput=flipmeter': 'FGOutput=xefg'}, 'driver', driver.replace('flipmeter', 'xefg'), True),
+                ('driver', {}, 'native', native, False),
+                ('driver', saved, 'native', replaced(native, saved), False),
+                ('driver', {}, 'fg', replaced(INI, FG_KEYS), False))):
+            with self.subTest(first=first, changes=changes, group=group):
+                game = self.game(f'driver{number}')
+                package = self.package(self.tmp / f'package{number}')
+                if first:
+                    self.keys(game, package, first)
+                write(game / 'OptiScaler.ini', replaced(self.ini(game).decode(), changes))
+                out = self.keys(game, package, group, group)   # again: nothing new
+                self.assertEqual(self.ini(game).decode(), expected)
+                self.assertEqual(out.count('DLSSG via Streamline", the FG output "Flip Meter"'), 2 * told)
+                self.assertTrue(out.rstrip().endswith('nothing to change for frame generation.'), out)
+        # all of it picked in OptiScaler's menu: a run changes nothing, but takes it over, so the next one can go back
+        game, package = self.game('menu'), self.package(self.tmp / 'menu package')
+        self.keys(game, package, 'native')
+        write(game / 'OptiScaler.ini', driver)
+        self.assertIn('nothing to change', self.keys(game, package, 'driver'))
+        self.assertIn('FGInput=nvngxfg', self.keys(game, package, 'native'))
+        self.assertEqual(self.ini(game).decode(), native)
+
     def test_both_installers_write_the_same(self):
         for number, (own, first, changes) in enumerate((
                 (False, False, {}), (True, False, {}), (True, True, {}), (True, True, {'FGOutput=DLSSG': 'FGOutput=XeFG'}),
@@ -678,7 +719,7 @@ class FrameGenerationTests(PluginCase):
                 self.assertEqual(*results)
                 self.assertIn('FGNvngxReplacement=D4R', results[0])
 
-    def test_whole_install(self):
+    def fg_files(self):
         """install.ps1 with fg_install.py, a stand-in for the kernel translation and this Python"""
         names = FrameGenerationSetupTests.NAMES
         for name in names:
@@ -691,7 +732,10 @@ class FrameGenerationTests(PluginCase):
         files = {f'd4r/{name}': b'fixture' for name in FrameGenerationSetupTests.FILES}
         files.update({'d4r/fg/dlssg/tools/dlssg_setup.py': b'', 'install.ps1': text.encode(),
                       'd4r/tools/fg_install.py': (ROOT / 'packaging/windows/fg_install.py').read_bytes()})
-        package = self.package(self.tmp / 'package', files)
+        return files
+
+    def test_whole_install(self):
+        package = self.package(self.tmp / 'package', self.fg_files())
         for name, exe, dlls in (('flat', 'Flat/bin/x64', 'Flat/bin/x64'), ('unreal', 'Title/Project/Binaries/Win64', f'Title/{UNREAL}'),
                                 ('none', 'Other/bin/x64', None)):
             with self.subTest(name):
@@ -709,6 +753,68 @@ class FrameGenerationTests(PluginCase):
                     self.assertNotIn('not set up', out)
                 self.run_script(game / 'OptiScaler/plugins/d4r/uninstall.ps1', '-Yes')
                 self.assertEqual({k: v for k, v in tree(game).items() if 'backup' not in k}, before)
+
+    def test_plugin_driver_pacing(self):
+        """-FramePacing driver, a run without it, one after a choice in OptiScaler's menu, normal again, and the uninstall"""
+        package = self.package(self.tmp / 'package', self.fg_files())
+        base = replaced(INI, BASE_KEYS)
+        native, driver = replaced(base, NATIVE_KEYS), replaced(base, DRIVER_KEYS)
+        menu = {'FGInput=nvngxfg': 'FGInput=dlssg', 'FGOutput=nofg': 'FGOutput=flipmeter'}
+
+        def run(game, expected, *args, arch='gfx1201'):
+            out = self.run_script(package / 'install.ps1', '-Yes', '-NoEngine', '-NoFsrRr', '-NoOptiPatcher', '-Game', game, *args,
+                                  env={'D4R_GPU_ARCH': arch})
+            self.assertNotIn('not set up', out)
+            self.assertEqual(self.ini(game).decode(), expected)
+            self.assertEqual("AMD's driver times the frames" in out, expected == driver)
+            self.assertFalse((game / 'OptiScaler/custom').exists())   # d4r.asi is OptiScaler's provider already
+            return out
+        game = self.game('Own/bin/x64')
+        write(game / 'sl.dlss_g.dll', b'')
+        before = tree(game)
+        run(game, driver, '-FramePacing', 'driver')
+        run(game, driver)
+        run(game, native, '-FramePacing', 'normal')
+        run(game, native)
+        write(game / 'OptiScaler.ini', replaced(native, menu))
+        run(game, driver)
+        self.assertIn('normal frame pacing', run(game, native, arch='gfx1101'))   # another card since
+        run(game, driver, '-FramePacing', 'driver')
+        self.run_script(game / 'OptiScaler/plugins/d4r/uninstall.ps1', '-Yes')
+        self.assertEqual({k: v for k, v in tree(game).items() if 'backup' not in k}, before)
+        self.assertIn('normal frame pacing', run(self.game('Other/bin/x64'), replaced(base, FG_KEYS), '-FramePacing', 'driver'))
+        # the flip meter with another input is a choice of the user's, not this route
+        other = {'FGInput=auto': 'FGInput=upscaler', 'FGOutput=auto': 'FGOutput=flipmeter'}
+        game = self.game('Mine/bin/x64', ini=replaced(INI, other))
+        write(game / 'sl.dlss_g.dll', b'')
+        out = run(game, replaced(base, {**other, 'FGNvngxReplacement=auto': 'FGNvngxReplacement=D4R'}))
+        self.assertIn('already has a frame generation choice', out)
+
+    def test_full_release_driver_pacing(self):
+        """install.cmd -FramePacing driver in the full release, a run without it, normal again, and the uninstall"""
+        files = self.fg_files()
+        game = self.game(data=b'MZ patched OptiScaler')
+        write(game / 'sl.dlss_g.dll', b'')
+        files.update({'install.cmd': (ROOT / 'install.cmd').read_bytes(), 'uninstall.ps1': (ROOT / 'uninstall.ps1').read_bytes(),
+                      'd4r/d4r.ini': (ROOT / 'packaging/d4r.ini').read_bytes(),
+                      'd4r/optiscaler.settings': b'Libraries.NvngxPath=d4r\\nvngx.dll\n'})
+        for name, data in files.items():
+            write(game / name, data)
+        write(game / 'd4r/package-files.sha256', ''.join(f'{sha(d)}  {n}\n' for n, d in {**files, 'dxgi.dll': b'MZ patched OptiScaler'}.items()))
+        provider = game / 'OptiScaler/custom/d4r/dlssg/_nvngx.dll_dlssg_host.dll'
+        for args, driver in ((('-FramePacing', 'driver'), True), ((), True), (('-FramePacing', 'normal'), False), ((), False)):
+            with self.subTest(args):
+                out = self.run_script(game / 'install.cmd', '-Yes', '-NoEngine', '-NoFsrRr', '-NoOptiPatcher', *args, cmd=True,
+                                      env={'D4R_GPU_ARCH': 'gfx1201'})
+                self.assertNotIn('not set up', out)
+                self.assertEqual("AMD's driver times the frames" in out, driver)
+                self.assertEqual('FGOutput=flipmeter' in self.ini(game).decode(), driver)
+                self.assertEqual(provider.is_file(), driver)
+        self.assertIn('FramePacing', self.run_script(game / 'install.cmd', '-FramePacing', 'fast', cmd=True, ok=False))
+        self.run_script(game / 'install.cmd', '-Yes', '-NoEngine', '-NoFsrRr', '-NoOptiPatcher', '-FramePacing', 'driver', cmd=True,
+                        env={'D4R_GPU_ARCH': 'gfx1201'})
+        self.run_script(game / 'uninstall.ps1', '-Yes')
+        self.assertEqual(set(tree(game)), {'Game.exe', 'sl.dlss_g.dll'})
 
 
 @unittest.skipUnless(WINDOWS, 'Windows PowerShell installer')
@@ -810,8 +916,8 @@ class FrameGenerationSetupTests(unittest.TestCase):
         write(self.tmp / 'full.dll', b'full')
         return folder
 
-    def run_setup(self, runtime, *args, code=0):
-        environment = {**os.environ, 'D4R_GPU_ARCH': 'gfx1101', 'LOCALAPPDATA': str(self.tmp / 'local')}
+    def run_setup(self, runtime, *args, code=0, arch='gfx1101'):
+        environment = {**os.environ, 'D4R_GPU_ARCH': arch, 'LOCALAPPDATA': str(self.tmp / 'local')}
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'packaging/windows/fg_install.py'), str(runtime), '--full',
                                  str(self.tmp / 'full.dll'), '--lite', str(self.tmp / 'sl/nvngx_dlssg.dll'), '--streamline',
                                  str(self.tmp / 'sl'), *args], env=environment, capture_output=True, text=True)
@@ -853,6 +959,54 @@ class FrameGenerationSetupTests(unittest.TestCase):
             self.assertIn(line + '\n', text)
         self.assertEqual((runtime / 'd4r_dlssg_next.dll').read_bytes(), b'fixture')
         self.assertEqual((game / 'OptiScaler/streamline/sl.common.dll').read_bytes(), b'new sl.common.dll')
+
+    def test_driver_pacing(self):
+        """--frame-pacing driver: only on RDNA4 with the game's own DLSS-G, kept by later runs, undone by normal"""
+        game = self.tmp / 'game'
+        runtime = self.runtime(game / 'd4r')
+        write(game / 'OptiScaler.ini', INI)
+        provider = game / 'OptiScaler/custom/d4r/dlssg/_nvngx.dll_dlssg_host.dll'
+        host, shim = runtime / 'fg/dlssg/nvngx.dll_dlssg_host.dll', runtime / 'nvngx.dll'
+
+        def run(route, *args, arch='gfx1201'):
+            out = self.run_setup(runtime, *args, arch=arch)
+            text = (game / 'OptiScaler.ini').read_bytes().decode()
+            driver = route == shim
+            self.assertIn(f'NvngxPath={route}\n', text)
+            self.assertEqual('FGOutput=flipmeter\n' in text, driver)
+            self.assertEqual("AMD's driver times the frames" in out, driver)
+            self.assertEqual(provider.is_file(), driver)
+            return out, text
+        for arch, own in (('gfx1201', False), ('gfx1101', True)):
+            if own:
+                write(game / 'sl.dlss_g.dll', b'')
+            self.assertIn('normal frame pacing', run(host, '--frame-pacing', 'driver', arch=arch)[0])
+        normal = run(host)[1]
+        text = run(shim, '--frame-pacing', 'driver')[1]
+        for line in ('Enabled=auto', 'FGInput=dlssg', 'FGNvngxReplacement=d4r', 'LowLatencyOutput=3', 'ForceReflex=0',
+                     'SpoofedDeviceId=0x2C05'):
+            self.assertIn(line + '\n', text)
+        write(host, b'a newer d4r')
+        write(game / 'OptiScaler.ini', INI)   # as from the newer release's ZIP
+        self.assertEqual(run(shim)[1], text)
+        self.assertEqual(provider.read_bytes(), b'a newer d4r')
+        self.assertEqual(run(host, '--frame-pacing', 'normal')[1], normal)
+        self.assertFalse((game / 'OptiScaler/custom').exists())
+        self.assertEqual(run(host)[1], normal)
+
+    def test_driver_pacing_with_the_plugin(self):
+        """d4r.asi is OptiScaler's provider already: the exit code tells install.ps1 which keys to set"""
+        game = self.tmp / 'game'
+        runtime = self.runtime(game / 'OptiScaler/plugins/d4r')
+        write(game / 'OptiScaler.ini', INI)
+        plugin = ('--plugin', '--opti-dir', str(game / 'OptiScaler'), '--game', str(game), '--frame-pacing')
+        self.assertIn('normal frame pacing', self.run_setup(runtime, *plugin, 'driver', arch='gfx1201'))
+        write(game / 'sl.dlss_g.dll', b'')
+        self.assertIn('normal frame pacing', self.run_setup(runtime, *plugin, 'driver', code=4))
+        self.assertIn("AMD's driver times the frames", self.run_setup(runtime, *plugin, 'driver', code=5, arch='gfx1201'))
+        self.assertNotIn("AMD's driver", self.run_setup(runtime, *plugin, 'normal', code=4, arch='gfx1201'))
+        self.assertFalse((game / 'OptiScaler/custom').exists())
+        self.assertEqual((game / 'OptiScaler.ini').read_bytes().decode(), INI)
 
     def test_a_failed_kernel_compile_leaves_the_exit_code(self):
         """the host here is no DLL; the setup goes on and still tells install.ps1 about the game's own DLSS-G"""
