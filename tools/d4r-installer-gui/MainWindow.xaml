@@ -20,6 +20,7 @@
         SnapsToDevicePixels="True"
         Closing="Window_Closing"
         SizeChanged="Window_SizeChanged"
+        StateChanged="Window_StateChanged"
         SourceInitialized="Window_SourceInitialized"
         DpiChanged="Window_DpiChanged"
         Loaded="Window_Loaded">
@@ -67,6 +68,25 @@
                             ToolTip="Minimize">
                         <Rectangle Width="10" Height="1.3" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                     </Button>
+                    <Button x:Name="MaximizeButton"
+                            Style="{StaticResource CaptionButtonStyle}"
+                            shell:WindowChrome.IsHitTestVisibleInChrome="False"
+                            Click="Maximize_Click"
+                            ToolTip="Maximize">
+                        <Grid Width="10" Height="10">
+                            <Rectangle x:Name="MaximizeIcon"
+                                       Width="9.5" Height="9.5"
+                                       Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                       StrokeThickness="1.25"
+                                       RadiusX="1" RadiusY="1"/>
+                            <Path x:Name="RestoreIcon"
+                                  Visibility="Collapsed"
+                                  Data="M 2.3,2.3 L 2.3,0.6 L 9.4,0.6 L 9.4,7.7 L 7.7,7.7 M 0.6,2.5 L 7.5,2.5 L 7.5,9.4 L 0.6,9.4 Z"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.15"
+                                  StrokeLineJoin="Round"/>
+                        </Grid>
+                    </Button>
                     <Button Style="{StaticResource CloseCaptionButtonStyle}"
                             Click="Close_Click"
                             ToolTip="Close">
@@ -80,7 +100,8 @@
             </Grid>
 
             <!-- Main Scrollable Centered Column (no scrollbar unless content expands on small heights) -->
-            <ScrollViewer Grid.Row="1"
+            <ScrollViewer x:Name="MainScrollViewer"
+                          Grid.Row="1"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled"
                           FocusVisualStyle="{x:Null}">
@@ -94,20 +115,25 @@
                         <!-- Hero Logo -->
                         <local:HeroLogo x:Name="HeroLogoControl" HorizontalAlignment="Center" Margin="0,0,0,2"/>
 
-                        <!-- Centered GPU Architecture label (no "Arch", no oval) -->
+                        <!-- Centered GPU Architecture & Model label (sober, no dashes or slashes) -->
                         <StackPanel x:Name="GpuPill"
                                     Visibility="Collapsed"
                                     Orientation="Horizontal"
                                     HorizontalAlignment="Center"
-                                    Margin="0,-2,0,16">
-                            <Rectangle Width="18" Height="2" RadiusX="1" RadiusY="1" Fill="{StaticResource RadeonRed}" Margin="0,0,10,0" VerticalAlignment="Center" Opacity="0.9"/>
-                            <TextBlock x:Name="GpuPillText"
-                                       FontFamily="{StaticResource MonoFont}"
-                                       FontSize="16"
+                                    Margin="0,-2,0,18">
+                            <TextBlock x:Name="GpuArchText"
+                                       FontFamily="{StaticResource DisplayFont}"
+                                       FontSize="12.6"
                                        FontWeight="SemiBold"
-                                       Foreground="{DynamicResource TextSecondary}"
-                                       VerticalAlignment="Center"/>
-                            <Rectangle Width="18" Height="2" RadiusX="1" RadiusY="1" Fill="{StaticResource RadeonRed}" Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.9"/>
+                                       Foreground="#C46B70"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0.5,8,0"/>
+                            <TextBlock x:Name="GpuModelText"
+                                       FontFamily="{StaticResource DisplayFont}"
+                                       FontSize="14.6"
+                                       VerticalAlignment="Center">
+                                <Run x:Name="GpuModelPrefixRun" FontWeight="Normal" Foreground="{DynamicResource TextSecondary}"/><Run x:Name="GpuModelMainRun" FontWeight="Medium" Foreground="{DynamicResource TextPrimary}"/>
+                            </TextBlock>
                         </StackPanel>
 
                         <!-- Quiet Release Channel & Version Selector Bar -->
@@ -624,6 +650,76 @@
                                     </Grid>
                                 </Border>
 
+                                <!-- Experimental Install Mode Selector (Universal vs Classic per-game) -->
+                                <Border x:Name="InstallModeRow"
+                                        Background="#151111"
+                                        BorderBrush="#2C2222"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="12,9"
+                                        Margin="0,0,0,12">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock Text="Install mode"
+                                                           Foreground="{DynamicResource TextPrimary}"
+                                                           FontSize="15"
+                                                           FontWeight="Medium"
+                                                           VerticalAlignment="Center"/>
+                                                <Border x:Name="InstallModeExpBadge"
+                                                        Style="{StaticResource StatusChipStyle}"
+                                                        Background="#2A1F12"
+                                                        BorderBrush="#5C401C"
+                                                        Padding="7,2"
+                                                        Margin="8,0,0,0">
+                                                    <TextBlock Text="Experimental"
+                                                               FontSize="11.4"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{StaticResource StatusWarn}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock x:Name="InstallModeHintText"
+                                                       Text="Universal: 2 files (d4r.asi + d4r.ini) with shared cache in %LOCALAPPDATA%\d4r."
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       FontSize="13.2"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Margin="0,2,0,0"/>
+                                        </StackPanel>
+                                        <Border Grid.Column="1"
+                                                x:Name="InstallModeToggleTrack"
+                                                Background="{DynamicResource BgInset}"
+                                                BorderBrush="{DynamicResource BorderControl}"
+                                                BorderThickness="1"
+                                                CornerRadius="7"
+                                                Padding="3"
+                                                VerticalAlignment="Center">
+                                            <StackPanel Orientation="Horizontal">
+                                                <RadioButton x:Name="ModeUniversalRadio"
+                                                             Content="Universal"
+                                                             GroupName="InstallMode"
+                                                             IsChecked="True"
+                                                             Padding="11,4.5"
+                                                             FontSize="13.3"
+                                                             Style="{StaticResource ChannelTabStyle}"
+                                                             ToolTip="Shared cache in %LOCALAPPDATA%\d4r (or D4R_HOME); copy only OptiScaler\plugins\{d4r.asi, d4r.ini} into games."
+                                                             Checked="InstallMode_Changed"/>
+                                                <RadioButton x:Name="ModeClassicRadio"
+                                                             Content="Classic"
+                                                             GroupName="InstallMode"
+                                                             Padding="11,4.5"
+                                                             FontSize="13.3"
+                                                             Style="{StaticResource ChannelTabStyle}"
+                                                             ToolTip="Per-game install into a folder containing OptiScaler.ini (supports OptiPatcher &amp; Frame Generation)."
+                                                             Checked="InstallMode_Changed"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+                                </Border>
+
                                 <!-- Required: NVIDIA DLSS & NGX (license agreement required before first download) -->
                                 <Border x:Name="NvidiaRowCard"
                                         Background="Transparent"
@@ -1070,6 +1166,125 @@
                                             Style="{StaticResource SecondaryButtonStyle}"
                                             Margin="10,0,0,0"
                                             Click="OpenFolder_Click"/>
+                                </StackPanel>
+
+                                <!-- Lightweight read-only OptiScaler v10+ game detector (Universal mode only) -->
+                                <StackPanel x:Name="DetectedOptiScalerPanel"
+                                            Visibility="Collapsed"
+                                            Margin="0,16,0,0">
+                                    <Border Height="1" Background="{DynamicResource BorderSubtle}" Margin="0,0,0,12"/>
+                                    <Grid Margin="2,0,2,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="Detected OptiScaler v10+ games"
+                                                       FontSize="14.2"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextPrimary}"/>
+                                            <TextBlock Text="  ·  local read-only scan (Steam, Epic, GOG &amp; drives)"
+                                                       FontSize="12.6"
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock x:Name="OptiScanStatusText"
+                                                       Text=""
+                                                       FontSize="12.6"
+                                                       Foreground="{DynamicResource TextMuted}"
+                                                       Margin="0,0,10,0"
+                                                       VerticalAlignment="Center"/>
+                                            <Button x:Name="RescanOptiButton"
+                                                    Content="Rescan"
+                                                    FontSize="12.8"
+                                                    Style="{StaticResource LinkButtonStyle}"
+                                                    Click="RescanOpti_Click"/>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <TextBlock x:Name="OptiEmptyText"
+                                               Visibility="Collapsed"
+                                               Text="No OptiScaler v10+ installs found — copy the OptiScaler folder above into your game folder."
+                                               FontSize="13.4"
+                                               Foreground="{DynamicResource TextMuted}"
+                                               Margin="2,0,0,2"/>
+
+                                    <ScrollViewer MaxHeight="162" VerticalScrollBarVisibility="Auto">
+                                        <ItemsControl x:Name="DetectedOptiListControl">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Background="{DynamicResource BgInset}"
+                                                            BorderBrush="{DynamicResource BorderSubtle}"
+                                                            BorderThickness="1"
+                                                            CornerRadius="8"
+                                                            Padding="12,8"
+                                                            Margin="0,0,0,6"
+                                                            ToolTip="{Binding DetailTooltip}">
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                                <TextBlock Text="{Binding DisplayName}"
+                                                                           FontSize="14.2"
+                                                                           FontWeight="Medium"
+                                                                           Foreground="{DynamicResource TextPrimary}"
+                                                                           TextTrimming="CharacterEllipsis"
+                                                                           VerticalAlignment="Center"/>
+                                                                <Border Background="{DynamicResource BgControl}"
+                                                                        BorderBrush="{DynamicResource BorderControl}"
+                                                                        BorderThickness="1"
+                                                                        CornerRadius="4"
+                                                                        Padding="6,1.5"
+                                                                        Margin="8,0,0,0"
+                                                                        VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Source}"
+                                                                               FontSize="11.4"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextSecondary}"/>
+                                                                </Border>
+                                                            </StackPanel>
+                                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Border Visibility="{Binding InstalledBadgeVisibility}"
+                                                                        Style="{StaticResource StatusChipStyle}"
+                                                                        Background="#14291E"
+                                                                        BorderBrush="#245339"
+                                                                        Padding="8,2.5"
+                                                                        Margin="0,0,6,0">
+                                                                    <TextBlock Text="Installed"
+                                                                               FontSize="12.2"
+                                                                               FontWeight="SemiBold"
+                                                                               Foreground="{StaticResource StatusOk}"/>
+                                                                </Border>
+                                                                <Button Visibility="{Binding ActionButtonVisibility}"
+                                                                        Content="{Binding ActionLabel}"
+                                                                        Style="{StaticResource ToolbarButtonStyle}"
+                                                                        Height="30"
+                                                                        FontSize="12.6"
+                                                                        Padding="11,0"
+                                                                        Margin="0,0,6,0"
+                                                                        Tag="{Binding}"
+                                                                        Click="CopyPluginToGame_Click"/>
+                                                                <Button Style="{StaticResource FolderIconButtonStyle}"
+                                                                        ToolTip="Open OptiScaler plugins folder"
+                                                                        Tag="{Binding PluginsDir}"
+                                                                        Click="OpenOptiPluginsDir_Click"/>
+                                                            </StackPanel>
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </ScrollViewer>
+
+                                    <TextBlock x:Name="OptiCopyStatusText"
+                                               Visibility="Collapsed"
+                                               FontSize="12.8"
+                                               Foreground="{StaticResource StatusOk}"
+                                               TextWrapping="Wrap"
+                                               Margin="2,2,0,0"/>
                                 </StackPanel>
                             </StackPanel>
                         </Border>

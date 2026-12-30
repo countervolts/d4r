@@ -23,7 +23,22 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<ModelOption> _allModels = [];
     private readonly ObservableCollection<ModelOption> _rrModels = [];
     private readonly ObservableCollection<ModelOption> _srModels = [];
+    private readonly ObservableCollection<DetectedOptiGameVm> _detectedOptiGames = [];
     private readonly StringBuilder _logBuffer = new();
+    private CancellationTokenSource? _optiScanCts;
+    private int _optiScanGen;
+
+    private sealed class DetectedOptiGameVm(DetectedOptiScalerGame game)
+    {
+        public DetectedOptiScalerGame Game { get; } = game;
+        public string DisplayName => Game.DisplayName;
+        public string Source => Game.Source;
+        public string PluginsDir => Game.PluginsDir;
+        public string DetailTooltip => Game.DetailTooltip;
+        public Visibility InstalledBadgeVisibility => Game.IsD4rUpToDate ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility ActionButtonVisibility => Game.IsD4rUpToDate ? Visibility.Collapsed : Visibility.Visible;
+        public string ActionLabel => Game.HasD4rAsi ? "Update d4r.asi" : "Copy d4r.asi + ini";
+    }
     private readonly DispatcherTimer _tickTimer;
     private readonly DispatcherTimer _copyResetTimer;
 
@@ -77,6 +92,8 @@ public partial class MainWindow : Window
     private enum RunState { Idle, Running, Done, Warning, Error, Cancelled }
     private RunState _state = RunState.Idle;
     private string _activeTheme = "warm";
+    private InstallMode _selectedInstallMode = InstallMode.Universal;
+    private bool _updatingInstallMode;
 
     public MainWindow(string? demoMode = null, string? capturePath = null)
     {
@@ -98,6 +115,9 @@ public partial class MainWindow : Window
             "slate" => "slate",
             _ => "warm"
         };
+        _selectedInstallMode = string.Equals(_settings.InstallMode, "classic", StringComparison.OrdinalIgnoreCase)
+            ? InstallMode.Classic
+            : InstallMode.Universal;
         ApplyTheme(_activeTheme);
 
         _reducedMotion = !SystemParameters.ClientAreaAnimation;
@@ -106,6 +126,7 @@ public partial class MainWindow : Window
 
         RrModelsControl.ItemsSource = _rrModels;
         SrModelsControl.ItemsSource = _srModels;
+        DetectedOptiListControl.ItemsSource = _detectedOptiGames;
 
         _tickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
         _tickTimer.Tick += OnProgressTick;
@@ -118,6 +139,8 @@ public partial class MainWindow : Window
         };
 
         ApplyEnvironmentState();
+        SyncInstallModeRadios();
+        UpdateInstallModeUi();
         _lastRunUniversal = _env.IsUniversal;
         _lastRunLayout = _env.Layout;
         _lastRunGameDir = _env.GameDir;
@@ -149,8 +172,206 @@ public partial class MainWindow : Window
         int borderColor = 0x002C2C38;
         NativeMethods.DwmSetWindowAttribute(hwnd, NativeMethods.DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
 
+        // Subclass outermost WndProc so WM_NCHITTEST -> HTMAXBUTTON and WM_GETMINMAXINFO
+        // run BEFORE WindowChromeWorker (enables Windows 11 Snap Layouts flyout reliably).
+        _wndProcDelegate = SubclassWndProc;
+        IntPtr newProc = System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(_wndProcDelegate);
+        _prevWndProc = NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWLP_WNDPROC, newProc);
+
         SizeAndCenterOnActiveMonitor();
+        UpdateWindowStateChrome();
     }
+
+    private NativeMethods.WndProcDelegate? _wndProcDelegate;
+    private IntPtr _prevWndProc;
+    private bool _maxButtonDown;
+    private bool _maxButtonHover;
+
+    private IntPtr SubclassWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch ((int)msg)
+        {
+            case NativeMethods.WM_GETMINMAXINFO:
+                WmGetMinMaxInfo(hwnd, lParam);
+                return IntPtr.Zero;
+
+            case NativeMethods.WM_NCHITTEST:
+                if (IsOverMaximizeButton(lParam))
+                    return new IntPtr(NativeMethods.HTMAXBUTTON);
+                break;
+
+            case NativeMethods.WM_NCMOUSEMOVE:
+                if (wParam.ToInt32() == NativeMethods.HTMAXBUTTON)
+                {
+                    SetMaximizeHover(true);
+                    return IntPtr.Zero;
+                }
+                SetMaximizeHover(false);
+                break;
+
+            case NativeMethods.WM_MOUSEMOVE:
+            case NativeMethods.WM_NCMOUSELEAVE:
+                _maxButtonDown = false;
+                SetMaximizeHover(false);
+                break;
+
+            case NativeMethods.WM_NCLBUTTONDOWN:
+                if (wParam.ToInt32() == NativeMethods.HTMAXBUTTON)
+                {
+                    _maxButtonDown = true;
+                    if (MaximizeButton != null)
+                        MaximizeButton.Background = (Brush)Application.Current.Resources["BorderControl"];
+                    return IntPtr.Zero;
+                }
+                break;
+
+            case NativeMethods.WM_NCLBUTTONUP:
+                if (wParam.ToInt32() == NativeMethods.HTMAXBUTTON)
+                {
+                    bool wasDown = _maxButtonDown;
+                    _maxButtonDown = false;
+                    SetMaximizeHover(false);
+                    if (wasDown)
+                        Dispatcher.BeginInvoke(ToggleMaximize);
+                    return IntPtr.Zero;
+                }
+                break;
+        }
+
+        return NativeMethods.CallWindowProc(_prevWndProc, hwnd, msg, wParam, lParam);
+    }
+
+    private bool IsOverMaximizeButton(IntPtr lParam)
+    {
+        if (MaximizeButton == null || !MaximizeButton.IsVisible)
+            return false;
+        try
+        {
+            int x = unchecked((short)(lParam.ToInt64() & 0xFFFF));
+            int y = unchecked((short)((lParam.ToInt64() >> 16) & 0xFFFF));
+            var clientPt = MaximizeButton.PointFromScreen(new Point(x, y));
+            return clientPt.X >= 0 && clientPt.Y >= 0 &&
+                   clientPt.X <= MaximizeButton.ActualWidth &&
+                   clientPt.Y <= MaximizeButton.ActualHeight;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void SetMaximizeHover(bool hover)
+    {
+        if (_maxButtonHover == hover || MaximizeButton == null) return;
+        _maxButtonHover = hover;
+        if (hover)
+        {
+            MaximizeButton.Background = (Brush)Application.Current.Resources["BgControlHover"];
+            MaximizeButton.Foreground = (Brush)Application.Current.Resources["TextPrimary"];
+        }
+        else
+        {
+            MaximizeButton.ClearValue(BackgroundProperty);
+            MaximizeButton.ClearValue(ForegroundProperty);
+        }
+    }
+
+    private static void WmGetMinMaxInfo(IntPtr hwnd, IntPtr lParam)
+    {
+        var mmi = System.Runtime.InteropServices.Marshal.PtrToStructure<NativeMethods.MINMAXINFO>(lParam);
+        IntPtr monitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        if (monitor != IntPtr.Zero)
+        {
+            var mi = new NativeMethods.MONITORINFO { cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+            if (NativeMethods.GetMonitorInfo(monitor, ref mi))
+            {
+                mmi.ptMaxPosition.X = mi.rcWork.Left - mi.rcMonitor.Left;
+                mmi.ptMaxPosition.Y = mi.rcWork.Top - mi.rcMonitor.Top;
+                mmi.ptMaxSize.X = mi.rcWork.Right - mi.rcWork.Left;
+                mmi.ptMaxSize.Y = mi.rcWork.Bottom - mi.rcWork.Top;
+            }
+        }
+        System.Runtime.InteropServices.Marshal.StructureToPtr(mmi, lParam, true);
+    }
+
+    private void Window_StateChanged(object? sender, EventArgs e) => UpdateWindowStateChrome();
+
+    private void UpdateWindowStateChrome()
+    {
+        bool maximized = WindowState == WindowState.Maximized;
+        if (RootBorder != null)
+        {
+            RootBorder.BorderThickness = new Thickness(maximized ? 0 : 1);
+            RootBorder.Margin = maximized ? ComputeMaximizedInset() : new Thickness(0);
+        }
+        if (MaximizeIcon != null && RestoreIcon != null && MaximizeButton != null)
+        {
+            MaximizeIcon.Visibility = maximized ? Visibility.Collapsed : Visibility.Visible;
+            RestoreIcon.Visibility = maximized ? Visibility.Visible : Visibility.Collapsed;
+            MaximizeButton.ToolTip = maximized ? "Restore Down" : "Maximize";
+        }
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            int cornerPref = maximized ? NativeMethods.DWMWCP_DONOTROUND : NativeMethods.DWMWCP_ROUND;
+            NativeMethods.DwmSetWindowAttribute(hwnd, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
+        }
+        UpdateResponsiveMetrics();
+    }
+
+    private Thickness ComputeMaximizedInset()
+    {
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero)
+            return new Thickness(0);
+
+        IntPtr monitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        uint dpiX = 96, dpiY = 96;
+        try
+        {
+            if (monitor != IntPtr.Zero)
+                NativeMethods.GetDpiForMonitor(monitor, NativeMethods.MDT_EFFECTIVE_DPI, out dpiX, out dpiY);
+        }
+        catch { /* fallback 96 dpi */ }
+
+        double scaleX = Math.Max(1.0, dpiX / 96.0);
+        double scaleY = Math.Max(1.0, dpiY / 96.0);
+
+        // Prefer exact overhang between GetWindowRect and the monitor's rcWork.
+        if (monitor != IntPtr.Zero)
+        {
+            var mi = new NativeMethods.MONITORINFO { cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+            if (NativeMethods.GetMonitorInfo(monitor, ref mi) &&
+                NativeMethods.GetWindowRect(hwnd, out var wr))
+            {
+                int l = Math.Max(0, mi.rcWork.Left - wr.Left);
+                int t = Math.Max(0, mi.rcWork.Top - wr.Top);
+                int r = Math.Max(0, wr.Right - mi.rcWork.Right);
+                int b = Math.Max(0, wr.Bottom - mi.rcWork.Bottom);
+                if (l > 0 || t > 0 || r > 0 || b > 0)
+                    return new Thickness(l / scaleX, t / scaleY, r / scaleX, b / scaleY);
+            }
+        }
+
+        // Fallback: system resize frame + padded border for this monitor's DPI.
+        try
+        {
+            int pad = NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXPADDEDBORDER, dpiX);
+            int fx = NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXSIZEFRAME, dpiX) + pad;
+            int fy = NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CYSIZEFRAME, dpiY) + pad;
+            return new Thickness(fx / scaleX, fy / scaleY, fx / scaleX, fy / scaleY);
+        }
+        catch
+        {
+            int pad = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXPADDEDBORDER);
+            int fx = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSIZEFRAME) + pad;
+            int fy = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSIZEFRAME) + pad;
+            return new Thickness(fx / scaleX, fy / scaleY, fx / scaleX, fy / scaleY);
+        }
+    }
+
+    private void ToggleMaximize() =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
     private void SizeAndCenterOnActiveMonitor()
     {
@@ -213,7 +434,12 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Window_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateResponsiveMetrics();
+    private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (WindowState == WindowState.Maximized && RootBorder != null)
+            RootBorder.Margin = ComputeMaximizedInset();
+        UpdateResponsiveMetrics();
+    }
 
     private void UpdateResponsiveMetrics()
     {
@@ -639,11 +865,140 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ApplyDetectedGpuUi(GpuInfo gpu)
+    private void SetGpuBadge(string arch, string? modelName = null, string? tooltip = null)
     {
         GpuPill.Visibility = Visibility.Visible;
-        GpuPillText.Text = gpu.DisplayLabel;
-        GpuPill.ToolTip = gpu.TooltipText;
+        GpuArchText.Text = arch;
+        bool hasModel = !string.IsNullOrWhiteSpace(modelName);
+        GpuModelText.Visibility = hasModel ? Visibility.Visible : Visibility.Collapsed;
+        GpuArchText.Margin = hasModel ? new Thickness(0, 0.5, 8, 0) : new Thickness(0);
+        if (hasModel)
+        {
+            string trimmed = modelName!.Trim();
+            int sp = trimmed.IndexOf(' ');
+            if (sp > 0)
+            {
+                GpuModelPrefixRun.Text = trimmed[..sp] + " ";
+                GpuModelMainRun.Text = trimmed[(sp + 1)..];
+            }
+            else
+            {
+                GpuModelPrefixRun.Text = "";
+                GpuModelMainRun.Text = trimmed;
+            }
+        }
+        else
+        {
+            GpuModelPrefixRun.Text = "";
+            GpuModelMainRun.Text = "";
+        }
+        if (tooltip != null)
+            GpuPill.ToolTip = tooltip;
+    }
+
+    private void SyncInstallModeRadios()
+    {
+        if (ModeUniversalRadio == null || ModeClassicRadio == null) return;
+        _updatingInstallMode = true;
+        try
+        {
+            ModeUniversalRadio.IsChecked = _selectedInstallMode == InstallMode.Universal;
+            ModeClassicRadio.IsChecked = _selectedInstallMode == InstallMode.Classic;
+        }
+        finally
+        {
+            _updatingInstallMode = false;
+        }
+    }
+
+    private void InstallMode_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_updatingInstallMode || ModeUniversalRadio == null || ModeClassicRadio == null) return;
+        _selectedInstallMode = ModeClassicRadio.IsChecked == true ? InstallMode.Classic : InstallMode.Universal;
+        if (string.IsNullOrEmpty(_demoMode))
+        {
+            _settings.InstallMode = _selectedInstallMode == InstallMode.Classic ? "classic" : "universal";
+            _settings.Save(_env.CacheDir);
+        }
+        UpdateInstallModeUi();
+    }
+
+    private (bool UniversalAllowed, bool ClassicAllowed, string? LockReason) EvaluateModeSupport()
+    {
+        if (!string.IsNullOrEmpty(_demoMode))
+            return (true, true, null);
+
+        var sel = GetSelectedRelease();
+        string? scriptPath = null;
+        string? rootDir = null;
+
+        if (sel != null)
+        {
+            if (sel.Kind == ReleaseKind.LocalFolder && Directory.Exists(sel.DownloadUrl))
+            {
+                rootDir = sel.DownloadUrl;
+            }
+            else if (sel.Kind != ReleaseKind.LocalZip)
+            {
+                string workDir = GetReleaseWorkDir(sel);
+                string pkgDir = Path.Combine(workDir, "pkg");
+                if (Directory.Exists(pkgDir)) rootDir = pkgDir;
+                else if (Directory.Exists(workDir)) rootDir = workDir;
+            }
+            if (rootDir != null)
+            {
+                var ep = InstallerEntrypoint.Discover(rootDir, _env.CacheDir);
+                scriptPath = ep?.ScriptPath;
+                rootDir = ep?.RootDir ?? rootDir;
+            }
+        }
+        else if (_env.HasPackage)
+        {
+            scriptPath = _env.InstallScriptPath;
+            rootDir = _env.InstallerRoot;
+        }
+
+        // Release not downloaded yet: keep both choices enabled until extracted.
+        if (scriptPath == null || rootDir == null)
+            return (true, true, null);
+
+        var layout = InstallEnvironment.DetectPackageLayout(rootDir);
+        if (layout == PackageLayoutKind.Proxy)
+            return (false, true, "Proxy release — installs directly into the game folder.");
+
+        var caps = InstallEnvironment.ReadScriptCapabilities(scriptPath);
+        if (!caps.SupportsUniversal)
+            return (false, true, "This version's install.ps1 supports Classic mode only.");
+
+        if (layout == PackageLayoutKind.Universal)
+            return (true, false, "This package uses the Universal 2-file layout.");
+
+        return (true, true, null);
+    }
+
+    private void UpdateInstallModeUi()
+    {
+        if (InstallModeRow == null || ModeUniversalRadio == null || ModeClassicRadio == null || InstallModeHintText == null)
+            return;
+
+        var (univOk, classicOk, lockReason) = EvaluateModeSupport();
+        ModeUniversalRadio.IsEnabled = univOk && !_isRunning;
+        ModeClassicRadio.IsEnabled = classicOk && !_isRunning;
+
+        if (!string.IsNullOrEmpty(lockReason))
+        {
+            InstallModeHintText.Text = lockReason;
+            return;
+        }
+
+        InstallModeHintText.Text = _selectedInstallMode == InstallMode.Universal
+            ? "Universal: 2 files (d4r.asi + d4r.ini) with shared cache in %LOCALAPPDATA%\\d4r."
+            : "Classic: installs per game folder (OptiScaler.ini) — supports OptiPatcher & Frame Gen.";
+    }
+
+    private void ApplyDetectedGpuUi(GpuInfo gpu)
+    {
+        SetGpuBadge(gpu.Label, gpu.ShortModelName, gpu.TooltipText);
 
         if (gpu.IsZLUDAOnly)
         {
@@ -733,14 +1088,14 @@ public partial class MainWindow : Window
                 if (_isUnsupportedGpu && _detectedGpu != null)
                 {
                     ModelsDropdownToggle.Content = $"{_detectedGpu.Label} (unsupported — no WMMA)";
-                    GpuPillText.Text = _detectedGpu.DisplayLabel;
+                    SetGpuBadge(_detectedGpu.Label, _detectedGpu.ShortModelName, _detectedGpu.TooltipText);
                 }
                 else
                 {
                     ModelsDropdownToggle.Content = "ZLUDA mode (no engine models needed)";
                     Rdna2Hint.Foreground = (Brush)FindResource("TextMuted");
                     Rdna2Hint.Text = "Your RDNA2 GPU uses the ZLUDA path, so no native D3D12 engine models need to be compiled.";
-                    GpuPillText.Text = _detectedGpu?.DisplayLabel ?? "RDNA2";
+                    SetGpuBadge(_detectedGpu?.Label ?? "RDNA2", _detectedGpu?.ShortModelName, _detectedGpu?.TooltipText);
                 }
                 return;
             }
@@ -760,19 +1115,18 @@ public partial class MainWindow : Window
                 Rdna2Hint.Visibility = Visibility.Collapsed;
                 FsrRrRow.Visibility = Visibility.Visible;
                 PopulateModels(ids);
-                GpuPill.Visibility = Visibility.Visible;
 
                 // Prefer DXGI-classified exact label + model name (distinguishes RDNA3 vs RDNA3.5, RDNA2, RDNA4).
                 if (_detectedGpu is { Generation: RdnaGeneration.Rdna4 or RdnaGeneration.Rdna35 or RdnaGeneration.Rdna3 or RdnaGeneration.Rdna2 })
                 {
-                    GpuPillText.Text = _detectedGpu.DisplayLabel;
-                    GpuPill.ToolTip = _detectedGpu.TooltipText;
+                    SetGpuBadge(_detectedGpu.Label, _detectedGpu.ShortModelName, _detectedGpu.TooltipText);
                 }
                 else
                 {
-                    GpuPillText.Text = ids.Any(i => i.Contains("gfx10")) ? "RDNA2"
+                    string arch = ids.Any(i => i.Contains("gfx10")) ? "RDNA2"
                         : ids.Any(i => i.Contains("gfx11")) ? "RDNA3"
                         : "RDNA4";
+                    SetGpuBadge(arch);
                 }
             }
         }
@@ -1269,6 +1623,7 @@ public partial class MainWindow : Window
         if (!_env.HasPackage && ErrorBanner.Visibility == Visibility.Visible)
             ErrorBanner.Visibility = Visibility.Collapsed;
 
+        UpdateInstallModeUi();
         UpdateConsentGate();
     }
 
@@ -1677,10 +2032,14 @@ public partial class MainWindow : Window
         VersionBar.BorderBrush = new SolidColorBrush(barBorder);
         UpdateRow.Background = new SolidColorBrush(rowBg);
         UpdateRow.BorderBrush = new SolidColorBrush(rowBorder);
+        InstallModeRow.Background = new SolidColorBrush(rowBg);
+        InstallModeRow.BorderBrush = new SolidColorBrush(rowBorder);
         ThemeLabel.Text = label;
     }
 
     private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void Maximize_Click(object sender, RoutedEventArgs e) => ToggleMaximize();
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
@@ -1696,8 +2055,23 @@ public partial class MainWindow : Window
         _tickTimer.Stop();
         _copyResetTimer.Stop();
         try { _releaseCheckCts?.Cancel(); _releaseCheckCts?.Dispose(); } catch { /* ignore */ }
+        try { _optiScanCts?.Cancel(); _optiScanCts?.Dispose(); } catch { /* ignore */ }
+        RestoreWndProc();
         StopInstallerProcess();
         _job.Dispose();
+    }
+
+    private void RestoreWndProc()
+    {
+        if (_prevWndProc == IntPtr.Zero) return;
+        try
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+                NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWLP_WNDPROC, _prevWndProc);
+        }
+        catch { /* ignore */ }
+        _prevWndProc = IntPtr.Zero;
     }
 
     private void KeepRunning_Click(object sender, RoutedEventArgs e)
@@ -1712,6 +2086,8 @@ public partial class MainWindow : Window
         _tickTimer.Stop();
         _copyResetTimer.Stop();
         try { _releaseCheckCts?.Cancel(); _releaseCheckCts?.Dispose(); } catch { /* ignore */ }
+        try { _optiScanCts?.Cancel(); _optiScanCts?.Dispose(); } catch { /* ignore */ }
+        RestoreWndProc();
         StopInstallerProcess();
         _job.Dispose();
         Close();
@@ -1787,6 +2163,16 @@ public partial class MainWindow : Window
         PackageLayoutKind runLayout = _env.Layout;
         string? targetGameDir = null;
         InstallerEntrypoint? entrypoint = null;
+
+        if (downloadRelease == null && runLayout != PackageLayoutKind.Proxy)
+        {
+            var localCaps = InstallEnvironment.ReadScriptCapabilities(scriptPath);
+            if (localCaps.SupportsUniversal)
+                useUniversal = (_selectedInstallMode == InstallMode.Universal) || (runLayout == PackageLayoutKind.Universal);
+            else
+                useUniversal = false;
+        }
+        UpdateInstallModeUi();
 
         if (downloadRelease != null)
         {
@@ -1884,7 +2270,7 @@ public partial class MainWindow : Window
                     useUniversal = false;
                     entrypoint = entrypoint with { ScriptPath = scriptPath, RootDir = folderArg };
                 }
-                else if (extractedCaps.SupportsUniversal)
+                else if (extractedCaps.SupportsUniversal && (_selectedInstallMode == InstallMode.Universal || runLayout == PackageLayoutKind.Universal))
                 {
                     useUniversal = true;
                 }
@@ -2232,6 +2618,7 @@ public partial class MainWindow : Window
         InstallerLogger.Write("GUI", $"Process exit: code={exitCode} state={_state} cancelling={_isCancelling}");
         LiquidBar.IsActive = false;
         ModelsDropdownToggle.IsEnabled = !_isRdna2;
+        UpdateInstallModeUi();
 
         if (exitCode == 0 && _activeDownloadedRelease != null && _activeRunIsUniversal)
         {
@@ -2274,6 +2661,7 @@ public partial class MainWindow : Window
             SecondaryActionsPanel.Visibility = Visibility.Visible;
             PopulateCompletionCard();
             RevealElement(CompletionCard, CompletionSlide);
+            Dispatcher.BeginInvoke(() => MainScrollViewer.ScrollToEnd(), DispatcherPriority.Loaded);
             return;
         }
 
@@ -2291,6 +2679,7 @@ public partial class MainWindow : Window
             SecondaryActionsPanel.Visibility = Visibility.Visible;
             PopulateCompletionCard();
             RevealElement(CompletionCard, CompletionSlide);
+            Dispatcher.BeginInvoke(() => MainScrollViewer.ScrollToEnd(), DispatcherPriority.Loaded);
         }
         else
         {
@@ -2364,6 +2753,8 @@ public partial class MainWindow : Window
             Step1Text.Text = "1.  Start the game and press Insert for OptiScaler's menu.";
             CopyFolderButton.Content = "Copy OptiScaler folder";
             OpenFolderButton.Visibility = Visibility.Visible;
+            DetectedOptiScalerPanel.Visibility = Visibility.Visible;
+            _ = ScanOptiScalerGamesAsync();
         }
         else if (_lastRunLayout == PackageLayoutKind.ClassicAsi)
         {
@@ -2373,6 +2764,7 @@ public partial class MainWindow : Window
             Step1Text.Text = $"1.  Installed in {gameName} — launch the game and press Insert.";
             CopyFolderButton.Content = "Open game folder";
             OpenFolderButton.Visibility = Visibility.Collapsed;
+            DetectedOptiScalerPanel.Visibility = Visibility.Collapsed;
         }
         else
         {
@@ -2382,7 +2774,98 @@ public partial class MainWindow : Window
             Step1Text.Text = $"1.  Installed in {gameName} — launch the game and press Insert.";
             CopyFolderButton.Content = "Open game folder";
             OpenFolderButton.Visibility = Visibility.Collapsed;
+            DetectedOptiScalerPanel.Visibility = Visibility.Collapsed;
         }
+    }
+
+    private async Task ScanOptiScalerGamesAsync()
+    {
+        _optiScanCts?.Cancel();
+        _optiScanCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _optiScanCts = cts;
+        int myGen = ++_optiScanGen;
+
+        string dropDir = !string.IsNullOrEmpty(_lastRunDropDir) ? _lastRunDropDir : _env.OptiScalerDropDir;
+        OptiScanStatusText.Text = "Scanning...";
+        OptiEmptyText.Visibility = Visibility.Collapsed;
+        OptiCopyStatusText.Visibility = Visibility.Collapsed;
+        RescanOptiButton.IsEnabled = false;
+
+        var sw = Stopwatch.StartNew();
+        IReadOnlyList<DetectedOptiScalerGame> found = [];
+        try
+        {
+            found = await Task.Run(() => OptiScalerScanner.Scan(dropDir, cts.Token), cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            InstallerLogger.Write("SCAN", $"OptiScaler scan error: {ex.Message}");
+        }
+        sw.Stop();
+
+        if (myGen != _optiScanGen) return;
+
+        _detectedOptiGames.Clear();
+        foreach (var g in found)
+            _detectedOptiGames.Add(new DetectedOptiGameVm(g));
+
+        RescanOptiButton.IsEnabled = true;
+        OptiScanStatusText.Text = $"{found.Count} found · {sw.Elapsed.TotalSeconds:F1}s";
+        OptiEmptyText.Visibility = found.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RescanOpti_Click(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(_demoMode)) return;
+        _ = ScanOptiScalerGamesAsync();
+    }
+
+    private void CopyPluginToGame_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: DetectedOptiGameVm vm }) return;
+        if (!string.IsNullOrEmpty(_demoMode))
+        {
+            OptiCopyStatusText.Foreground = (Brush)FindResource("StatusOk");
+            OptiCopyStatusText.Text = $"✓ Copied d4r.asi and d4r.ini to {vm.DisplayName}!";
+            OptiCopyStatusText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        string dropDir = !string.IsNullOrEmpty(_lastRunDropDir) ? _lastRunDropDir : _env.OptiScalerDropDir;
+        var res = OptiScalerScanner.CopyUniversalPluginFiles(dropDir, vm.PluginsDir);
+        OptiCopyStatusText.Foreground = res.Success
+            ? (Brush)FindResource("StatusOk")
+            : (Brush)FindResource("StatusError");
+        OptiCopyStatusText.Text = res.Success
+            ? $"✓ {vm.DisplayName}: {res.Message}"
+            : $"! {vm.DisplayName}: {res.Message}";
+        OptiCopyStatusText.Visibility = Visibility.Visible;
+
+        if (res.Success)
+        {
+            int idx = _detectedOptiGames.IndexOf(vm);
+            if (idx >= 0)
+            {
+                var updated = vm.Game with
+                {
+                    HasD4rAsi = true,
+                    HasD4rIni = true,
+                    IsD4rUpToDate = true
+                };
+                _detectedOptiGames[idx] = new DetectedOptiGameVm(updated);
+            }
+        }
+    }
+
+    private void OpenOptiPluginsDir_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string dir })
+            OpenDirectoryInExplorer(dir);
     }
 
     private void OnProgressTick(object? sender, EventArgs e)
@@ -2442,8 +2925,7 @@ public partial class MainWindow : Window
 
     private void ApplyDemoMode(string mode)
     {
-        GpuPill.Visibility = Visibility.Visible;
-        GpuPillText.Text = "RDNA4 RX 9060 XT";
+        SetGpuBadge("RDNA4", "RX 9060 XT", "AMD Radeon RX 9060 XT · gfx1200");
         NvidiaCachedBadge.Visibility = Visibility.Visible;
         NvidiaSizeText.Text = " (106.5 MB on disk)";
         FsrRrCachedBadge.Visibility = Visibility.Visible;
@@ -2533,6 +3015,28 @@ public partial class MainWindow : Window
                 CompletionCard.Visibility = Visibility.Visible;
                 CompletionCard.Opacity = 1;
                 CompletionSlide.Y = 0;
+                DetectedOptiScalerPanel.Visibility = Visibility.Visible;
+                _detectedOptiGames.Clear();
+                _detectedOptiGames.Add(new DetectedOptiGameVm(new DetectedOptiScalerGame(
+                    @"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64",
+                    "Cyberpunk 2077", "Steam",
+                    @"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\dxgi.dll",
+                    @"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\OptiScaler\plugins",
+                    "v10.0-nightly", false, false, false)));
+                _detectedOptiGames.Add(new DetectedOptiGameVm(new DetectedOptiScalerGame(
+                    @"E:\Epic Games\AlanWake2",
+                    "Alan Wake 2", "Epic",
+                    @"E:\Epic Games\AlanWake2\winmm.dll",
+                    @"E:\Epic Games\AlanWake2\OptiScaler\plugins",
+                    "v10.0-nightly", true, true, true)));
+                _detectedOptiGames.Add(new DetectedOptiGameVm(new DetectedOptiScalerGame(
+                    @"F:\Games\Witcher 3\bin\x64_dx12",
+                    "Witcher 3", "F:",
+                    @"F:\Games\Witcher 3\bin\x64_dx12\dxgi.dll",
+                    @"F:\Games\Witcher 3\bin\x64_dx12\OptiScaler\plugins",
+                    "v10.0-nightly", true, true, false)));
+                OptiScanStatusText.Text = "3 found · 0.3s";
+                Dispatcher.BeginInvoke(() => MainScrollViewer.ScrollToEnd(), DispatcherPriority.Loaded);
                 break;
 
             case "warn":

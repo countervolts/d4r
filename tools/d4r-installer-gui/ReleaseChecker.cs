@@ -57,10 +57,17 @@ internal sealed record ReleaseInfo(
 
 internal sealed record LocalVersionInfo(string? Version, string? Channel, string? PublishedDate);
 
+internal enum InstallMode
+{
+    Universal,
+    Classic
+}
+
 internal sealed class GuiSettings
 {
     public string? CustomSource { get; set; }
     public string? Theme { get; set; }
+    public string? InstallMode { get; set; }
 
     private static string PathFor(string cacheDir) => Path.Combine(cacheDir, ".d4r-gui.json");
 
