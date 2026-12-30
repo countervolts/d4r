@@ -34,8 +34,8 @@ struct State {
     std::mutex mutex;
     std::unordered_map<ID3D12CommandList*, std::vector<Pending>> pending;
     uint64_t value = 0;
-    Execute execute = nullptr;
-    Reset reset = nullptr;
+    std::atomic<Execute> execute{nullptr};   // the original methods, set before a slot leads to a hook
+    std::atomic<Reset> reset{nullptr};
     std::atomic<bool> installed{false};
     // d4r_d3d12_split.h: executes a batch holding a split list itself (true), and sees every Reset
     std::atomic<bool (*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*, Execute)> splitExecute{nullptr};
@@ -43,10 +43,14 @@ struct State {
 };
 inline State& state() { static State s; return s; }
 
-inline bool patch(void** vtable, size_t slot, void* hook, void** original) {
+// Puts `hook` into a vtable that other threads may be calling through. `original`, if given, receives the slot's method
+// first: the hook can run before this returns.
+template <typename Method>
+inline bool patch(void** vtable, size_t slot, Method hook, std::atomic<Method>* original = nullptr) {
     DWORD protection = 0;
     if (!VirtualProtect(&vtable[slot], sizeof(void*), PAGE_EXECUTE_READWRITE, &protection)) return false;
-    if (vtable[slot] != hook) { *original = vtable[slot]; vtable[slot] = hook; }
+    if (original) original->store(reinterpret_cast<Method>(vtable[slot]), std::memory_order_release);
+    __atomic_store_n(&vtable[slot], reinterpret_cast<void*>(hook), __ATOMIC_RELEASE);
     VirtualProtect(&vtable[slot], sizeof(void*), protection, &protection);
     FlushInstructionCache(GetCurrentProcess(), &vtable[slot], sizeof(void*));
     return true;
@@ -71,9 +75,10 @@ inline Microsoft::WRL::ComPtr<ID3D12Fence> queue_fence(ID3D12CommandQueue* queue
 
 inline void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     State& s = state();
+    const Execute original = s.execute.load(std::memory_order_acquire);
     const auto split = s.splitExecute.load();
-    if (split == nullptr || !split(queue, count, lists, s.execute))
-        s.execute(queue, count, lists);
+    if (split == nullptr || !split(queue, count, lists, original))
+        original(queue, count, lists);
     std::vector<Pending> done;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0, frequency = 0;
@@ -149,7 +154,7 @@ inline HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12Co
     State& s = state();
     drop(list);
     if (const auto split = s.splitReset.load()) split(list);
-    return s.reset(list, allocator, pipeline);
+    return s.reset.load(std::memory_order_acquire)(list, allocator, pipeline);
 }
 
 // Reset is hooked in the vtable of the probe list; a list with another vtable gets the hook in its own. Every list of
@@ -157,13 +162,13 @@ inline HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* list, ID3D12Co
 inline void watch_reset(ID3D12GraphicsCommandList* list) {
     State& s = state();
     void** const vtable = vtable_of(list);
-    if (s.reset == nullptr || vtable[ResetSlot] != reinterpret_cast<void*>(s.reset)) return;
+    const Reset original = s.reset.load(std::memory_order_acquire);
+    if (original == nullptr || vtable[ResetSlot] != reinterpret_cast<void*>(original)) return;
     MEMORY_BASIC_INFORMATION memory{};
-    void* previous = nullptr;
     if (VirtualQuery(vtable, &memory, sizeof(memory)) && memory.Protect == PAGE_READWRITE)
         vtable[ResetSlot] = reinterpret_cast<void*>(&detail::reset);   // a private table on the heap
     else
-        patch(vtable, ResetSlot, reinterpret_cast<void*>(&detail::reset), &previous);
+        patch(vtable, ResetSlot, &detail::reset);
 }
 } // namespace detail
 
@@ -185,14 +190,10 @@ inline bool install(ID3D12Device* device, const char** failure = nullptr) {
               SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)));
     if (!ok && failure) *failure = "the probe queue or list could not be created";
     if (ok) {
-        void* executeOriginal = nullptr; void* resetOriginal = nullptr;
-        ok = patch(*reinterpret_cast<void***>(queue), ExecuteSlot, reinterpret_cast<void*>(&detail::execute), &executeOriginal) &&
-             patch(*reinterpret_cast<void***>(list), ResetSlot, reinterpret_cast<void*>(&detail::reset), &resetOriginal);
-        if (ok) {
-            if (executeOriginal) s.execute = reinterpret_cast<Execute>(executeOriginal);
-            if (resetOriginal) s.reset = reinterpret_cast<Reset>(resetOriginal);
-            ok = s.execute && s.reset;
-        }
+        // An original that is known was hooked by an earlier attempt, whose other patch failed. That slot stays as it is:
+        // another program's hook may lie over ours by now, and as our original it would call us for ever.
+        ok = (s.execute.load() || patch(vtable_of(queue), ExecuteSlot, &detail::execute, &s.execute)) &&
+             (s.reset.load() || patch(vtable_of(list), ResetSlot, &detail::reset, &s.reset));
         if (!ok && failure) *failure = "the vtables could not be patched";
     }
     if (list) { list->Close(); list->Release(); }
