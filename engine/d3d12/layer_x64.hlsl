@@ -35,12 +35,12 @@
 // the input stage's registers 0 - 13 and its gather(); its weights, tokens and main are preset M's and go unused
 #define STAGE 0
 #define w8 featureW8
-#define w16 featureW16
+#define w32 featureW32
 #define SM featureSM
 #define main featureMain
 #include "front_x64.hlsl"
 #undef w8
-#undef w16
+#undef w32
 #undef SM
 #undef main
 #else
@@ -49,14 +49,14 @@
 #if KIND == 3
 ByteAddressBuffer prm : register(t14);
 ByteAddressBuffer w8 : register(t15);
-ByteAddressBuffer w16 : register(t16);
+ByteAddressBuffer w32 : register(t16);
 RWByteAddressBuffer out0 : register(u19);
 RWByteAddressBuffer out1 : register(u20);
 #else
 ByteAddressBuffer prm : register(t0);
 #ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
 ByteAddressBuffer w8 : register(t1);
-ByteAddressBuffer w16 : register(t2);
+ByteAddressBuffer w32 : register(t2);
 globallycoherent RWByteAddressBuffer inb : register(u3);
 globallycoherent RWByteAddressBuffer skb : register(u4);
 globallycoherent RWByteAddressBuffer out0 : register(u5);
@@ -70,7 +70,7 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u7);
 #include "flow.hlsli"
 #else
 ByteAddressBuffer w8 : register(t1);
-ByteAddressBuffer w16 : register(t2);
+ByteAddressBuffer w32 : register(t2);
 ByteAddressBuffer inb : register(t3);
 ByteAddressBuffer skb : register(t4);
 RWByteAddressBuffer out0 : register(u5);
@@ -93,10 +93,9 @@ static const uint HB = 32u * uint(NH) * UC, MB = 3u * HB, EB = MB + 8u * UC * UC
 static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 64u * UC;
 static const uint FB = EB + 4u * UC * UXC, FB16 = EB16 + 16u * UXC;     // the embedding's two matrices, and their biases
 #define TILE(rw, base, ks, stride, noff) w8.Load((rw) + ((base) + 256u * ((ks) * (uint(stride) / 16u) + (noff))))
-float4 half4_(uint2 v) { return float4(unhalf(v.x), unhalf(v.y)); }
-float4 vec(uint at) { return min(half4_(w16.Load2(2u * cb + 2u * at)), 1e4); }        // a vector's values cb ... cb + 3 (min: or the driver converts them again for each window)
-float4 vecAt(uint rw, uint at) { return half4_(w16.Load2(rw + 2u * at)); }
-uint2 raw(uint at) { return w16.Load2(2u * cb + 2u * at); }                             // the values as they are stored
+float4 vec(uint at) { return asfloat(w32.Load4(4u * cb + 4u * at)); }                 // a vector's values cb ... cb + 3
+float4 vecAt(uint rw, uint at) { return asfloat(w32.Load4(rw + 4u * at)); }
+uint2 raw(uint at) { return w32.Load2(2u * cb + 2u * at); }                             // the values as they are stored
 // (a k32 step as NVIDIA's code has it: two k16 products on the f32 sum, then one binary16 rounding. The last step of a sum
 // that is converted to binary16 anyway goes without)
 int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
@@ -193,8 +192,8 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         uint e1[2][2], e2[NT][2];
         float4 b1[2], b2[NT];
-        FOR(m, 2) { b1[m] = vecAt(2u * cb, FB16 + 16u * m); FOR(k, 2) e1[m][k] = TILE(RW, FB, k, 32, m); }
-        FOR(n, NT) { b2[n] = vecAt(2u * cb, FB16 + 512u + 16u * n); FOR(k, 2) e2[n][k] = TILE(RW, FB + 1024u, k, C, n); }
+        FOR(m, 2) { b1[m] = vecAt(4u * cb, FB16 + 16u * m); FOR(k, 2) e1[m][k] = TILE(RW, FB, k, 32, m); }
+        FOR(n, NT) { b2[n] = vecAt(4u * cb, FB16 + 512u + 16u * n); FOR(k, 2) e2[n][k] = TILE(RW, FB + 1024u, k, C, n); }
         const uint q = cb >> 2;
         FOR(w, WN)
         {
@@ -222,7 +221,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             const uint rw = RW + 256u * NT * s;
             uint we[NT][LT];
             float4 e[NT];
-            FOR(n, NT) { e[n] = vecAt(2u * cb + 32u * NT * s, EB16 + 16u * n); FOR(k, LT) we[n][k] = TILE(rw, EB, k, 4 * C, n); }
+            FOR(n, NT) { e[n] = vecAt(4u * cb + 64u * NT * s, EB16 + 16u * n); FOR(k, LT) we[n][k] = TILE(rw, EB, k, 4 * C, n); }
             [unroll] for (uint k = 0u; k < LT; k += 2u)
             {
                 FOR(n0, NT) e[n0] = mma(we[n0][k], low[k], e[n0]);
@@ -261,8 +260,8 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // windows, the values, the products with the scores
     {
         uint wq[2][NT], wv[2][NT], wo[NT][2];
-        uint2 bias;
-        uint rq = RW, ro = RW, rb = 32u * tk + cb;
+        float4 pos;
+        uint rq = RW, ro = RW, rb = 64u * tk + 2u * cb;
 #define ASK_Q(at, m, k) wq[m][k] = TILE(at, HB, k, 32, m);
         FOR(m0, 2) FOR(k0, NT) ASK_Q(rq, m0, k0)
         ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS)
@@ -296,12 +295,11 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 }
                 FOR(w3, WN) V[w3][m1] = h4(v[w3]);
                 FOR(j, NT / 2u) FOR(i, 2) wo[m1 * (NT / 2u) + j][i] = TILE(ro, 0u, i, C, m1 * (NT / 2u) + j);
-                if (m1 == 0u) bias = uint2(w16.Load(rb + 2u * HB16), w16.Load(rb + (2u * HB16 + 16u)));
-                HOLD(FOR(j, NT / 2u) FOR(i, 2) keep ^= wo[m1 * (NT / 2u) + j][i]; if (m1 == 0u) keep ^= bias.x ^ bias.y;)
+                if (m1 == 0u) pos = asfloat(uint4(w32.Load2(rb + 4u * HB16), w32.Load2(rb + (4u * HB16 + 32u))));
+                HOLD(FOR(j, NT / 2u) FOR(i, 2) keep ^= wo[m1 * (NT / 2u) + j][i]; if (m1 == 0u) keep ^= asuint(pos.x) ^ asuint(pos.z);)
             }
             // (the scores: rows are the keys (token cb / 2, the next one, and both 8 further), columns the queries, on the
             // relative position bias [query][key])
-            const float4 pos = float4(unhalf(bias.x), unhalf(bias.y));
             float4 score[WN];
             uint2 p[WN];
             FOR(w0, WN) score[w0] = mma(Q[w0][0], Q[w0][0], pos);
@@ -317,7 +315,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 FOR(w4, WN) y[w4] = f4(mma16(uint4(V[w4][m2], 0u, 0u), uint4(p[w4], 0u, 0u), m4(float4(0.0, 0.0, 0.0, 0.0))));
                 FOR(w5, WN) o[w5][m2] = q8(r16(y[w5]));
             }
-            rq += 64u * UC; ro += 32u * UC; rb += 512u;
+            rq += 64u * UC; ro += 32u * UC; rb += 1024u;
             FOR(n, NT)
             {
                 FOR(w6, WN) RES[w6][n] = mma(wo[n][0], o[w6][0], r16(RES[w6][n]));
@@ -341,10 +339,10 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // windows, then out of them
     {
         uint w1[2][NT], w2[NT][2];
-        uint2 b16[2];
-        uint rw = RW, rb = 2u * cb;
+        float4 b32[2];
+        uint rw = RW, rb = 4u * cb;
 #define ASK_1(at, m, k) w1[m][k] = TILE(at, MB, k, 32, m);
-#define ASK_B(at) FOR(i, 2) b16[i] = w16.Load2((at) + (2u * MB16 + 32u * i));
+#define ASK_B(at) FOR(i, 2) b32[i] = asfloat(w32.Load4((at) + (4u * MB16 + 64u * i)));
         ASK_B(rb)
         FOR(m0, 2) FOR(k0, NT) ASK_1(rw, m0, k0)
         ROLLED(c, C / 8 / MLP_STEPS) FOR(step, MLP_STEPS)
@@ -352,7 +350,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             uint g[WN][2];
             FOR(m, 2)
             {
-                const float4 b = half4_(b16[m]);
+                const float4 b = b32[m];
                 float4 h[WN];
                 FOR(w, WN) h[w] = b;
                 [unroll] for (uint k = 0u; k < NT; k += 2u)
@@ -367,9 +365,9 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 FOR(j, NT / 2u) FOR(i, 2) w2[m * (NT / 2u) + j][i] = TILE(rw, MB + 32u * UC, i, C, m * (NT / 2u) + j);
                 HOLD(FOR(j, NT / 2u) FOR(i, 2) keep ^= w2[m * (NT / 2u) + j][i];)
             }
-            rw += 64u * UC; rb += 1024u;
+            rw += 64u * UC; rb += 2048u;
             ASK_B(rb)
-            HOLD(FOR(i, 2) keep ^= b16[i].x;)
+            HOLD(FOR(i, 2) keep ^= asuint(b32[i].x);)
             FOR(n, NT)
             {
                 FOR(w5, WN) RES[w5][n] = mma(w2[n][0], g[w5][0], r16(RES[w5][n]));

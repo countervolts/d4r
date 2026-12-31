@@ -30,7 +30,7 @@ RWTexture2D<float4> mvAOut : register(u7);
 RWTexture2D<float4> mvBOut : register(u8);
 RWTexture2D<float4> mvCOut : register(u9);
 ByteAddressBuffer w8 : register(t10);           // [5][4] tiles
-ByteAddressBuffer w16 : register(t11);          // the bias, 16 equal rows of 64
+ByteAddressBuffer w32 : register(t11);          // the bias, 16 equal rows of 64
 ByteAddressBuffer noise : register(t12);
 RWByteAddressBuffer outTokens : register(u13);  // the tokens, 64 channels
 static InputParams p;
@@ -54,7 +54,7 @@ RWTexture2D<float4> gateOut : register(u4);
 RWTexture2D<float4> mixOut : register(u5);
 ByteAddressBuffer tokens : register(t7);
 ByteAddressBuffer w8 : register(t8);            // [4][5] tiles
-ByteAddressBuffer w16 : register(t9);           // the bias, 16 equal rows of 80
+ByteAddressBuffer w32 : register(t9);           // the bias, 16 equal rows of 80
 #include "head_m64.hlsli"
 static const uint KT = 4u, NT = 5u;
 #endif
@@ -86,8 +86,7 @@ void main(uint3 group : SV_GroupID)
 #endif
     FOR(n, NT)
     {
-        const uint2 bias = w16.Load2(32u * n + 2u * cb);
-        float4 y = float4(unhalf(bias.x), unhalf(bias.y));
+        float4 y = asfloat(w32.Load4(64u * n + 4u * cb));
         FOR(k, KT) y = mma(w8.Load(RW + 256u * (k * NT + n)), b[k], y);
 #if STAGE == 0
         const uint v = pinned(q8(clamp(y, -6.28125, 6.28125)));

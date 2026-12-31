@@ -4,6 +4,7 @@
 #include "../exposure_grid.h"
 #include "../m_sizes.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -80,6 +81,10 @@ struct MTail { uint32_t blocks[3], row, texelRows, packedRows, expanded, rebuilt
 constexpr UINT MTailWords = sizeof(MTail) / 4;
 constexpr uint32_t MRingRows = 256;     // of either ring, at most
 uint32_t powerOf2(uint32_t v) { uint32_t p = 1; while (p < v) p *= 2; return p; }
+float halfValue(uint16_t h) {           // (exact; an infinity or NaN, which no weight is, becomes a number)
+    const float v = h & 0x7C00 ? std::ldexp(float(1024 + (h & 1023)), int(h >> 10 & 31) - 25) : std::ldexp(float(h & 1023), -24);
+    return h & 0x8000 ? -v : v;
+}
 bool set(const char* name) { const char* v = std::getenv(name); return v && *v && std::strcmp(v, "0"); }
 
 } // namespace
@@ -89,6 +94,7 @@ struct MModel::Impl {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Resource> w8, w16;
     std::vector<char> b8, b16;          // until uploaded
+    UINT64 wide = 0;                    // w16: where the 64-lane sets' copy of the vectors begins (widen)
     uint32_t enc0Off[3]{}, dec0Off[2]{};
     UINT64 enc0W = 0, dec0W = 0;        // the rearranged matrices in w8
     std::array<std::array<uint32_t, 74>, MLayers> layers{};
@@ -129,6 +135,28 @@ struct MModel::Impl {
     float consts[5] = {9.045065879821777f, 0.22356846928596497f, 8.f, 0.07863261550664902f, 2.7530112f};
     Pipeline enc0L, enc0LX;
     bool presetL = false, ldr = false, displayMotion = false, uploaded = false;
+    // The 64-lane sets read the vectors (gains, offsets, biases) in f32: such a wave takes two cycles to convert a binary16 value, wherever
+    // it uses it. Those of a layer's norms, its first, stay binary16 at the start of its copy where the shader wants them so: the exact
+    // set computes with them in binary16, and the fast set's tube has no registers for them in f32.
+    void widen() {
+        const size_t values = b16.size() / 2;
+        wide = (b16.size() + 255) / 256 * 256;
+        b16.resize(wide + 4 * values);
+        for (size_t i = 0; i < values; ++i) {
+            uint16_t h;
+            std::memcpy(&h, b16.data() + 2 * i, 2);
+            const float v = halfValue(h);
+            std::memcpy(b16.data() + wide + 4 * i, &v, 4);
+        }
+        const auto keepNorms = [&](const std::array<uint32_t, 74>& layer) {
+            const size_t at = layer[1], bytes = size_t(layer[2 + 6]) * 2;      // (up to the first head's position bias)
+            if (at + bytes > 2 * values) throw std::runtime_error("invalid M model offsets");
+            std::memcpy(b16.data() + wide + 2 * at, b16.data() + at, bytes);
+        };
+        for (unsigned l = 0; l < MLayers; ++l) if (exact64 || MScale[l] == 4) keepNorms(layers[l]);
+        if (exact64 && presetL) { keepNorms(lEnc0); keepNorms(lDec0); }
+    }
+    UINT64 vectors(uint32_t at) const { return lanes64 ? wide + 2 * UINT64(at) : at; }      // a stage's, by their place in the package
     std::mutex setup;
     void execute(const std::function<void(ID3D12GraphicsCommandList*)>& commands) {
         std::lock_guard<std::mutex> lock(setup);
@@ -241,6 +269,7 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     if (!m.presetL && !m.lanes64) for (uint32_t k = 0; k < 64; ++k)
         for (uint32_t c = 0; c < 80; ++c)
             b8[m.dec0W + c * 64 + 32 * (k >> 3 & 1) + 8 * (k >> 4) + (k & 7)] = b8[m.dec0Off[0] + k * 80 + c];
+    if (m.lanes64) m.widen();
     m.ldr = std::filesystem::exists(directory + "/ldr");
     m.w8 = buffer(device, b8.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     m.w16 = buffer(device, m.b16.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -658,11 +687,11 @@ void MEngine::Impl::writeBindings(Bindings& b) {
                                                  s(mvB), s(mvC), s(m.w8), s(m.w16), s(m.w16, m.dither16), s(featsL)});
         else
             put(base + Enc0Slot + 14 * i, Enc0B, {s(enc0P), color, motion, depth, s(mvA[prev]), s(half[prev]), s(feat[prev]), s(mvA[i]),
-                                                 s(mvB), s(mvC), s(m.w8, m.enc0W), s(m.w16, m.enc0Off[1]), s(m.w16, m.enc0Off[2]), tokenSlot()});
+                                                 s(mvB), s(mvC), s(m.w8, m.enc0W), s(m.w16, m.vectors(m.enc0Off[1])), s(m.w16, m.enc0Off[2]), tokenSlot()});
         if (m.enc0LX)       // L in one dispatch: the input stage's slots, then its layer block's (as Enc0LBase's)
             put(base + Enc0LXSlot + 21 * i, Enc0LXB, {s(enc0P), color, motion, depth, s(mvA[prev]), s(half[prev]), s(feat[prev]),
                                                      s(mvA[i]), s(mvB), s(mvC), s(m.w8), s(m.w16), s(m.w16, m.dither16), s(featsL),
-                                                     s(layerP, 512 * MLayers), s(m.w8, m.lEnc0[0]), s(m.w16, m.lEnc0[1]), s(featsL),
+                                                     s(layerP, 512 * MLayers), s(m.w8, m.lEnc0[0]), s(m.w16, m.vectors(m.lEnc0[1])), s(featsL),
                                                      s(dummyIn), s(skipL), tokenSlot()});
         std::vector<Slot> reconstruction{s(postP), color, s(mix), s(gates), s(cov), s(hist[prev]), s(mvA[i]), s(mvB), s(mvC), s(hist[i]), s(half[i]), s(packed), motion};
         if (m.texelBuffer()) { reconstruction[2] = s(texels); reconstruction[3] = reconstruction[4] = {}; }
@@ -670,7 +699,7 @@ void MEngine::Impl::writeBindings(Bindings& b) {
         put(base + PostSlot + PostSlots * i, *m.post.bindings, std::move(reconstruction));
         if (m.texelBuffer())
             put(base + Dec0XSlot + Dec0Slots * i, *m.dec0.bindings, {s(dec0P), s(mvA[i]), s(feat[prev]), s(feat[i]), s(texels), m.turns ? s(rowsDone) : Slot{}, {},
-                                                                     s(dec1Out), s(m.w8, m.dec0W), s(m.w16, m.dec0Off[1]), color, s(postP)});
+                                                                     s(dec1Out), s(m.w8, m.dec0W), s(m.w16, m.vectors(m.dec0Off[1])), color, s(postP)});
     }
     put(base + Exp0Slot, Exp0B, {s(expP), color, s(expSums)});
     if (m.exp2)
@@ -762,29 +791,29 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         ID3D12Resource* merged[MLayers] = {e.merged1.Get(), e.merged2.Get(), e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get(),
                                            e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get()};
         for (unsigned l = 0; l < MLayers; ++l)
-            e.table(Impl::LayerBase + 7 * l, LayerB, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.layers[l][1]), Slot{in[l]},
+            e.table(Impl::LayerBase + 7 * l, LayerB, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.vectors(m.layers[l][1])), Slot{in[l]},
                                                       Slot{skip[l]}, Slot{out[l]}, Slot{merged[l]}});
         if (chained) {
             ID3D12Resource* tube[6] = {e.tubeA.Get(), e.tubeB.Get(), e.tubeMore[0].Get(), e.tubeMore[1].Get(), e.tubeMore[2].Get(), e.tubeMore[3].Get()};
             for (unsigned t = 0; t < 6; ++t) { out[2 + t] = tube[t]; in[3 + t] = tube[t]; }
             for (unsigned l = 0; l < MLayers; ++l)
-                e.table(Impl::ChainBase + UINT(ChainB.size()) * l, *m.chain[l].bindings, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.layers[l][1]),
+                e.table(Impl::ChainBase + UINT(ChainB.size()) * l, *m.chain[l].bindings, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.vectors(m.layers[l][1])),
                         Slot{in[l]}, Slot{skip[l] == e.dummyIn.Get() ? e.dummyOut.Get() : skip[l]}, Slot{out[l]}, Slot{merged[l]}, s(e.flags)});
         }
     }
     // (with an external network, the tokens and the head are its buffers: L's plane-layout block and expansion take these)
     if (m.presetL)
-        e.table(Impl::Enc0LBase, LayerB, {s(e.layerP, 512 * MLayers), s(m.w8, m.lEnc0[0]), s(m.w16, m.lEnc0[1]), s(e.featsL), s(e.dummyIn),
+        e.table(Impl::Enc0LBase, LayerB, {s(e.layerP, 512 * MLayers), s(m.w8, m.lEnc0[0]), s(m.w16, m.vectors(m.lEnc0[1])), s(e.featsL), s(e.dummyIn),
                                           s(e.skipL), e.tokenSlot()});
     for (unsigned i = 0; i < 2; ++i) {
         const unsigned prev = 1 - i;
         if (m.presetL)
-            e.table(Impl::Dec0Base + Impl::Dec0Slots * i, Dec0LB, {s(e.layerP, 512 * (MLayers + 1)), s(m.w8, m.lDec0[0]), s(m.w16, m.lDec0[1]),
+            e.table(Impl::Dec0Base + Impl::Dec0Slots * i, Dec0LB, {s(e.layerP, 512 * (MLayers + 1)), s(m.w8, m.lDec0[0]), s(m.w16, m.vectors(m.lDec0[1])),
                                                                    e.headSlot(), s(e.skipL), s(e.dummyOut), s(e.dummyOut2), s(e.dec0P),
                                                                    s(e.feat[i]), s(e.gates), s(e.mix), s(e.cov)});
         else
             e.table(Impl::Dec0Base + Impl::Dec0Slots * i, Dec0B, {s(e.dec0P), s(e.mvA[i]), s(e.feat[prev]), s(e.feat[i]), s(e.gates), s(e.mix),
-                                                                  s(e.cov), e.headSlot(), s(m.w8, m.dec0W), s(m.w16, m.dec0Off[1])});
+                                                                  s(e.cov), e.headSlot(), s(m.w8, m.dec0W), s(m.w16, m.vectors(m.dec0Off[1]))});
     }
     e.table(Impl::Exp1Base, Exp1B, {s(e.expP), s(e.expSums), s(e.expState), s(e.enc0P), s(e.postP), s(e.downP)});
 
