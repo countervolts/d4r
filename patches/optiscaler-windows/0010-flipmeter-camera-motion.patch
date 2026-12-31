@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: d4r <d4r@localhost>
+Date: Tue, 29 Dec 2026 15:00:00 -0300
+Subject: [PATCH] Flip meter: hand the game's camera motion to DLSSG
+
+The flip meter output gave DLSSG an identity as ClipToPrevClip and PrevClipToClip, which means a camera that stands
+still. Games hand over the real ones through Streamline, but the frame generation outputs had no way to get them.
+IFGFeature now keeps them per frame (SetClipMotion, from Streamline 1 and 2 inputs), and the flip meter output passes
+them on. Inputs that have none, or values that are not finite or all zero, still give the identity.
+---
+diff --git a/OptiScaler/framegen/IFGFeature.cpp b/OptiScaler/framegen/IFGFeature.cpp
+index b19c564c..4090e38f 100644
+--- a/OptiScaler/framegen/IFGFeature.cpp
++++ b/OptiScaler/framegen/IFGFeature.cpp
+@@ -28,6 +28,7 @@ UINT64 IFGFeature::StartNewFrame()
+ 
+     _resourceReady[fIndex].clear();
+     _waitingExecute[fIndex] = false;
++    _clipMotion[fIndex].reset();
+ 
+     _noUi[fIndex] = true;
+     _noDistortionField[fIndex] = true;
+@@ -285,6 +286,39 @@ void IFGFeature::SetFrameTimeDelta(double delta, int index)
+     _ftDelta[index] = delta;
+ }
+ 
++void IFGFeature::SetClipMotion(const void* clipToPrevClip, const void* prevClipToClip, int index)
++{
++    if (index < 0)
++        index = GetIndex();
++
++    ClipMotion motion;
++    std::memcpy(motion.clipToPrevClip, clipToPrevClip, sizeof(motion.clipToPrevClip));
++    std::memcpy(motion.prevClipToClip, prevClipToClip, sizeof(motion.prevClipToClip));
++
++    auto usable = [](const float (&matrix)[4][4])
++    {
++        bool any = false;
++
++        for (const auto& row : matrix)
++        {
++            for (float value : row)
++            {
++                if (!std::isfinite(value))
++                    return false;
++
++                any |= value != 0.0f;
++            }
++        }
++
++        return any;
++    };
++
++    if (usable(motion.clipToPrevClip) && usable(motion.prevClipToClip))
++        _clipMotion[index] = motion;
++    else
++        _clipMotion[index].reset();
++}
++
+ void IFGFeature::SetReset(UINT reset, int index)
+ {
+     if (index < 0)
+diff --git a/OptiScaler/framegen/IFGFeature.h b/OptiScaler/framegen/IFGFeature.h
+index 1d1f58c5..2b6c17b7 100644
+--- a/OptiScaler/framegen/IFGFeature.h
++++ b/OptiScaler/framegen/IFGFeature.h
+@@ -72,6 +72,15 @@ class IFGFeature
+     std::optional<UINT> _interpolationTop[BUFFER_COUNT];
+     UINT _reset[BUFFER_COUNT] = {};
+ 
++    // How the camera moved since the last frame, from inputs that say it: this frame's clip space to the last one's and
++    // back, for row vectors and without the jitter. Empty again with every new frame
++    struct ClipMotion
++    {
++        float clipToPrevClip[4][4];
++        float prevClipToClip[4][4];
++    };
++    std::optional<ClipMotion> _clipMotion[BUFFER_COUNT];
++
+     UINT64 _frameCount = 0;
+     bool _allowLowerFrameId = false;
+     UINT64 _lastDispatchedFrame = 0;
+@@ -190,6 +199,8 @@ class IFGFeature
+ 
+     void SetFrameTimeDelta(double delta, int index = -1);
+     void SetReset(UINT reset, int index = -1);
++    // Two 4x4 matrices, see ClipMotion. Ones that are empty or not finite are left out
++    void SetClipMotion(const void* clipToPrevClip, const void* prevClipToClip, int index = -1);
+     void SetInterpolationRect(UINT64 width, UINT height, int index = -1);
+     void GetInterpolationRect(UINT64& width, UINT& height, int index = -1);
+     void SetInterpolationPos(UINT left, UINT top, int index = -1);
+diff --git a/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.cpp b/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.cpp
+index dd330024..0a59ccdd 100644
+--- a/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.cpp
++++ b/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.cpp
+@@ -597,8 +597,21 @@ void FlipMeterFG_Dx12::SetFrameParameters(int fIndex, ID3D12Resource* backbuffer
+     _parameters.Set("DLSSG.CameraViewToClip", (void*) _cameraViewToClip);
+     _parameters.Set("DLSSG.ClipToCameraView", (void*) _clipToCameraView);
+     _parameters.Set("DLSSG.ClipToLensClip", (void*) _identity);
+-    _parameters.Set("DLSSG.ClipToPrevClip", (void*) _identity);
+-    _parameters.Set("DLSSG.PrevClipToClip", (void*) _identity);
++
++    // DLSSG reprojects with these. The game's own when the input has them, the identity means a camera that stands still
++    if (const auto& motion = _clipMotion[fIndex]; motion.has_value())
++    {
++        memcpy(_clipToPrevClip, motion->clipToPrevClip, sizeof(_clipToPrevClip));
++        memcpy(_prevClipToClip, motion->prevClipToClip, sizeof(_prevClipToClip));
++    }
++    else
++    {
++        memcpy(_clipToPrevClip, _identity, sizeof(_clipToPrevClip));
++        memcpy(_prevClipToClip, _identity, sizeof(_prevClipToClip));
++    }
++
++    _parameters.Set("DLSSG.ClipToPrevClip", (void*) _clipToPrevClip);
++    _parameters.Set("DLSSG.PrevClipToClip", (void*) _prevClipToClip);
+ 
+     _parameters.Set("DLSSG.CameraNear", cameraNear);
+     _parameters.Set("DLSSG.CameraFar", cameraFar);
+diff --git a/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.h b/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.h
+index f5e5825e..9cf98407 100644
+--- a/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.h
++++ b/OptiScaler/framegen/flipmeter/FlipMeterFG_Dx12.h
+@@ -28,6 +28,8 @@ class FlipMeterFG_Dx12 : public virtual IFGFeature_Dx12
+     // The parameters only hold pointers to them
+     float _cameraViewToClip[4][4] {};
+     float _clipToCameraView[4][4] {};
++    float _clipToPrevClip[4][4] {};
++    float _prevClipToClip[4][4] {};
+     float _identity[4][4] {};
+ 
+     // Makes the real swapchain on the present queue with that many buffers
+diff --git a/OptiScaler/inputs/FG/Streamline_Inputs.cpp b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
+index 9e742274..a92aa9cf 100644
+--- a/OptiScaler/inputs/FG/Streamline_Inputs.cpp
++++ b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
+@@ -322,6 +322,8 @@ bool Sl_Inputs::setConstants(const sl::Constants& values, uint32_t frameId)
+         fgOutput->SetCameraData(cameraPos, reinterpret_cast<float*>(&data.cameraUp),
+                                 reinterpret_cast<float*>(&data.cameraRight), reinterpret_cast<float*>(&data.cameraFwd));
+ 
++        fgOutput->SetClipMotion(&data.clipToPrevClip, &data.prevClipToClip);
++
+         fgOutput->SetReset(data.reset == sl::Boolean::eTrue);
+ 
+         fgOutput->SetFrameTimeDelta(static_cast<float>(State::Instance().lastFGFrameTime));
+diff --git a/OptiScaler/inputs/FG/Streamline_Inputs_Sl1_Dx12.cpp b/OptiScaler/inputs/FG/Streamline_Inputs_Sl1_Dx12.cpp
+index 37acc83a..5c62b5c3 100644
+--- a/OptiScaler/inputs/FG/Streamline_Inputs_Sl1_Dx12.cpp
++++ b/OptiScaler/inputs/FG/Streamline_Inputs_Sl1_Dx12.cpp
+@@ -225,6 +225,7 @@ bool Sl1_Inputs_Dx12::applyConstants(const sl1::Constants& values, uint32_t fram
+     fgOutput->SetCameraData(reinterpret_cast<float*>(&data.cameraPos), reinterpret_cast<float*>(&data.cameraUp),
+                             reinterpret_cast<float*>(&data.cameraRight), reinterpret_cast<float*>(&data.cameraFwd));
+ 
++    fgOutput->SetClipMotion(&data.clipToPrevClip, &data.prevClipToClip);
+     fgOutput->SetReset(IsTrue(data.reset));
+     fgOutput->SetFrameTimeDelta(static_cast<float>(State::Instance().lastFGFrameTime));
+ 
