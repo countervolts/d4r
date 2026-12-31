@@ -52,14 +52,14 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         FOR(wv, 4) FOR(kt, 3) fb[wv][kt] = SM[(16u * wv + col) * 12u + cb / 4u + 4u * kt];
         FOR(m, MT) { const float4 b = bias(W_EBU_F + 64u * m); FOR(wv, 4) X[wv][m] = b; }
         FOR(br, 2) {
-            uint wd[2][3], wu[MT][2];
+            uint4 wd[2];
             float4 bd[2];
-            FOR(c, 2) { bd[c] = bias(W_EBD0_F + EBRANCH * br + 64u * c); FOR(kt, 3) wd[c][kt] = TA(RW, W_EWD0 + EBRANCH * br, 64u, c, kt); }
-            FOR(m, MT) FOR(c, 2) wu[m][c] = TA(RW, W_EWU0 + EBRANCH * br, 32u, m, c);
+            FOR(c, 2) { bd[c] = bias(W_EBD0_F + EBRANCH * br + 64u * c); wd[c] = T4(RW4, W_EWD0 + EBRANCH * br, c); }
+            const uint4 wu = T4(RW4, W_EWU0 + EBRANCH * br, 0u);
             FOR(wv, 4) {
                 uint h[2];
                 FOR(c, 2) h[c] = q8(act2(mma(wd[c][2], fb[wv][2], k32(bd[c], wd[c][0], fb[wv][0], wd[c][1], fb[wv][1]))));
-                FOR(m, MT) X[wv][m] = k32(X[wv][m], wu[m][0], h[0], wu[m][1], h[1]);
+                FOR(m, MT) X[wv][m] = k32(X[wv][m], wu[2u * m], h[0], wu[2u * m + 1u], h[1]);
             }
         }
         FOR(wv, 4) FOR(m, MT) x[wv][m] = q8(X[wv][m]);
@@ -78,11 +78,12 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const uint lt = inOff + uint(mirror(Y0 + int(col >> 2), hy) * hx + mirror(X0 + int(col & 3u), hx)) * 32u + cb;
         FOR(kt, CL / 16) lb[kt] = arena.Load(lt + (kt >> 1) * lplane + 16u * (kt & 1u));
         FOR(wv, 4) FOR(m, MT) sk[wv][m] = arena.Load(4u * win_at[wv] + skOff + cb + 16u * m);
-        uint w[4u * MT][CL / 16];
+        uint4 w[MT * uint(CL) / 16u];
         float4 a[4u * MT];
-        FOR(m, 4u * MT) { a[m] = bias(W_BE_F + 64u * m); FOR(kt, CL / 16) w[m][kt] = TA(RW, W_WE, CL, m, kt); }
+        FOR(n, 4u * MT) a[n] = bias(W_BE_F + 64u * n);
+        FOR(g, MT * uint(CL) / 16u) w[g] = T4(RW4, W_WE, g);
         FOR(m, 4u * MT) {
-            [unroll] for (uint kt = 0u; kt < CL / 16; kt += 2u) a[m] = k32(a[m], w[m][kt], lb[kt], w[m][kt + 1u], lb[kt + 1u]);
+            [unroll] for (uint kt = 0u; kt < CL / 16; kt += 2u) a[m] = k32(a[m], WORD(w, m * (uint(CL) / 16u) + kt), lb[kt], WORD(w, m * (uint(CL) / 16u) + kt + 1u), lb[kt + 1u]);
             SM[col * uint(C) + 4u * m + cb / 4u] = q8(a[m]);
         }
         WAVE_SYNC
@@ -104,14 +105,14 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     FOR(m, MT) { bo[m] = bias(W_BO_F + 64u * m); FOR(wv, 4) AT[wv][m] = mad(e4(x[wv][m]), g1, bo[m]); }
 #endif
     ROLLED(hd, NH) {
-        const uint hw = RW + HEAD * hd, hv = RW + HEADX * hd, hf = 4u * cb + 64u * col + HEAD * hd;
-        uint key[4][QKC], val[2][4], wk[QKC][MT], wv_[2][MT], o[4][2];
-        FOR(kt, MT) { FOR(d, QKC) wk[d][kt] = TA(hw, W_WQK0, C, d, kt); FOR(c, 2) wv_[c][kt] = TV(hv, kt, c); }
+        const uint hw = RW4 + HEAD * hd, hf = 4u * cb + 64u * col + HEAD * hd;
+        uint key[4][QKC], val[2][4], o[4][2];
+        const uint4 wk = T4(hw, W_WQK0, 0u), wv_ = T4(RW4 + HEADX * hd, W_WVT0, 0u);
         float4 pos[5];
         FOR(kt, 5) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + (kt == 4u ? 9u : kt * 4u) * 1024u)));
         FOR(n, 4) {
-            FOR(d, QKC) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[d][0], x[n][0], wk[d][1], x[n][1]));
-            FOR(c, 2) val[c][n] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), x[n][0], wv_[c][0], x[n][1], wv_[c][1]));
+            FOR(d, QKC) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[2u * d], x[n][0], wk[2u * d + 1u], x[n][1]));
+            FOR(c, 2) val[c][n] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), x[n][0], wv_[c], x[n][1], wv_[2u + c]));
         }
         FOR(wv, 4) {
             if (wv > 0u) WAVE_SYNC
@@ -132,9 +133,8 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             FOR(c, 2) o[wv][c] = q8(k32(k32(float4(0.0, 0.0, 0.0, 0.0), val[c][0], p[0], val[c][1], p[1]), val[c][2], p[2], val[c][3], p[3]));
         }
         WAVE_SYNC
-        uint wo[MT][2];
-        FOR(m, MT) FOR(c, 2) wo[m][c] = TA(hw, W_WO0, 32, m, c);
-        FOR(m, MT) FOR(wv, 4) AT[wv][m] = k32(AT[wv][m], wo[m][0], o[wv][0], wo[m][1], o[wv][1]);
+        const uint4 wo = T4(hw, W_WO0, 0u);
+        FOR(m, MT) FOR(wv, 4) AT[wv][m] = k32(AT[wv][m], wo[2u * m], o[wv][0], wo[2u * m + 1u], o[wv][1]);
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
@@ -144,15 +144,14 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         FOR(wv, 4) { x[wv][m] = q8(AT[wv][m] * f1); ML[wv][m] = mad(AT[wv][m], g2, b); }
     }
     ROLLED(bn, NB) {
-        const uint bw = RW + BRANCH * bn;
-        uint wd[2][MT], wu[MT][2];
+        const uint bw = RW4 + BRANCH * bn;
         float4 bd[2];
-        FOR(c, 2) { bd[c] = bias(BRANCH * bn + (W_BD0_F + 64u * c)); FOR(kt, MT) wd[c][kt] = TA(bw, W_WD0, C, c, kt); }
-        FOR(m, MT) FOR(c, 2) wu[m][c] = TA(bw, W_WU0, 32, m, c);
+        FOR(c, 2) bd[c] = bias(BRANCH * bn + (W_BD0_F + 64u * c));
+        const uint4 wd = T4(bw, W_WD0, 0u), wu = T4(bw, W_WU0, 0u);
         FOR(j, 4) {
             uint h[2];
-            FOR(c, 2) h[c] = q8(act2(k32(bd[c], wd[c][0], x[j][0], wd[c][1], x[j][1])));
-            FOR(m, MT) ML[j][m] = k32(ML[j][m], wu[m][0], h[0], wu[m][1], h[1]);
+            FOR(c, 2) h[c] = q8(act2(k32(bd[c], wd[2u * c], x[j][0], wd[2u * c + 1u], x[j][1])));
+            FOR(m, MT) ML[j][m] = k32(ML[j][m], wu[2u * m], h[0], wu[2u * m + 1u], h[1]);
         }
     }
 

@@ -19,6 +19,9 @@ RWByteAddressBuffer arena : register(u2);
 // ---------------------------------------------------------------- weights
 #define TA(rw, base, k, mt, kt) weights.Load((rw) + ((base) + 256u * ((mt) * (uint(k) / 16u) + (kt))))
 #define TV(rw, kt, nt) weights.Load((rw) + (W_WVT0 + 256u * ((kt) * 2u + (nt))))
+// The matrices of rr2_x.hlsl and rr2_w.hlsl, but for the guide's head: tiles four side by side (compile_rr_dxil.py woven, w64.hlsli RW4), in the
+// order above: [output][input], the values' projections [input][output]. The lane's words of the tiles 4g ... 4g + 3
+#define T4(rw, base, g) weights.Load4((rw) + ((base) + 1024u * (g)))
 float4 bias(uint at) { return asfloat(weights.Load4(4u * cb + at)); }
 
 // ---------------------------------------------------------------- the window (rr2_win.glsl)
