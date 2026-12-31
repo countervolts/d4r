@@ -109,24 +109,22 @@ internal static partial class ReleaseChecker
 
     private static HttpClient CreateClient(TimeSpan timeout, int maxConns)
     {
-        bool hasEnvProxy = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HTTPS_PROXY")) ||
-                           !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HTTP_PROXY")) ||
-                           !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ALL_PROXY"));
-        var handler = new SocketsHttpHandler
+        var client = new HttpClient(CreateHandler(maxConns)) { Timeout = timeout };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("d4r-installer-gui/1.0");
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        return client;
+    }
+
+    // Uses the proxy variables or else the Windows proxy settings (the default), as install.ps1's downloads do
+    internal static SocketsHttpHandler CreateHandler(int maxConns) =>
+        new()
         {
             ConnectTimeout = TimeSpan.FromSeconds(6),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             MaxConnectionsPerServer = maxConns,
             EnableMultipleHttp2Connections = true,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-            // Avoid slow Windows WPAD auto-proxy discovery unless a proxy env var is explicitly configured
-            UseProxy = hasEnvProxy
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
         };
-        var client = new HttpClient(handler) { Timeout = timeout };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("d4r-installer-gui/1.0");
-        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-        return client;
-    }
 
     private static readonly object ReleasesCacheLock = new();
 
