@@ -338,11 +338,16 @@ LEFTOVER = re.compile(r'\b(subgroup(?!s\b)\w+|nonuniformEXT|bitfieldExtract|bitf
 
 
 def lane_ops(s):
-    """the lane exchanges, ballots and shared variables of the T1 image passes (t1/_conv.py IMAGES11)"""
+    """the lane exchanges, ballots, shared variables and texture gathers of the T1 image passes (t1/_conv.py IMAGES11, WIN12)"""
     s = re.sub(r'\bsubgroupShuffleXor\s*\(', 'nvx_shuffle_xor(', s)
     s = re.sub(r'\bsubgroupBallot\s*\(', 'WaveActiveBallot(', s)
     s = re.sub(r'\bsubgroupInverseBallot\s*\(', 'nvx_inverse_ballot(', s)
     s = re.sub(r'\bline\b', 'line_', s)            # a word of HLSL's (geometry shaders)
+    s = re.sub(r'\btextureGather\(sampler2D\(nvx_tex\[nonuniformEXT\((\w+)\)\], nvx_smp\[nonuniformEXT\((\w+)\)\]\),\s*([^;]*), 0\);',
+               r'nvx_tex(\1).GatherRed(nvx_smp(\2), \3);', s)
+    s = re.sub(r'\btextureSize\(nvx_tex\[nonuniformEXT\((\w+)\)\], 0\)', r'nvx_tsize(\1)', s)
+    s = re.sub(r'\bbitfieldExtract\(([^,()]+), int\(([\w.]+)\), (\d+)\)',
+               lambda m: '(((%s) >> %s) & %du)' % (m.group(1), m.group(2), (1 << int(m.group(3))) - 1), s)
     return re.sub(r'^shared (\w+ \w+(?:\[[^\]]*\])?(?:, \w+(?:\[[^\]]*\])?)*;)', r'groupshared \1', s, flags=re.M)
 
 

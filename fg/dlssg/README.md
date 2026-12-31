@@ -29,7 +29,8 @@ nvngx_dlssg.dll - vkd3d-proton (cubin launches, d4r patch 0006) - nvxrt layer - 
   groups co-resident on RDNA3). Persistent grids were sized for 56 CUs; `NVXRT_CUS` (read from KFD) rescales them.
   `pipe_bcf_3107.py` gives 310.7's BlendCandidatesFused the xor shuffles of `pipe_bcf.py`.
   On RDNA4 with 310.9.16 also the image kernels Prev2CurrUnpackPull, OutputPull, OutputPushFine and
-  DownsampleRGBAndEstimateUIFused. `wave64-gfx12.txt`: kernels that run as wave64. A kernel with a `.fa.meta` has another
+  DownsampleRGBAndEstimateUIFused (on Windows the first three; `NVX_T1_WIN_IMAGES=0` when the kernel cache is built brings
+  back their plain translations). `wave64-gfx12.txt`: kernels that run as wave64. A kernel with a `.fa.meta` has another
   dispatch shape with fast accumulation: this cache needs the layer of the same version.
 - The vkd3d-proton fix (cubin launches end the render pass and re-emit state) is d4r's
   `patches/vkd3d-proton/0006-cubin-launch-state.patch`, so d4r's one `d3d12.dll` serves both.
@@ -84,6 +85,18 @@ d4r on RX 7700 XT (gfx1101), harness at 2560x1440, DLSS-G 310.7.0, fast mode, GP
 
 FG Lite (`--lite`, DLSS-G 310.9.16 from Streamline 2.14.16), same setup: 2x 2.86, 4x 3.83, 6x 4.81 ms per real
 frame (each further generated frame ~0.49 ms); Ghost of Tsushima 4x: 4.2-4.5 ms, 76-82 real fps. Details of each step: private/notes/dlssg-rdna3-opt.md (not published).
+
+On Windows (RX 9070 XT, the DXIL route, harness, DLSS-G 310.9.16 Full, normal mode, two frames in flight, medians, GPU ms per
+real frame), RDNA4's own Prev2CurrUnpackPull, OutputPull and OutputPushFine instead of their plain translations:
+
+| before -> after | 2x | 4x | 6x |
+|---|---|---|---|
+| 1706x960 -> 2560x1440 | 1.42 -> 1.34 (-5.5%) | 2.91 -> 2.74 (-6.1%) | 4.41 -> 4.11 (-6.8%) |
+| 1920x1080 -> 3840x2160 | 2.02 -> 1.89 (-6.1%) | 4.46 -> 4.13 (-7.5%) | - |
+
+Most of it is OutputPushFine (64 -> 12 us per generated frame): a tile without holes is done after one load. 2x is the first
+evaluate of a 4x run, because the GPU lowers its clock between the frames of a 2x run. The frames are the same bit for bit. Lite
+runs only Prev2CurrUnpackPull of the three (27 -> 19 us), too little to see in its frame time.
 
 On Windows (RX 7700 XT, AMD's driver 32.0.32031, the DXIL route, harness at 2560x1440 from 1280x720, DLSS-G 310.7.0 and Lite 310.9.16, fast
 mode; 3 interleaved rounds of 200 frames, two in flight, medians, GPU ms per real frame):

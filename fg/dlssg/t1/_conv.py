@@ -51,6 +51,9 @@ RADV11 = GFX11 and not WIN11 and os.environ.get('NVX_T1_SWEEP') != '0'
 IMAGES11 = RADV11 or WIN11 and os.environ.get('NVX_T1_WIN_IMAGES') != '0'
 # RDNA4: kernels, operand layouts and grids of its own, measured with RADV and with AMD's D3D12 driver on Windows
 RDNA4 = not GFX11
+# RDNA4 on Windows: three of its image passes (unpack_pull.py, output_pull.py, push_fine.py) on the D3D12 route as well, in
+# GLSL that glsl2hlsl.py converts (build_hlsl.py RDNA4_IMAGES). NVX_T1_WIN_IMAGES=0: their plain translations, the same frames.
+WIN12 = RDNA4 and sys.platform == 'win32' and os.environ.get('NVX_T1_WIN_IMAGES') != '0'
 
 
 # Distance between the rows of a WMMA operand in LDS. LDS has 32 banks of one 32-bit word: rows that lie a multiple of 8
