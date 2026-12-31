@@ -27,7 +27,7 @@ struct Params
 };
 ByteAddressBuffer p_buf : register(t0);
 Texture2D<float4> colorTex : register(t1);
-Texture2D<float4> histTex : register(t2);       SamplerState histS : register(s2);
+Texture2D<float16_t4> histTex : register(t2);   SamplerState histS : register(s2);    // (filtered in binary16, as an RTX card does)
 Texture2D<float2> hiresTex : register(t3);      SamplerState hiresS : register(s3);
 Texture2D<float4> motionTex : register(t4);
 Texture2D<float4> depthTex : register(t5);
@@ -35,13 +35,15 @@ RWTexture2D<float2> histOut : register(u6);
 RWTexture2D<half2> hiresOut : register(u7);
 #if OUTPUT_RGB10
 RWTexture2D<unorm float4> finalOut : register(u9);
+#define LAST_CODE 1023.0
 #else
 RWTexture2D<float4> finalOut : register(u9);
+#define LAST_CODE ((p.flags & 0x2000u) != 0u ? 255.0 : 0.0)        // (FrameFlagOutput8)
 #endif
 ByteAddressBuffer head_b : register(t10);
 StructuredBuffer<uint4> lut_e : register(t11);
-Texture2D<float4> histCgTex : register(t12);    SamplerState histCgS : register(s12);
-Texture2D<float4> histATex : register(t13);     SamplerState histAS : register(s13);
+Texture2D<float16_t4> histCgTex : register(t12); SamplerState histCgS : register(s12);
+Texture2D<float16_t4> histATex : register(t13);  SamplerState histAS : register(s13);
 RWTexture2D<float> histCgOut : register(u14);
 RWTexture2D<float> histAOut : register(u15);
 static Params p;
@@ -141,8 +143,7 @@ void taps(Kernel k, inout Sums f, uint r)
         const uint2 Ew = add16(mul16(uint2(db2, db2), e1w), lin);
         const half4 E = halves4(Ew);
         const uint y = tileC[ti + j].x;
-        const half4 w = exp2(E);         // (0 for -25 and less: testing that costs more than it saves)
-        const uint2 ww = uint2(pack2(w.xy), pack2(w.zw)), yw = both(halves(y).x);
+        const uint2 ww = pack16(exp2(wide(E))), yw = both(halves(y).x);
         f.y = add16(mul16(ww, yw), f.y); f.w = add16(f.w, ww);
         f.yMax = select(E >= f.eMax, y.xxxx, f.yMax); f.eMax = max(f.eMax, E);
     }
@@ -287,7 +288,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
     const float2 mv = motionTex.Load(int3(clampOrigin(mvAt, p.mvOrigin, p.mvMax), 0)).xy;
     const float2 q = mad(p.mvScale, mv + p.mvOffs, pc);                 // where this pixel was, in output pixels
-    const float2 huv = q * p.invOut;
+    const float2 huv = place21(q * p.invOut);
     float3 hc = float3(histTex.SampleLevel(histS, huv, 0.0).rg, histCgTex.SampleLevel(histCgS, huv, 0.0).r);
     float ha = histATex.SampleLevel(histAS, huv, 0.0).r, s1 = sig;
 
@@ -382,7 +383,10 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     const half2 hm = halves(hw.x), hd = half(1.0) + abs(hm);
     const half2 m = round16(float2(hm) * (1.0 / float2(hd))) * half(p.lutScale);
     const uint2 mi = uint2(clamp(float2(round(m)) + 8.0, 0.0, 15.0));
-    const uint fl = (lit > 0.8 ? 1024u : 0u) + ((sig < 0.25 && f343 < 0.25) ? 512u : 0u) + (p.alphaThr > f343 ? 256u : 0u);
+    // 256: the tables of a settled pixel. Its weight in the history is minAlpha, which the store cuts to just under alphaThr; rounded it
+    // would be alphaThr itself, and no pixel settled. 0x1000 (FrameFlagRoundHistory) leaves these tables out: they draw thin lines as dots
+    const bool settled = p.alphaThr > f343 && (p.flags & 0x1000u) == 0u;
+    const uint fl = (lit > 0.8 ? 1024u : 0u) + ((sig < 0.25 && f343 < 0.25) ? 512u : 0u) + (settled ? 256u : 0u);
     const uint4 le = lut_e[(((p.flags >> 8) & 15u) << 11) + fl + mi.x * 16u + mi.y];
     Kernel k;
     k.e0 = halves(le.x).x; k.e1 = halves(le.x).y; k.e2 = halves(le.y).x; k.slope = halves(le.y).y;
@@ -468,6 +472,6 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     [branch] if (all(pix < p.outSize))
     {
         const float3 ycc = MUL(MUL(float3(Nm, chroma), gain), 1.0 / p.expo);
-        finalOut[uint2(p.outOrigin + pix)] = float4(SUB(ADD(ycc.x, ycc.y), ycc.z), ADD(ycc.z, ycc.x), SUB(SUB(ycc.x, ycc.y), ycc.z), now4.a);
+        finalOut[uint2(p.outOrigin + pix)] = float4(outputCode(float3(SUB(ADD(ycc.x, ycc.y), ycc.z), ADD(ycc.z, ycc.x), SUB(SUB(ycc.x, ycc.y), ycc.z)), LAST_CODE), now4.a);
     }
 }

@@ -29,7 +29,8 @@ nvngx_dlssg.dll - vkd3d-proton (cubin launches, d4r patch 0006) - nvxrt layer - 
   groups co-resident on RDNA3). Persistent grids were sized for 56 CUs; `NVXRT_CUS` (read from KFD) rescales them.
   `pipe_bcf_3107.py` gives 310.7's BlendCandidatesFused the xor shuffles of `pipe_bcf.py`.
   On RDNA4 with 310.9.16 also the image kernels Prev2CurrUnpackPull, OutputPull, OutputPushFine and
-  DownsampleRGBAndEstimateUIFused. `wave64-gfx12.txt`: kernels that run as wave64. A kernel with a `.fa.meta` has another
+  DownsampleRGBAndEstimateUIFused (on Windows the first three; `NVX_T1_WIN_IMAGES=0` when the kernel cache is built brings
+  back their plain translations). `wave64-gfx12.txt`: kernels that run as wave64. A kernel with a `.fa.meta` has another
   dispatch shape with fast accumulation: this cache needs the layer of the same version.
 - The vkd3d-proton fix (cubin launches end the render pass and re-emit state) is d4r's
   `patches/vkd3d-proton/0006-cubin-launch-state.patch`, so d4r's one `d3d12.dll` serves both.
@@ -61,9 +62,27 @@ NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.
   it `_nvngx.dll_dlssg_host.dll`. `nvngx_dlssg.dll` only accepts callers whose path contains `nvngx.dll` (else
   `0xBAD00002`), and OptiScaler's load hook takes over any path containing `nvngx.dll` unless it contains `_nvngx.dll`.
   The host looks for `d4r.ini` and resolves relative `FG`/`Next` paths next to itself first, then in the game's
-  folder, so the folder can be copied between games unchanged. With OptiScaler's `FlipMeterFG_Dx12`, which calls NGX
+  folder, so the folder can be copied between games unchanged. Without `FG` it takes DLSS-G from `fg\dlssg` beside that
+  `d4r.ini`, before the game's own, and the compiler from `tools\models\bin`. On Windows `install.cmd -FramePacing driver`
+  sets the folder up for the full release, with `Next=none`, since OptiScaler hands DLSS SR and RR to the shim
+  ([docs/frame-generation.md](../../docs/frame-generation.md)). With OptiScaler's `FlipMeterFG_Dx12`, which calls NGX
   directly with `DLSSG.IsRecording = 1`, the host adapts its inputs (see `EvalFixup` in `host/dlssg_host.cpp`);
   `FlipMeterBridge=0` in `dlssg_host.ini` turns that off.
+- That output tells DLSS-G where the camera is, but not how it moved (`ClipToPrevClip` is always an identity). The host builds
+  the motion from the camera's place and axes in two frames in a row. Games may put anything into those fields, so the host first
+  checks them against the motion vectors, and uses them once they have explained a turn to the side, one up or down and a change
+  of place; `dlssg_host.log` says so. Generated frames of recorded Cyberpunk 2077 scenes came 0.1 to 0.8 dB closer to the real
+  ones, as close as with the game's own matrices. `CameraMotion=0` in `dlssg_host.ini` turns it off, `CameraMotion=2` skips the
+  check. The full Windows release's OptiScaler hands over the game's own matrices where it has them (patch 0010).
+- The HUD (Windows): the host creates DLSS-G's full model with its HUD model on
+  (`DLSSG.UserInterfaceRecompositionEnabled`) and gives it the HUD's coverage (`DLSSG.UIAlpha`), which a compute pass
+  works out from the game's pictures with and without the HUD, once per real frame (`host/hud_coverage.h`). It does so
+  after eight real frames in a row in which the pictures differed by a HUD: on less than half of the screen, and mostly as
+  in the frame before. After that more of it may change, and 1 % of the screen always. Until then, and again from the
+  first frame that fails the check, the coverage is 0 and the finished picture stands in for the one without the HUD:
+  DLSS-G starts anew, and shows a real frame instead of a generated one, whenever one of the two comes or goes. A game
+  that shows no such HUD for 300 real frames gets the model's frames without it. Not with Lite, `Exact`, FP16 pictures, or
+  where the game chose the HUD model itself. `KeepHud=0` in `dlssg_host.ini` turns it off, `KeepHud=2` skips the check.
 - A frame that cannot be generated is not shown as one: when DLSS-G refuses an evaluate, or one of its kernels did not run,
   the host writes 1 into the caller's `DLSSG.OutputDisableInterpolation` buffer and the real frame into the output. The
   next real frame starts DLSS-G's history anew, so it is shown without generated frames as well. Kernels that did not run
@@ -85,6 +104,18 @@ d4r on RX 7700 XT (gfx1101), harness at 2560x1440, DLSS-G 310.7.0, fast mode, GP
 FG Lite (`--lite`, DLSS-G 310.9.16 from Streamline 2.14.16), same setup: 2x 2.86, 4x 3.83, 6x 4.81 ms per real
 frame (each further generated frame ~0.49 ms); Ghost of Tsushima 4x: 4.2-4.5 ms, 76-82 real fps. Details of each step: private/notes/dlssg-rdna3-opt.md (not published).
 
+On Windows (RX 9070 XT, the DXIL route, harness, DLSS-G 310.9.16 Full, normal mode, two frames in flight, medians, GPU ms per
+real frame), RDNA4's own Prev2CurrUnpackPull, OutputPull and OutputPushFine instead of their plain translations:
+
+| before -> after | 2x | 4x | 6x |
+|---|---|---|---|
+| 1706x960 -> 2560x1440 | 1.42 -> 1.34 (-5.5%) | 2.91 -> 2.74 (-6.1%) | 4.41 -> 4.11 (-6.8%) |
+| 1920x1080 -> 3840x2160 | 2.02 -> 1.89 (-6.1%) | 4.46 -> 4.13 (-7.5%) | - |
+
+Most of it is OutputPushFine (64 -> 12 us per generated frame): a tile without holes is done after one load. 2x is the first
+evaluate of a 4x run, because the GPU lowers its clock between the frames of a 2x run. The frames are the same bit for bit. Lite
+runs only Prev2CurrUnpackPull of the three (27 -> 19 us), too little to see in its frame time.
+
 On Windows (RX 7700 XT, AMD's driver 32.0.32031, the DXIL route, harness at 2560x1440 from 1280x720, DLSS-G 310.7.0 and Lite 310.9.16, fast
 mode; 3 interleaved rounds of 200 frames, two in flight, medians, GPU ms per real frame):
 
@@ -99,6 +130,9 @@ groups on RDNA 3 (`GroupsFirst=0`), because every hand-off from D3D12 to the Vul
 The frames are the same bit for bit. Only BlendCandidatesFused of 310.7.0 still runs on Vulkan (AMD's D3D12 compiler has no fused
 multiply-add, and it needs one). When the GPU is idle between frames it lowers its clock
 (one frame in flight, 2 rounds): Full gains the same, Lite 4x goes from 4.02 to 3.87 ms, but Lite 2x from 3.02 to 3.19 ms.
+
+On Windows, RX 9070 XT (undervolted, memory overclocked), DLSS-G 310.9.16, same sizes, recorded game frames: Full 2x 1.41 ms, 4x 2.81 ms;
+Lite 2x 0.91 ms, 4x 1.20 ms per real frame.
 
 ## Build and test
 

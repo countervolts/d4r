@@ -39,9 +39,17 @@ RUNTIME = [os.path.join(HERE, 'rt.hlsl'), os.path.join(HERE, 'rt_smem.hlsli'), o
 
 # t1/pipe_packed.py's kernels hand images on in a layout of their own: as T1 kernels they convert together, or none of them
 # has HLSL and the Vulkan route runs all three. The plain translation of one beside the others would read the wrong layout.
-# The first is the mark of the set: no other T1 file replaces it (RDNA4 has T1 kernels of its own for the other two, which
-# keep the plain fallback).
+# The first is the mark of the set: no other T1 file replaces it (RDNA4 has T1 kernels of its own for the other two:
+# RDNA4_IMAGES).
 PACKED = ('76f335da_Kernel_BlendCandidatesFused', '6d656fea_Kernel_OutputPull', '940f071f_Kernel_OutputPushFine')
+
+# RDNA4's own T1 image passes that are faster here than their plain translation with rdna4_opt.py's changes, and the lanes of
+# a wave they run in (RX 9070 XT, 310.9.16 Full at 1440p, us per generated frame at 4x: 940f071f 64 -> 12, 7185c71d 17 -> 13,
+# 6d656fea 139 -> 136). 7947c805's T1 kernel is slower than its plain translation and keeps the fallback. Not taken from RDNA 3:
+# its motion splat (slower here) and its packed images (0.9% of the frame, these three 6%).
+RDNA4_IMAGES = {'940f071f_Kernel_OutputPushFine': 64, '7185c71d_Kernel_Prev2CurrUnpackPull': 64, '6d656fea_Kernel_OutputPull': 64}
+if not RDNA4_OPT or os.environ.get('NVX_T1_WIN_IMAGES') == '0':
+    RDNA4_IMAGES = {}
 
 
 def plain_translation(directory, entry, variant):
@@ -110,9 +118,13 @@ def main():
             # (t1_apply.py writes a T1 kernel's texture-unit variant without the t1 in its name)
             t1 = 't1' in parts or os.path.exists(os.path.join(d, entry + '.t1.comp'))
             packed = packed_set and name.startswith(PACKED)
+            lanes4 = RDNA4_IMAGES.get(name) if gfx12 and t1 else None
             try:
-                text, flags, modes = glsl2hlsl.convert(open(f, encoding='utf-8').read(), lanes=gfx11 and t1)
+                text, flags, modes = glsl2hlsl.convert(open(f, encoding='utf-8').read(), lanes=bool((gfx11 or lanes4) and t1))
+                if lanes4:
+                    text = '#undef NVX_WAVE\n#define NVX_WAVE %d\n%s' % (lanes4, text)
             except glsl2hlsl.Err as e:
+                lanes4 = None
                 plain = plain_translation(d, entry, variant) if 't1' in parts and not packed else None
                 packed_failed |= packed
                 try:
@@ -132,7 +144,8 @@ def main():
                 flags = flags + ['-DNVX_OFF32'] + (['-DNVX_AGS_F16'] if gfx12 else [])
             source = '// dxc: %s\n%s' % (' '.join(flags), text)
             if gfx12 and RDNA4_OPT:
-                optimized, missed = rdna4_opt.apply(name, source, FAST)
+                # (its changes are for the plain translation, not for a pass of RDNA4_IMAGES)
+                optimized, missed = (source, None) if lanes4 else rdna4_opt.apply(name, source, FAST)
                 if missed:
                     opt_missed.append('%s: %s' % (name, missed))
                 elif optimized != source:

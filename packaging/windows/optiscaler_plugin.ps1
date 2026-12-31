@@ -302,10 +302,10 @@ function Set-RecordedKey($Lines, $Rows, [string]$Ini, [string]$Name, [string]$Va
 }
 
 # --- install ----------------------------------------------------------------------------------------------------------
-# d4r\plugin.settings, the one table of d4r's keys: When (need, default, fg, native, linux), Name (Section.Key), Value
+# d4r\plugin.settings, the one table of d4r's keys: When (need, default, fg, native, driver, linux), Name (Section.Key), Value
 function Read-PluginTable([string]$Runtime) {
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $Runtime 'plugin.settings'))) {
-        if ($line -match '^\s*(need|default|fg|native|linux)\s+([^=\s]+)\s*=\s*(.*?)\s*$') { [pscustomobject]@{ When = $Matches[1]; Name = $Matches[2]; Value = $Matches[3] } }
+        if ($line -match '^\s*(need|default|fg|native|driver|linux)\s+([^=\s]+)\s*=\s*(.*?)\s*$') { [pscustomobject]@{ When = $Matches[1]; Name = $Matches[2]; Value = $Matches[3] } }
     }
 }
 function Stop-NoOptiScaler([string]$Why) {
@@ -415,10 +415,10 @@ function Copy-Plugin([string]$Package, [string]$Plugins, $List) {
     Write-Host $(if ($copied) { "Installed: $Plugins\d4r.asi and $target ($copied of $($names.Count) files new or changed)" } else { "$Plugins\d4r.asi and $target are up to date." })
 }
 # d4r's keys in OptiScaler.ini (GROUP: base, or after frame generation was set up fg, or native
-# for a game with its own DLSS-G), with one backup and the record
+# for a game with its own DLSS-G, or driver where AMD's driver times its frames), with one backup and the record
 function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
     $lines = Read-Ini $Ini; $rows = Read-Record $Runtime
-    $before = $lines -join "`n"; $set = @(); $recorded = $rows.Count
+    $before = $lines -join "`n"; $set = @(); $recorded = $rows.Count; $taken = $false
     $table = @(Read-PluginTable $Runtime)
     if ($Group -eq 'base') {
         # From a d4r proxy install, or an ASI install from before the Plugin API: NvngxPath's route to d4r goes, "dlss",
@@ -452,8 +452,11 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
         $wanted = @($table | Where-Object { $_.When -in 'need', 'default' })
     } else {
         $native = @($table | Where-Object { $_.When -eq 'native' })
-        $wanted = @($table | Where-Object { $_.When -eq 'fg' -and ($Group -eq 'fg' -or $_.Name -notin $native.Name) })
-        if ($Group -eq 'native') { $wanted += $native }
+        $wanted = @($table | Where-Object { $_.When -eq 'fg' })
+        foreach ($when in @{ fg = @(); native = @('native'); driver = 'native', 'driver' }[$Group]) {
+            $over = @($table | Where-Object { $_.When -eq $when })
+            $wanted = @($wanted | Where-Object { $_.Name -notin $over.Name }) + $over
+        }
         $route = @($wanted | Where-Object { $_.Name -in 'FrameGen.FGInput', 'FrameGen.FGOutput' })
         $there = -not ($route | Where-Object { -not (Holds (Get-Key $lines $_.Name) $_.Value) })
         $picked = @($route | Where-Object { $row = Find-Row $rows $Ini $_.Name; -not (Holds (Get-Key $lines $_.Name) $(if ($row) { $row[3] } else { 'nofg' })) })
@@ -462,7 +465,7 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
             $wanted = @($wanted | Where-Object { $_.Name -eq 'FrameGen.FGNvngxReplacement' })
             if (-not $there) {
                 Write-Host 'OptiScaler.ini already has a frame generation choice, so it stays. To use d4r''s DLSS Frame Generation: in OptiScaler''s'
-                Write-Host "  menu (Insert) pick the FG $(if ($Group -eq 'native') { 'input "DLSSG via Nvngx"' } else { 'output DLSSG' }) and `"d4r`" as the FG Nvngx replacement, save the INI and restart the game."
+                Write-Host "  menu (Insert) pick the FG $(switch ($Group) { native { 'input "DLSSG via Nvngx"' } driver { 'input "DLSSG via Streamline", the FG output "Flip Meter"' } default { 'output DLSSG' } }) and `"d4r`" as the FG Nvngx replacement, save the INI and restart the game."
             }
         } else {
             # what only the other route has goes back to the value from before
@@ -478,7 +481,12 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
     }
     foreach ($want in $wanted) {
         $value = Get-Key $lines $want.Name
-        if ($value -eq $want.Value) { continue }
+        if ($value -eq $want.Value) {
+            # the driver's route, picked in OptiScaler's menu since: d4r's from here on, so -FramePacing normal goes back from it
+            $row = $(if ($Group -eq 'driver') { Find-Row $rows $Ini $want.Name })
+            if ($row -and $row[3] -ne $value) { $row[3] = $value; $taken = $true }
+            continue
+        }
         $free = (Is-Auto $value) -or $want.When -eq 'need' -or ($want.Name -in 'FrameGen.FGInput', 'FrameGen.FGOutput' -and $value -eq 'nofg')
         # set by d4r before: the user's when changed since (OptiScaler saves an FGNvngxReplacement it does not use as auto)
         $row = $(if ($Group -ne 'base' -and $want.Name -ne 'FrameGen.FGNvngxReplacement') { Find-Row $rows $Ini $want.Name })
@@ -491,7 +499,7 @@ function Set-PluginKeys([string]$Ini, [string]$Runtime, [string]$Group) {
         Set-RecordedKey $lines $rows $Ini $want.Name $want.Value $value
         $set += "[$section] $key=$($want.Value)"
     }
-    if ($rows.Count -lt $recorded) { Write-Record $Runtime $rows }
+    if ($taken -or $rows.Count -lt $recorded) { Write-Record $Runtime $rows }
     if (($lines -join "`n") -ceq $before) { Write-Host "OptiScaler.ini: nothing to change$(if ($Group -ne 'base') { ' for frame generation' })."; return }
     $backup = "$Ini.d4r-backup.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     for ($i = 1; Is-File $backup; $i++) { $backup = "$($backup -replace '-\d$', '')-$i" }

@@ -63,7 +63,7 @@ _F_O3_STAGES = frozenset((
 WAVE64_STAGES = {**{s: 'rr2_x.hlsl' for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1', 'dec1_0', 'dec1_1')},
                  **{s: 'rr2_d.hlsl' for s in ('enc3', 'enc4', 'enc5', 'dec4_0', 'dec4_1', 'dec3_0', 'dec3_1')},
                  **{s: 'rr2_w.hlsl' for s in ('enc0', 'dec0_0', 'dec0_1')}}
-WAVE64_HEADERS = ('w64.hlsli', 'rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli', 'rows64.hlsli')
+WAVE64_HEADERS = ('w64.hlsli', 'rtx_texture.hlsli', 'rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli', 'rows64.hlsli')
 
 
 def compile_wave64(source, output, compiler, name, defs=(), include=None):
@@ -425,6 +425,8 @@ def build_f(model, output, lines, compiler):
     # the bindings that rr2_post64.hlsl and rr2_down64.hlsl are written for
     native_output={s for s,b in (('post',['24,32,40,48,56,64,72','96:rgba16f,120:rgb10_a2','16,256,264']),
                                  ('down',['-','40:rgba16f,56:r16f','72,168,176'])) if wave64 and s in stages and stages[s][6:9]==b}
+    if 'post' in native_output and (model/stages['post'][4]).stat().st_size!=513*16:   # its table of the history's filter
+        native_output.remove('post')
     # and with a particle layer (-DLAYER=1), whose opacity and motion of its own only the translated program reads (downp_layer.dxil)
     native_layer=native_output=={'post','down'} and stages.get('downp',[])[6:9]==[
         '80,208,224,240,256,272,320,328,336,352,368','40:rgba16f,56:r16f,264:rgba16f,280:rgba16f,376:r16f','72,168,176']

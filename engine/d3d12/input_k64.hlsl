@@ -26,12 +26,12 @@ struct Params
 };
 ByteAddressBuffer p_buf : register(t0);
 Texture2D<float4> colorTex : register(t1);
-Texture2D<float4> histTex : register(t2);       SamplerState histS : register(s2);
+Texture2D<float16_t4> histTex : register(t2);   SamplerState histS : register(s2);    // (filtered in binary16, as an RTX card does)
 Texture2D<float4> motionTex : register(t3);
 Texture2D<float4> depthTex : register(t4);
-Texture2D<float4> featTex : register(t5);       SamplerState featS : register(s5);
+Texture2D<float16_t4> featTex : register(t5);   SamplerState featS : register(s5);
 RWStructuredBuffer<uint2> tokens : register(u6);
-Texture2D<float4> histCgTex : register(t7);     SamplerState histCgS : register(s7);
+Texture2D<float16_t4> histCgTex : register(t7); SamplerState histCgS : register(s7);
 static Params p;
 
 groupshared float4 tileC[ROW * ROW];     // exposed Y, Co, Cg and the weight in the average
@@ -127,9 +127,9 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 
     // ------------------------------------------------------------ the history's colour there, and the previous token feature at one of them
     float3 h[4];
-    { [unroll] for (uint j = 0; j < 4; ++j) { const float2 uv = q[j] * p.invHist; h[j] = float3(histTex.SampleLevel(histS, uv, 0.0).rg, histCgTex.SampleLevel(histCgS, uv, 0.0).r); } }
+    { [unroll] for (uint j = 0; j < 4; ++j) { const float2 uv = place21(q[j] * p.invHist); h[j] = float3(histTex.SampleLevel(histS, uv, 0.0).rg, histCgTex.SampleLevel(histCgS, uv, 0.0).r); } }
     const float2 dqr = sub.y != 0u ? (sub.x != 0u ? dq[2] : dq[0]) : (sub.x != 0u ? dq[3] : dq[1]);
-    const float4 seen = featTex.SampleLevel(featS, ADD((float2(tok) + 0.5) * 4.0, dqr) * p.tok2uv, 0.0);
+    const float4 seen = featTex.SampleLevel(featS, place21(ADD((float2(tok) + 0.5) * 4.0, dqr) * p.tok2uv), 0.0);
 
     // ------------------------------------------------------------ 3. the 3 x 3 texels around the sub-block's centre
     const float4 c0 = nearest(float4(X + 1.0, 0.0, 0.0), float4(p.out2rnd, 0.0, 0.0), float4(p.rndOffs, 0.0, 0.0));

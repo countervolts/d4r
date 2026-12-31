@@ -198,7 +198,7 @@ void main() {
 }
 '''
 
-# The same without shared memory blocks, for glsl2hlsl.py (_conv.py IMAGES11 on Windows): the bytes of a row word in arrays of
+# The same without shared memory blocks, for glsl2hlsl.py (_conv.py IMAGES11, WIN12 on Windows): the bytes of a row word in arrays of
 # their own
 ARRAYS = 'shared uint nvx_row0[20], nvx_row1[20], nvx_row2[20];\nshared vec4 nvx_l4[16];\n'
 AS_ARRAYS = [
@@ -215,7 +215,7 @@ def build(src):
     head, sep, _ = src.partition('\nvoid main() {')
     if not sep or 'shared uint smem[980];\n' not in head:     # (_conv.py)
         return None
-    if _conv.IMAGES11 and not _conv.RADV11:
+    if _conv.WIN12 or _conv.IMAGES11 and not _conv.RADV11:
         body = BODY
         for a, b in AS_ARRAYS:
             assert body.count(a) == 1

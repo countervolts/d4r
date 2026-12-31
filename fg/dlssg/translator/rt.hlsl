@@ -743,5 +743,6 @@ bool nvx_inverse_ballot(uint4 m) { uint l = WaveGetLaneIndex(); return ((m[l >> 
 NVX_CLUSTERED(add, +, float)
 NVX_CLUSTERED(add, +, float4)
 NVX_CLUSTERED(or, |, uint)
+NVX_CLUSTERED(or, |, uint2)
 #define nvx_shfl_bfly_k nvx_shfl_bfly
 #define nvx_shfl_up_k nvx_shfl_up

@@ -12,7 +12,9 @@ struct PostParams {
     int2 mvSize;
     float2 mvScale, mvOffs;
     float sigma;
+    float2 rcpHi;       // 1 / hiSize as an RTX card has it (rtx_rcp.h)
     int2 mvOrigin;      // of the motion's rectangle in the game's texture
+    uint historyUp;     // added to the history's bits as it is stored: 0, or half a step of binary16 (0x1000), which rounds it
 };
 #ifndef DISPLAY_MV
 #define DISPLAY_MV 1
@@ -42,14 +44,14 @@ globallycoherent RWByteAddressBuffer texels : register(u2);
 #else
 ByteAddressBuffer texels : register(t2);
 #endif
-Texture2D<float4> histTex : register(t5);
+Texture2D<float16_t4> histTex : register(t5);
 Texture2D<float4> mvATex : register(t6);
 Texture2D<float4> mvBTex : register(t7);
-Texture2D<float4> mvCTex : register(t8);
+Texture2D<float16_t4> mvCTex : register(t8);
 Texture2D<float4> motionTex : register(t12);
 SamplerState histSampler : register(s5);
 SamplerState mvCSampler : register(s8);
-RWTexture2D<float4> histOut : register(u9);     // rgba16f: the driver's store truncates, as NVIDIA's
+RWTexture2D<float4> histOut : register(u9);     // rgba16f: the driver's store truncates, as NVIDIA's (PostParams.historyUp rounds)
 RWTexture2D<float4> halfOut : register(u10);    // rgb10a2, NVIDIA's format, or rgba32f (runtime_m_d3d12.cpp)
 #if ROWS_FLOW       // in turns with the downsample, without a barrier
 globallycoherent
@@ -77,15 +79,12 @@ static const float PACK = 1.0;
 #else
 static const float PACK = 0.4081632490158081;
 #endif
-float3 fetchHistory(float x, float y) { return histTex.SampleLevel(histSampler, float2(x, y), 0.0).rgb; }
+float3 fetchHistory(float x, float y) { return float3(histTex.SampleLevel(histSampler, float2(x, y), 0.0).rgb); }
 #if LDR
 float2 compress2(float2 v) { return v; }
 #else
 float2 compress2(float2 v) { return MUL(MUL(log2(max(mad(v, 100.0, 1.0), 1e-4)), 0.30103), 0.36); }
 #endif
-
-// the place that NVIDIA's texture unit takes of a coordinate (post_m64.hlsl)
-float2 place21(float2 uv) { return floor(uv * 2097152.0) * (1.0 / 2097152.0); }
 
 // the previous result at q (pixels), five bilinear taps of a Catmull-Rom filter
 float3 history(float2 q, float2 inv)
@@ -111,10 +110,11 @@ Motion motionAt(int2 pix, float2 pos)
 {
     const int3 near = int3(int2(floor(pos)), 0);
     Motion v;
-    v.a = mvATex.Load(near).xy; v.b = mvBTex.Load(near).xy; v.c = mvCTex.SampleLevel(mvCSampler, pos * p.invRnd, 0.0).xy;
+    v.a = mvATex.Load(near).xy; v.b = mvBTex.Load(near).xy; v.c = float2(mvCTex.SampleLevel(mvCSampler, place21(pos * p.invRnd), 0.0).xy);
     [branch] if (DISPLAY_MV && p.mvSize.x > 0)
     {
-        const int2 t = int2(MUL(float2(pix) + 0.5, 1.0 / float2(p.hiSize)) * float2(p.mvSize));
+        // (for every third pixel of 3 / 2 the output's size a whole number: a last place less is the texel before)
+        const int2 t = int2(MUL(float2(pix) + 0.5, p.rcpHi) * float2(p.mvSize));
         v.a = motionTex.Load(int3(p.mvOrigin + clamp(t, 0, p.mvSize - 1), 0)).xy; v.b = v.a; v.c = v.a;
     }
     return v;
@@ -224,10 +224,10 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         {
             const uint k = k0 + (j * TILE_W + i);
             const uint2 t0 = TA[k], t1 = TB[k], t2 = TC[k];
-            // the exponent (dx dx) xx + (dy dy) yy + (dx dy) xy of both rows, every operation rounded
+            // the exponent (dx dx) xx + (dy dy) yy + (dx dy) xy of both rows, each sum with its product unrounded
             const uint xx = low(mulr16(uint2(mul16(uint2(dx[i], 0u), uint2(dx[i], 0u)).x, 0u), uint2(t2.y >> 16, 0u)).x);
-            const uint2 q = mulr16(mul16(uint2(dy[j], dx[i]), uint2(dy[j], dy[j])), uint2(low(t2.x), low(t2.y)));
-            const uint ex = add16(add16(uint2(xx, 0u), uint2(q.x, 0u)), uint2(q.y, 0u)).x;
+            const uint2 q = mulr16(uint2(dy[j], dx[i]), uint2(dy[j], dy[j]));
+            const uint ex = add16(mul16(uint2(q.y, 0u), uint2(low(t2.y), 0u)), add16(mul16(uint2(q.x, 0u), uint2(low(t2.x), 0u)), uint2(xx, 0u))).x;
             const float2 f = f32(uint2(ex, 0u)).xy, w = float2(exp2(f.x), exp2(f.y));
             W[0] = ADD(W[0], w.x); W[1] = ADD(W[1], w.y);
             // the weighted sums of the texel's pairs (one half is not used)
@@ -241,8 +241,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         // them; the registers decide how many waves share a SIMD, and they wait for memory most of the time)
         [branch] if (opaqueZero != 0u) histOut[gid] = asfloat(uint4(s0[0] + s0[1], s1[0] + s1[1] + s2)) + W[0] + W[1];
     }
-    const float2 size = float2(p.hiSize), about = 1.0 / size;
-    const float2 invSize = mad(about, mad(-size, about, 1.0), about);       // (the card's own 1 / 3840 is a last place short)
+    const float2 invSize = p.rcpHi;
     const float edge = (p.flags & 1u) != 0u ? -1.0 : 0.49999;       // (a reset: everywhere)
     float3 h1[2], h2[2];
     float2 q2[2], b12[2];
@@ -338,7 +337,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         const int2 pix = int2(gid.x, y0 + int(r));
         [branch] if (keep[r])
         {
-            histOut[pix] = float4(compress(outA[r]), 0.0);
+            histOut[pix] = float4(asfloat(asuint(compress(outA[r])) + p.historyUp), 0.0);
             packedOut.Store(4u * (rowAt + r * width + uint(pix.x)), (u.b & 0xFFC00000u) | ((u.g << 11) | (u.r >> 21)));
         }
     }
@@ -359,7 +358,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         const float a = left ? sum.r : sum.b, sent = left ? sum.b : sum.r, got = QuadReadAcrossX(sent), green = QuadReadAcrossX(sum.g);
         float2 both = float2(ADD(a, got), ADD(sum.g, green));
         [branch] if (edgeBlock) { if (!two) both = left ? sum.rg : float2(got, 0.0); }
-        const float2 code = floor(ADD(saturate(MUL(compress2(both * scale), PACK)) * 1023.0, 0.5));
+        const float2 code = CODE10(saturate(MUL(compress2(both * scale), PACK)), 1.0);
         const float blue = QuadReadAcrossX(code.x);
         [branch] if (left && kept)
         {

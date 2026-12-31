@@ -272,14 +272,14 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             }
         }
     }
-    // ------------------------------------------------------------ norm 2; the residual stream then scaled as the activation
+    // ------------------------------------------------------------ norm 2, and the bias of what the MLP adds to
     {
         float4 gain[NT], off[NT];
         FOR(n, NT) { gain[n] = vec(17u * UC + 16u * n); off[n] = vec(18u * UC + 16u * n); }
         FOR(w, 4)
         {
             const float r = norm(RES[w]);
-            FOR(n, NT) { H1[w][n] = normed(RES[w][n], r, gain[n]); RES[w][n] = ACT_SCALE * RES[w][n] + ACT_SCALE * off[n]; }
+            FOR(n, NT) { H1[w][n] = normed(RES[w][n], r, gain[n]); RES[w][n] += off[n]; }
         }
     }
     // ------------------------------------------------------------ the MLP, 32 hidden channels at a time: into them for the four
@@ -322,7 +322,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane
     FOR(w, 4) FOR(n, NT)
     {
-        const uint2 v = h4(RES[w][n] * (1.0 / ACT_SCALE));
+        const uint2 v = h4(RES[w][n]);
         const uint o = (BYR(w) * 8u + BXR(w)) * (UC / 2u) + 8u * n + (cb >> 1);
         HO[o] = v.x; HO[o + 1u] = v.y;
     }
@@ -333,7 +333,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const float K = 1.442695;
 #define HEAD(c) f16tof32(HO[lane * (UC / 2u) + (c) / 2u] >> (16u * ((c) & 1u)))
         // (../l_head.glsl: gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9)
-        const float3 gates = 1.0 / (exp2(float3(HEAD(0u), HEAD(1u), HEAD(12u)) * -K) + 1.0), m = float3(HEAD(13u), HEAD(16u), HEAD(17u));
+        const float3 gates = r16(1.0 / (exp2(float4(HEAD(0u), HEAD(1u), HEAD(12u), 0.0) * -K) + 1.0)).xyz, m = float3(HEAD(13u), HEAD(16u), HEAD(17u));
         const float3 ex = exp2((m - max(max(m.x, m.y), m.z)) * K);
         const float2 mix2 = ex.xy * (1.0 / (ex.x + ex.y + ex.z)), dev = rsqrt(exp2(float2(HEAD(20u), HEAD(21u)) * -K) + 1.0);
         const float rho01 = 1.0 / (exp2(HEAD(24u) * (d.rho * -2.0 * K)) + 1.0);
@@ -341,7 +341,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         [branch] if (pix.x >= 0 && pix.y >= 0 && pix.x < d.size.x && pix.y < d.size.y)
         {
             STORE_HEAD(pix, gates, mix2, dev, rho01)
-            featOut[pix] = feature;
+            featOut[pix] = SNORM8(feature);
         }
     }
 #else
@@ -349,7 +349,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     FOR(w, 4)
     {
         uint y[NT];
-        FOR(n, NT) y[n] = q8sat(RES[w][n] * (1.0 / ACT_SCALE));
+        FOR(n, NT) y[n] = q8sat(RES[w][n]);
         [branch] if (whole) { FOR(n, NT) out0.Store(at[w] + 16u * n, y[n]); }     // (a token in the picture is not mirrored)
         else
         {
@@ -378,7 +378,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
         const uint o = uint(ym * W2 + xm) * UXC + cb;
         uint z[LT];
-        FOR(u, LT) z[u] = q8(clamp(y[u], -6.2831855, 6.2831855));     // NVIDIA's encoders clamp the merged tokens
+        FOR(u, LT) z[u] = q8(clamp(y[u], -6.28125, 6.28125));     // encoders clamp the merged tokens
         [branch] if (whole) { FOR(u, LT) out1.Store(o + 16u * u, z[u]); }
         else
         {

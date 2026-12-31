@@ -179,9 +179,10 @@ static int write_protected(void *at, const void *value, size_t size)
 }
 
 /* Points MODULE's export NAME at WRAPPER; returns the original address (NULL if not exported, a forwarder - then
- * the target module's export is the one to patch - or not patched). */
+ * the target module's export is the one to patch - or not patched). REAL, a function pointer, gets it before the export
+ * changes: another thread can look the export up and call WRAPPER at once. */
 static int g_forwarder;
-static void *patch_export(HMODULE module, const char *name, void *wrapper)
+static void *patch_export(HMODULE module, const char *name, void *wrapper, void *real)
 {
     g_forwarder = 0;
     IMAGE_NT_HEADERS64 *nt = nt_headers(module);
@@ -208,7 +209,11 @@ static void *patch_export(HMODULE module, const char *name, void *wrapper)
         if (!stub)
             return NULL;
         DWORD rva = (DWORD)(stub - base);
-        return write_protected(slot, &rva, sizeof(rva)) ? original : NULL;
+        memcpy(real, &original, sizeof(original));
+        if (write_protected(slot, &rva, sizeof(rva)))
+            return original;
+        memset(real, 0, sizeof(original));
+        return NULL;
     }
     return NULL;
 }
@@ -352,23 +357,18 @@ static int hook_vulkan(int n, const wchar_t *dll, void *gipa_w, void *props_w, v
     HMODULE module = LoadLibraryW(dll);
     if (!module)
         return 0;
-    void *gipa = patch_export(module, "vkGetInstanceProcAddr", gipa_w);
+    void *gipa = patch_export(module, "vkGetInstanceProcAddr", gipa_w, &g_vk[n].gipa);
     if (!gipa) {
         logf_(g_forwarder ? "%ls: forwards to winevulkan.dll" : "%ls: vkGetInstanceProcAddr not patched", dll);
         return 0;
     }
-    g_vk[n].gipa = (gipa_fn)gipa;
     patch_imports(gipa, gipa_w);
-    void *p = patch_export(module, "vkGetPhysicalDeviceProperties", props_w);
-    if (p) {
-        g_vk[n].props = (props_fn)p;
+    void *p = patch_export(module, "vkGetPhysicalDeviceProperties", props_w, &g_vk[n].props);
+    if (p)
         patch_imports(p, props_w);
-    }
-    p = patch_export(module, "vkGetPhysicalDeviceProperties2", props2_w);
-    if (p) {
-        g_vk[n].props2 = (props_fn)p;
+    p = patch_export(module, "vkGetPhysicalDeviceProperties2", props2_w, &g_vk[n].props2);
+    if (p)
         patch_imports(p, props2_w);
-    }
     logf_("%ls: Vulkan GPU identity wrapped", dll);
     return 1;
 }
@@ -561,10 +561,8 @@ static void setup(void)
     ensure_ngx_core();
 
     HMODULE user32 = LoadLibraryW(L"user32.dll");
-    real_EnumDisplayDevicesA = (EnumDisplayDevicesA_fn)patch_export(user32, "EnumDisplayDevicesA",
-                                                                    (void *)wrap_EnumDisplayDevicesA);
-    real_EnumDisplayDevicesW = (EnumDisplayDevicesW_fn)patch_export(user32, "EnumDisplayDevicesW",
-                                                                    (void *)wrap_EnumDisplayDevicesW);
+    patch_export(user32, "EnumDisplayDevicesA", (void *)wrap_EnumDisplayDevicesA, &real_EnumDisplayDevicesA);
+    patch_export(user32, "EnumDisplayDevicesW", (void *)wrap_EnumDisplayDevicesW, &real_EnumDisplayDevicesW);
     if (real_EnumDisplayDevicesA)
         patch_imports((void *)real_EnumDisplayDevicesA, (void *)wrap_EnumDisplayDevicesA);
     if (real_EnumDisplayDevicesW)

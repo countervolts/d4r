@@ -1185,6 +1185,19 @@ static void engine_dx_hip_network(void* owner, ID3D12CommandQueue* queue)
 
 #endif
 
+// [DLSS] RoundHistory: K, M and L as if the picture that they keep for the next frame were rounded to the nearest binary16. NVIDIA's
+// store, and so the default, cuts toward zero: M and L lose a little light every frame, and K draws thin lines as rows of dots
+// (FrameSettings::roundHistory). The stages for RDNA 4 have it, exact and fast. Read every frame: the menu and a reload of
+// d4r.ini switch it in the game. PreferAccuracy keeps NVIDIA's way.
+static bool round_history()
+{
+    const bool on = env_uint("D4R_ENGINE_ROUND_HISTORY", 0) != 0 && env_uint("D4R_PREFER_ACCURACY", 0) == 0;
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(on) != on)
+        logf("engine backend (D3D12): RoundHistory %s", on ? "on (models built before this version ignore it)" : "off");
+    return on;
+}
+
 // Preset M on the native D3D12 engine (engine/d3d12/runtime_m_d3d12.h). NGX measures the exposure for this preset, so
 // the exposure flags and texture are ignored, as on the Vulkan engine (engine_evaluate_m).
 
@@ -1268,6 +1281,7 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
     s.reset = p.reset != 0 || feature.engineDx == nullptr || feature.engineHistoryLost;
     s.depthInverted = (feature.flags & 0x8) != 0;
     s.quality = feature.quality;
+    s.roundHistory = model->has64Lanes() && round_history();
 #ifdef D4R_ENGINE_D3DHIP
     // the HIP network's code objects are built for one render size: a different one starts a new engine at its size
     if (feature.engineDx != nullptr && feature.engineDx->hip &&
@@ -1907,6 +1921,7 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         jittered_motion_offset(feature, p, feature.engineJitter, game.settings.motionOffset);
         game.settings.quality = feature.quality;
         game.settings.unitExposure = gameExposure && exposure == nullptr;
+        game.settings.roundHistory = round_history();
     }
     try
     {

@@ -50,7 +50,7 @@ Install
    The DLLs and models are kept in %LOCALAPPDATA%\d4r, so installing d4r in the next game takes seconds.
    Failed builds keep their logs in %LOCALAPPDATA%\d4r\model-builds. Options: install.cmd -Yes accepts
    every question, -NoEngine only installs the DLLs, -EngineOnly only builds the models, -RebuildEngine
-   builds them again.
+   builds them again, -NoFrameGeneration leaves frame generation as it is, -FramePacing is explained below.
 3. Optional: double-click d4r\d4r-check.cmd to check the install.
 4. Start the game and choose DLSS (and DLSS Ray Reconstruction) in its graphics settings.
 
@@ -75,6 +75,21 @@ d4r\d4r.ini holds d4r's settings for this game (each game has its own copy):
   OptiScaler's own settings; [Libraries] NvngxPath=d4r\nvngx.dll selects d4r's shim and must stay.
 
 
+DLSS Frame Generation
+---------------------
+On RDNA3 and RDNA4 install.cmd also sets up NVIDIA's DLSS Frame Generation (DLSS-G 310.9.16 from NVIDIA's
+Streamline SDK, about 263 MiB more to download, once; it asks first). A game with its own DLSS Frame Generation
+has it in its settings. In other games turn it on in OptiScaler's menu (Insert). d4r\d4r.ini [FrameGeneration]
+picks the full model or the quicker FG Lite.
+
+New, for RDNA4 and games with their own DLSS Frame Generation: "install.cmd -FramePacing driver" in a command
+prompt lets AMD's driver time the generated frames. In Cyberpunk 2077's benchmark they came at far more even
+times (2 % off instead of 13 to 15) and 8 ms sooner. Phantom Blade Zero has been played with it as well;
+please report how other games run. It makes one generated frame per real one (2x) and needs full screen or
+borderless full screen, V-Sync off and no overlay over the game: elsewhere only the game's own frames are
+shown. "install.cmd -FramePacing normal" goes back; without the option an install keeps what it has.
+
+
 Performance
 -----------
 GPU time of one frame on d4r's D3D12 engine, Radeon RX 9070 XT at its default clocks, AMD's Windows driver,
@@ -86,7 +101,9 @@ render size half the output (Performance mode):
   3840x2160           1.92 ms  2.85 ms  4.12 ms  5.07 ms
 
 On RDNA4, K and M compute what NVIDIA's own kernels do, to the last bit. [DLSS] Speed = fast in d4r.ini saves 15 to
-20 % of their time by leaving out some of the roundings, a difference that cannot be seen.
+20 % of their time by leaving out some of the roundings, a difference that cannot be seen. [DLSS] RoundHistory = true takes
+no time and leaves NVIDIA's picture for one closer to what the game draws: M and L no longer get darker while the
+camera stands still, and K draws thin lines smooth instead of dotted.
 
 Every DLSS frame is shown in the frame it belongs to, so there is no added latency.
 
@@ -103,9 +120,9 @@ If something goes wrong
   downloads and models are reused.
 - A wrong image: try another [DLSS] Model, or [Engine] Enabled = false, and report the problem with the log.
 - Do not use d4r in games with anti-cheat. OptiScaler's DLL injection can get an account banned.
-- XeFG, FSR FG and Nukem's DLL are included in OptiScaler\, with upstream licenses. FG is off by
-  default; select it in OptiScaler's menu (Insert). FG with d4r is untested on Windows.
-- Not supported: NVIDIA's DLSS Frame Generation network and DirectX 11 or Vulkan games.
+- XeFG, FSR FG and Nukem's DLL are included in OptiScaler\, with upstream licenses. They are off by
+  default; select one in OptiScaler's menu (Insert). They are untested with d4r on Windows.
+- Not supported: DirectX 11 or Vulkan games.
 
 
 Uninstall

@@ -2,7 +2,7 @@
 #if OUTPUT_E5B9G9R9
 RWTexture2D<uint> outImg : register(u2);        // copied raw into the R9G9B9E5 output (runtime_m_d3d12.cpp)
 // ../output_store.glsl: rounded to nearest; NaN and negative values store zero, overflow the maximum
-uint finalOutputValue(float4 value)
+uint finalOutputValue(float4 value, float last)
 {
     const float3 c = min(max(value.rgb, 0.0), float(511u << 16u));
     const float top = max(c.r, max(c.g, c.b));
@@ -15,5 +15,5 @@ uint finalOutputValue(float4 value)
 }
 #else       // (rgba16f: the driver's store truncates, as the exact set's does)
 RWTexture2D<float4> outImg : register(u2);
-float4 finalOutputValue(float4 value) { return value; }
+float4 finalOutputValue(float4 value, float last) { return float4(outputCode(value.rgb, last), value.a); }
 #endif

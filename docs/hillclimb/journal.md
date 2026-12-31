@@ -1584,3 +1584,181 @@ intended kernels ran as D3D12, no driver events.
 - The first runs of Full used 310.7.0 from an old folder; the release installs 310.9.16. The table is 310.9.16.
 - Exact mode: its convolutions run on the Vulkan route, so only the image passes change there, and its second frame varies.
 - HDR was tested as RGB10A2 with `DLSSG.ColorBuffersHDR` = 1, not as FP16. Not tested: a real game, other RDNA 3 chips.
+
+## 2026-12-28: frame generation on RDNA 4 under Windows (RX 9070 XT gfx1201)
+
+Environment: AMD driver 32.0.32031.5009, HAGS on, DLSS-G 310.9.16, D3D12 route, normal mode. The card is undervolted and its
+memory overclocked, so compare within the tables only. Harness, 1280x720 to 2560x1440, 12 recorded game frames in a loop,
+two in flight, GPU ms per real frame, medians of 1200 to 2200 frames in the order before / after / after / before.
+
+### One wait per launch
+
+DLSS-G records barriers of its own between its launches: one call with the UAVs the last kernel wrote, then one call per state
+change. The host adds its UAV barrier to those, and the GPU goes idle at each call. The host now holds DLSS-G's back and records
+them in one call with its own, before the next launch.
+
+| | before | after | |
+|---|---:|---:|---:|
+| Full 2x | 1.454, 1.456 | 1.409, 1.409 | -3.2% |
+| Full 4x | 2.898, 2.899 | 2.814, 2.815 | -2.9% |
+| Lite 2x | 0.932, 0.931 | 0.905, 0.905 | -2.9% |
+| Lite 4x | 1.228, 1.227 | 1.197, 1.197 | -2.5% |
+
+- **Kept.** Every generated frame is byte-identical: Full 2x, 3x, 4x and 6x, Lite 2x and 4x, at 1080p, 1440p, 3440x1440 and 4K,
+  with 310.9.16 and (Full 2x) 310.9.1, on the harness's scene and on recorded frames.
+- Little more to gain there: without any barrier (wrong frames) Full takes 8% less at 2x and 11% less at 4x than before.
+- Not measured on RDNA 3, which takes the same code. D3D12's debug layer was not installed, so it has not seen the new calls.
+
+### The camera's motion behind OptiScaler's flip meter output
+
+The flip meter output passes an identity as ClipToPrevClip and PrevClipToClip, so DLSS-G takes a turning camera for a still one.
+It does pass the camera's place, axes, near and far plane and field of view, and two frames of those give both matrices
+(`camera_fix.h`). Measured against real frames: every other frame of five recorded Cyberpunk 2077 scenes was left out and
+generated, nine a scene (1706x960 to 2560x1440). dB to the frame that was left out:
+
+| | clip01 | clip02 | clip03 | clip04 | clip05 | mean |
+|---|---:|---:|---:|---:|---:|---:|
+| Full, the game's matrices | 31.80 | 32.81 | 41.77 | 38.10 | 30.74 | 35.04 |
+| Full, identity (before) | 30.97 | 32.49 | 41.48 | 37.88 | 30.60 | 34.68 |
+| Full, rebuilt (after) | 31.80 | 32.80 | 41.76 | 38.10 | 30.73 | 35.04 |
+| Lite, the game's matrices | 31.37 | 32.51 | 40.03 | 37.65 | 30.56 | 34.42 |
+| Lite, identity (before) | 30.43 | 32.42 | 39.78 | 37.45 | 30.34 | 34.08 |
+| Lite, rebuilt (after) | 31.37 | 32.50 | 40.02 | 37.65 | 30.56 | 34.42 |
+
+In the twentieth of the picture that differs most the loss is larger: 21.30 to 19.97 dB for Full in clip01.
+
+- **Kept, behind a check.** Games may put anything into those fields: DLSS-G computes the same frames whatever they hold. So
+  the host copies 27 rows of depth and motion vectors now and then and looks 128 evaluates later what the rebuilt motion leaves
+  of the picture's. In these scenes that is 0.01 to 0.08 of 4 to 22 pixels. The same camera mirrored, upside down or always in
+  one place has to leave more than a fifth in at least one of the pictures, or nothing is used.
+- What the check refused with recorded frames: right, up or forward axis the other way round, a near plane ten times too far, a
+  place that never changes. The first version asked for vertical motion instead of ruling out the upside-down camera; a walk
+  over a floor has that too, and the camera passed (`test_dlssg_camera.py`).
+- Callers with matrices of their own get the same frames as before, bit for bit.
+- Not covered: OptiScaler's DLSSG output (the textures' states are not known there), and callers without a camera.
+
+### The game's own camera motion (OptiScaler patch 0010)
+
+Phantom Blade Zero hands its camera's motion to Streamline, and OptiScaler's flip meter output dropped it. With 0010 DLSS-G gets
+it. 24 recorded scenes of 16 real frames in a row (2560x1440 HDR10 from 1280x720), every other frame left out and generated:
+30.94 to 30.99 dB on average against the frames left out, 0.46 and 0.27 dB more in two quick turns, 0.03 dB less at worst. It
+ran in the game for five minutes.
+### Frame pacing by AMD's driver
+
+In a game the presents are even, but a frame appears when the GPU is done with it (Ghost of Tsushima, 2026-11-11). AMD's driver
+can hold it back until its time has come: OptiScaler's flip meter output asks for that. `install.cmd -FramePacing driver` sets
+it up for a game with its own DLSS-G, `normal` goes back (`packaging/windows/fg_install.py`, `packaging/plugin.settings`).
+
+**In a test program:** Streamline 2.14.16 with Reflex, full screen (borderless) at 2560x1440, V-Sync off, 144 Hz
+without VRR, limited by the GPU at 60 real / 120 shown fps, runs of 3 s. Time between two shown frames (PresentMon) against the
+steps around it, and the way from the start of the game's frame to the screen, by a mark in the picture:
+
+| | off by, mean | p95 | to the screen, real / generated |
+|---|---:|---:|---:|
+| normal (Streamline, LatencyFlex) | 1.01 to 4.3 ms | 3.6 ms and up | 46.3 / 50.8 ms |
+| driver, LatencyFlex | 0.03 to 0.08 ms | 0.12 ms and up | 63.7 ms |
+| driver, LatencyFlex 2 | same | | 33.5 ms |
+| **driver, Anti-Lag 2 (what the installer sets)** | same | | **31.9 ms** |
+| driver, XeLL | same | | 64 ms |
+| frame generation off | | | 45.5 ms |
+
+With d4r's own installers and a chat program that redraws its window on a second screen about 40 times a second:
+
+| | normal | driver |
+|---|---:|---:|
+| full release, off by | 1.88, 1.53 ms | 0.45, 0.57, 0.51, 0.59 ms |
+| full release, to the screen | 50.1 ms | 32.9 to 34.6 ms |
+| plugin, off by | 2.18, 1.44 ms | 0.47, 0.61, 0.61, 0.19, 0.56, 0.46 ms (one more run with a stall: 0.94) |
+| plugin, to the screen | 50.0 ms | 31.9 to 34.6 ms |
+
+- The frame rate is the same on both routes, and so is the game's part of the GPU's time.
+- The generated frames sit in the middle of the interval on both. None is shown out of order, and none twice, except where the
+  test's mark jumps back to its start.
+- **Opt-in.** It makes one generated frame per real one (a game that asks for 4x gets a clean 2x), and it stops with anything
+  over the game. The driver allows more frames only with `Gmx_DriverFramePacingMaxGenFrames` in the
+  registry, which was not tried.
+- V-Sync on: uneven (26 %) on a fixed 144 Hz, which 120 fps do not fit into.
+- Why the second screen costs evenness is not clear. The driver's times are 0.3 to 0.6 ms off while the desktop's compositor
+  works, and 0.03 to 0.08 ms when nothing else draws. Older builds of the host and the test program behave the same, and frames
+  next to a repaint are only a little worse than the others (0.39 against 0.31 ms).
+- With Anti-Lag 2 the first quarter of a second after frame generation starts is slower.
+- OptiScaler's fixed output rate (`[FlipMeter] TargetFps`) does not work with DLSS-G: it needs a generator that can place a frame
+  at any time between two real ones.
+
+**In two games**, RX 9070 XT, 2560x1440, DLSS-G 310.9.16 at 2x. Cyberpunk 2077's benchmark with path tracing and Ray
+Reconstruction F at Quality, 64 s a run, one to four runs each; steps against the average of those around them:
+
+| | real / shown fps | steps off by | real frame to the screen |
+|---|---:|---:|---:|
+| no frame generation, Anti-Lag 2 | 51.5 | 0.7 % | 37 to 38 ms |
+| normal, Anti-Lag 2 | 47.1 / 94.2 | 13 to 15 % | 61 ms |
+| normal, LatencyFlex 2 | 47.1 / 94.2 | 13 % | 52 ms |
+| **driver, Anti-Lag 2** | 47.1 / 94.2 | 2 % | 53 ms |
+| driver, LatencyFlex 2 | 47.2 / 94.4 | 2 % | 52 ms |
+
+- What the installer sets for the normal pacing (LatencyFlex, `LowLatencyOutput=2`) makes this game wait 50 ms a frame: 20 real
+  fps. LatencyFlex 2 (`8`) does not.
+- With the driver's pacing PresentMon shows part of the frames one real frame too early; the table has the delay from
+  OptiScaler's log.
+- Phantom Blade Zero, 20 s of play each, Anti-Lag 2: 123 fps and 13.1 % off without frame generation; with it and the driver's
+  pacing 211 shown fps and 10.1 %, or a steady 180 and 7.6 % with OptiScaler's `FramerateLimit=180`. The normal pacing was not
+  tried there.
+
+### The HUD
+
+DLSS-G's full model has a second way to work, for pictures with a HUD ("UI recomposition", chosen when the feature is made). It
+wants to know how much of the scene the HUD covers. Phantom Blade Zero and Cyberpunk 2077 do not say, but hand over their
+picture without the HUD. `hud_coverage.h` works the coverage out from that: where the HUD stays as it is, the finished picture
+changes by "through" times what the picture without the HUD does. The scenes above, the last four of the eight frames, dB to the
+frame left out and pixels more than 16 of 255 off:
+
+| Phantom Blade Zero, 12 fights and runs | the HUD (2.3 % of the screen) | 20 px around it | the rest | all |
+|---|---:|---:|---:|---:|
+| before | 30.31, 6.76 % | 26.46, 18.90 % | 27.98, 12.02 % | 27.96 |
+| **coverage from two frames (after)** | 32.41, 4.23 % | 27.68, 14.85 % | 27.99, 12.00 % | 28.03 |
+| the least coverage the colours of one frame allow | 27.87, 12.54 % | 27.69, 14.83 % | 27.99 | 27.96 |
+| the HUD taken out before DLSS-G and laid over its frames | 31.81, 4.86 % | 27.55, 15.27 % | 27.99 | 28.02 |
+
+| Cyberpunk 2077 with a made-up HUD, 11 frames | letters | grey box | see-through map | 20 px around | all |
+|---|---:|---:|---:|---:|---:|
+| before | 38.77 | 52.10 | 42.58 | 27.14, 6.55 % | 37.35 |
+| **after** | 55.46 | 70.47 | 50.90 | 29.25, 0.78 % | 38.17 |
+
+| 3x and 4x, six of the scenes, the HUD | 3x, frames 1, 2 | 4x, frames 1, 2, 3 |
+|---|---:|---:|
+| before | 27.41, 27.73 | 27.15, 26.97, 27.16 |
+| **after** | 28.37, 28.66 | 27.95, 27.49, 28.11 |
+
+- **Kept, on by default, behind a check.** All twelve scenes gain. The other twelve gain 0.8 dB in the HUD and 0.7 dB around it on
+  average once the check has passed; a menu over the whole screen (66 dB before, 65 after) and one that closes (53 dB or more) look
+  as before.
+- GPU time per real frame at 2x: 1.472 ms before, 1.493 after (medians of 2500 frames with two under way, four rounds in turns).
+  The pass takes 0.05 ms where nothing else runs.
+- The check: with the right picture without the HUD, 22 of the 24 scenes passed in every frame. With one that is a frame old, no
+  scene passed twice in a row; it asks for eight. The notes of the last HUD must be from the frame before for that: with older ones
+  the wrong pictures passed up to seven in a row. Once it has passed, 40 % of the HUD and 1 % of the screen may change from frame
+  to frame (before: a quarter, and 0.2 %): numbers count, icons light up. Wrong pictures from then on still passed once at most.
+- DLSS-G takes the HUD's colour from the two pictures: with its colour, its coverage or both the frames are the same bit for bit.
+  Without a HUD, or without the picture without it, they are those of the other model. The host uses that for games whose pictures
+  show no HUD for 300 real frames.
+- **It must not come and go.** DLSS-G starts anew when the coverage or the picture without the HUD appears or goes away, and shows
+  the real frame in place of the generated one: the scene fell from 27.78 to 23.10 dB in the frame in which the check passed. So
+  both are there from the first frame, as a coverage of 0 and the finished picture twice, which gives the frames without any HUD
+  inputs bit for bit. Now that frame has 27.78 dB, in both directions. When the check fails, the coverage stays for one more
+  frame, or DLSS-G draws the HUD half transparent in it (19.58 instead of 30.00 dB there): it still has the picture without the
+  HUD of the frame before.
+- **Rejected: taking the HUD out and laying it over the generated frames.** What stands still is exact, but names and marks that
+  follow the scene stay behind. Leaving those to DLSS-G does not work either: it spreads what it still has of the HUD about 20
+  pixels into the area without one, and see-through parts get dark patches.
+- Not covered: Lite, which has no such model, FP16 pictures, and games without a picture without the HUD. Proton has not been
+  tried. D3D12's debug layer was not installed, so it has not seen the pass; `tests/windows/test_dlssg_hud.py` runs it on Windows'
+  software device.
+
+### Tried without a gain, and what is left
+
+- **Rejected: OptiScaler's `[FrameGen] Overlap`** (`aftercapture`: the game's next frame starts while the generated one is still
+  being made). At 2x the test program lost 0.5 to 1.1 % of its real frames with each of four loads: compute 142.1 to 141.4 fps,
+  mixed 153.9 to 152.7, memory from compute shaders 99.7 to 99.0 and from pixel shaders 98.4 to 97.3 (one run of 3.5 s each).
+- **Left, not done:** hole flags packed as on RDNA 3 make Full 2x another 1.7% quicker with the same frames. `CopyFmt=1`
+  (smaller colour copies) saves 3.5% at 2x and 2.8% at 4x, but on recorded frames it is 64.5 dB away from today's, with single
+  pixels up to 95 of 1023 steps off, not the one step its comment promises.

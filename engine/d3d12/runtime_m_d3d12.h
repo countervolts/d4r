@@ -25,6 +25,7 @@ public:
     bool isPresetL() const;          // a preset L package (offsets.bin D4RL0002): its own input, expansion and reconstruction
     bool isFast() const;             // the fast set, [DLSS] Speed = fast (*_w64.dxil)
     bool has64Lanes() const;         // that or the exact set for a 64-lane wave (*_x64.dxil): RDNA 4
+    uint32_t leastRender() const;    // the smallest render width and height its engines take
     bool hasDisplayMotion() const;
     bool hasOrigins() const;         // MFrameSettings' origins: the sets for a 64-lane wave
     bool hasRgb10Output() const;
@@ -44,6 +45,9 @@ struct MFrameSettings {
     int quality = 2;                                // NGX's quality mode (PerfQualityValue): the exposure's grid (exposure_grid.h)
     // the corners of the frame's rectangles in the game's textures; other than zero with MModel::hasOrigins() only
     int32_t colorOrigin[2] = {0, 0}, motionOrigin[2] = {0, 0}, depthOrigin[2] = {0, 0}, outputOrigin[2] = {0, 0};
+    // Round the history to the nearest binary16 as it is stored ([DLSS] RoundHistory). NVIDIA's store, and so the default, cuts
+    // toward zero, which takes a little off every frame. Read by the sets for a 64-lane wave only (MModel::has64Lanes())
+    bool roundHistory = false;
 };
 
 // The network run by something else (the native HIP layers, d3d12/hip_net_d3d12.h): ExternalNetworkDx, declared by

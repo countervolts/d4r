@@ -140,7 +140,7 @@ ExposureParams makeKExposureParams(const Shape& shape, const ExposureControl& ex
 void validateKFrame(const Shape& shape, const KModelData& model, const InputParams& input, const OutputParams& output,
                     const std::array<LayerShape, KLayers>* windows, bool borrowedOutput) {
     if (input.tokW != shape.layers[0].w || output.tokW != input.tokW || output.tokH != shape.layers[0].h ||
-        input.flags != (output.flags & ~FrameFlagTableMask) || (input.flags & ~(FrameFlagReset | FrameFlagRegularDepth | FrameFlagDisplayMotion | FrameFlagCanonicalColor | FrameFlagCanonicalMotion)) || output.outSize[0] != int32_t(shape.outputWidth) || output.outSize[1] != int32_t(shape.outputHeight) ||
+        input.flags != (output.flags & ~(FrameFlagTableMask | FrameFlagRoundHistory)) || (input.flags & ~(FrameFlagReset | FrameFlagRegularDepth | FrameFlagDisplayMotion | FrameFlagCanonicalColor | FrameFlagCanonicalMotion)) || output.outSize[0] != int32_t(shape.outputWidth) || output.outSize[1] != int32_t(shape.outputHeight) ||
         (borrowedOutput ? output.outOrigin[0] < 0 || output.outOrigin[1] < 0 : output.outOrigin[0] || output.outOrigin[1]) || output.out2tok[0] != .5f || output.out2tok[1] != .5f)
         throw std::runtime_error("frame parameters do not match engine dimensions");
     if ((input.flags & FrameFlagRegularDepth) && !model.hasRegularDepth)
@@ -269,6 +269,7 @@ FrameParams makeKFrameParams(const Shape& shape, const FrameSettings& settings) 
     in.flags = out.flags = (settings.reset ? FrameFlagReset : 0) | (settings.depthInverted ? 0 : FrameFlagRegularDepth) | (settings.displayMotion ? FrameFlagDisplayMotion : 0) |
         (settings.canonicalColor ? FrameFlagCanonicalColor : 0) | (settings.canonicalMotion ? FrameFlagCanonicalMotion : 0);
     out.flags |= kReconstructionTable(shape.outputWidth, shape.outputHeight, settings.renderWidth, settings.renderHeight) << FrameFlagTableShift;
+    if (settings.roundHistory) out.flags |= FrameFlagRoundHistory;
     in.expo = out.expo = settings.colorExposure;
     in.expoRatio = out.expoRatio = settings.historyExposureRatio;
     in.expoIn = settings.networkExposureScale; in.minW = 1e-4f;

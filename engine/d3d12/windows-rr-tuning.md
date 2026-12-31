@@ -91,9 +91,10 @@ What was different, all of it for RDNA 4 only (`!RModel::gfx11()`); a model for 
   now, and 41.2 before, 51.8 now in the frame where it showed most. Of a picture larger than the render size only the first
   texels are read (`compile_rr_dxil.py within_render_size`; RDNA 3's program still takes the whole of it for the frame).
 - **The output filter's merged tap** was up to 0.0012 texel beside its place. The sampler has steps of 0.0039, so some motions took
-  the next one, in every frame again: a scene almost at rest drifted and got softer. Now it is within 0.00005. Thirty frames of Cyberpunk
-  2077 with the camera at rest, against an RTX 5070 Ti: the sharpness fell in a straight line to -0.49%, now it is at -0.09%, and the
-  shift is 0.4 thousandths of a pixel instead of 8.5. Moving sequences keep their PSNR (53.6 dB), and the time stays (3.76 ms).
+  the next one, in every frame again: a scene almost at rest drifted and got softer. A closer formula, within 0.00005, cured
+  it; the table of "RTX arithmetic matching" below has replaced that since. Measured with the formula: thirty frames of Cyberpunk
+  2077 with the camera at rest, against an RTX 5070 Ti: the sharpness fell in a straight line to -0.49%, then it was at -0.09%, and the
+  shift 0.4 thousandths of a pixel instead of 8.5. Moving sequences keep their PSNR (53.6 dB), and the time stays (3.76 ms).
   (The Vulkan shader is as before.)
 - **Values out of range.** NVIDIA's conversions to FP8 saturate. The network's do not here (that costs 5 to 24 %), and one infinite
   texel blackened the picture. The input stage limits what it reads to where NVIDIA's result no longer changes instead.
@@ -112,6 +113,45 @@ runs in turns with the output filter. It reads each texel of the layer once for 
 pixel) and none where a group has no particles. Against the translated program the largest difference is 0.4 of 255. Cyberpunk 2077,
 1706x960 to 2560x1440: the whole frame 3.55 ms before, 3.49 now. A game that gives the layer's own opacity or motion keeps the
 translated one (`downp_layer.dxil`).
+
+## Preset F: RTX arithmetic matching (RDNA 4, 2026-12-31)
+
+What still came from a fit or from this card, measured against an RTX 5070 Ti's pictures:
+- **The history's filter** uses a 513-row table: for each 1 / 512 of a texel three weights and the merged
+  tap's place (`PHASES` in `rr2_post64.hlsl`). Its places are whole 1 / 256 of a texel, which is what the sampler
+  can do, with weights to match; the formula before had places up to 0.003 texel beside them.
+- **Softmax, sigmoid, tanh** and the 8-bit and 10-bit images they are kept in: binary16 with the card's rounding (`rtx_texture.hlsli`).
+  A game's output of 8 or 10 bits is written the same way: one code less than before in 2 to 4% of the values, 18% with a particle layer.
+- **The network's activation** is applied directly instead of scaling by two and dividing behind the matrix: below 2^-6 FP8 has a fixed step,
+  and half of a rounded double is another value there. The **softmax's exponential** has five bits of mantissa. 0.24% less time.
+- **Filtered reads of 16-bit float images** (history, motion, particle layer) give binary16 on an RTX card. A `Texture2D<float16_t4>` does the
+  same here and costs nothing.
+- **The reconstruction's Gaussian and its sums** are binary16, every operation rounded (0.11% of the time), and so is **the guide**,
+  the small picture that goes through the network (0.07%). The compiler regroups products, `a * (b * c)` to `(a * b) * c`, and in binary16 that
+  is another value: the guide came out up to a last place too bright in 4 of 10 pixels. `times` and `mean4` (`rr64.hlsli`) hold the
+  order at no cost.
+- **The features' noise**, the coordinates of filtered reads, the downsample in binary16: as for M (`windows-m-tuning.md`).
+- **The exposure's constant** is 0.23547089, and the motion's scale a quotient of its own.
+
+RX 9070 XT against the RTX 5070 Ti, Cyberpunk 2077, 1706x960 -> 2560x1440, 6 sequences of 48 frames:
+
+| | before | now |
+|---|---:|---:|
+| first frame, mean from the ninth on (tone-mapped PSNR, dB) | 50.79, 53.62 | 50.88, 53.62 |
+| sharpness against the card's | -0.088% | -0.007% |
+| the same after 29 frames at rest | -0.49% | -0.03% |
+| place of that picture, 1/1000 pixel right, down | -8.5, -5.8 | +0.2, -0.2 |
+| GPU ms | 3.712 | 3.727 |
+
+What is gone is a drift that added up at rest. What is left is the arithmetic inside the network and the difference in matrix instructions:
+one FP8 value that falls the other way changes all that follow.
+
+A trap: a `static const` table with a variable index makes AMD's driver work an address out in the middle of the code, over the scalar condition
+bit that the test for "no history" had set. The first picture was then mixed with nothing (36.6 dB instead of 50.8). In a buffer it is not.
+
+Traps in the reconstruction's binary16 (AMD's driver): it regroups `(dx * dy) * xy.xx` around the repeated value (keep the number twice), turns
+`float(mad(...))` of halves into a mixed multiply-add without the rounding, adds constants up across a cast, and `precise` reaches back to
+the positions, whose multiply-adds it splits. An XOR with a zero that the driver does not know (`HIDE`) keeps each of the roundings.
 
 ## Preset F: memory of the network's layers
 

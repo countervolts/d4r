@@ -74,6 +74,8 @@ class FgInstallTests(unittest.TestCase):
         plugin['fakenvapi', 'LatencyFlexMode'] = plugin.pop(('fakenvapi', 'LatencyFlex1Mode'))   # the name nightlies have now
         full = {(s, k): v for s, k, v in fg.OPTISCALER_GAME} | {('Spoofing', k): v for k, v in fg.SPOOFED_GPU}
         self.assertEqual(plugin, {name: full[name] for name in plugin})
+        driver = re.findall(r'(?m)^driver\s+\w+\.(\w+)=(.*)$', (ROOT / 'packaging/plugin.settings').read_text(encoding='utf-8'))
+        self.assertEqual(dict(driver), {k: v for k, v in fg.DRIVER_PACING.items() if k != 'FGNvngxReplacement'})
 
     def test_settings_switch_both_ways(self):
         def read(text):
@@ -91,6 +93,44 @@ class FgInstallTests(unittest.TestCase):
                           own['fakenvapi']['LatencyFlexMode'], own['Spoofing']['StreamlineSpoofing']),
                          ('0', '2', '2', 'auto'))
         self.assertEqual({(s, k) for s, k, _ in fg.OPTISCALER}, {(s, k) for s, k, _ in fg.OPTISCALER_GAME})
+        # AMD's driver times the frames: only these five differ, and going back leaves nothing of it
+        driver = fg.update_ini(opti, fg.OPTISCALER_DRIVER)
+        self.assertEqual({k: v for (_, k, v), row in zip(fg.OPTISCALER_DRIVER, fg.OPTISCALER_GAME) if row[2] != v}, fg.DRIVER_PACING)
+        self.assertEqual({k: read(driver)['FrameGen'][k] for k in ('Enabled', 'FGInput', 'FGOutput', 'FGNvngxReplacement')},
+                         {'Enabled': 'auto', 'FGInput': 'dlssg', 'FGOutput': 'flipmeter', 'FGNvngxReplacement': 'd4r'})
+        self.assertEqual(read(driver)['fakenvapi']['LowLatencyOutput'], '3')
+        self.assertEqual(read(fg.update_ini(driver, fg.OPTISCALER_GAME)), own)
+
+    def test_optiscaler_provider(self):
+        """the copy of the host for the flip meter output: refreshed, and removed without touching other people's files"""
+        opti = self.root / 'OptiScaler'
+        host = self.root / fg.HOST
+        host.write_bytes(b'host 1')
+        folder = opti / 'custom/d4r/dlssg'
+        self.assertFalse(fg.driver_paced(opti))
+        fg.remove_provider(opti)   # nothing there
+        fg.place_provider(host, opti)
+        self.assertTrue(fg.driver_paced(opti))
+        self.assertEqual({p.name for p in folder.iterdir()}, {'_nvngx.dll_dlssg_host.dll', 'dlssg_host.ini'})
+        # an update of d4r replaces the copy; keys added to its ini by hand stay
+        host.write_bytes(b'host 2')
+        ini = folder / 'dlssg_host.ini'
+        ini.write_text(ini.read_text().replace('[Host]\n', '[Host]\nLogLevel=2\n'))
+        fg.place_provider(host, opti)
+        self.assertEqual((folder / fg.PROVIDER).read_bytes(), b'host 2')
+        self.assertEqual(ini.read_text(), '[Host]\nLogLevel=2\nNext=none\n[Installer]\nFramePacing=driver\n')
+        # what the host writes goes with it, another provider stays
+        touch(folder / 'dlssg_host.log')
+        touch(folder / 'nvxrt.log')
+        touch(opti / 'custom/other/dlssg/nvngx_dlssg.dll')
+        fg.remove_provider(opti)
+        self.assertFalse(folder.parent.exists())
+        self.assertTrue((opti / 'custom/other/dlssg/nvngx_dlssg.dll').is_file())
+        # a host somebody put there by hand (fg/dlssg/README.md) is not this setup's
+        touch(folder / fg.PROVIDER)
+        ini.write_text('[Host]\nNext=none\n')
+        fg.remove_provider(opti)
+        self.assertEqual({p.name for p in folder.iterdir()}, {'_nvngx.dll_dlssg_host.dll', 'dlssg_host.ini'})
 
     def test_kernels_are_compiled_by_the_host_and_a_failure_is_not_fatal(self):
         runs = []

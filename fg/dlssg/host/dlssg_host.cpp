@@ -18,9 +18,10 @@
 // Config: dlssg_host.ini next to this DLL, section [Host]: Next=<next core | none> (default: d4r\d4r_dlssg_next.dll
 // when present, else none; none as d4r.asi's DLSS-G provider, D4R_DLSSG_PLUGIN=1), FG=<DLSS-G DLL> (default
 // nvngx_dlssg.dll; relative paths are taken from this DLL's folder when the file is there, else from the game's
-// executable folder), ArchID=0x1b0, FlipMeterBridge=1 (see EvalFixup),
-// FGEnabled=1, LogLevel=1 (0 off, 1 on, 2 verbose), Timing=1, Log=1, Lite=0 (1: FG Lite, DLSS-G >= 310.9.16, UI
-// recomposition off), RrCreateMatrices=1 (see rrCreateMatrices), DumpDir/DumpAt/DumpReal (test captures).
+// executable folder), ArchID=0x1b0, FlipMeterBridge=1 and CameraMotion=1 (see EvalFixup; CameraMotion=2: without the check),
+// KeepHud=1 (see HudStep; 2: without the check), FGEnabled=1, LogLevel=1 (0 off, 1 on, 2 verbose), Timing=1, Log=1, Lite=0
+// (1: FG Lite, DLSS-G >= 310.9.16, UI recomposition off), RrCreateMatrices=1 (see rrCreateMatrices), DumpDir/DumpAt/DumpReal
+// (test captures).
 // Log: dlssg_host.log next to this DLL.
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #include <windows.h>
@@ -37,12 +38,14 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "camera_fix.h"
 #include "cubin_d3d12.h"
+#include "hud_coverage.h"
 #include "../../../tools/windows/driver_profile.h"
 
 using NgxResult = unsigned int;
@@ -73,6 +76,7 @@ NgxResult getULL(void* p, const char* n, unsigned long long* v)
 }
 NgxResult getPtr(void* p, const char* n, void** v) { return slot<NgxResult (*)(void*, const char*, void**)>(p, kGetPtr)(p, n, v); }
 NgxResult getF(void* p, const char* n, float* v) { return slot<NgxResult (*)(void*, const char*, float*)>(p, kGetF)(p, n, v); }
+void setD3D12(void* p, const char* n, ID3D12Resource* v) { slot<void (*)(void*, const char*, ID3D12Resource*)>(p, kSetD3D12)(p, n, v); }
 NgxResult getD3D12(void* p, const char* n, ID3D12Resource** v)
 {
     return slot<NgxResult (*)(void*, const char*, ID3D12Resource**)>(p, kGetD3D12)(p, n, v);
@@ -133,6 +137,9 @@ unsigned g_lite = 0;             // Lite=1: create DLSS-G with DLSSG.LiteCandida
 std::wstring g_dumpDir;          // DumpDir=<dir>: write the inputs + parameters of DumpReal real frames (test captures)
 unsigned g_dumpAt = 600, g_dumpReal = 0;
 bool g_flipMeterBridge = true;   // FlipMeterBridge=0: leave the inputs of IsRecording = 1 evaluates as they come (EvalFixup)
+unsigned g_cameraMotion = 1;     // CameraMotion=0: leave ClipToPrevClip an identity when the caller does (EvalFixup::fixMotion)
+unsigned g_keepHud = 0;          // d4r.ini [FrameGeneration] KeepHud: DLSS-G's HUD model, with the HUD's coverage (HudStep)
+std::atomic<unsigned> g_hudFrames{0};   // real frames in which it got that since the last GPU time in the log
 unsigned g_mfcOverride = 0;      // d4r.ini [FrameGeneration] MultiFrameCountMax (0 = auto): the multi-frame capability published
 unsigned g_mfcSeen = 0;          // the highest DLSSG.MultiFrameCountMax DLSS-G reported in this process
 void* g_device = nullptr;
@@ -149,6 +156,13 @@ struct FgHandle
     bool lost = false;     // no more frames are generated for the current real frame; the evaluates return lostResult
     bool restart = false;  // the current real frame's evaluates run with DLSSG.Reset
     NgxResult lostResult = 0;
+    camfix::Camera camera{}, cameraBefore{};   // of the current real frame, where the caller gives one (EvalFixup::fixMotion)
+    bool cameraSet = false;
+    bool cameraMoved = false;                  // the two matrices below hold the way from the frame before
+    float clipToPrevClip[16], prevClipToClip[16];
+    bool hudModel = false;                     // d4r chose DLSS-G's HUD model, not the caller. The rest: HudStep
+    std::unique_ptr<hud::Pass> hudPass{};      // once the caller gives a picture without the HUD
+    enum { kNew, kHeld, kHud, kNoHud } hud = kNew;
 };
 std::map<const void*, FgHandle*> g_handles; // keyed by the public handle pointer
 
@@ -187,6 +201,9 @@ unsigned iniUInt(const wchar_t* key, unsigned def)
 // The player's settings: d4r.ini [FrameGeneration] (Backend, Model, Exact, KernelCache; env D4R_FG_BACKEND,
 // D4R_FG_MODEL, D4R_FG_EXACT). dlssg_host.ini [Host] keys are developer overrides and win when present.
 std::wstring g_d4rIni;
+// d4r's folder: a copy of this DLL in OptiScaler's custom\d4r\dlssg finds DLSS-G's DLLs and dxc there
+std::wstring d4rDir() { return g_d4rIni.substr(0, g_d4rIni.find_last_of(L"\\/") + 1); }
+bool isFile(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 std::wstring d4rString(const wchar_t* key, const wchar_t* env, const wchar_t* def)
 {
     wchar_t buf[1024] = {};
@@ -285,6 +302,8 @@ int gpuGeneration()
     return generation;
 }
 
+bool exactWanted() { return iniUInt(L"Exact", d4rBool(L"Exact", L"D4R_FG_EXACT", false) ? 1 : 0) != 0; }
+
 // Cubin=auto (default): on unless running under Wine; 0 / 1 force it.
 void setupCubin(const std::wstring& dir)
 {
@@ -297,7 +316,7 @@ void setupCubin(const std::wstring& dir)
     cux::Config c;
     c.cacheDir = fgCacheDir();
     if (loggingOn()) c.logPath = dir + L"nvxrt.log";
-    bool exact = iniUInt(L"Exact", d4rBool(L"Exact", L"D4R_FG_EXACT", false) ? 1 : 0) != 0;
+    const bool exact = exactWanted();
     c.accFast = !exact && iniUInt(L"AccFast", 1) != 0;
     c.texHw = !exact && iniUInt(L"TexHw", 1) != 0;
     c.groups = iniUInt(L"Groups", 1) != 0;
@@ -326,8 +345,8 @@ void setupCubin(const std::wstring& dir)
         else c.copyFmt = 0;
     }
     std::wstring dxc = dir + L"dxc\\dxc.exe";
-    if (GetFileAttributesW(dxc.c_str()) == INVALID_FILE_ATTRIBUTES)
-        dxc = dir + L"..\\..\\tools\\models\\bin\\dxc.exe";   // the release: d4r\tools\models\bin
+    if (!isFile(dxc)) dxc = dir + L"..\\..\\tools\\models\\bin\\dxc.exe";   // the release: d4r\tools\models\bin
+    if (!isFile(dxc) && !g_d4rIni.empty()) dxc = d4rDir() + L"tools\\models\\bin\\dxc.exe";
     c.dxc = iniString(L"Dxc", dxc.c_str());
     c.dxilKernels = iniString(L"DxilKernels", L"");
     c.dxilCompare = iniString(L"DxilCompare", L"");
@@ -385,7 +404,8 @@ void load()
         if (g_d4rIni.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) g_d4rIni = p;
     // Model: full (DLSS-G's full model) or lite (NVIDIA FG Lite, DLSS-G >= 310.9.16); auto: Lite on RDNA3, full on
     // RDNA4 (as on Linux), by the GPU in the PnP tree, else by the kernel cache's generation. Each model has its DLL:
-    // fg\dlssg\<model>\nvngx_dlssg.dll (install.ps1 downloads them), else the game's own nvngx_dlssg.dll.
+    // fg\dlssg\<model>\nvngx_dlssg.dll (install.ps1 downloads them), beside this DLL or in d4r's folder, else the
+    // game's own nvngx_dlssg.dll.
     std::wstring model = d4rString(L"Model", L"D4R_FG_MODEL", L"auto");
     const int generation = gpuGeneration();
     const bool autoRdna4 = generation >= 3 ? generation == 4 : fgCacheRdna4(fgCacheDir());
@@ -393,8 +413,10 @@ void load()
     logf("GPU: %s; Model auto would be %s", generation == 4 ? "RDNA4" : generation == 3 ? "RDNA 3" :
          generation == 2 ? "AMD, older than RDNA 3" : "not identified (by the kernel cache instead)",
          autoRdna4 ? "full" : "lite");
-    std::wstring modelDll = dir + (lite ? L"lite\\nvngx_dlssg.dll" : L"full\\nvngx_dlssg.dll");
-    if (GetFileAttributesW(modelDll.c_str()) == INVALID_FILE_ATTRIBUTES) modelDll = L"nvngx_dlssg.dll";
+    const std::wstring modelFile = lite ? L"lite\\nvngx_dlssg.dll" : L"full\\nvngx_dlssg.dll";
+    std::wstring modelDll = dir + modelFile;
+    if (!isFile(modelDll) && !g_d4rIni.empty()) modelDll = d4rDir() + L"fg\\dlssg\\" + modelFile;
+    if (!isFile(modelDll)) modelDll = L"nvngx_dlssg.dll";
     std::wstring fg = resolve(iniString(L"FG", modelDll.c_str()));
     std::wstring backend = d4rString(L"Backend", L"D4R_FG_BACKEND", L"dlssg");
     g_fgEnabled = iniUInt(L"FGEnabled", _wcsicmp(backend.c_str(), L"off") ? 1 : 0) != 0;
@@ -418,6 +440,7 @@ void load()
     g_dumpAt = iniUInt(L"DumpAt", 600);
     g_dumpReal = iniUInt(L"DumpReal", 0);
     g_flipMeterBridge = iniUInt(L"FlipMeterBridge", 1) != 0;
+    g_cameraMotion = iniUInt(L"CameraMotion", 1);
     {
         const std::wstring frames = d4rString(L"MultiFrameCountMax", L"D4R_FG_MULTI_FRAME_MAX", L"auto");
         wchar_t* end = nullptr;
@@ -429,6 +452,8 @@ void load()
         g_mfcOverride = iniUInt(L"MultiFrameCountMax", g_mfcOverride);
     }
     setupCubin(dir);
+    // not with Exact (the HUD as the caller has it done), nor under Wine, where it has not been tried
+    g_keepHud = iniUInt(L"KeepHud", g_cubin && !exactWanted() && d4rBool(L"KeepHud", L"D4R_FG_KEEP_HUD", true) ? 1 : 0);
     // Next=none: no next core (test harness); this DLL then hands out its own parameter maps
     g_standalone = _wcsicmp(next.c_str(), L"none") == 0;
     if (!g_standalone) {
@@ -891,6 +916,13 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
             ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 0);
             logf("CreateFeature(FG): Lite=1: DLSSG.LiteCandidateBlendingEnabled = 1, UserInterfaceRecompositionEnabled = 0");
         }
+        // DLSS-G's HUD model ("UI recomposition") is chosen here; what it needs comes with each evaluate (HudStep). Lite has none
+        bool hudModel = false;
+        if (params && g_keepHud && !g_lite) {
+            unsigned own = 0;
+            hudModel = failed(ms::getU(params, "DLSSG.UserInterfaceRecompositionEnabled", &own)) || !own;
+            if (hudModel) ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 1);
+        }
         auto f = fn<T>(g_fg, "NVSDK_NGX_D3D12_CreateFeature");
         NgxHandle* inner = nullptr;
         NgxResult r;
@@ -911,8 +943,10 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
         // the kernels compiled before are being loaded since; creating a feature is the moment to wait for that (not for
         // kernels that an evaluate found missing: compiling those takes long)
         if (g_cubin && !failed(r) && !compiling) cux::waitKernels(1000);
+        if (hudModel) ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 0);   // it is the caller's, for the next one, too
         if (!failed(r) && inner && handle) {
             auto* h = new FgHandle{{0}, inner};
+            h->hudModel = hudModel;
             std::lock_guard<std::mutex> l(g_lock);
             h->pub.Id = g_nextId++;
             g_handles[&h->pub] = h;
@@ -1027,8 +1061,10 @@ struct GpuTimer {
         }
         ULONGLONG now = GetTickCount64();
         double secs = lastReportMs ? (now - lastReportMs) / 1000.0 : 0;
-        snprintf(buf + o, sizeof buf - o, "; per real frame %.3f ms; %.1f real frames/s", total,
-                 secs > 0 ? realFrames / secs : 0.0);
+        o += snprintf(buf + o, sizeof buf - o, "; per real frame %.3f ms; %.1f real frames/s", total,
+                      secs > 0 ? realFrames / secs : 0.0);
+        if (const unsigned hud = g_hudFrames.exchange(0))
+            snprintf(buf + o, sizeof buf - o, "; with the HUD's coverage in %.0f %% of them", 100.0 * hud / std::max<uint64_t>(realFrames, hud));
         lastReportMs = now;
         realFrames = 0;
         logf("%s", buf);
@@ -1209,10 +1245,179 @@ struct Dumper {
 };
 static Dumper g_dump;
 
+// DLSS-G's rectangles: base and size, the whole texture when they are not set
+static D3D12_BOX rectangle(void* params, const std::string& what, const D3D12_RESOURCE_DESC& d)
+{
+    unsigned x = 0, y = 0, w = 0, h = 0;
+    ms::getU(params, (what + "SubrectBaseX").c_str(), &x);
+    ms::getU(params, (what + "SubrectBaseY").c_str(), &y);
+    ms::getU(params, (what + "SubrectWidth").c_str(), &w);
+    ms::getU(params, (what + "SubrectHeight").c_str(), &h);
+    x = std::min<unsigned>(x, (unsigned)d.Width), y = std::min<unsigned>(y, d.Height);
+    w = std::min<unsigned>(w ? w : ~0u, (unsigned)d.Width - x), h = std::min<unsigned>(h ? h : ~0u, d.Height - y);
+    return D3D12_BOX{x, y, 0, x + w, y + h, 1};
+}
+
+// The evidence for camfix::Trust: now and then some rows of a frame's depth and motion vectors are copied out and, 128
+// evaluates later, compared with the camera's motion as rebuilt for that frame (EvalFixup::fixMotion).
+struct MotionCheck {
+    static constexpr uint64_t kLater = 128, kSeldom = 2000;
+    struct Plane { ID3D12Resource* texture; D3D12_RESOURCE_STATES state; D3D12_BOX box; };   // box: DLSS-G's rectangle
+    ID3D12Device* device = nullptr;
+    ID3D12Resource* buffer = nullptr;
+    UINT64 size = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT at[2] = {};   // depth, motion vectors
+    D3D12_BOX box[2] = {};
+    DXGI_FORMAT format[2] = {};
+    bool whole[2] = {};
+    float matrices[1 + camfix::kDoubts][16] = {}, scale[2] = {}, sky = 0;
+    uint64_t asked = 0, next = 0;   // the evaluate of the copy under way (0: none), and the first that may ask again
+    camfix::Trust trust;
+    bool told = false;
+
+    bool due(uint64_t n) const { return !asked && n >= next; }
+
+    static unsigned pixelSize(DXGI_FORMAT f)   // of the formats read here
+    {
+        switch (f) {
+        case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: return 2;
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: return 4;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT: return 8;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+        default: return 0;
+        }
+    }
+    static float half(const uint8_t* p)
+    {
+        uint16_t h;
+        std::memcpy(&h, p, 2);
+        const int e = (h >> 10) & 31, m = h & 1023;
+        const float v = e == 31 ? (m ? NAN : INFINITY) : e ? std::ldexp(1024.0f + m, e - 25) : std::ldexp(float(m), -24);
+        return h & 0x8000 ? -v : v;
+    }
+    static float real(const uint8_t* p)
+    {
+        float v;
+        std::memcpy(&v, p, 4);
+        return v;
+    }
+    static float depthAt(const uint8_t* p, DXGI_FORMAT f)
+    {
+        uint32_t v = 0;
+        switch (f) {
+        case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM:
+            std::memcpy(&v, p, 2);
+            return v / 65535.0f;
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+            std::memcpy(&v, p, 4);
+            return (v & 0xffffff) / 16777215.0f;
+        default: return real(p);
+        }
+    }
+
+    UINT rowOf(int i, int r) const { return box[i].top + UINT(camfix::place(r, camfix::kRows) * (box[i].bottom - box[i].top)); }
+
+    void ask(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, uint64_t n, const Plane (&planes)[2],
+             const float (&vectorScale)[2], const FgHandle& frame)
+    {
+        D3D12_RESOURCE_BARRIER to[2] = {}, back[2] = {};
+        UINT transitions = 0;
+        UINT64 total = 0;
+        next = n + kSeldom;   // for a frame that cannot be read
+        std::copy(frame.clipToPrevClip, frame.clipToPrevClip + 16, matrices[0]);
+        if (!camfix::doubts(frame.camera, frame.cameraBefore, matrices + 1)) return;
+        for (int i = 0; i < 2; ++i) {
+            const D3D12_RESOURCE_DESC d = planes[i].texture->GetDesc();
+            if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || !pixelSize(d.Format)) return;
+            UINT rows = 0;
+            UINT64 rowBytes = 0, bytes = 0;
+            dev->GetCopyableFootprints(&d, 0, 1, total, &at[i], &rows, &rowBytes, &bytes);
+            box[i] = planes[i].box, format[i] = d.Format;
+            whole[i] = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;   // D3D12 copies those in one piece only
+            if (!whole[i]) at[i].Footprint.Height = rows = camfix::kRows;
+            total = (at[i].Offset + UINT64(at[i].Footprint.RowPitch) * rows + 511) & ~511ull;
+            if (planes[i].state & D3D12_RESOURCE_STATE_COPY_SOURCE) continue;
+            to[transitions].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to[transitions].Transition = {planes[i].texture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, planes[i].state,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE};
+            back[transitions] = to[transitions];
+            std::swap(back[transitions].Transition.StateBefore, back[transitions].Transition.StateAfter);
+            ++transitions;
+        }
+        if (total > size || dev != device) {   // the old one is idle: its copy has been answered
+            if (buffer) buffer->Release();
+            buffer = nullptr, size = 0, device = dev;
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+            D3D12_RESOURCE_DESC b{};
+            b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, b.Width = total, b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+            b.SampleDesc.Count = 1, b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    __uuidof(ID3D12Resource), (void**)&buffer))) return;
+            size = total;
+        }
+        if (transitions) cl->ResourceBarrier(transitions, to);
+        for (int i = 0; i < 2; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+            dst.pResource = buffer, dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, dst.PlacedFootprint = at[i];
+            src.pResource = planes[i].texture, src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            if (whole[i]) cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            for (int r = 0; r < camfix::kRows && !whole[i]; ++r) {
+                const D3D12_BOX row{0, rowOf(i, r), 0, at[i].Footprint.Width, rowOf(i, r) + 1, 1};
+                cl->CopyTextureRegion(&dst, 0, UINT(r), 0, &src, &row);
+            }
+        }
+        if (transitions) cl->ResourceBarrier(transitions, back);
+        scale[0] = vectorScale[0], scale[1] = vectorScale[1], sky = frame.camera.inverted ? 0.0f : 1.0f, asked = n;
+    }
+
+    void answer(uint64_t n)
+    {
+        if (!asked || n < asked + kLater) return;
+        asked = 0, next = n;
+        const D3D12_RANGE all{0, SIZE_T(size)}, none{0, 0};
+        uint8_t* data = nullptr;
+        if (FAILED(buffer->Map(0, &all, (void**)&data)) || !data) return;
+        const auto pixel = [&](int i, int column, int row) {
+            const UINT x = box[i].left + UINT(camfix::place(column, camfix::kColumns) * (box[i].right - box[i].left));
+            const UINT y = whole[i] ? rowOf(i, row) : UINT(row);
+            return data + at[i].Offset + size_t(y) * at[i].Footprint.RowPitch + size_t(x) * pixelSize(at[i].Footprint.Format);
+        };
+        const bool halves = pixelSize(format[1]) == 4 || format[1] == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                            format[1] == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const camfix::Motion m = camfix::compare(
+            matrices, float(box[1].right - box[1].left), float(box[1].bottom - box[1].top),
+            [&](int column, int row, float* depth, float* x, float* y) {
+                const uint8_t* vector = pixel(1, column, row);
+                *depth = depthAt(pixel(0, column, row), format[0]);
+                *x = (halves ? half(vector) : real(vector)) * scale[0];
+                *y = (halves ? half(vector + 2) : real(vector + 4)) * scale[1];
+                return *depth != sky;
+            });
+        buffer->Unmap(0, &none);
+        const bool before = trust.given();
+        if (!trust.judge(m)) return;
+        if (trust.settled()) next = n + kSeldom;
+        if (trust.given() == before && (told || (!trust.against && trust.answers < 8))) return;
+        told = true;
+        logf("Evaluate(FG): the caller says where the camera is, not how it moved. The motion rebuilt from that leaves %.2f of the "
+             "picture's %.2f pixels (medians): %s", m.left[0], m.seen,
+             trust.given()   ? "DLSS-G gets it from now on (CameraMotion=0 in dlssg_host.ini turns this off)"
+             : trust.against ? "not used"
+                             : "not used before it has explained a turn to the side, one up or down and a change of place");
+    }
+};
+static MotionCheck g_motionCheck;
+
 // Corrections to an evaluate's parameters for callers that do not follow Streamline's contract (#76), undone once
 // DLSS-G has recorded, as the caller owns the parameter block and the resources' states:
 // - DLSSG.ClipToPrevClip / PrevClipToClip / ClipToLensClip passed as all zeros (some OptiScaler/Streamline paths) break
 //   DLSS-G's reprojection (heavy ghosting and warping): an identity matrix stands in.
+// - ClipToPrevClip and PrevClipToClip empty or an identity although the camera moves (OptiScaler's own frame generation
+//   outputs, always): both are built from the position and axes that such callers do pass on, see fixMotion.
 // - DLSSG.CameraViewToClip / ClipToCameraView passed as zeros or not finite, and a CameraAspectRatio that is no number
 //   (OptiScaler with some games' FSR frame generation, camera_fix.h): both are built from the near and far plane, the
 //   field of view and the back buffer's size.
@@ -1227,6 +1432,9 @@ struct EvalFixup {
     static constexpr int kMatrices = 3, kInputs = 3;
     void* p = nullptr;
     ID3D12GraphicsCommandList* cl = nullptr;
+    FgHandle& feature;
+    uint64_t evaluate = 0;
+    bool newFrame = true;   // the first generated frame of a real one
     void* savedMatrix[kMatrices] = {};
     void* savedView[2] = {};
     float viewToClip[16], clipToView[16], savedAspect = 0.0f;
@@ -1242,6 +1450,77 @@ struct EvalFixup {
         for (int i = 0; i < 16; ++i)
             if (f[i] != 0.0f) return false;
         return true;
+    }
+    static bool identical(const void* matrix)   // an identity
+    {
+        const float* f = static_cast<const float*>(matrix);
+        for (int i = 0; i < 16; ++i)
+            if (f[i] != (i % 5 ? 0.0f : 1.0f)) return false;
+        return true;
+    }
+
+    bool readCamera(camfix::Camera& c) const
+    {
+        const auto axis = [&](const char* name, float* v) {
+            const std::string key = std::string("DLSSG.Camera") + name;
+            return !failed(ms::getF(p, (key + "X").c_str(), v)) && !failed(ms::getF(p, (key + "Y").c_str(), v + 1)) &&
+                   !failed(ms::getF(p, (key + "Z").c_str(), v + 2));
+        };
+        unsigned inverted = 0;
+        ms::getU(p, "DLSSG.DepthInverted", &inverted);
+        c.inverted = inverted != 0;
+        return axis("Pos", c.pos) && axis("Right", c.right) && axis("Up", c.up) && axis("Fwd", c.forward) &&
+               !failed(ms::getF(p, "DLSSG.CameraNear", &c.nearPlane)) && !failed(ms::getF(p, "DLSSG.CameraFar", &c.farPlane)) &&
+               !failed(ms::getF(p, "DLSSG.CameraFOV", &c.fov)) &&
+               !failed(ms::getF(p, "DLSSG.CameraAspectRatio", &c.aspect)) && camfix::usable(c);
+    }
+
+    // How the camera moved since the last real frame, from where it was then and is now. DLSS-G reprojects with it: with an
+    // identity, frames of recorded Cyberpunk 2077 scenes were 0.1 to 0.8 dB further from the real ones (most in turns).
+    // Never where the caller has a motion of its own, and only once it has explained motion vectors (MotionCheck).
+    void fixMotion()
+    {
+        void* motion[2] = {};
+        for (int i = 0; i < 2; ++i)
+            if (failed(ms::getPtr(p, kMatrixKeys[i], &motion[i])) || !motion[i] || !identical(motion[i])) {
+                feature.cameraSet = feature.cameraMoved = false;
+                return;
+            }
+        if (newFrame) {   // the real frame's other generated frames take the same motion
+            feature.cameraBefore = feature.camera;
+            unsigned reset = 0, flat = 0;
+            ms::getU(p, "DLSSG.Reset", &reset);
+            ms::getU(p, "DLSSG.OrthoProjection", &flat);
+            const bool known = feature.cameraSet && !reset;
+            feature.cameraSet = !flat && readCamera(feature.camera);
+            feature.cameraMoved = known && feature.cameraSet &&
+                                  camfix::reprojection(feature.camera, feature.cameraBefore, feature.clipToPrevClip) &&
+                                  camfix::reprojection(feature.cameraBefore, feature.camera, feature.prevClipToClip);
+        }
+        if (!feature.cameraMoved || !(g_motionCheck.trust.given() || g_cameraMotion == 2)) return;
+        float* rebuilt[2] = {feature.clipToPrevClip, feature.prevClipToClip};
+        for (int i = 0; i < 2; ++i) {
+            if (!savedMatrix[i]) savedMatrix[i] = motion[i];
+            ms::setPtr(p, kMatrixKeys[i], rebuilt[i]);
+        }
+    }
+
+    // A copy of this frame's depth and motion vectors for MotionCheck, when one is due. state: what they are in now; -1 is
+    // not known, and a copy out of a texture in another state than named hangs the GPU (#72).
+    void checkMotion(ID3D12Resource* const* textures, const int* state)
+    {
+        g_motionCheck.answer(evaluate);
+        if (!newFrame || !feature.cameraMoved || !g_motionCheck.due(evaluate) || state[0] < 0 || state[1] < 0 || !g_device) return;
+        unsigned included = 1;   // the camera's motion, in the motion vectors
+        float scale[2] = {};
+        ms::getU(p, "DLSSG.CameraMotionIncluded", &included);
+        if (!included || failed(ms::getF(p, "DLSSG.MvecScaleX", &scale[0])) || failed(ms::getF(p, "DLSSG.MvecScaleY", &scale[1])))
+            return;
+        MotionCheck::Plane planes[2] = {};
+        for (int i = 0; i < 2; ++i)
+            planes[i] = {textures[i], D3D12_RESOURCE_STATES(state[i]),
+                         rectangle(p, i ? "DLSSG.MVecs" : "DLSSG.Depth", textures[i]->GetDesc())};
+        g_motionCheck.ask(cl, static_cast<ID3D12Device*>(g_device), evaluate, planes, scale, feature);
     }
 
     void fixCamera()
@@ -1282,7 +1561,8 @@ struct EvalFixup {
                  fov, aspect, inverted);
     }
 
-    EvalFixup(void* params, ID3D12GraphicsCommandList* list) : p(params), cl(list)
+    EvalFixup(void* params, ID3D12GraphicsCommandList* list, FgHandle& handle, uint64_t number, unsigned index)
+        : p(params), cl(list), feature(handle), evaluate(number), newFrame(index <= 1)
     {
         if (!p) return;
         static float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -1296,9 +1576,15 @@ struct EvalFixup {
                 logf("Evaluate(FG): %s is all zeros; an identity matrix stands in (logged once)", kMatrixKeys[i]);
         }
         fixCamera();
+        if (g_cameraMotion) fixMotion();
         unsigned recording = 0;
         if (!g_flipMeterBridge || !cl || failed(ms::getU(p, "DLSSG.IsRecording", &recording)) || recording != 1) return;
         static const char* inputs[kInputs] = {"DLSSG.Depth", "DLSSG.MVecs", "DLSSG.HUDLess"};
+        // Streamline passes OutputDisableInterpolation. Its inputs seem to take the transition from COPY_DEST just as well, but
+        // that is no reason to copy out of them.
+        ID3D12Resource *flag = nullptr, *textures[kInputs] = {};
+        const bool flipMeter = failed(ms::getD3D12(p, "DLSSG.OutputDisableInterpolation", &flag)) || !flag;
+        int state[kInputs] = {-1, -1, -1};
         for (int i = 0; i < kInputs; ++i) {
             ID3D12Resource* r = nullptr;
             if (failed(ms::getD3D12(p, inputs[i], &r)) || !r) continue;
@@ -1306,9 +1592,12 @@ struct EvalFixup {
             for (UINT j = 0; j < transitions; ++j) seen |= barriers[j].Transition.pResource == r;
             if (seen) continue;
             unsigned tracked = 0;
-            const auto before = g_cubin && cux::resourceState(r, &tracked) ? (D3D12_RESOURCE_STATES)tracked
-                                                                          : D3D12_RESOURCE_STATE_COPY_DEST;
-            if (before & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) continue; // readable as it is
+            const bool known = g_cubin && cux::resourceState(r, &tracked);
+            const auto before = known ? (D3D12_RESOURCE_STATES)tracked : D3D12_RESOURCE_STATE_COPY_DEST;
+            const bool readable = before & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            textures[i] = r;
+            if (known || flipMeter) state[i] = readable ? before : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (readable) continue; // as it is
             D3D12_RESOURCE_BARRIER& b = barriers[transitions++];
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition.pResource = r;
@@ -1317,6 +1606,7 @@ struct EvalFixup {
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         }
         if (transitions) cl->ResourceBarrier(transitions, barriers);
+        if (g_cameraMotion == 1) checkMotion(textures, state);
         unsigned inputWidth = 0, w = 0, h = 0, x = 0, y = 0;
         if ((failed(ms::getU(p, "DLSSG.InputBackbufferSubrectWidth", &inputWidth)) || !inputWidth) &&
             !failed(ms::getU(p, "DLSSG.BackbufferSubrectWidth", &w)) && w &&
@@ -1357,6 +1647,122 @@ struct EvalFixup {
     }
 };
 
+// The back buffer's part DLSS-G takes (OptiScaler's flip meter sets BackbufferSubrect* only, see EvalFixup)
+static D3D12_BOX backRectangle(void* params, const D3D12_RESOURCE_DESC& d)
+{
+    unsigned own = 0;
+    ms::getU(params, "DLSSG.InputBackbufferSubrectWidth", &own);
+    return rectangle(params, own ? "DLSSG.InputBackbuffer" : "DLSSG.Backbuffer", d);
+}
+
+// The HUD for DLSS-G's HUD model, for one evaluate: its coverage, worked out from the caller's pictures with and without the HUD
+// (hud_coverage.h). Only where d4r chose that model (CreateFeature).
+// DLSS-G starts anew, and shows a real frame instead of a generated one, whenever the coverage or the picture without the HUD
+// comes or goes. So both stay once DLSS-G has them. While the two pictures do not differ by a HUD (a fade, a menu over the whole
+// screen), the finished one stands in for the other and the coverage is 0: that is a picture without a HUD.
+// A game whose pictures never differ by a HUD soon gets the frames DLSS-G makes without its HUD model: for them it must miss
+// either the picture without the HUD or the HUD and its coverage.
+struct HudStep {
+    enum { kAlpha, kHud, kBare, kInputs };
+    static constexpr const char* kInput[kInputs] = {"DLSSG.UIAlpha", "DLSSG.UI", "DLSSG.HUDLess"};
+    static constexpr const char* kPlace[8] = {"DLSSG.UIAlphaSubrectBaseX", "DLSSG.UIAlphaSubrectBaseY", "DLSSG.UIAlphaSubrectWidth",
+                                              "DLSSG.UIAlphaSubrectHeight", "DLSSG.HUDLessSubrectBaseX", "DLSSG.HUDLessSubrectBaseY",
+                                              "DLSSG.HUDLessSubrectWidth", "DLSSG.HUDLessSubrectHeight"};
+    static constexpr unsigned kPatience = 300;   // real frames for a HUD to show up, a few seconds
+    void* p = nullptr;   // null: DLSS-G gets the caller's inputs as they are
+    ID3D12Resource* given[kInputs] = {};
+    unsigned place[8] = {};
+
+    // newFrame: the first generated frame of a real one. After EvalFixup, which brings the inputs into the state DLSS-G takes.
+    HudStep(void* params, ID3D12GraphicsCommandList* cl, FgHandle& feature, bool newFrame)
+    {
+        if (!feature.hudModel || !params || !cl || !g_device) return;
+        for (int i = 0; i < kInputs; ++i)
+            if (failed(ms::getD3D12(params, kInput[i], &given[i]))) given[i] = nullptr;
+        ID3D12Resource* back = nullptr;
+        if (failed(ms::getD3D12(params, "DLSSG.Backbuffer", &back))) back = nullptr;
+        const bool keep = feature.hud == FgHandle::kHeld || feature.hud == FgHandle::kHud;   // DLSS-G has both
+        if (!given[kBare] && !keep) return;
+        hud::Picture finished, bare;
+        unsigned size[2] = {};
+        const bool usable = back && (keep || given[kBare] != back) && pictures(params, back, finished, bare, size) && ready(feature, size);
+        if (usable && newFrame) look(feature, cl, finished, bare);
+        const bool known = usable && feature.hud != FgHandle::kNoHud;
+        if (!known && !given[kAlpha] && !given[kHud]) return;
+        p = params;
+        for (int i = 0; i < 8; ++i) ms::getU(p, kPlace[i], &place[i]);
+        if (!known) {
+            ms::setD3D12(p, kInput[kBare], nullptr);
+            return;
+        }
+        ms::setD3D12(p, kInput[kAlpha], feature.hudPass->coverage());
+        ms::setD3D12(p, kInput[kHud], nullptr);
+        for (int i = 0; i < 4; ++i) ms::setU(p, kPlace[i], i < 2 ? 0 : size[i - 2]);
+        if (feature.hud == FgHandle::kHud && given[kBare]) return;
+        ms::setD3D12(p, kInput[kBare], finished.texture);
+        const unsigned at[4] = {finished.x, finished.y, size[0], size[1]};
+        for (int i = 0; i < 4; ++i) ms::setU(p, kPlace[4 + i], at[i]);
+    }
+
+    ~HudStep()
+    {
+        if (!p) return;
+        for (int i = 0; i < kInputs; ++i) ms::setD3D12(p, kInput[i], given[i]);
+        for (int i = 0; i < 8; ++i) ms::setU(p, kPlace[i], place[i]);
+    }
+
+private:
+    // Two pictures of the same size in formats the pass takes. Without one without the HUD, both are the finished one.
+    bool pictures(void* params, ID3D12Resource* back, hud::Picture& finished, hud::Picture& bare, unsigned (&size)[2]) const
+    {
+        for (int i = 0; i < 2; ++i) {
+            ID3D12Resource* const r = i && given[kBare] ? given[kBare] : back;
+            const D3D12_RESOURCE_DESC d = r->GetDesc();
+            const D3D12_BOX box = r == back ? backRectangle(params, d) : rectangle(params, "DLSSG.HUDLess", d);
+            const unsigned w = box.right - box.left, h = box.bottom - box.top;
+            if (!i) size[0] = w, size[1] = h;
+            hud::Picture& picture = i ? bare : finished;
+            picture = {r, hud::viewFormat(d.Format), box.left, box.top};
+            const bool plain = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1;
+            if (!plain || picture.format == DXGI_FORMAT_UNKNOWN || !w || !h || w != size[0] || h != size[1]) return false;
+        }
+        return true;
+    }
+
+    static bool ready(FgHandle& feature, const unsigned (&size)[2])
+    {
+        if (!feature.hudPass) feature.hudPass = std::make_unique<hud::Pass>();
+        hud::Pass& pass = *feature.hudPass;
+        const bool told = pass.problem;
+        const bool r = pass.prepare(static_cast<ID3D12Device*>(g_device), size[0], size[1]);
+        if (!r && !told) logf("Evaluate(FG): no coverage of the HUD for DLSS-G: %s", pass.problem);
+        return r;
+    }
+
+    static void look(FgHandle& feature, ID3D12GraphicsCommandList* cl, const hud::Picture& finished, const hud::Picture& bare)
+    {
+        static std::atomic<int> game{0};   // 1: its pictures do differ by a HUD; -1: they have not, for kPatience
+        hud::Pass& pass = *feature.hudPass;
+        pass.judge();
+        const auto was = feature.hud;
+        if (g_keepHud == 2 || pass.trust.hud()) feature.hud = FgHandle::kHud, game = 1;
+        else if (was == FgHandle::kNew) feature.hud = game < 0 ? FgHandle::kNoHud : FgHandle::kHeld;
+        else if (was == FgHandle::kHud) feature.hud = FgHandle::kHeld;
+        else if (was == FgHandle::kHeld && !game && pass.trust.known >= kPatience) feature.hud = FgHandle::kNoHud, game = -1;
+        // The first frame after kHud keeps its coverage: DLSS-G still has a picture without the HUD of the frame before
+        pass.record(static_cast<ID3D12Device*>(g_device), cl, finished, bare, feature.hud != FgHandle::kHud && was != FgHandle::kHud);
+        g_hudFrames += feature.hud == FgHandle::kHud;
+        static std::atomic<unsigned> lines{0};
+        if (feature.hud == was || was == FgHandle::kNew || lines++ >= 8) return;
+        const hud::Trust& now = pass.trust;
+        logf("Evaluate(FG): the picture without the HUD differs from the finished one on %.1f %% of the screen, %.0f %% of that is "
+             "the same from frame to frame: %s", now.covered * 100.0f, now.covered > 0.0f ? now.stayed / now.covered * 100.0f : 100.0f,
+             feature.hud == FgHandle::kHud    ? "DLSS-G's HUD model gets the HUD's coverage (KeepHud = false in d4r.ini turns this off)"
+             : feature.hud == FgHandle::kHeld ? "that is no HUD, or a menu; DLSS-G gets the finished picture only"
+                                              : "that is no HUD; DLSS-G works without its HUD model");
+    }
+};
+
 // A frame that was not generated (DLSS-G refused the evaluate, or a kernel did not run) must not be shown: its texture
 // holds an older frame or half of one. Streamline drops a generated frame when DLSSG.OutputDisableInterpolation, a buffer
 // of the caller's, holds 1; DLSS-G writes it in the same list, so this comes after it. A caller without that buffer
@@ -1392,20 +1798,7 @@ static bool showRealFrame(ID3D12GraphicsCommandList* cl, void* params)
     ID3D12Resource* back = nullptr;
     if (failed(ms::getD3D12(params, "DLSSG.Backbuffer", &back)) || !back) return safe;
     const D3D12_RESOURCE_DESC from = back->GetDesc();
-    // DLSS-G's rectangles: base and size, the whole texture when they are not set
-    auto rect = [&](const std::string& what, const D3D12_RESOURCE_DESC& d) {
-        unsigned x = 0, y = 0, w = 0, h = 0;
-        ms::getU(params, (what + "SubrectBaseX").c_str(), &x);
-        ms::getU(params, (what + "SubrectBaseY").c_str(), &y);
-        ms::getU(params, (what + "SubrectWidth").c_str(), &w);
-        ms::getU(params, (what + "SubrectHeight").c_str(), &h);
-        x = std::min<unsigned>(x, (unsigned)d.Width), y = std::min<unsigned>(y, d.Height);
-        w = std::min<unsigned>(w ? w : ~0u, (unsigned)d.Width - x), h = std::min<unsigned>(h ? h : ~0u, d.Height - y);
-        return D3D12_BOX{x, y, 0, x + w, y + h, 1};
-    };
-    unsigned own = 0;   // (OptiScaler's flip meter sets BackbufferSubrect* only, see EvalFixup)
-    ms::getU(params, "DLSSG.InputBackbufferSubrectWidth", &own);
-    const D3D12_BOX source = rect(own ? "DLSSG.InputBackbuffer" : "DLSSG.Backbuffer", from);
+    const D3D12_BOX source = backRectangle(params, from);
     // a copy takes formats of one family (typeless, unorm, srgb)
     auto family = [](DXGI_FORMAT f) {
         switch (f) {
@@ -1426,7 +1819,7 @@ static bool showRealFrame(ID3D12GraphicsCommandList* cl, void* params)
                                            output, (unsigned)d.Format, (unsigned)from.Format);
             continue;
         }
-        const D3D12_BOX target = rect(output, d);
+        const D3D12_BOX target = rectangle(params, output, d);
         D3D12_BOX box = source;
         box.right = std::min(box.right, box.left + (target.right - target.left));
         box.bottom = std::min(box.bottom, box.top + (target.bottom - target.top));
@@ -1532,7 +1925,8 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
             ms::setU(params, "DLSSG.Reset", 1);
         }
         {
-            EvalFixup fixup(params, cl);
+            EvalFixup fixup(params, cl, *h, n, idx);
+            HudStep hud(params, cl, *h, idx <= 1);
             cux::FgScope scope(g_cubin ? list : nullptr);
             r = f ? f(list, h->inner, params, cb) : kFail;
         }
@@ -1730,6 +2124,7 @@ EXPORT int D4R_DLSSG_CompileKernels()
                                          (void**)&list)))
         return 3;
     cux::compileOnly();
+    g_keepHud = 0;   // each model as recordFrames asks for it
     initFg(0, L"", device, 0x15);
     if (!g_fgInited) return 4;
     for (bool lite : {false, true})

@@ -41,10 +41,15 @@ if (Test-Path -LiteralPath $Ini) {
     # File presence alone does not establish NGX routing: OptiDllPath=OptiScaler can still pick a system _nvngx.dll
     $path = IniValue 'Libraries' 'NvngxPath'
     $absolute = (Join-Path $D4r 'nvngx.dll').ToLowerInvariant()
+    $fgHost = 'd4r\fg\dlssg\nvngx.dll_dlssg_host.dll'
     $normalized = if ($path) { $path.Replace('/', '\').ToLowerInvariant() } else { '' }
     if ($normalized -in @('d4r\nvngx.dll', '.\d4r\nvngx.dll', $absolute)) {
         Ok "OptiScaler NGX routing: NvngxPath=$path (d4r shim)"
         if ($normalized -ne $absolute) { Note 'a relative NvngxPath needs the game''s working directory to be this folder' }
+    } elseif ($normalized -in @($fgHost, (Join-Path $Game $fgHost))) {
+        # DLSS Frame Generation set up: the DLSS-G host serves frame generation and hands every other feature to the shim
+        Ok "OptiScaler NGX routing: NvngxPath=$path (DLSS-G host, then the d4r shim)"
+        Present $fgHost $fgHost 'run install.cmd again'
     } else {
         Misconfigured 'OptiScaler NGX routing: set [Libraries] NvngxPath=d4r\nvngx.dll (exactly once; install.cmd writes it)'
         Note 'd4r\ngx\_nvngx.dll is the NVIDIA core for the shim, not the OptiScaler target'

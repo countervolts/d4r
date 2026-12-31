@@ -12,10 +12,8 @@ groupshared uint SM[C > 80 ? 16 * C : 1280];        // KIND 2: the expansion; th
 #endif
 static const uint MT = uint(C) / 16u, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
 #if KIND != 2
-groupshared float4 HV[64];          // the guide head per token, then the guide output
+groupshared uint4 HV[64];           // the guide head per token, then the guide output
 #endif
-float4 guideAt(uint off, int x, int y, int w) { const uint2 a = arena.Load2(off + uint(y * w + x) * 8u); return float4(unhalf(a.x), unhalf(a.y)); }
-float3 sig(float3 v) { return 1.0 / (exp2(v * -1.4426950216293335) + 1.0); }
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
 void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
@@ -32,7 +30,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     flowWait(index, x0, y0);
 #endif
     // r = x + attention * s1 and y = r + MLP(r) * s2 with x / s1 and r / s2 in the accumulators from the start
-    const float f1 = s01.y, f2 = s23.x / ACT_SCALE, g1 = 1.0 / f1, g2 = f1 / f2;
+    const float f1 = s01.y, f2 = s23.x, g1 = 1.0 / f1, g2 = f1 / f2;
 
     // ---------------------------------------------------------------- the block's input, [16-token slice][channel tile]
     uint x[4][MT];
@@ -153,9 +151,9 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
-    float4 ML[4][MT];            // times ACT_SCALE
+    float4 ML[4][MT];
     FOR(m, MT) {
-        const float4 b = ACT_SCALE * bias(W_BU_F + 64u * m);
+        const float4 b = bias(W_BU_F + 64u * m);
         FOR(wv, 4) { x[wv][m] = q8(AT[wv][m] * f1); ML[wv][m] = mad(AT[wv][m], g2, b); }
     }
     // the branches: into the 32 hidden channels for the four slices, then out of them
@@ -210,9 +208,9 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 #endif
 #if KIND != 2
         float4 hv = bh;
-        [unroll] for (uint kt = 0u; kt < MT; kt += 2u) hv = k32(hv, wh[kt], w[kt], wh[kt + 1u], w[kt + 1u]);
-        hv = asfloat(uint4(asuint(hv)) | opaqueZero);
-        if (lane < 16u) HV[t] = hv;
+        [unroll] for (uint kt = 0u; kt < MT; kt += 2u) hv = r16(k32(hv, wh[kt], w[kt], wh[kt + 1u], w[kt + 1u]));
+        const uint4 hw_ = asuint(hv) | opaqueZero;
+        if (lane < 16u) HV[t] = hw_;
 #endif
     }
 
@@ -222,26 +220,19 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         const int tx = x0 + int(lane & 7u), ty = y0 + int(lane >> 3);
         const bool in_ = win_whole || (tx >= 0 && ty >= 0 && tx < ex && ty < ey);
-        const float4 h = HV[lane];
-        const float4 gate = float4(sig(h.xyz) * s01.x, 0.0);
+        const float4 h = asfloat(HV[lane]);
+        const half4 s = sigmoid16(h);
+        const half3 gate = times(s.xyz, (half3)halves(PRM(23u)).x);
+        const uint here = 8u * uint(ty * ex + tx);
 #if KIND == 3
-        const int bx = tx <= 0 ? 0 : (tx - 1) >> 1, by = ty <= 0 ? 0 : (ty - 1) >> 1;
-        const float wx = tx <= 0 ? 0.0 : ((tx & 1) != 0 ? 0.25 : 0.75), wy = ty <= 0 ? 0.0 : ((ty & 1) != 0 ? 0.25 : 0.75);
-        const int x1 = min(bx + 1, hx - 1), y1 = min(by + 1, hy - 1);
-        const float4 up = lerp(lerp(guideAt(gInOff, bx, by, hx), guideAt(gInOff, x1, by, hx), wx),
-                               lerp(guideAt(gInOff, bx, y1, hx), guideAt(gInOff, x1, y1, hx), wx), wy);
-        const float al = sig(h.www).x;
-        float4 o4 = min(mad(guideAt(gEncOff, tx, ty, ex), 1.0 - al, up * gate * al), 65504.0);
+        const half3 g = min(mad(guide3(gEncOff + here), (half3)(half(1.0) - s.w), times(times(upsampled(gInOff, int2(tx, ty), int2(hx, hy)), gate), (half3)s.w)), GUIDE_MAX);
 #else
-        float4 o4 = min(guideAt(gInOff, tx, ty, ex) * gate, 65504.0);
+        const half3 g = min(guide3(gInOff + here) * gate, GUIDE_MAX);
 #endif
-        o4 = in_ ? o4 : 0.0;
-        uint2 w = h4(o4);
-        const uint a = gOutOff + uint(ty * ex + tx) * 8u;
-        [branch] if (win_whole) arena.Store2(a, w);
-        else { w.x = pinned(w.x); w.y = pinned(w.y); if (in_) arena.Store2(a, w); }
+        const uint2 w = in_ ? words(g) : 0u;
+        [branch] if (in_) arena.Store2(gOutOff + here, w);
 #if KIND < 2
-        HV[lane] = o4;
+        HV[lane].xy = w;
 #endif
     }
 #endif
@@ -271,8 +262,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
         const uint mx = lane & 3u, my = (lane >> 2) & 3u, t00 = 16u * my + 2u * mx;
         const int gx = x0 + 2 * int(mx), gy = y0 + 2 * int(my);
-        uint2 hm = h4(0.25 * ((HV[t00] + HV[t00 + 1u]) + (HV[t00 + 8u] + HV[t00 + 9u])));
-        hm.x = pinned(hm.x); hm.y = pinned(hm.y);
+        const uint2 hm = words(mean4(three(HV[t00].xy), three(HV[t00 + 1u].xy), three(HV[t00 + 8u].xy), three(HV[t00 + 9u].xy)));
         if (lane < 16u && gx >= 0 && gy >= 0 && gx < ex && gy < ey) arena.Store2(gHalfOff + uint((gy / 2) * hx + gx / 2) * 8u, hm);
     }
 #endif

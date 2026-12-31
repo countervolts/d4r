@@ -1196,15 +1196,20 @@ static NgxResult native_optimal_settings(void* parameters)
         d4r_ngx_get_uint(parameters, "Height", &height) != NGX_SUCCESS || !width || !height)
         return NGX_FAIL_INVALID_PARAMETER;
     d4r_ngx_get_int(parameters, "PerfQualityValue", &quality);
-    const double ratios[] = {0.5, 0.58, 2.0 / 3.0, 1.0 / 3.0, 0.77, 1.0};
     if (quality < 0 || quality > 5) return NGX_FAIL_INVALID_PARAMETER;
-    const unsigned int rw = std::max(1u, unsigned(std::lround(width * ratios[quality])));
-    const unsigned int rh = std::max(1u, unsigned(std::lround(height * ratios[quality])));
-    d4r_ngx_set_uint(parameters, "OutWidth", rw); d4r_ngx_set_uint(parameters, "OutHeight", rh);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Max.Render.Width", width);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Max.Render.Height", height);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Min.Render.Width", rw);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Min.Render.Height", rh);
+    // The render size of each mode, and the range a game with dynamic resolution may choose from in it, as nvngx_dlss.dll and
+    // nvngx_dlssd.dll 310.9.16 answer: from half the output to all of it, one size for Ultra Performance, nearly one for DLAA.
+    // (They have no Ultra Quality and answer 0 for it; it stays on offer here.)
+    static const struct { double render, least, most; } modes[] = {
+        {0.5, 0.5, 1.0}, {0.58, 0.5, 1.0}, {2.0 / 3.0, 0.5, 1.0}, {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0}, {0.77, 0.5, 1.0}, {1.0, 0.99, 1.0}};
+    const auto set = [&](const char* name, unsigned int size, double scale) {
+        d4r_ngx_set_uint(parameters, name, std::max(1u, unsigned(std::lround(size * scale))));
+    };
+    set("OutWidth", width, modes[quality].render); set("OutHeight", height, modes[quality].render);
+    set("DLSS.Get.Dynamic.Max.Render.Width", width, modes[quality].most);
+    set("DLSS.Get.Dynamic.Max.Render.Height", height, modes[quality].most);
+    set("DLSS.Get.Dynamic.Min.Render.Width", width, modes[quality].least);
+    set("DLSS.Get.Dynamic.Min.Render.Height", height, modes[quality].least);
     d4r_ngx_set_float(parameters, "Sharpness", 0.0f);
     return NGX_SUCCESS;
 }
@@ -1969,13 +1974,14 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
             feature->preset = 6;
         if (feature->preset == 0) feature->preset = rayReconstruction ? 4 : d4r_default_super_resolution_preset(presetSlot);
         const bool ldrFeature = (feature->flags & 1u) == 0;
-        // L's stages (and M's without the set for 64-lane waves) take neither an odd output size nor less than 64 rendered
-        // pixels: K runs such a feature, which would otherwise have every frame refused.
+        // Only the sets for a 64-lane wave take an odd output size, and only M's exact one less than 64 rendered pixels: K runs
+        // the other features of such sizes, which would otherwise have every frame refused.
         if (!rayReconstruction && (feature->preset == 12 || feature->preset == 13) && native_engine_available(ldrFeature) &&
             (createOutWidth % 2 != 0 || createOutHeight % 2 != 0 || createWidth < 64 || createHeight < 64))
         {
             const d4r::dx::MModel* const model = native_engine_m(ldrFeature, feature->preset == 12);
-            if (model == nullptr || model->isPresetL() || !model->has64Lanes())
+            const bool odd = createOutWidth % 2 != 0 || createOutHeight % 2 != 0;
+            if (model == nullptr || (odd && !model->has64Lanes()) || std::min(createWidth, createHeight) < model->leastRender())
             {
                 logf("native D3D12: %ux%u -> %ux%u is no size for preset %c; the feature runs K", createWidth, createHeight,
                      createOutWidth, createOutHeight, feature->preset == 12 ? 'L' : 'M');
@@ -3865,6 +3871,27 @@ void plugin_draw_tab(void*)
                             "Fast: less GPU time with minor numeric differences.\n\n"
                             "Save Settings and restart the game to apply (model weights are loaded once).");
     }
+    // K's, M's and L's stages for RDNA 4 on native D3D12 have it (round_history)
+    if (!under_wine() && OPTI_API_HAS(&api, Checkbox))
+    {
+        const bool rounded = env_string("D4R_ENGINE_ROUND_HISTORY") == "1";
+        bool next = rounded;
+        if (api.Checkbox("Round history", &next) && next != rounded)
+        {
+            plugin_set_env("D4R_ENGINE_ROUND_HISTORY", next ? "1" : "0");
+            if (OPTI_API_HAS(&api, SetString))
+                api.SetString(g_optiPlugin, "RoundHistory", next ? "true" : "false");
+            plugin_log(OptiLog_Info, std::string("DLSS Super Resolution round history: ") + (next ? "on" : "off"));
+        }
+        if (OPTI_API_HAS(&api, ItemTooltip))
+            api.ItemTooltip("For K, M and L on RDNA 4, with either DLSS Speed.\n\n"
+                            "DLSS keeps its last picture for the next frame, and NVIDIA cuts off its last bits. "
+                            "This rounds them instead.\n\n"
+                            "M and L: the picture no longer gets darker while the camera stands still.\n"
+                            "K: thin lines and fine patterns are smooth instead of dotted.\n\n"
+                            "Off: as on an NVIDIA card. On: closer to what the game draws, for the same GPU time.\n\n"
+                            "Applies at once. Save Settings keeps it.");
+    }
     if (OPTI_API_HAS(&api, TextDisabled))
     {
         const uint32_t srP = g_liveSrPreset.load(std::memory_order_relaxed);
@@ -4220,6 +4247,9 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
             plugin_set_env("D4R_ENGINE_K_FAST", fast ? "1" : "0");
             plugin_set_env("D4R_ENGINE_M_FAST", fast ? "1" : "0");
         }
+        if (api->GetString(plugin, "RoundHistory", saved, sizeof(saved), "auto") &&
+            (_stricmp(saved, "true") == 0 || _stricmp(saved, "false") == 0))
+            plugin_set_env("D4R_ENGINE_ROUND_HISTORY", _stricmp(saved, "true") == 0 ? "1" : "0");
         // before the DLSS-G host loads, which reads them once
         for (const PluginFgSetting& setting : kPluginFgSettings)
             if (api->GetString(plugin, setting.key, saved, sizeof(saved), "auto"))

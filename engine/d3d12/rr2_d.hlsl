@@ -40,8 +40,6 @@ static const uint HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD
 #define OWN(j) [branch] if (MT % P == 0u || (j) + 1u < MO || P * (j) + pw < MT)       // the wave has a tile j
 #define TILE(base, m, wv) SM[lane + opaqueWord + ((base) + 64u * (4u * (m) + (wv)))]
 #define OWNTILE(base, j, wv) SM[lane + own64 + ((base) + 64u * (4u * P * (j) + (wv)))]
-float4 guideAt(uint off, int x, int y, int w) { const uint2 a = arena.Load2(off + uint(y * w + x) * 8u); return float4(unhalf(a.x), unhalf(a.y)); }
-float3 sig(float3 v) { return 1.0 / (exp2(v * -1.4426950216293335) + 1.0); }
 
 [WaveSize(64)] [numthreads(64 * WAVES, 1, 1)]
 void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
@@ -73,7 +71,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     flowWait(index, x0, y0);
 #endif
     // r = x + attention * s1 and y = r + MLP(r) * s2 with x / s1 and r / s2 in the accumulators from the start
-    const float f1 = s01.y, f2 = s23.x / ACT_SCALE, g1 = 1.0 / f1, g2 = f1 / f2;
+    const float f1 = s01.y, f2 = s23.x, g1 = 1.0 / f1, g2 = f1 / f2;
     const uint ow = RW + 512u * pw, ob = 64u * pw;          // the wave's tiles in the matrices with 32 inputs, in a bias
 
     // ---------------------------------------------------------------- the block's input, [16-token slice][channel tile]
@@ -180,7 +178,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
-    float4 ML[4][MO];            // times ACT_SCALE
+    float4 ML[4][MO];
     // a wave's hidden tiles: (branch, half) = (pw >> 1, pw & 1) and every WAVES / 2 branches from there
     uint wd[MT], wn[MT];         // the weights of the one that computes and of the next
     float4 bd, bn;
@@ -189,7 +187,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     bw += BRANCH * (P / 2u); bb += BRANCH * (P / 2u); }
     ASK_D(bd, wd)
     FOR(j, MO) {
-        const float4 b = ACT_SCALE * bias(ob + (W_BU_F + 64u * P * j));
+        const float4 b = bias(ob + (W_BU_F + 64u * P * j));
         FOR(wv, 4) ML[wv][j] = mad(AT[wv][j], g2, b);
         OWN(j) FOR(wv, 4) OWNTILE(AT_X, j, wv) = q8(AT[wv][j] * f1);
     }
@@ -255,7 +253,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             float4 v = bh;
             uint w[MT];
             FOR(kt, MT) w[kt] = SM[row[wv] + 4u * kt];
-            [unroll] for (uint kt = 0u; kt < MT; kt += 2u) v = k32(v, wh[kt], w[kt], wh[kt + 1u], w[kt + 1u]);
+            [unroll] for (uint kt = 0u; kt < MT; kt += 2u) v = r16(k32(v, wh[kt], w[kt], wh[kt + 1u], w[kt + 1u]));
             v = asfloat(uint4(asuint(v)) | opaqueZero);
             const uint t = inter(16u * wv + col);
             if (lane < 16u) FOR(i, 4) SM[AT_H + 4u * t + i] = asuint(v[i]);
@@ -269,32 +267,24 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const bool in_ = win_whole || (tx >= 0 && ty >= 0 && tx < ex && ty < ey);
         float4 h;
         FOR(i, 4) h[i] = asfloat(SM[AT_H + 4u * lane + i]);
-        const float4 gate = float4(sig(h.xyz) * s01.x, 0.0);
+        const half4 s = sigmoid16(h);
+        const half3 gate = times(s.xyz, (half3)halves(PRM(23u)).x);
+        const uint here = 8u * uint(ty * ex + tx);
 #if KIND == 3
-        const int bx = tx <= 0 ? 0 : (tx - 1) >> 1, by = ty <= 0 ? 0 : (ty - 1) >> 1;
-        const float wx = tx <= 0 ? 0.0 : ((tx & 1) != 0 ? 0.25 : 0.75), wy = ty <= 0 ? 0.0 : ((ty & 1) != 0 ? 0.25 : 0.75);
-        const int x1 = min(bx + 1, hx - 1), y1 = min(by + 1, hy - 1);
-        const float4 up = lerp(lerp(guideAt(gInOff, bx, by, hx), guideAt(gInOff, x1, by, hx), wx),
-                               lerp(guideAt(gInOff, bx, y1, hx), guideAt(gInOff, x1, y1, hx), wx), wy);
-        const float al = sig(h.www).x;
-        float4 o4 = min(mad(guideAt(gEncOff, tx, ty, ex), 1.0 - al, up * gate * al), 65504.0);
+        const half3 g = min(mad(guide3(gEncOff + here), (half3)(half(1.0) - s.w), times(times(upsampled(gInOff, int2(tx, ty), int2(hx, hy)), gate), (half3)s.w)), GUIDE_MAX);
 #else
-        float4 o4 = min(guideAt(gInOff, tx, ty, ex) * gate, 65504.0);
+        const half3 g = min(guide3(gInOff + here) * gate, GUIDE_MAX);
 #endif
-        o4 = in_ ? o4 : 0.0;
-        uint2 w = h4(o4);
-        const uint a = gOutOff + uint(ty * ex + tx) * 8u;
-        [branch] if (win_whole) arena.Store2(a, w);
-        else { w.x = pinned(w.x); w.y = pinned(w.y); if (in_) arena.Store2(a, w); }
+        const uint2 w = in_ ? words(g) : 0u;
+        [branch] if (in_) arena.Store2(gOutOff + here, w);
 #if CM
-        FOR(i, 4) SM[AT_H + 4u * lane + i] = asuint(o4[i]);
+        FOR(i, 2) SM[AT_H + 4u * lane + i] = w[i];
         GroupMemoryBarrier();       // the wave's own
         const uint mx = lane & 3u, my = (lane >> 2) & 3u, t00 = AT_H + 4u * (16u * my + 2u * mx);
         const int gx = x0 + 2 * int(mx), gy = y0 + 2 * int(my);
-        float4 g[4];
-        FOR(k, 4) FOR(i, 4) g[k][i] = asfloat(SM[t00 + 4u * ((k & 1u) + 8u * (k >> 1)) + i]);
-        uint2 hm = h4(0.25 * ((g[0] + g[1]) + (g[2] + g[3])));
-        hm.x = pinned(hm.x); hm.y = pinned(hm.y);
+        half3 q[4];
+        FOR(k, 4) { const uint at = t00 + 4u * ((k & 1u) + 8u * (k >> 1)); q[k] = three(uint2(SM[at], SM[at + 1u])); }
+        const uint2 hm = words(mean4(q[0], q[1], q[2], q[3]));
         if (lane < 16u && gx >= 0 && gy >= 0 && gx < ex && gy < ey) arena.Store2(gHalfOff + uint((gy / 2) * hx + gx / 2) * 8u, hm);
 #endif
     }

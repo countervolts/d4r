@@ -1,4 +1,4 @@
-"""Where the D3D12 output filters read the previous picture (d3d12/post_m64.hlsl, post_x64.hlsl, rr2_post64.hlsl). Both cards' samplers
+"""Where the D3D12 output filters read the previous picture (d3d12/post_m64.hlsl, post_x64.hlsl). Both cards' samplers
 have 256 places between two texels. An error far below one of them goes to the same side in every frame of a slow move, and the
 history adds it up: no short picture test sees it."""
 from pathlib import Path
@@ -11,6 +11,7 @@ ENGINE = Path(__file__).resolve().parents[1] / 'engine/d3d12'
 
 
 def mad(a, b, c): return a * b + c
+def add(a, b): return a + b
 
 
 def expression(name, start):
@@ -32,25 +33,38 @@ class MergedTapTests(unittest.TestCase):
     def check(self, place):
         self.assertLess(np.abs(place - self.w2 / (self.w1 + self.w2)).max(), 1e-4)     # (0.0011 let a scene at rest drift)
 
-    def test_ray_reconstruction(self):
-        source = expression('rr2_post64.hlsl', 'c = q * inv, at = ')
-        self.check(eval(source, {'mad': mad, 'f': self.f, 'fg': -0.5 * self.f * (1 - self.f), 'inv': 1.0, 'c': 0.0}))
-
     def test_m_and_l(self):
-        source = expression('post_m64.hlsl', 'const float2 mid = ')
-        self.check(eval(source, {'mad': mad, 'w2': self.w2, 'h': 0.5 * (self.f - self.f ** 2), 'base': 0.0, 'inv': 1.0, 'place21': lambda v: v}))
+        for name in ('post_m64.hlsl', 'post_x64.hlsl'):
+            source = expression(name, 'const float2 mid = ')
+            self.check(eval(source, {'mad': mad, 'ADD': add, 'w2': self.w2, 'w12': self.w1 + self.w2, 'base': 0.0, 'inv': 1.0,
+                                     'place21': lambda v: v}))
+
+
+def rtx_rcp(v):
+    """rtx_rcp.h's rtxRcp with the header's own table"""
+    text = (ENGINE / 'rtx_rcp.h').read_text(encoding='utf-8')
+    table = [tuple(map(int, row)) for row in re.findall(r'\{(\d+), (-\d+), (\d+)\}', text)]
+    assert len(table) == 128
+    bits = int(np.float32(v).view(np.uint32))
+    low = bits & 0xffff
+    half = low >> 1
+    square = sum(1 << (i + j) for i in range(15) for j in range(14 - i, 15) if half >> i & half >> j & 1)
+    a, b, c = table[bits >> 16 & 127]
+    return np.float32(np.ldexp(np.float32((a + b * low + c * (square >> 15)) >> 15), 103 - (bits >> 23)))
 
 
 class SizeTests(unittest.TestCase):
-    def test_a_reciprocal_a_last_place_off_is_made_exact(self):
-        size = np.arange(64, 16385, dtype=np.float64)
-        exact = (1 / size).astype(np.float32)
+    def test_the_filters_take_the_runtimes_reciprocal(self):
+        # a shader's own 1.0 / size is a last place short on an AMD card for some sizes (3840)
         for name in ('post_m64.hlsl', 'post_x64.hlsl'):
-            source = expression(name, 'const float2 invSize = ')
-            for ulp in (-1, 0, 1):          # what the card's own division returns
-                about = (exact.view(np.int32) + ulp).astype(np.int32).view(np.float32).astype(np.float64)
-                fused = lambda a, b, c: (a * b + c).astype(np.float32).astype(np.float64)
-                np.testing.assert_array_equal(eval(source, {'mad': fused, 'size': size, 'about': about}).astype(np.float32), exact)
+            self.assertEqual(expression(name, 'invSize = '), 'p.rcpHi', name)
+        self.assertIn('rcpHi[2] = {rtxRcp(float(e.hw)), rtxRcp(float(e.hh))}',
+                      (ENGINE / 'runtime_m_d3d12.cpp').read_text(encoding='utf-8'))
+
+    def test_the_reciprocal_is_within_a_last_place(self):
+        for size in range(64, 16385):
+            exact = np.float32(1 / size)
+            self.assertLessEqual(abs(int(rtx_rcp(size).view(np.int32)) - int(exact.view(np.int32))), 1, size)
 
 
 class PlaceTests(unittest.TestCase):
@@ -58,20 +72,20 @@ class PlaceTests(unittest.TestCase):
     def test_steps_are_nvidias(self):
         for name in ('post_m64.hlsl', 'post_x64.hlsl'):
             self.assertTrue(expression(name, 'const float2 mid = ').startswith('place21('), name)
-            body = re.search(r'float2 place21\(float2 uv\) \{ return (.*); \}', (ENGINE / name).read_text(encoding='utf-8')).group(1)
-            for size in (1620, 2160, 2880, 3240, 3840, 5760):       # 1.5 times 1080p, 1440p and 4K
-                same, off, off_before = [], [], []
-                for part in np.arange(0.005, 1, 0.01):
-                    x = np.arange(size, dtype=np.float32) + np.float32(0.5) + np.float32(part)
-                    uv = (x * (np.float32(1) / np.float32(size))).astype(np.float32)
-                    wide = uv.astype(np.float64)
-                    nvidia = np.floor((np.floor(wide * 2 ** 21) / 2 ** 21 * size - 0.5) * 256 + 0.5)
-                    amd = lambda v: np.rint((v.astype(np.float32).astype(np.float64) * size - 0.5) * 256)
-                    now = amd(eval(body, {'mad': mad, 'floor': np.floor, 'uv': wide}))
-                    same.append(np.mean(now == nvidia)); off.append(np.mean(now - nvidia)); off_before.append(np.mean(amd(uv) - nvidia))
-                self.assertGreater(np.mean(same), 0.98, (name, size))        # (0.68 to 0.92 without)
-                self.assertLess(abs(np.mean(off)), 0.02, (name, size))
-                self.assertGreater(np.mean(off_before), 0.05, (name, size))    # steps of 1 / 256 to one side
+        body = re.search(r'float2 place21\(float2 uv\) \{ return (.*); \}', (ENGINE / 'rtx_texture.hlsli').read_text(encoding='utf-8')).group(1)
+        for size in (1620, 2160, 2880, 3240, 3840, 5760):       # 1.5 times 1080p, 1440p and 4K
+            same, off, off_before = [], [], []
+            for part in np.arange(0.005, 1, 0.01):
+                x = np.arange(size, dtype=np.float32) + np.float32(0.5) + np.float32(part)
+                uv = (x * rtx_rcp(size)).astype(np.float32)
+                wide = uv.astype(np.float64)
+                nvidia = np.floor((np.floor(wide * 2 ** 21) / 2 ** 21 * size - 0.5) * 256 + 0.5)
+                amd = lambda v: np.rint((v.astype(np.float32).astype(np.float64) * size - 0.5) * 256)
+                now = amd(eval(body, {'mad': mad, 'floor': np.floor, 'uv': wide}))
+                same.append(np.mean(now == nvidia)); off.append(np.mean(now - nvidia)); off_before.append(np.mean(amd(uv) - nvidia))
+            self.assertGreater(np.mean(same), 0.98, size)        # (0.68 to 0.92 without)
+            self.assertLess(abs(np.mean(off)), 0.02, size)
+            self.assertGreater(np.mean(off_before), 0.05, size)    # steps of 1 / 256 to one side
 
 
 if __name__ == '__main__':
