@@ -17,6 +17,9 @@ sys.path.insert(0, str(FG / 't1'))
 import _conv  # noqa: E402
 import build_hlsl  # noqa: E402
 import glsl2hlsl  # noqa: E402
+import output_pull  # noqa: E402
+import push_fine  # noqa: E402
+import unpack_pull  # noqa: E402
 
 
 class Forms(unittest.TestCase):
@@ -50,6 +53,13 @@ class Forms(unittest.TestCase):
         runtime = (Path(glsl2hlsl.__file__).parent / 'rt.hlsl').read_text(encoding='utf-8')
         self.assertIn('bool nvx_inverse_ballot(', runtime)
         self.assertIn('nvx_shuffle_xor', runtime)
+
+    def test_texture_gathers_of_the_image_passes(self):
+        out = glsl2hlsl.lane_ops('vec4 m = textureGather(sampler2D(nvx_tex[nonuniformEXT(ti)], nvx_smp[nonuniformEXT(si)]),\n'
+                                 '        (vec2(p) + 1.0) / vec2(textureSize(nvx_tex[nonuniformEXT(ti)], 0)), 0);\n'
+                                 'bool all3 = bitfieldExtract(a, int(l.x), 3) == 7u;\n')
+        self.assertEqual(out, 'vec4 m = nvx_tex(ti).GatherRed(nvx_smp(si), (vec2(p) + 1.0) / vec2(nvx_tsize(ti)));\n'
+                              'bool all3 = (((a) >> l.x) & 7u) == 7u;\n')
 
     def test_kernels_that_compute_pointer_offsets_list_them(self):
         """cubin_d3d12.cpp checks only the listed parameters: a pair of integers read as a pointer sends the kernel to the
@@ -117,6 +127,63 @@ class PackedImages(unittest.TestCase):
         self.assertIn('plain', made['aaaaaaaa'])
 
 
+class Rdna4Images(unittest.TestCase):
+    """build_hlsl.py RDNA4_IMAGES: three of RDNA 4's T1 image passes on the D3D12 route, everything else as before"""
+    PASSES = {'940f071f': 'Kernel_OutputPushFine', '7185c71d': 'Kernel_Prev2CurrUnpackPull', '6d656fea': 'Kernel_OutputPull'}
+    OTHERS = {'7947c805': 'Kernel_DownsampleRGBAndEstimateUIFused', 'aaaaaaaa': 'other'}
+    PLAIN = ['#undef NVX_WAVE', '#define NVX_WAVE 32', 'plain', 'tuned']
+
+    def build(self, arch='gfx12', broken=(), images=None):
+        def convert(src, lanes=False):
+            if src == 't1\n' and not lanes or 'BROKEN' in src:
+                raise glsl2hlsl.Err('no')
+            return src, [], set()
+        with tempfile.TemporaryDirectory() as cache:
+            Path(cache, 'arch').write_text(arch + '\n')
+            for module, entry in {**self.PASSES, **self.OTHERS}.items():
+                d = Path(cache, 'kernels', module + '0' * 56)
+                d.mkdir(parents=True)
+                (d / (entry + '.comp')).write_text('plain\n')
+                (d / (entry + '.t1.comp')).write_text('BROKEN\n' if module in broken else 't1\n')
+                (d / (entry + '.meta')).write_text('entry %s\n' % entry)
+            with mock.patch.object(build_hlsl.glsl2hlsl, 'convert', convert), \
+                    mock.patch.object(build_hlsl.rdna4_opt, 'apply', lambda name, source, fast: (source + 'tuned\n', None)), \
+                    mock.patch.object(build_hlsl, 'RDNA4_IMAGES', build_hlsl.RDNA4_IMAGES if images is None else images), \
+                    mock.patch.object(sys, 'argv', ['build_hlsl.py', cache]), mock.patch('builtins.print'):
+                build_hlsl.main()
+            return {f.name[:8]: f.read_text().splitlines()[1:] for f in Path(cache, 'hlsl').glob('*.hlsl') if f.name[8:9] == '_'}
+
+    def test_three_passes_run_in_waves_of_64(self):
+        made = self.build()
+        for module in self.PASSES:
+            self.assertEqual(made[module], ['#undef NVX_WAVE', '#define NVX_WAVE 64', 't1'], module)
+        for module in self.OTHERS:
+            self.assertEqual(made[module], self.PLAIN, module)
+
+    def test_a_pass_that_does_not_convert_keeps_the_plain_fallback(self):
+        for one in self.PASSES:
+            made = self.build(broken=(one,))
+            self.assertEqual([m for m in self.PASSES if made[m] == self.PLAIN], [one])
+
+    def test_switched_off(self):
+        self.assertEqual(set(map(tuple, self.build(images={}).values())), {tuple(self.PLAIN)})
+        code = 'import sys; sys.path.insert(0, sys.argv[1]); import build_hlsl; print(len(build_hlsl.RDNA4_IMAGES))'
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(('NVX_', 'PTXC_'))}
+        for env, n in (({}, 3), ({'NVX_T1_WIN_IMAGES': '0'}, 0), ({'NVX_HLSL_RDNA4_OPT': '0'}, 0)):
+            r = subprocess.run([sys.executable, '-B', '-c', code, str(FG / 'translator')], env={**clean, **env}, capture_output=True, text=True, check=True)
+            self.assertEqual(int(r.stdout), n, env)
+
+    def test_their_names_and_code(self):
+        """the names are the T1 files' own, and nothing in their code is left for the plain fallback to catch"""
+        names = ['%s_%s' % (m.HASH[:8], m.ENTRY) for m in (push_fine, unpack_pull, output_pull)]
+        self.assertEqual(sorted(names), sorted(build_hlsl.RDNA4_IMAGES))
+        with mock.patch.object(_conv, 'WIN12', True):
+            unpack, meta = unpack_pull.build('shared uint smem[980];\n\nvoid main() {\n}\n')
+        self.assertIn('t1_wave 64', meta)
+        for body in (push_fine.BODY, unpack, output_pull.BODY):
+            self.assertIsNone(glsl2hlsl.LEFTOVER.search(glsl2hlsl.convert_body(glsl2hlsl.lane_ops(body))))
+
+
 class Precompile(unittest.TestCase):
     """build_hlsl.py precompile: the files that the host (cubin_d3d12.cpp dxPso) looks for, made with its flags"""
 
@@ -151,9 +218,9 @@ class Precompile(unittest.TestCase):
 class WindowsImagePasses(unittest.TestCase):
     """the switch NVX_T1_WIN_IMAGES (t1/_conv.py IMAGES11)"""
 
-    def flags(self, module, platform='win32', **env):
+    def flags(self, module, platform='win32', what='_conv.IMAGES11, m.APPLIES', **env):
         code = ("import sys; sys.platform = %r; sys.path[:0] = sys.argv[1:]; import _conv, %s as m; "
-                "print(_conv.IMAGES11, m.APPLIES)" % (platform, module))
+                "print(%s)" % (platform, module, what))
         clean = {k: v for k, v in os.environ.items() if not k.startswith(('NVX_', 'PTXC_'))}
         r = subprocess.run([sys.executable, '-B', '-c', code, str(FG / 't1'), str(FG / 'translator')], env={**clean, 'PTXC_LAYOUT': 'gfx11', **env},
                            capture_output=True, text=True, check=True)
@@ -167,6 +234,13 @@ class WindowsImagePasses(unittest.TestCase):
     def test_linux_has_all_of_them(self):
         for module in ('pipe_packed', 'pipe_scatter', 'unpack_pull', 'downsample'):
             self.assertEqual(self.flags(module, platform='linux'), ['True', 'True'], module)
+
+    def test_rdna4_has_arrays_on_windows_only(self):
+        def arrays(**k):
+            return self.flags('unpack_pull', what="'nvx_row0[20]' in m.build('shared uint smem[980];' + chr(10) * 2 + 'void main() {')[0], m.APPLIES", PTXC_LAYOUT='gfx12', **k)
+        self.assertEqual(arrays(), ['True', 'True'])
+        self.assertEqual(arrays(NVX_T1_WIN_IMAGES='0'), ['False', 'True'])
+        self.assertEqual(arrays(platform='linux'), ['False', 'True'])
 
 
 if __name__ == '__main__':
