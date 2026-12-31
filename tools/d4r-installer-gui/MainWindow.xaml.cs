@@ -1557,6 +1557,9 @@ public partial class MainWindow : Window
             UpdateCheckSize.Text = info.SizeMb > 0 ? $"  (~{info.SizeMb:F0} MB)" : "";
         }
 
+        if (info.IsUnverifiable)
+            UpdateCheckSize.Text += "  · not verified: no checksum published";
+
         InstalledBadge.Visibility = matchesLocal ? Visibility.Visible : Visibility.Collapsed;
         if (info.Kind is ReleaseKind.LocalFolder or ReleaseKind.LocalZip)
         {
@@ -2109,6 +2112,8 @@ public partial class MainWindow : Window
             try
             {
                 InstallerLogger.Write("GUI", $"Downloading release {downloadRelease.Tag} ({downloadRelease.AssetName}) into {releaseWorkDir}");
+                if (downloadRelease.IsUnverifiable)
+                    AppendLog($"WARNING: {downloadRelease.AssetName} is not verified: this release publishes no SHA-256 checksum.");
                 AppendLog($"> Downloading {downloadRelease.AssetName} ({downloadRelease.SizeMb:F1} MB) -> {releaseWorkDir}");
                 string userToken = CustomTokenBox.Password;
                 // On a worker thread: extracting a local or cached archive would block the window, and Cancel with it

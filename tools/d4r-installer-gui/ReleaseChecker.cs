@@ -40,6 +40,8 @@ internal sealed record ReleaseInfo(
     string? ApiAssetUrl = null,
     bool IsPrivateAuth = false)
 {
+    /// <summary>A download without a published checksum: the tool runs it, but says that it could not verify it.</summary>
+    public bool IsUnverifiable => Kind is ReleaseKind.GitHubAsset or ReleaseKind.DirectUrl && string.IsNullOrEmpty(Sha256Url);
     public double SizeMb => AssetSizeBytes / (1024.0 * 1024.0);
     public string ShortLabel => Channel switch
     {

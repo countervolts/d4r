@@ -154,4 +154,12 @@ public sealed class ReleaseCheckerTests : IDisposable
         Action copy = () => { for (int i = 0; i < 50; i++) ReleaseChecker.CopyDirectoryContents(_dir["from"], _dir["to"], cancel.Token); };
         Assert.Throws<OperationCanceledException>(copy);
     }
+
+    [Fact]
+    public void A_download_without_a_checksum_is_marked_as_not_verified()
+    {
+        Assert.False(Release(ReleaseChannel.Stable, Official, checksum: true).IsUnverifiable);
+        Assert.True(Release(ReleaseChannel.Nightly, Official).IsUnverifiable);
+        Assert.False((Release(ReleaseChannel.Custom, Fork) with { Kind = ReleaseKind.LocalZip }).IsUnverifiable);
+    }
 }

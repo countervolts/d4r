@@ -2,7 +2,7 @@
 
 A lightweight WPF (.NET 8) graphical wrapper for installing D4R on Windows.
 
-It downloads D4R releases from GitHub (or accepts a local archive or folder), verifies checksums when available, detects the GPU architecture, and runs the release's own installer script without changing how D4R itself works.
+It downloads D4R releases from GitHub (or accepts a local archive or folder), verifies checksums when the release publishes one (the window says "not verified" when it does not, as for the nightlies), detects the GPU architecture, and runs the release's own installer script without changing how D4R itself works.
 
 ## Features
 
