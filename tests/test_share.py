@@ -77,10 +77,10 @@ class ShareTest(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), f'{code} 2', out.stderr)
 
     def test_nothing_is_shared_behind_fsr_ray_regeneration(self):
-        backend = (ROOT / 'tools/d4r_fsr_rr_backend.inl').read_text()
+        backend = (ROOT / 'tools/d4r_fsr_rr_backend.inl').read_text(encoding='utf-8')
         body = backend.split('static NgxResult fsr_rr_evaluate(', 1)[1].split('{', 1)[1]
         self.assertTrue(body.lstrip().startswith('share_fsr_rr_frame();'))   # before the upscaler behind it is timed
-        shared = (ROOT / 'web/performance/lib.js').read_text().split('export const PRESETS = {', 1)[1].split('};', 1)[0]
+        shared = (ROOT / 'web/performance/lib.js').read_text(encoding='utf-8').split('export const PRESETS = {', 1)[1].split('};', 1)[0]
         self.assertNotIn('fsr', shared.lower())
 
 
