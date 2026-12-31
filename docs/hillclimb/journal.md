@@ -1584,3 +1584,27 @@ intended kernels ran as D3D12, no driver events.
 - The first runs of Full used 310.7.0 from an old folder; the release installs 310.9.16. The table is 310.9.16.
 - Exact mode: its convolutions run on the Vulkan route, so only the image passes change there, and its second frame varies.
 - HDR was tested as RGB10A2 with `DLSSG.ColorBuffersHDR` = 1, not as FP16. Not tested: a real game, other RDNA 3 chips.
+
+## 2026-12-28: frame generation on RDNA 4 under Windows (RX 9070 XT gfx1201)
+
+Environment: AMD driver 32.0.32031.5009, HAGS on, DLSS-G 310.9.16, D3D12 route, normal mode. The card is undervolted and its
+memory overclocked, so compare within the tables only. Harness, 1280x720 to 2560x1440, 12 recorded game frames in a loop,
+two in flight, GPU ms per real frame, medians of 1200 to 2200 frames in the order before / after / after / before.
+
+### One wait per launch
+
+DLSS-G records barriers of its own between its launches: one call with the UAVs the last kernel wrote, then one call per state
+change. The host adds its UAV barrier to those, and the GPU goes idle at each call. The host now holds DLSS-G's back and records
+them in one call with its own, before the next launch.
+
+| | before | after | |
+|---|---:|---:|---:|
+| Full 2x | 1.454, 1.456 | 1.409, 1.409 | -3.2% |
+| Full 4x | 2.898, 2.899 | 2.814, 2.815 | -2.9% |
+| Lite 2x | 0.932, 0.931 | 0.905, 0.905 | -2.9% |
+| Lite 4x | 1.228, 1.227 | 1.197, 1.197 | -2.5% |
+
+- **Kept.** Every generated frame is byte-identical: Full 2x, 3x, 4x and 6x, Lite 2x and 4x, at 1080p, 1440p, 3440x1440 and 4K,
+  with 310.9.16 and (Full 2x) 310.9.1, on the harness's scene and on recorded frames.
+- Little more to gain there: without any barrier (wrong frames) Full takes 8% less at 2x and 11% less at 4x than before.
+- Not measured on RDNA 3, which takes the same code. D3D12's debug layer was not installed, so it has not seen the new calls.
