@@ -56,11 +56,18 @@ What install.cmd does:
   LowLatencyOutput=2 and LatencyFlex1Mode=2, and [Spoofing] SpoofedDeviceId=0x2C05 and
   SpoofedGPUName=NVIDIA GeForce RTX 5070 Ti (with OptiScaler's own RTX 4090 games offer 2x only).
   An install from before this gets them when you run install.cmd again. Not tested in a game yet;
+- with -FramePacing driver, on RDNA4 and in a game with its own DLSS Frame Generation, lets AMD's
+  driver time the generated frames: in a test program they came at far more even times and about
+  15 ms sooner. Two games have run with it. The keys are then FGInput=dlssg, FGOutput=flipmeter,
+  Enabled=auto and LowLatencyOutput=3. It makes one generated frame per real one (2x) and needs full
+  screen or borderless full screen, V-Sync off and no overlay over the game: elsewhere only the game's
+  own frames are shown. -FramePacing normal goes back; without the option it stays as it is;
 - offers OptiPatcher, another OptiScaler plugin, which helps some games offer DLSS.
 
 Values you chose yourself stay. If you picked another upscaler, choose "D4R" in OptiScaler's menu.
 For a DirectX 11 game, choose "D4R" there too (untested).
-Options: -Yes (no questions), -NoFrameGeneration, -NoOptiPatcher, -NoFsrRr, -NoEngine (no models).
+Options: -Yes (no questions), -NoFrameGeneration, -FramePacing driver or normal, -NoOptiPatcher, -NoFsrRr,
+-NoEngine (no models).
 
 Update: extract the new zip and run its install.cmd. It keeps the settings you changed in d4r.ini.
 From d4r's full release: run that release's uninstall.cmd first, then put the OptiScaler nightly in

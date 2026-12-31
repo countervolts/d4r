@@ -1643,3 +1643,72 @@ Phantom Blade Zero hands its camera's motion to Streamline, and OptiScaler's fli
 it. 24 recorded scenes of 16 real frames in a row (2560x1440 HDR10 from 1280x720), every other frame left out and generated:
 30.94 to 30.99 dB on average against the frames left out, 0.46 and 0.27 dB more in two quick turns, 0.03 dB less at worst. It
 ran in the game for five minutes.
+### Frame pacing by AMD's driver
+
+In a game the presents are even, but a frame appears when the GPU is done with it (Ghost of Tsushima, 2026-11-11). AMD's driver
+can hold it back until its time has come: OptiScaler's flip meter output asks for that. `install.cmd -FramePacing driver` sets
+it up for a game with its own DLSS-G, `normal` goes back (`packaging/windows/fg_install.py`, `packaging/plugin.settings`).
+
+**In a test program:** Streamline 2.14.16 with Reflex, full screen (borderless) at 2560x1440, V-Sync off, 144 Hz
+without VRR, limited by the GPU at 60 real / 120 shown fps, runs of 3 s. Time between two shown frames (PresentMon) against the
+steps around it, and the way from the start of the game's frame to the screen, by a mark in the picture:
+
+| | off by, mean | p95 | to the screen, real / generated |
+|---|---:|---:|---:|
+| normal (Streamline, LatencyFlex) | 1.01 to 4.3 ms | 3.6 ms and up | 46.3 / 50.8 ms |
+| driver, LatencyFlex | 0.03 to 0.08 ms | 0.12 ms and up | 63.7 ms |
+| driver, LatencyFlex 2 | same | | 33.5 ms |
+| **driver, Anti-Lag 2 (what the installer sets)** | same | | **31.9 ms** |
+| driver, XeLL | same | | 64 ms |
+| frame generation off | | | 45.5 ms |
+
+With d4r's own installers and a chat program that redraws its window on a second screen about 40 times a second:
+
+| | normal | driver |
+|---|---:|---:|
+| full release, off by | 1.88, 1.53 ms | 0.45, 0.57, 0.51, 0.59 ms |
+| full release, to the screen | 50.1 ms | 32.9 to 34.6 ms |
+| plugin, off by | 2.18, 1.44 ms | 0.47, 0.61, 0.61, 0.19, 0.56, 0.46 ms (one more run with a stall: 0.94) |
+| plugin, to the screen | 50.0 ms | 31.9 to 34.6 ms |
+
+- The frame rate is the same on both routes, and so is the game's part of the GPU's time.
+- The generated frames sit in the middle of the interval on both. None is shown out of order, and none twice, except where the
+  test's mark jumps back to its start.
+- **Opt-in.** It makes one generated frame per real one (a game that asks for 4x gets a clean 2x), and it stops with anything
+  over the game. The driver allows more frames only with `Gmx_DriverFramePacingMaxGenFrames` in the
+  registry, which was not tried.
+- V-Sync on: uneven (26 %) on a fixed 144 Hz, which 120 fps do not fit into.
+- Why the second screen costs evenness is not clear. The driver's times are 0.3 to 0.6 ms off while the desktop's compositor
+  works, and 0.03 to 0.08 ms when nothing else draws. Older builds of the host and the test program behave the same, and frames
+  next to a repaint are only a little worse than the others (0.39 against 0.31 ms).
+- With Anti-Lag 2 the first quarter of a second after frame generation starts is slower.
+- OptiScaler's fixed output rate (`[FlipMeter] TargetFps`) does not work with DLSS-G: it needs a generator that can place a frame
+  at any time between two real ones.
+
+**In two games**, RX 9070 XT, 2560x1440, DLSS-G 310.9.16 at 2x. Cyberpunk 2077's benchmark with path tracing and Ray
+Reconstruction F at Quality, 64 s a run, one to four runs each; steps against the average of those around them:
+
+| | real / shown fps | steps off by | real frame to the screen |
+|---|---:|---:|---:|
+| no frame generation, Anti-Lag 2 | 51.5 | 0.7 % | 37 to 38 ms |
+| normal, Anti-Lag 2 | 47.1 / 94.2 | 13 to 15 % | 61 ms |
+| normal, LatencyFlex 2 | 47.1 / 94.2 | 13 % | 52 ms |
+| **driver, Anti-Lag 2** | 47.1 / 94.2 | 2 % | 53 ms |
+| driver, LatencyFlex 2 | 47.2 / 94.4 | 2 % | 52 ms |
+
+- What the installer sets for the normal pacing (LatencyFlex, `LowLatencyOutput=2`) makes this game wait 50 ms a frame: 20 real
+  fps. LatencyFlex 2 (`8`) does not.
+- With the driver's pacing PresentMon shows part of the frames one real frame too early; the table has the delay from
+  OptiScaler's log.
+- Phantom Blade Zero, 20 s of play each, Anti-Lag 2: 123 fps and 13.1 % off without frame generation; with it and the driver's
+  pacing 211 shown fps and 10.1 %, or a steady 180 and 7.6 % with OptiScaler's `FramerateLimit=180`. The normal pacing was not
+  tried there.
+
+### Tried without a gain, and what is left
+
+- **Rejected: OptiScaler's `[FrameGen] Overlap`** (`aftercapture`: the game's next frame starts while the generated one is still
+  being made). At 2x the test program lost 0.5 to 1.1 % of its real frames with each of four loads: compute 142.1 to 141.4 fps,
+  mixed 153.9 to 152.7, memory from compute shaders 99.7 to 99.0 and from pixel shaders 98.4 to 97.3 (one run of 3.5 s each).
+- **Left, not done:** hole flags packed as on RDNA 3 make Full 2x another 1.7% quicker with the same frames. `CopyFmt=1`
+  (smaller colour copies) saves 3.5% at 2x and 2.8% at 4x, but on recorded frames it is 64.5 dB away from today's, with single
+  pixels up to 95 of 1023 steps off, not the one step its comment promises.

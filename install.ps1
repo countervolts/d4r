@@ -15,6 +15,8 @@ param(
     [switch]$NoOptiPatcher,  # do not add OptiPatcher (OptiScaler's ASI plugin for DLSS inputs in supported games)
     [string]$Folder = $PSScriptRoot,
     [Alias('Game')][string]$GamePath,  # plugin package: the game's folder, when it is not above this installer's
+    [ValidateSet('normal', 'driver')]
+    [string]$FramePacing,    # who times the generated frames: the game, or on RDNA4 AMD's driver; without it, as the last run left it
     [switch]$Universal       # install/cache once in %LOCALAPPDATA%\d4r (or D4R_HOME); copy only d4r.asi + d4r.ini to games
 )
 # Windows PowerShell 5.1 (what install.cmd runs) leaves $PSScriptRoot empty in parameter defaults
@@ -565,11 +567,15 @@ function Install-FrameGeneration {
         }
     }
     $dlssg = Join-Path $dir 'nvngx_dlssg.dll'   # one DLL holds both models
-    $route = $(if ($Plugin) { @('--plugin', '--opti-dir', $Plugin.Opti, '--game', $Game) } else { @() })
+    # the plugin's last choice is in OptiScaler.ini, also one made in OptiScaler's menu
+    if ($Plugin -and -not $FramePacing -and (Get-Key (Read-Ini $optiIni) 'FrameGen.FGOutput') -eq 'flipmeter' -and
+        (Get-Key (Read-Ini $optiIni) 'FrameGen.FGInput') -eq 'dlssg') { $FramePacing = 'driver' }
+    $route = @(if ($Plugin) { '--plugin', '--opti-dir', $Plugin.Opti, '--game', $Game }
+               if ($FramePacing) { '--frame-pacing', $FramePacing })
     Native { & $python $setup $Runtime --full $dlssg --lite $dlssg --streamline $dir @route }
-    $native = $Plugin -and $LASTEXITCODE -eq 4   # the game has its own DLSS-G
-    if ($LASTEXITCODE -ne 0 -and -not $native) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
-    elseif ($Plugin) { Set-PluginKeys $optiIni $Runtime $(if ($native) { 'native' } else { 'fg' }) }
+    $keys = $(if ($LASTEXITCODE -eq 0) { 'fg' } elseif ($Plugin) { @{ 4 = 'native'; 5 = 'driver' }[$LASTEXITCODE] })   # 4, 5: the game has its own DLSS-G
+    if (-not $keys) { Write-Host 'DLSS Frame Generation: not set up (reason above). Upscaling is unaffected.' -ForegroundColor Yellow }
+    elseif ($Plugin) { Set-PluginKeys $optiIni $Runtime $keys }
 }
 
 # AMD's FSR Ray Regeneration denoiser in d4r\ (cached in %LOCALAPPDATA%\d4r\amd), on RDNA3 and RDNA4: FSR RR is then one
