@@ -14,11 +14,25 @@
 #ifndef XC
 #define XC 16
 #endif
+// The MLP's chunks and the heads that a turn of their loops takes. The driver copies the running sums at a loop's back edge, so
+// fewer turns are less work; but the code grows, and past about 48 KB it no longer fits the instruction cache. Timed per layer
 #ifndef MLP_STEPS
+#if C == 32
+#define MLP_STEPS 4
+#elif C == 64 && KIND == 1
+#define MLP_STEPS 1
+#else
 #define MLP_STEPS 2
 #endif
+#endif
 #ifndef HEAD_STEPS
+#if KIND == 0
 #define HEAD_STEPS 1
+#elif C == 96 && KIND == 2
+#define HEAD_STEPS 4
+#else
+#define HEAD_STEPS 2
+#endif
 #endif
 #if KIND > 4
 #error layer_m64.hlsl: KIND 0 - 4

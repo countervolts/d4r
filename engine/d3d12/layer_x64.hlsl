@@ -16,11 +16,19 @@
 #ifndef XC
 #define XC 16
 #endif
-#ifndef MLP_STEPS
+#ifndef MLP_STEPS             // the chunks and the heads that a turn takes: see layer_m64.hlsl
+#if C == 32 || KIND == 0
+#define MLP_STEPS 2
+#else
 #define MLP_STEPS 1
 #endif
+#endif
 #ifndef HEAD_STEPS
+#if C == 32
+#define HEAD_STEPS 2
+#else
 #define HEAD_STEPS 1
+#endif
 #endif
 #ifndef BLOCK_H
 #define BLOCK_H 8            // rows of tokens in a wave's block: 8 (four windows), or 4 (two) for twice as many waves of half the length
