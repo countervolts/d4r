@@ -118,35 +118,59 @@ half4 round16(float4 v) { return halves4(h4(once(v))); }
 float4 wide(half4 v) { return mad(float4(v), opaqueOne, 0.0); }
 float wide(half v) { return mad(float(v), opaqueOne, 0.0); }
 // The filter's kernel in a pixel's own directions: exponents e0 A^2 + e1 B^2 + e2 A B of the distances, rows of three taps along B
-// whose centre moves by slope from row to row. posA, posB: the sub-pixels' two positions each, in one word
-struct Kernel { half e0, e1, e2, slope, a0, along; uint posA, posB; float tile; };
+// whose centre moves by slope from row to row. posA, posB: the sub-pixels' two positions each, in one word. The exponents of a row r
+// peak at top + 1 + r * lean along B (the pixel's own; f32); base: the index of the first row's texels in the tile
+struct Kernel { half e0, e1, e2, slope, a0, along; uint posA, posB; float tile, lean, top, base; };
 struct Sums { uint2 w, y; half4 eMax; uint4 yMax; };     // two sub-pixels a word: AMD's packed instructions
 uint2 both(half v) { return pack2(v.xx).xx; }
-uint2 spread(uint w) { const half2 h = halves(w); return uint2(pack2(h.xx), pack2(h.yy)); }
-// One row of taps
-void taps(Kernel k, inout Sums f, uint r)
+void tap(uint2 e1w, uint db, uint2 lin, uint y, inout Sums f, bool start)
 {
-    const half row = k.a0 + half(r);
-    half along = k.along;
-    [unroll] for (uint n = 0u; n < r; ++n) along = mad(along, asfloat16(uint16_t(0x3C00u + opaqueZero)), k.slope);     // (three sums, not a product)
-    const half bs = round(along) - half(1.0);
-    const uint dA = sub16(uint2(both(row).x, 0u), uint2(k.posA, 0u)).x;
-    const uint2 across = spread(mulr16(uint2(dA, 0u), uint2(both(k.e2).x, 0u)).x);
-    const uint2 square = spread(mulr16(uint2(mul16(uint2(dA, 0u), uint2(dA, 0u)).x, 0u), uint2(both(k.e0).x, 0u)).x);
-    const uint start = sub16(uint2(both(bs).x, 0u), uint2(k.posB, 0u)).x, ti = uint(mad(float(row), float(ROW), float(bs) + k.tile));
-    const uint2 lin0 = add16(mul16(uint2(start, start), across), square), e1w = both(k.e1);
-    uint db = start; uint2 lin = lin0;
-    [unroll] for (uint j = 0u; j < 3u; ++j)
+    const uint db2 = mul16(uint2(db, 0u), uint2(db, 0u)).x;
+    const uint2 Ew = add16(mul16(uint2(db2, db2), e1w), lin);
+    const half4 E = halves4(Ew);
+    const uint2 ww = pack16(exp2(wide(E))), yw = both(halves(y).x);
+    if (start) { f.y = mulr16(ww, yw); f.w = ww; f.yMax = y.xxxx; f.eMax = E; }
+    else
     {
-        if (j > 0u) { db = add16(uint2(db, 0u), uint2(0x3C003C00u, 0u)).x; lin = add16(lin, across); }
-        const uint db2 = mul16(uint2(db, 0u), uint2(db, 0u)).x;
-        const uint2 Ew = add16(mul16(uint2(db2, db2), e1w), lin);
-        const half4 E = halves4(Ew);
-        const uint y = tileC[ti + j].x;
-        const uint2 ww = pack16(exp2(wide(E))), yw = both(halves(y).x);
         f.y = add16(mul16(ww, yw), f.y); f.w = add16(f.w, ww);
         f.yMax = select(E >= f.eMax, y.xxxx, f.yMax); f.eMax = max(f.eMax, E);
     }
+}
+// One row of taps: all three, or the two on either side of its peak. start: they are the first of all
+void taps(Kernel k, inout Sums f, uint r, uint count, bool start)
+{
+    const half row = k.a0 + half(r), zero = asfloat16(uint16_t(opaqueZero));
+    half along = k.along;
+    [unroll] for (uint n = 0u; n < r; ++n) along = mad(along, asfloat16(uint16_t(0x3C00u + opaqueZero)), k.slope);     // (three sums, not a product)
+    const half bs = round(along) - half(1.0);
+    const half2 dA = row - halves(k.posA), ac = mad(dA, (half2)k.e2, (half2)zero), sq = mad(dA * dA, (half2)k.e0, (half2)zero);
+    const uint2 across = uint2(both(ac.x).x, both(ac.y).x), square = uint2(both(sq.x).x, both(sq.y).x), e1w = both(k.e1);
+    uint db = sub16(uint2(both(bs).x, 0u), uint2(k.posB, 0u)).x, ti;
+    uint2 lin = add16(mul16(uint2(db, db), across), square);
+    if (count == 2u)
+    {
+        const float b0 = wide(bs);
+        const bool past = mad(k.lean, float(r), k.top) > b0;         // the peak lies past the middle tap: leave out the first one
+        const uint skip = past ? 0x3C003C00u : 0u;
+        ti = uint(b0 + (past ? k.base + 1.0 : k.base)) + uint(ROW) * r;
+        db = add16(uint2(db, 0u), uint2(skip, 0u)).x; lin = add16(mul16(uint2(skip, skip), across), lin);
+    }
+    else ti = uint(mad(float(row), float(ROW), float(bs) + k.tile));
+    [unroll] for (uint j = 0u; j < count; ++j)
+    {
+        if (j > 0u) { db = add16(uint2(db, 0u), uint2(0x3C003C00u, 0u)).x; lin = add16(lin, across); }
+        tap(e1w, db, lin, tileC[ti + j].x, f, start && j == 0u);
+    }
+}
+// Rows 0 to 3, the outer ones where they count (most3: no exponent of row 3 is higher); the lowest of the sub-pixels' highest exponents
+float rows(Kernel k, inout Sums f, uint count, bool every, bool first, float most3)
+{
+    [branch] if (first) { taps(k, f, 0u, count, true); taps(k, f, 1u, count, false); }
+    else taps(k, f, 1u, count, true);
+    taps(k, f, 2u, count, false);
+    const float weakest = float(min(min(f.eMax.x, f.eMax.y), min(f.eMax.z, f.eMax.w)));
+    [branch] if (every || !WaveActiveAllTrue(most3 < min(-25.0, weakest))) taps(k, f, 3u, count, false);
+    return weakest;
 }
 // Row 0 after the later ones, where it has no weight but may hold a strongest tap: of two equal taps the later counts
 void lateRow(Kernel k, inout Sums f)
@@ -364,7 +388,8 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // ------------------------------------------------------------ the current colour, bilinear from the tile, in binary16
     // the positions of the pixel and of its sub-pixels in the tile
     const float2 origin = float2(t0);
-    const half2 u = round16(mad(pc, p.out2rnd, p.rndOffs) - origin);
+    const float2 at = mad(pc, p.out2rnd, p.rndOffs) - origin;
+    const half2 u = round16(at);
     const float2 near0 = mad(mad(pc, 2.0, -0.5), p.sub2rnd, p.rndOffs) - origin, near1 = mad(mad(pc, 2.0, 0.5), p.sub2rnd, p.rndOffs) - origin;
     const uint2 sub = h4(once(float4(near0.x, near1.x, near0.y, near1.y)));     // x of both columns, y of both rows
     const half2 uf0 = floor(u), uf = u - uf0, ug = half(1.0) - uf;
@@ -389,7 +414,8 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     const uint fl = (lit > 0.8 ? 1024u : 0u) + ((sig < 0.25 && f343 < 0.25) ? 512u : 0u) + (settled ? 256u : 0u);
     const uint4 le = lut_e[(((p.flags >> 8) & 15u) << 11) + fl + mi.x * 16u + mi.y];
     Kernel k;
-    k.e0 = halves(le.x).x; k.e1 = halves(le.x).y; k.e2 = halves(le.y).x; k.slope = halves(le.y).y;
+    k.e0 = halves(le.x).x; k.e2 = halves(le.y).x; k.slope = halves(le.y).y;
+    k.e1 = mad(halves(le.x).y, asfloat16(uint16_t(0x3C00u + opaqueZero)), zero);     // (times 1: a register's low half goes into both halves for free)
     const half slope = k.slope, e5 = halves(le.z).y, e6 = halves(le.w).x;
     const bool alongX = (le.z & 0xffffu) == 0u;                      // rows of taps step in y, taps within a row in x
     k.tile = alongX ? 0.0 : float(TILE);
@@ -401,18 +427,21 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     k.along = cB + mad(k.a0 - cA, slope, zero);
     // No exponent of a row exceeds dA^2 (e0 - e2^2 / (4 e1)), the most that its parabola reaches between the taps; 1.5% of e0
     // cover the roundings. A row without a weight (2^-25 is 0 in binary16) and without a sub-pixel's strongest tap is left out
-    const float ridge = mad(wide(k.e2) * wide(k.e2), -0.25 / wide(k.e1), 0.985 * wide(k.e0));
+    const float e1 = wide(k.e1), e2 = wide(k.e2), a0 = wide(k.a0), lean = e2 * (-0.5 / e1), ridge = mad(e2, 0.5 * lean, 0.985 * wide(k.e0));
     // (but a texel that is not a number counts whatever its weight)
     const bool every = WaveReadLaneFirst(any(unbounded != 0u));
-    const float d0 = float(posA.x) - float(k.a0), d3 = float(k.a0) + 3.0 - float(posA.y);
+    const float d0 = float(posA.x) - a0, d3 = a0 + 3.0 - float(posA.y);
     const float most0 = d0 * d0 * ridge, most3 = d3 * d3 * ridge;
-    Sums f;
-    f.w = 0u; f.y = 0u; f.eMax = (half4)-60000.0; f.yMax = 0u;
-    const bool first = every || !WaveActiveAllTrue(most0 < -25.0);
-    [branch] if (first) taps(k, f, 0);
-    taps(k, f, 1); taps(k, f, 2);
-    const float weakest = float(min(min(f.eMax.x, f.eMax.y), min(f.eMax.z, f.eMax.w)));
-    [branch] if (every || !WaveActiveAllTrue(most3 < min(-25.0, weakest))) taps(k, f, 3);
+    // Two taps a row where the third weighs nothing in the whole wave: one texel or more from the pixel's own peak, that is 1 - reach or
+    // more from each sub-pixel's (0.008: a binary16 position's rounding). An exponent below -24.25 there is below -24 after all of its
+    // roundings, and its weight, cut to binary16, 0. (-80: a reach of up to 0.45, so that it is no sub-pixel's strongest tap either)
+    const float2 half2rnd = 0.5 * abs(alongX ? p.sub2rnd.yx : p.sub2rnd.xy) + 0.008;
+    const float reach = mad(abs(lean), half2rnd.x, half2rnd.y), clear = 1.0 - reach;
+    const bool two = !every && WaveActiveAllTrue(max(e1, -80.0) * clear * clear < -24.25), first = every || !WaveActiveAllTrue(most0 < -25.0);
+    k.lean = lean; k.top = mad(lean, a0 - (alongX ? at.y : at.x), (alongX ? at.x : at.y) - 1.0); k.base = mad(a0, float(ROW), k.tile);
+    Sums f; float weakest;
+    [branch] if (two) weakest = rows(k, f, 2u, every, first, most3);
+    else weakest = rows(k, f, 3u, every, first, most3);
     [branch] if (!first && !WaveActiveAllTrue(most0 < weakest)) lateRow(k, f);
     // Where every exponent is below -12 the filter is the luma of its strongest tap, the later of two equal ones
     const half4 yMax = half4(halves(f.yMax.x).x, halves(f.yMax.y).x, halves(f.yMax.z).x, halves(f.yMax.w).x);
