@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _copyResetTimer;
 
     private Process? _installerProcess;
-    private CancellationTokenSource? _updateCts;
+    private CancellationTokenSource? _runCts;
     private string? _activeTempUpdateDir;
     private ReleaseInfo? _activeDownloadedRelease;
     private bool _activeRunIsUniversal;
@@ -2045,6 +2045,10 @@ public partial class MainWindow : Window
         _completedModels = 0;
         _isCancelling = false;
         _isRunning = true;
+        _runCts?.Dispose();
+        _runCts = new CancellationTokenSource();
+        CancellationToken runToken = _runCts.Token;
+        string? copyTarget = null;
         _isFinished = false;
         _activeDownloadedRelease = null;
         _activeRunIsUniversal = false;
@@ -2094,8 +2098,6 @@ public partial class MainWindow : Window
 
         if (downloadRelease != null)
         {
-            _updateCts?.Dispose();
-            _updateCts = new CancellationTokenSource();
             string releaseWorkDir = GetReleaseWorkDir(downloadRelease);
             _activeTempUpdateDir = null; // keep downloaded & extracted release beside D4RInstaller.exe so scripts can be run manually
 
@@ -2103,10 +2105,12 @@ public partial class MainWindow : Window
             {
                 InstallerLogger.Write("GUI", $"Downloading release {downloadRelease.Tag} ({downloadRelease.AssetName}) into {releaseWorkDir}");
                 AppendLog($"> Downloading {downloadRelease.AssetName} ({downloadRelease.SizeMb:F1} MB) -> {releaseWorkDir}");
-                string extractedRoot = await ReleaseChecker.DownloadAndExtractAsync(
+                string userToken = CustomTokenBox.Password;
+                // On a worker thread: extracting a local or cached archive would block the window, and Cancel with it
+                string extractedRoot = await Task.Run(() => ReleaseChecker.DownloadAndExtractAsync(
                     downloadRelease,
                     releaseWorkDir,
-                    CustomTokenBox.Password,
+                    userToken,
                     (msg, pct) => Dispatcher.BeginInvoke(() =>
                     {
                         if (!_isRunning) return;
@@ -2114,7 +2118,8 @@ public partial class MainWindow : Window
                         _stepCap = Math.Max(_stepCap, pct + 2);
                         SetStatusMessage(msg, immediate: false);
                     }),
-                    _updateCts.Token);
+                    runToken), runToken);
+                runToken.ThrowIfCancellationRequested();
 
                 entrypoint = InstallerEntrypoint.Discover(extractedRoot, _env.CacheDir);
                 _activeDownloadedRelease = downloadRelease;
@@ -2178,7 +2183,9 @@ public partial class MainWindow : Window
                     AppendLog($"> Copying proxy release into {pickedGame}");
                     string srcDir = folderArg;
                     string relScript = Path.GetRelativePath(srcDir, scriptPath);
-                    await Task.Run(() => ReleaseChecker.CopyDirectoryContents(srcDir, pickedGame));
+                    copyTarget = pickedGame;
+                    await Task.Run(() => ReleaseChecker.CopyDirectoryContents(srcDir, pickedGame, runToken), runToken);
+                    copyTarget = null;
                     scriptPath = Path.Combine(pickedGame, relScript);
                     folderArg = pickedGame;
                     targetGameDir = pickedGame;
@@ -2217,6 +2224,11 @@ public partial class MainWindow : Window
                 CleanupTempUpdate();
                 _isCancelling = true;
                 HandleProcessExit(1);
+                if (copyTarget != null)
+                {
+                    AppendLog($"> Cancelled while copying. The files copied so far stay in {copyTarget}.");
+                    SetStatusMessage($"Cancelled while copying. The files copied so far stay in {copyTarget}.", immediate: true);
+                }
                 return;
             }
             catch (Exception ex)
@@ -2416,6 +2428,15 @@ public partial class MainWindow : Window
         psi.Environment["PYTHONUNBUFFERED"] = "1";
         psi.Environment["D4R_INSTALL_CMD"] = "1";
 
+        // Cancelled, or the window closed, since the last check: nothing may start any more
+        if (_isCancelling || runToken.IsCancellationRequested)
+        {
+            CleanupTempUpdate();
+            _isCancelling = true;
+            HandleProcessExit(1);
+            return;
+        }
+
         try
         {
             var proc = new Process { StartInfo = psi };
@@ -2492,7 +2513,7 @@ public partial class MainWindow : Window
     private void StopInstallerProcess()
     {
         _tickTimer.Stop();
-        try { _updateCts?.Cancel(); } catch { /* ignore */ }
+        try { _runCts?.Cancel(); } catch { /* ignore */ }
         _job.TerminateAll();
         try
         {

@@ -948,17 +948,19 @@ internal static partial class ReleaseChecker
         }
     }
 
-    public static void CopyDirectoryContents(string sourceDir, string destDir)
+    public static void CopyDirectoryContents(string sourceDir, string destDir, CancellationToken ct = default)
     {
         string srcRoot = Path.GetFullPath(sourceDir).TrimEnd(Path.DirectorySeparatorChar);
         Directory.CreateDirectory(destDir);
         foreach (string dir in Directory.GetDirectories(srcRoot, "*", SearchOption.AllDirectories))
         {
+            ct.ThrowIfCancellationRequested();
             string rel = Path.GetRelativePath(srcRoot, dir);
             Directory.CreateDirectory(Path.Combine(destDir, rel));
         }
         foreach (string file in Directory.GetFiles(srcRoot, "*", SearchOption.AllDirectories))
         {
+            ct.ThrowIfCancellationRequested();
             string rel = Path.GetRelativePath(srcRoot, file);
             string target = Path.Combine(destDir, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);

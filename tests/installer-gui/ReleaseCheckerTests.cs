@@ -141,4 +141,17 @@ public sealed class ReleaseCheckerTests : IDisposable
         }
         finally { Environment.SetEnvironmentVariable("GH_TOKEN", before); }
     }
+
+    [Fact]
+    public void Copying_a_package_stops_when_cancelled()
+    {
+        for (int i = 0; i < 200; i++) _dir.Write($@"from\{i}.txt", "x");
+        Directory.CreateDirectory(_dir["to"]);
+        using var cancel = new CancellationTokenSource();
+        using var watch = new FileSystemWatcher(_dir["to"]) { EnableRaisingEvents = true };
+        watch.Created += (_, _) => cancel.Cancel();
+        cancel.CancelAfter(TimeSpan.FromSeconds(5));
+        Action copy = () => { for (int i = 0; i < 50; i++) ReleaseChecker.CopyDirectoryContents(_dir["from"], _dir["to"], cancel.Token); };
+        Assert.Throws<OperationCanceledException>(copy);
+    }
 }
