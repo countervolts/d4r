@@ -37,7 +37,9 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     rr2_gather(int2(x0, y0));
     WAVE_SYNC
 #endif
+#if KIND != 4
     win_find(x0, y0, ex, ey);
+#endif
 #if RR2_FLOW && KIND != 4
     flowWait(index, x0, y0);
 #endif
@@ -64,6 +66,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
         FOR(wv, 4) FOR(m, MT) x[wv][m] = q8(X[wv][m]);
 #ifdef RR2_KEEP_X       // (development, rr2_fold_fit.py: the tokens of the upper two thirds, in arena words nothing holds yet)
+        win_find(x0, y0, ex, ey);
         FOR(wv, 4) if (win_in[wv] && y0 + 8 < ey * 2 / 3) FOR(m, MT) arena.Store(4u * win_at[wv] + outOff + plane / 2u * 3u + cb + 16u * m, x[wv][m]);
 #endif
         WAVE_SYNC
@@ -104,16 +107,23 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 #if KIND != 2
     FOR(m, MT) { bo[m] = bias(W_BO_F + 64u * m); FOR(wv, 4) AT[wv][m] = mad(e4(x[wv][m]), g1, bo[m]); }
 #endif
-    ROLLED(hd, NH) {
+    // (both heads without a loop: at its back edge the driver copies the running sums, twice for two turns)
+    FOR(hd, NH) {
         const uint hw = RW4 + HEAD * hd, hf = 4u * cb + 64u * col + HEAD * hd;
         uint key[4][QKC], val[2][4], o[4][2];
         const uint4 wk = T4(hw, W_WQK0, 0u), wv_ = T4(RW4 + HEADX * hd, W_WVT0, 0u);
         float4 pos[5];
-        FOR(kt, 5) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + (kt == 4u ? 9u : kt * 4u) * 1024u)));
+        uint4 wo;
+#define ASK_POS(kt) pos[kt] = asfloat(weights.Load4(hf + (W_BIAS0_F + ((kt) == 4u ? 9u : (kt) * 4u) * 1024u)));
+        FOR(kt, KIND == 2 ? 4 : 5) ASK_POS(kt)
         FOR(n, 4) {
             FOR(d, QKC) key[n][d] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), wk[2u * d], x[n][0], wk[2u * d + 1u], x[n][1]));
             FOR(c, 2) val[c][n] = q8(k32(float4(0.0, 0.0, 0.0, 0.0), x[n][0], wv_[c], x[n][1], wv_[2u + c]));
         }
+#if KIND == 4            // (when a stage asks for the output's weights and the fifth position tile is timed)
+        wo = T4(hw, W_WO0, 0u);
+        HOLD(keep ^= wo.x;)
+#endif
         FOR(wv, 4) {
             if (wv > 0u) WAVE_SYNC
             float4 e[4];         // [key tile]: this lane's keys
@@ -130,10 +140,13 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             const float r = 1.0 / columnSum((e[0] + e[1]) + (e[2] + e[3]));
             uint p[4];
             FOR(kt, 4) p[kt] = q8(e[kt] * r);
+            if (KIND == 2 && wv == 0u) { ASK_POS(4u) HOLD(keep ^= asuint(pos[4].x);) }
             FOR(c, 2) o[wv][c] = q8(k32(k32(float4(0.0, 0.0, 0.0, 0.0), val[c][0], p[0], val[c][1], p[1]), val[c][2], p[2], val[c][3], p[3]));
         }
         WAVE_SYNC
-        const uint4 wo = T4(hw, W_WO0, 0u);
+#if KIND != 4
+        wo = T4(hw, W_WO0, 0u);
+#endif
         FOR(m, MT) FOR(wv, 4) AT[wv][m] = k32(AT[wv][m], wo[2u * m], o[wv][0], wo[2u * m + 1u], o[wv][1]);
     }
 
@@ -171,6 +184,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint wh[MT];
     FOR(kt, MT) wh[kt] = TA(RW, W_WH, C, 0u, kt);
     const float4 bh = bias(W_BH_F);
+    win_find(x0, y0, ex, ey);           // (not needed earlier, and it keeps eight registers)
 #endif
     FOR(wv, 4) {
         const uint o = 4u * win_at[wv] + outOff + cb;   // (a token inside the picture is not mirrored)

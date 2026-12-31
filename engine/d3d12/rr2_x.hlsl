@@ -10,6 +10,10 @@ groupshared uint SM[C > 80 ? 16 * C : 1280];        // KIND 2: the expansion; th
 #if KIND > 3 || (C != 32 && C != 64 && C != 96 && C != 128)
 #error rr2_x.hlsl: a 64-, 96- or 128-channel stage
 #endif
+// The heads and the branches that a turn of their loops takes: the driver copies the running sums at a loop's back edge. Two pay
+// in the decoders, in the encoders the longer code costs more (timed)
+#define HEAD_STEPS (KIND >= 2 ? 2 : 1)
+#define BRANCH_STEPS (KIND >= 2 ? 2 : 1)
 static const uint MT = uint(C) / 16u, NT = MT, HEAD = W_WQK1 - W_WQK0, HEADX = W_WVT1 - W_WVT0, BRANCH = W_WD1 - W_WD0;
 #if KIND != 2
 groupshared uint4 HV[64];           // the guide head per token, then the guide output
@@ -100,7 +104,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint4 wk[MT / 2u];
     uint hw = RW4, hv = RW4, hf = 4u * cb + 64u * col;
     FOR(g0, MT / 2u) wk[g0] = T4(hw, W_WQK0, g0);
-    ROLLED(hd, NH) {
+    ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS) {
         uint key[4][2], val[2][4], o[4][2];
         uint4 wv_[MT / 2u], wo[MT / 2u];
         float4 pos[5];
@@ -163,7 +167,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 #define ASK_B FOR(i, 2) bd[i] = bias(bb + (W_BD0_F + 64u * i));
     ASK_B
     FOR(g3, MT / 2u) wd[g3] = T4(bw, W_WD0, g3);
-    ROLLED(br, NB) {
+    ROLLED(br, NB / BRANCH_STEPS) FOR(branchStep, BRANCH_STEPS) {
         uint4 wu[MT / 2u];
         uint h[4][2];
         FOR(c, 2) {
