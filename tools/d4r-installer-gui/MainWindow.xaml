@@ -446,12 +446,19 @@
                                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                                                 <Button Content="Select all" Style="{StaticResource LinkButtonStyle}" Click="SelectAllModels_Click" Margin="0,0,12,0"/>
                                                 <Button Content="Default" Style="{StaticResource LinkButtonStyle}" Click="SelectDefaultModels_Click" Margin="0,0,12,0"/>
-                                                <Button Content="Clear" Style="{StaticResource LinkButtonStyle}" Click="ClearModels_Click"/>
+                                                <Button x:Name="ClearModelsButton" Content="Clear" Style="{StaticResource LinkButtonStyle}" Click="ClearModels_Click"/>
                                             </StackPanel>
                                         </Grid>
 
                                         <Border Height="1" Background="{DynamicResource BorderSubtle}" Margin="2,0,2,8"/>
 
+                                        <!-- Shown while the selected version cannot build single models -->
+                                        <TextBlock x:Name="ModelsHint"
+                                                   Visibility="Collapsed"
+                                                   TextWrapping="Wrap"
+                                                   FontSize="13.4"
+                                                   Foreground="{DynamicResource TextMuted}"
+                                                   Margin="8,0,8,8"/>
                                         <ScrollViewer MaxHeight="300" VerticalScrollBarVisibility="Auto">
                                             <StackPanel x:Name="ModelsListPanel">
                                                 <!-- Ray Reconstruction Group -->

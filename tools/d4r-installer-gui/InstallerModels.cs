@@ -507,7 +507,7 @@ internal sealed partial class InstallEnvironment
     private static readonly HashSet<string> KnownScriptParams = new(StringComparer.OrdinalIgnoreCase)
     {
         "Yes", "NonInteractive", "Quiet", "NoEngine", "EngineOnly", "RebuildEngine", "NoFrameGeneration",
-        "NoFsrRr", "NoOptiPatcher", "Folder", "PackageRoot", "Root", "Source", "GamePath", "Game", "Models", "Universal"
+        "NoFsrRr", "NoOptiPatcher", "Folder", "PackageRoot", "Root", "Source", "GamePath", "Game", "Models", "Universal", "FramePacing"
     };
 
     public static InstallScriptCapabilities ReadScriptCapabilities(string scriptPath)

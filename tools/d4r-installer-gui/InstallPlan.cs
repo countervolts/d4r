@@ -40,6 +40,15 @@ internal static partial class InstallPlan
     }
 
     /// <summary>
+    /// What this script builds for a selection: single models only with -Models, none only with -NoEngine, else all.
+    /// CAPS null: the release is not extracted yet, so only all or none can be promised.
+    /// </summary>
+    public static IReadOnlyList<string> ModelsBuilt(InstallScriptCapabilities? caps, IReadOnlyList<string> selected, IReadOnlyList<string> all) =>
+        selected.Count == 0
+            ? (caps?.SupportsNoEngine != false ? selected : all)
+            : (caps?.SupportsModels == true ? selected : all);
+
+    /// <summary>
     /// What this script will download without the user having agreed to it: it was not ticked and the script cannot leave
     /// it out, or it was ticked for other versions (AGREED: what the window showed; ACTUAL: what the script names).
     /// Files already in the cache with a SHA-256 the script names are not downloaded again and need no consent.

@@ -900,17 +900,37 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Offers only what the selected version's script can do.
     /// OptiPatcher and Frame Generation belong to a Classic install, also when the game folder is only picked during the
     /// run: their choices show whenever Install would run in Classic mode.
     /// </summary>
-    private void UpdateClassicOptionRows(bool universal)
+    private void UpdateScriptChoices(bool universal)
     {
         var package = SelectedPackage();
         var caps = package != null ? InstallEnvironment.ReadScriptCapabilities(package.Value.Script) : null;
+        UpdateModelChoices(caps);
         OptiPatcherRow.Visibility = !universal && caps?.SupportsNoOptiPatcher != false ? Visibility.Visible : Visibility.Collapsed;
         FrameGenRow.Visibility = !universal && caps?.SupportsNoFrameGeneration != false &&
                                  (package == null || InstallEnvironment.HasFrameGenHost(package.Value.Root))
             ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateModelChoices(InstallScriptCapabilities? caps)
+    {
+        bool single = caps?.SupportsModels == true;
+        RrModelsControl.IsEnabled = SrModelsControl.IsEnabled = single;
+        ClearModelsButton.IsEnabled = caps?.SupportsNoEngine != false;
+        ModelsHint.Visibility = single ? Visibility.Collapsed : Visibility.Visible;
+        ModelsHint.Text = caps == null
+            ? "Download this version first to see whether its installer can build single models. Until then: all or none."
+            : ClearModelsButton.IsEnabled
+                ? "This version's installer builds all models or none."
+                : "This version's installer always builds all models.";
+
+        var all = _allModels.Select(m => m.Id).ToList();
+        var built = InstallPlan.ModelsBuilt(caps, _allModels.Where(m => m.IsSelected).Select(m => m.Id).ToList(), all);
+        foreach (var m in _allModels) m.IsSelected = built.Contains(m.Id);
+        UpdateModelsLabel();
     }
 
     private (bool UniversalAllowed, bool ClassicAllowed, string? LockReason) EvaluateModeSupport()
@@ -941,7 +961,7 @@ public partial class MainWindow : Window
         var (univOk, classicOk, lockReason) = EvaluateModeSupport();
         ModeUniversalRadio.IsEnabled = univOk && !_isRunning;
         ModeClassicRadio.IsEnabled = classicOk && !_isRunning;
-        UpdateClassicOptionRows(universal: univOk && (!classicOk || _selectedInstallMode == InstallMode.Universal));
+        UpdateScriptChoices(universal: univOk && (!classicOk || _selectedInstallMode == InstallMode.Universal));
 
         if (!string.IsNullOrEmpty(lockReason))
         {
@@ -2379,6 +2399,8 @@ public partial class MainWindow : Window
             if (rebuildEngine && caps.SupportsRebuildEngine) psArgs.Add("-RebuildEngine");
             if ((_isUnsupportedGpu || (selected.Count == 0 && !_isRdna2)) && caps.SupportsNoEngine)
                 psArgs.Add("-NoEngine");
+            else if (selected.Count == 0 && !_isRdna2)
+                AppendLog($"WARNING: {Path.GetFileName(scriptPath)} does not support -NoEngine; building all GPU-supported models.");
             else if (selected.Count > 0 && selected.Count < _allModels.Count && !_isRdna2)
             {
                 if (caps.SupportsModels)
