@@ -34,7 +34,7 @@ SamplerState featSampler : register(s6);
 RWTexture2D<float4> mvAOut : register(u7);
 RWTexture2D<float4> mvBOut : register(u8);
 RWTexture2D<float4> mvCOut : register(u9);
-ByteAddressBuffer w8 : register(t10);           // [5][4] tiles: 16 of the 20 feature slots of each of a token's four pixels, the other four of all
+ByteAddressBuffer w8 : register(t10);           // [4][5] tiles, four side by side: 16 of the 20 feature slots of each of a token's four pixels, the other four of all
 ByteAddressBuffer w32 : register(t11);          // the bias, 16 equal rows of 64
 ByteAddressBuffer noise : register(t12);
 RWByteAddressBuffer outTokens : register(u13);  // the tokens, 64 channels
@@ -135,12 +135,14 @@ void main(uint3 group : SV_GroupID)
     // whose weights share a tile with the other pixels'
     uint b[5];
     { FOR(k, 4) b[k] = SM[col * 20u + 5u * k + kq]; b[4] = SM[col * 20u + 5u * kq + 4u]; }
+    uint4 w[5];
+    { FOR(g, 5) w[g] = w8.Load4(RW4 + 1024u * g); }
     FOR(n, 4)
     {
         const float4 bias = asfloat(w32.Load4(64u * n + 4u * cb));
-        const uint rest = w8.Load(RW + 256u * (16u + n));
+        const uint rest = WORD(w, 5u * n + 4u);
         float4 y = bias;
-        FOR(k, 4) y = r16(mma(kq == k ? rest : 0u, b[4], mma(w8.Load(RW + 256u * (k * 4u + n)), b[k], y)));
+        FOR(k, 4) y = r16(mma(kq == k ? rest : 0u, b[4], mma(WORD(w, 5u * n + k), b[k], y)));
         const uint v = pinned(q8(clamp(y, -6.28125, 6.28125)));
         [branch] if (inside) outTokens.Store(token * 64u + cb + 16u * n, v);
     }
@@ -170,7 +172,7 @@ RWByteAddressBuffer texels : register(u4);
 #endif
 #include "texels64.hlsli"
 ByteAddressBuffer tokens : register(t7);
-ByteAddressBuffer w8 : register(t8);            // [4][5] tiles
+ByteAddressBuffer w8 : register(t8);            // [5][4] tiles, four side by side
 ByteAddressBuffer w32 : register(t9);           // the bias, 16 equal rows of 80
 Texture2D<float4> colorTex : register(t10);
 ByteAddressBuffer postParams : register(t11);   // the reconstruction's: the colour's origin and exposure
@@ -202,20 +204,22 @@ void main(uint3 group : SV_GroupID)
 #endif
     const int2 at = 8 * int2(group.xy) + int2(px, py);
     // everything the wave reads, asked for at once: the driver would wait for each load where it is used
-    uint b[4], wt[5][4];
+    uint b[4];
+    uint4 wt[5];
     float4 bias[5];
     {
         const uint2 t = 4u * group.xy + uint2(col & 3u, col >> 2);
         const uint from = (t.y * uint(p.tokW) + t.x) * 64u + cb;
         FOR(k, 4) b[k] = tokens.Load(from + 16u * k);
-        FOR(n, 5) { bias[n] = asfloat(w32.Load4(64u * n + 4u * cb)); FOR(k, 4) wt[n][k] = w8.Load(RW + 256u * (k * 5u + n)); }
+        FOR(n, 5) { bias[n] = asfloat(w32.Load4(64u * n + 4u * cb)); wt[n] = w8.Load4(RW4 + 1024u * n); }
     }
     const float3 colour = colorTex.Load(int3(q.colOrigin + min(at, p.size - 1), 0)).rgb;
     const float2 motion = motionTex.Load(int3(at, 0)).xy;
     [branch] if (opaqueZero != 0u)
     {
         uint keep = 0u;
-        FOR(n, 5) { keep ^= asuint(bias[n].x); FOR(k, 4) keep ^= wt[n][k]; }
+        FOR(n, 5) keep ^= asuint(bias[n].x) ^ wt[n].x;
+        FOR(k, 4) keep ^= b[k];
         texels.Store2(0u, uint2(keep, asuint(colour.x + colour.y + colour.z + motion.x + motion.y)));
     }
     FOR(n, 5)

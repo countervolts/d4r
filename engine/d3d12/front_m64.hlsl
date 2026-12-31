@@ -1,7 +1,7 @@
 // ../front_m64.comp for AMD's D3D12 driver: preset M's stages around the network, a 64-lane wave per block of 4x4 tokens
 // (8x8 render pixels), a pixel a lane. STAGE 0 is the input stage (the features, gather_m64.hlsli, and their embedding),
 // STAGE 1 the expansion of the last tokens and the reconstruction's per-pixel inputs (head_m64.hlsli). Its matrices are
-// re-tiled by the runtime (runtime_m_d3d12.cpp tileFront), 256 bytes [n16][k16] a tile.
+// re-tiled by the runtime (runtime_m_d3d12.cpp layOut), 256 bytes [n16][k16] a tile.
 #include "w64.hlsli"
 #if STAGE == 0
 struct InputParams {
@@ -29,7 +29,7 @@ SamplerState featSampler : register(s6);
 RWTexture2D<float4> mvAOut : register(u7);
 RWTexture2D<float4> mvBOut : register(u8);
 RWTexture2D<float4> mvCOut : register(u9);
-ByteAddressBuffer w8 : register(t10);           // [5][4] tiles
+ByteAddressBuffer w8 : register(t10);           // [4][5] tiles, four side by side (w64.hlsli RW4)
 ByteAddressBuffer w32 : register(t11);          // the bias, 16 equal rows of 64
 ByteAddressBuffer noise : register(t12);
 RWByteAddressBuffer outTokens : register(u13);  // the tokens, 64 channels
@@ -53,7 +53,7 @@ RWTexture2D<float4> featOut : register(u3);
 RWTexture2D<float4> gateOut : register(u4);
 RWTexture2D<float4> mixOut : register(u5);
 ByteAddressBuffer tokens : register(t7);
-ByteAddressBuffer w8 : register(t8);            // [4][5] tiles
+ByteAddressBuffer w8 : register(t8);            // [5][4] tiles, four side by side (w64.hlsli RW4)
 ByteAddressBuffer w32 : register(t9);           // the bias, 16 equal rows of 80
 #include "head_m64.hlsli"
 static const uint KT = 4u, NT = 5u;
@@ -84,10 +84,12 @@ void main(uint3 group : SV_GroupID)
     const uint2 t = 4u * group.xy + uint2(col & 3u, col >> 2);
     { const uint4 v = 0u; const uint at = (t.y * uint(p.tokW) + t.x) * 64u + cb; FOR(k, KT) b[k] = tokens.Load(at + 16u * k); }
 #endif
+    uint4 w[KT * NT / 4u];
+    { FOR(g, KT * NT / 4u) w[g] = w8.Load4(RW4 + 1024u * g); }
     FOR(n, NT)
     {
         float4 y = asfloat(w32.Load4(64u * n + 4u * cb));
-        FOR(k, KT) y = mma(w8.Load(RW + 256u * (k * NT + n)), b[k], y);
+        FOR(k, KT) y = mma(WORD(w, n * KT + k), b[k], y);
 #if STAGE == 0
         const uint v = pinned(q8(clamp(y, -6.28125, 6.28125)));
         [branch] if (inside) outTokens.Store(token * 64u + cb + 16u * n, v);

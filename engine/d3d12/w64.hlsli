@@ -40,6 +40,14 @@ void lanes(uint2 group)
 // the lane's word of a 256-byte weight tile (byte address); the tile's constant offset is added to it last, for the
 // load's immediate
 #define RW (16u * col + cb)
+// Four tiles side by side, so that one load brings the lane's words of all four: a SIMD spends about as long on a load of four bytes as on one
+// of sixteen, whose data it waits for anyway (runtime_m_d3d12.cpp layOut puts a stage's tiles in the order of use). RW4: the lane's address in
+// the first four; WORD: its word of the tile t of those that the vectors w hold
+#define RW4 (64u * col + 4u * cb)
+#define WORD(w, t) w[(t) >> 2][(t) & 3u]
+// Two matrices of a loop's step share their registers: half of the first one's are free after the first half of its products. Which half the
+// request for the second one's tiles 4g ... 4g + 3 follows, for NT tiles of channels
+#define HALF(g) (NT > 2u && (g) >= NT / 4u ? 1u : 0u)
 
 // ---------------------------------------------------------------- matrices
 Matrix16 m4(float4 v)

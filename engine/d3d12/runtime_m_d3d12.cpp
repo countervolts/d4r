@@ -156,6 +156,27 @@ struct MModel::Impl {
         for (unsigned l = 0; l < MLayers; ++l) if (exact64 || MScale[l] == 4) keepNorms(layers[l]);
         if (exact64 && presetL) { keepNorms(lEnc0); keepNorms(lDec0); }
     }
+    // Their FP8 matrices: 256-byte tiles in the order of use, four side by side, so that one load brings a lane's words of four (w64.hlsli
+    // RW4). Where word w of tile t is from there:
+    static size_t woven(size_t t, size_t w) { return t / 4 * 1024 + w * 16 + t % 4 * 4; }
+    void layOut(const std::array<uint32_t, 74>& layer, size_t C, size_t heads, size_t merge, size_t expand, bool features = false) {
+        // (the tiles as test_m.py pack_layer has them: [k16][n16] a matrix, one after the other)
+        const size_t N = C / 16, L = (merge + expand) / 16, HB = 32 * heads * C, MB = 3 * HB, EB = MB + 8 * C * C, FB = EB + 64 * C * L, base = layer[0];
+        std::vector<size_t> tiles;
+        const auto matrix = [&](size_t at, size_t K, size_t rows, size_t stride) { for (size_t n = 0; n < rows; ++n) for (size_t k = 0; k < K; ++k) tiles.push_back(at + 256 * (k * stride + n)); };
+        if (expand) for (size_t part = 0; part < 4; ++part) matrix(EB + 256 * N * part, L, N, 4 * N);
+        for (size_t h = 0; h < heads; ++h) { matrix(HB + 64 * C * h, N, 2, 2); matrix(HB + 64 * C * h + 32 * C, N, 2, 2); matrix(32 * C * h, 2, N, N); }
+        for (size_t c = 0; c < C / 8; ++c) { matrix(MB + 64 * C * c, N, 2, 2); matrix(MB + 64 * C * c + 32 * C, 2, N, N); }
+        if (merge) for (size_t part = 0; part < N; ++part) matrix(EB + 1024 * L * part, 4, L, L);
+        if (features) { matrix(FB, 2, 2, 2); matrix(FB + 1024, 2, N, N); }
+        if (base + 256 * tiles.size() > b8.size()) throw std::runtime_error("invalid M model offsets");
+        const std::vector<char> old(b8.begin() + base, b8.begin() + base + 256 * tiles.size());
+        for (size_t t = 0; t < tiles.size(); ++t) for (size_t w = 0; w < 64; ++w) std::memcpy(b8.data() + base + woven(t, w), old.data() + tiles[t] + 4 * w, 4);
+        // The position biases, [head][query][key] in f32: the four of a lane, two keys and the two 8 further, side by side as well
+        char* bias = b16.data() + vectors(layer[1]) + 4 * 34 * C;
+        const std::vector<char> keys(bias, bias + 1024 * heads);
+        for (size_t i = 0; i < 256 * heads; ++i) std::memcpy(bias + 4 * i, keys.data() + 4 * (i / 16 * 16 + i % 16 / 4 * 2 + (i & 1) + (i & 2) * 4), 4);
+    }
     UINT64 vectors(uint32_t at) const { return lanes64 ? wide + 2 * UINT64(at) : at; }      // a stage's, by their place in the package
     std::mutex setup;
     void execute(const std::function<void(ID3D12GraphicsCommandList*)>& commands) {
@@ -250,14 +271,14 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     auto& b8 = m.b8;
     if (!m.presetL) b8.resize(m.dec0W + 64 * 80);
     if (m.lanes64 && !m.presetL) {
-        // front_m64.hlsl, front_x64.hlsl: 256-byte tiles [n16][k16], tile (k, n) at k NT + n; the embedding's without the rows of
-        // the slots that are always zero (../runtime_m.inc tileFront). The exact set rounds after every pixel's slots: 16 of
+        // front_m64.hlsl, front_x64.hlsl: 256-byte tiles [n16][k16], woven, tile (k, n) as the (n KT + k)th; the embedding's without the
+        // rows of the slots that are always zero (../runtime_m.inc tileFront). The exact set rounds after every pixel's slots: 16 of
         // them in a tile of the pixel's own, the last four of all pixels in the fifth
         static const uint8_t slots[20] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29};
         const auto tile = [&](size_t to, size_t from, size_t kept, size_t N, const auto& row) {
             for (size_t k = 0; k < kept; ++k)
                 for (size_t n = 0; n < N; ++n)
-                    b8[to + (k / 16 * (N / 16) + n / 16) * 256 + n % 16 * 16 + k % 16] = b8[from + row(k) * N + n];
+                    b8[to + Impl::woven(n / 16 * (kept / 16) + k / 16, n % 16 * 4 + k % 16 / 4) + k % 4] = b8[from + row(k) * N + n];
         };
         if (m.exact64) tile(m.enc0W, m.enc0Off[0], 80, 64, [](size_t k) { return k < 64 ? k / 16 * 32 + slots[k % 16] : (k - 64) / 4 * 32 + slots[16 + k % 4]; });
         else tile(m.enc0W, m.enc0Off[0], 80, 64, [](size_t k) { return k / 20 * 32 + slots[k % 20]; });
@@ -269,7 +290,12 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     if (!m.presetL && !m.lanes64) for (uint32_t k = 0; k < 64; ++k)
         for (uint32_t c = 0; c < 80; ++c)
             b8[m.dec0W + c * 64 + 32 * (k >> 3 & 1) + 8 * (k >> 4) + (k & 7)] = b8[m.dec0Off[0] + k * 80 + c];
-    if (m.lanes64) m.widen();
+    if (m.lanes64) {
+        m.widen();
+        for (unsigned l = 0; l < MLayers; ++l)       // (the layers' shapes: m_model.py LAYERS)
+            m.layOut(m.layers[l], MScale[l] == 1 ? 64 : MScale[l] == 2 ? 96 : 128, MScale[l] == 1 ? 2 : 4, l == 0 ? 96 : l == 1 ? 128 : 0, l == 8 ? 128 : l == 9 ? 96 : 0);
+        if (m.presetL) { m.layOut(m.lEnc0, 32, 2, 64, 0, true); m.layOut(m.lDec0, 32, 2, 0, 64); }
+    }
     m.ldr = std::filesystem::exists(directory + "/ldr");
     m.w8 = buffer(device, b8.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     m.w16 = buffer(device, m.b16.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);

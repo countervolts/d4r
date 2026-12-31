@@ -88,11 +88,12 @@ RWTexture2D<float4> covOut : register(u11);     // rgba16f
 #endif
 #define HOLD_IN out0
 static const uint UC = uint(C), NT = uint(C) / 16u, UXC = uint(XC), LT = uint(XC) / 16u;
-// Where a weight sits in the layer's pack (test_m.py pack_layer; ../layer_m64.comp): FP8 in bytes, binary16 in values
-static const uint HB = 32u * uint(NH) * UC, MB = 3u * HB, EB = MB + 8u * UC * UC;
-static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 64u * UC;
-static const uint FB = EB + 4u * UC * UXC, FB16 = EB16 + 16u * UXC;     // the embedding's two matrices, and their biases
-#define TILE(rw, base, ks, stride, noff) w8.Load((rw) + ((base) + 256u * ((ks) * (uint(stride) / 16u) + (noff))))
+// Where a weight sits (runtime_m_d3d12.cpp layOut). FP8: the tiles in the order of use, 1024 bytes for four side by side (w64.hlsli RW4); the
+// expansion, the heads (HS bytes each: queries, values, output), the MLP's chunks (CS bytes each: in, out), the merge, the embedding.
+// The vectors: the values of the layer's pack (test_m.py pack_layer; ../layer_m64.comp), in f32
+static const uint HB = EXPAND ? 1024u * NT * LT : 0u, HS = 1536u * NT, MB = HB + uint(NH) * HS, CS = 1024u * NT, EB = MB + UC / 8u * CS, FB = EB + 1024u * NT * LT;
+static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 64u * UC, FB16 = EB16 + 16u * UXC;
+#define FOUR(at, base, g) w8.Load4((at) + ((base) + 1024u * (g)))
 float4 vec(uint at) { return asfloat(w32.Load4(4u * cb + 4u * at)); }                 // a vector's values cb ... cb + 3
 float4 vecAt(uint rw, uint at) { return asfloat(w32.Load4(rw + 4u * at)); }
 uint2 raw(uint at) { return w32.Load2(2u * cb + 2u * at); }                             // the values as they are stored
@@ -190,10 +191,10 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
     WAVE_SYNC
     {
-        uint e1[2][2], e2[NT][2];
         float4 b1[2], b2[NT];
-        FOR(m, 2) { b1[m] = vecAt(4u * cb, FB16 + 16u * m); FOR(k, 2) e1[m][k] = TILE(RW, FB, k, 32, m); }
-        FOR(n, NT) { b2[n] = vecAt(4u * cb, FB16 + 512u + 16u * n); FOR(k, 2) e2[n][k] = TILE(RW, FB + 1024u, k, C, n); }
+        FOR(m, 2) b1[m] = vecAt(4u * cb, FB16 + 16u * m);
+        FOR(n, NT) b2[n] = vecAt(4u * cb, FB16 + 512u + 16u * n);
+        const uint4 e1 = FOUR(RW4, FB, 0u), e2 = FOUR(RW4, FB, 1u);
         const uint q = cb >> 2;
         FOR(w, WN)
         {
@@ -201,8 +202,8 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             const uint f = (BYR(w) * 8u + BXR(w)) * 5u, u = FE[f + min(q, 2u)], v = FE[f + 3u + (q >> 1)];
             const uint lo = q < 2u ? u : q == 2u ? u & 0xffffu : u >> 16, hi = (q & 1u) != 0u ? v >> 16 : v & 0xffffu;
             uint h[2];
-            FOR(m, 2) h[m] = q8sat(max(r16(k32(b1[m], e1[m][0], lo, e1[m][1], hi)), 0.0));
-            FOR(n, NT) X16[w][n] = h4(k32(b2[n], e2[n][0], h[0], e2[n][1], h[1]));
+            FOR(m, 2) h[m] = q8sat(max(r16(k32(b1[m], e1[2u * m], lo, e1[2u * m + 1u], hi)), 0.0));
+            FOR(n, NT) X16[w][n] = h4(k32(b2[n], e2[2u * n], h[0], e2[2u * n + 1u], h[1]));
         }
     }
 #else
@@ -218,14 +219,14 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         FOR(k, LT) low[k] = inb.Load(lt + 16u * k);
         ROLLED(s, 4)
         {
-            const uint rw = RW + 256u * NT * s;
-            uint we[NT][LT];
+            uint4 we[NT * LT / 4u];
             float4 e[NT];
-            FOR(n, NT) { e[n] = vecAt(4u * cb + 64u * NT * s, EB16 + 16u * n); FOR(k, LT) we[n][k] = TILE(rw, EB, k, 4 * C, n); }
+            FOR(n, NT) e[n] = vecAt(4u * cb + 64u * NT * s, EB16 + 16u * n);
+            FOR(g, NT * LT / 4u) we[g] = FOUR(RW4 + 256u * NT * LT * s, 0u, g);
             [unroll] for (uint k = 0u; k < LT; k += 2u)
             {
-                FOR(n0, NT) e[n0] = mma(we[n0][k], low[k], e[n0]);
-                FOR(n1, NT) e[n1] = mma(we[n1][k + 1u], low[k + 1u], e[n1]);
+                FOR(n0, NT) e[n0] = mma(WORD(we, n0 * LT + k), low[k], e[n0]);
+                FOR(n1, NT) e[n1] = mma(WORD(we, n1 * LT + k + 1u), low[k + 1u], e[n1]);
                 FOR(n2, NT) e[n2] = r16(e[n2]);
             }
             FOR(n, NT) SM[col * UC + 4u * (NT * s + n) + cb / 4u] = q8sat(e[n]);
@@ -259,11 +260,10 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // ------------------------------------------------------------ attention, one head at a time: the queries of the four
     // windows, the values, the products with the scores
     {
-        uint wq[2][NT], wv[2][NT], wo[NT][2];
+        uint4 wq[NT / 2u], wv[NT / 2u], wo[NT / 2u];
         float4 pos;
-        uint rq = RW, ro = RW, rb = 64u * tk + 2u * cb;
-#define ASK_Q(at, m, k) wq[m][k] = TILE(at, HB, k, 32, m);
-        FOR(m0, 2) FOR(k0, NT) ASK_Q(rq, m0, k0)
+        uint rw = RW4, rb = 64u * tk + 4u * cb;
+        FOR(g0, NT / 2u) wq[g0] = FOUR(rw, HB, g0);
         ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS)
         {
             uint Q[WN][2], o[WN][2];
@@ -274,13 +274,13 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 FOR(w, WN) q[w] = 0.0;
                 [unroll] for (uint k = 0u; k < NT; k += 2u)
                 {
-                    FOR(w0, WN) q[w0] = mma(wq[m][k], H1[w0][k], q[w0]);
-                    FOR(w1, WN) q[w1] = mma(wq[m][k + 1u], H1[w1][k + 1u], q[w1]);
+                    FOR(w0, WN) q[w0] = mma(WORD(wq, m * NT + k), H1[w0][k], q[w0]);
+                    FOR(w1, WN) q[w1] = mma(WORD(wq, m * NT + k + 1u), H1[w1][k + 1u], q[w1]);
                     FOR(w2, WN) q[w2] = r16(q[w2]);
                 }
                 FOR(w3, WN) Q[w3][m] = q8(q[w3]);
-                FOR(j, NT) wv[m][j] = TILE(rq, HB + 32u * UC, j, 32, m);
-                HOLD(FOR(i, NT) keep ^= wv[m][i];)
+                FOR(g, NT / 2u) if (HALF(g) == m) wv[g] = FOUR(rw, HB + 512u * NT, g);
+                HOLD(FOR(i, NT / 2u) if (HALF(i) == m) keep ^= wv[i].x;)
             }
             // V transposed: rows are the tokens (the keys), columns the head's channels
             FOR(m1, 2)
@@ -290,13 +290,13 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 [unroll] for (uint k = 0u; k < NT; k += 2u)
                 {
                     if (k > 0u) FOR(w0, WN) v[w0] = r16(v[w0]);
-                    FOR(w1, WN) v[w1] = mma(H1[w1][k], wv[m1][k], v[w1]);
-                    FOR(w2, WN) v[w2] = mma(H1[w2][k + 1u], wv[m1][k + 1u], v[w2]);
+                    FOR(w1, WN) v[w1] = mma(H1[w1][k], WORD(wv, m1 * NT + k), v[w1]);
+                    FOR(w2, WN) v[w2] = mma(H1[w2][k + 1u], WORD(wv, m1 * NT + k + 1u), v[w2]);
                 }
                 FOR(w3, WN) V[w3][m1] = h4(v[w3]);
-                FOR(j, NT / 2u) FOR(i, 2) wo[m1 * (NT / 2u) + j][i] = TILE(ro, 0u, i, C, m1 * (NT / 2u) + j);
-                if (m1 == 0u) pos = asfloat(uint4(w32.Load2(rb + 4u * HB16), w32.Load2(rb + (4u * HB16 + 32u))));
-                HOLD(FOR(j, NT / 2u) FOR(i, 2) keep ^= wo[m1 * (NT / 2u) + j][i]; if (m1 == 0u) keep ^= asuint(pos.x) ^ asuint(pos.z);)
+                FOR(g, NT / 2u) if (HALF(g) == m1) wo[g] = FOUR(rw, HB + 1024u * NT, g);
+                if (m1 == 0u) pos = vecAt(rb, HB16);
+                HOLD(FOR(i, NT / 2u) if (HALF(i) == m1) keep ^= wo[i].x; if (m1 == 0u) keep ^= asuint(pos.x);)
             }
             // (the scores: rows are the keys (token cb / 2, the next one, and both 8 further), columns the queries, on the
             // relative position bias [query][key])
@@ -315,13 +315,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 FOR(w4, WN) y[w4] = f4(mma16(uint4(V[w4][m2], 0u, 0u), uint4(p[w4], 0u, 0u), m4(float4(0.0, 0.0, 0.0, 0.0))));
                 FOR(w5, WN) o[w5][m2] = q8(r16(y[w5]));
             }
-            rq += 64u * UC; ro += 32u * UC; rb += 1024u;
+            rw += HS; rb += 1024u;
             FOR(n, NT)
             {
-                FOR(w6, WN) RES[w6][n] = mma(wo[n][0], o[w6][0], r16(RES[w6][n]));
-                FOR(w7, WN) RES[w7][n] = mma(wo[n][1], o[w7][1], RES[w7][n]);
-                FOR(j, 2) ASK_Q(rq, (2u * n + j) / NT, (2u * n + j) % NT)
-                HOLD(FOR(i, 2) keep ^= wq[(2u * n + i) / NT][(2u * n + i) % NT];)
+                FOR(w6, WN) RES[w6][n] = mma(WORD(wo, 2u * n), o[w6][0], r16(RES[w6][n]));
+                FOR(w7, WN) RES[w7][n] = mma(WORD(wo, 2u * n + 1u), o[w7][1], RES[w7][n]);
+                if ((n & 1u) != 0u) { wq[n >> 1] = FOUR(rw, HB, n >> 1); HOLD(keep ^= wq[n >> 1].x;) }
             }
         }
     }
@@ -338,13 +337,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // ------------------------------------------------------------ the MLP, 32 hidden channels at a time: into them for the four
     // windows, then out of them
     {
-        uint w1[2][NT], w2[NT][2];
+        uint4 w1[NT / 2u], w2[NT / 2u];
         float4 b32[2];
-        uint rw = RW, rb = 4u * cb;
-#define ASK_1(at, m, k) w1[m][k] = TILE(at, MB, k, 32, m);
-#define ASK_B(at) FOR(i, 2) b32[i] = asfloat(w32.Load4((at) + (4u * MB16 + 64u * i)));
+        uint rw = RW4, rb = 4u * cb;
+#define ASK_B(at) FOR(i, 2) b32[i] = vecAt(at, MB16 + 16u * i);
         ASK_B(rb)
-        FOR(m0, 2) FOR(k0, NT) ASK_1(rw, m0, k0)
+        FOR(g0, NT / 2u) w1[g0] = FOUR(rw, MB, g0);
         ROLLED(c, C / 8 / MLP_STEPS) FOR(step, MLP_STEPS)
         {
             uint g[WN][2];
@@ -356,24 +354,23 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 [unroll] for (uint k = 0u; k < NT; k += 2u)
                 {
                     if (k > 0u) FOR(w0, WN) h[w0] = r16(h[w0]);
-                    FOR(w1_, WN) h[w1_] = mma(w1[m][k], H1[w1_][k], h[w1_]);
-                    FOR(w2_, WN) h[w2_] = mma(w1[m][k + 1u], H1[w2_][k + 1u], h[w2_]);
+                    FOR(w1_, WN) h[w1_] = mma(WORD(w1, m * NT + k), H1[w1_][k], h[w1_]);
+                    FOR(w2_, WN) h[w2_] = mma(WORD(w1, m * NT + k + 1u), H1[w2_][k + 1u], h[w2_]);
                 }
                 uint a8[WN];
                 activations(h, a8);
                 FOR(w3, WN) g[w3][m] = a8[w3];
-                FOR(j, NT / 2u) FOR(i, 2) w2[m * (NT / 2u) + j][i] = TILE(rw, MB + 32u * UC, i, C, m * (NT / 2u) + j);
-                HOLD(FOR(j, NT / 2u) FOR(i, 2) keep ^= w2[m * (NT / 2u) + j][i];)
+                FOR(j, NT / 2u) if (HALF(j) == m) w2[j] = FOUR(rw, MB + 512u * NT, j);
+                HOLD(FOR(i, NT / 2u) if (HALF(i) == m) keep ^= w2[i].x;)
             }
-            rw += 64u * UC; rb += 2048u;
+            rw += CS; rb += 2048u;
             ASK_B(rb)
             HOLD(FOR(i, 2) keep ^= asuint(b32[i].x);)
             FOR(n, NT)
             {
-                FOR(w5, WN) RES[w5][n] = mma(w2[n][0], g[w5][0], r16(RES[w5][n]));
-                FOR(w6, WN) RES[w6][n] = mma(w2[n][1], g[w6][1], RES[w6][n]);
-                FOR(j, 2) ASK_1(rw, (2u * n + j) / NT, (2u * n + j) % NT)
-                HOLD(FOR(i, 2) keep ^= w1[(2u * n + i) / NT][(2u * n + i) % NT];)
+                FOR(w5, WN) RES[w5][n] = mma(WORD(w2, 2u * n), g[w5][0], r16(RES[w5][n]));
+                FOR(w6, WN) RES[w6][n] = mma(WORD(w2, 2u * n + 1u), g[w6][1], RES[w6][n]);
+                if ((n & 1u) != 0u) { w1[n >> 1] = FOUR(rw, MB, n >> 1); HOLD(keep ^= w1[n >> 1].x;) }
             }
         }
     }
@@ -431,9 +428,11 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         FOR(u, LT) y[u] = vec(EB16 + 16u * u);
         ROLLED(q, C / 16)            // four of the group's channel tiles at a time
         {
-            const uint rw = RW + 1024u * LT * q, sm = col * UC + cb / 4u + 16u * q;
-            uint wm[LT][4], g[4];
-            FOR(k, 4) { g[k] = SM[sm + 4u * k]; FOR(u, LT) wm[u][k] = TILE(rw, EB, k, XC, u); }
+            const uint sm = col * UC + cb / 4u + 16u * q;
+            uint4 wm[LT];
+            uint g[4];
+            FOR(k, 4) g[k] = SM[sm + 4u * k];
+            FOR(u, LT) wm[u] = FOUR(RW4 + 1024u * LT * q, EB, u);
             [unroll] for (uint i = 0u; i < 4u; i += 2u)
             {
                 FOR(u0, LT) y[u0] = mma(wm[u0][i], g[i], y[u0]);
