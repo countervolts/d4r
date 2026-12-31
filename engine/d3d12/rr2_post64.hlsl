@@ -71,14 +71,15 @@ void order(inout Cand a, inout Cand b)   // the larger weight first
 }
 
 // The history at p (in pixels), times w. Catmull-Rom with the middle taps of both axes merged, without the four corners. The
-// merged tap's place is w2 / (w1 + w2) = f - 0.465 f (1 - f) (1 - 2 f) within 0.0012 texel (the sampler has steps of 1 / 256).
+// merged tap's place is w2 / (w1 + w2) = f + fg (1 - 2 f) / (1 - fg), here within 0.00005 texel. (A place 0.001 beside it takes the
+// sampler's next step of 1 / 256 for some motions; every frame adds that again, and a scene almost at rest drifted and got softer.)
 float3 history(float2 p, float w, float2 mid, float2 inv, float3 cur, float scale)
 {
     const float2 far = abs(p - mid) - mid;   // mid < 0: no history
     const float2 q = floor(p - 0.5) + 0.5;
     const float2 f = saturate(p - q), g = 1.0 - f, fg = -0.5 * f * g;   // (a motion that is not a number: the first texel)
     const float2 w0 = fg * g, w3 = fg * f, wm = 1.0 - fg;   // (w0 + w3 = fg)
-    const float2 c = q * inv, at = mad(mad(fg, 0.93 - 1.86 * f, f), inv, c), a0 = c - inv, a3 = mad(2.0, inv, c);
+    const float2 c = q * inv, at = mad(mad(fg * (1.0 - 2.0 * f), mad(fg, 0.886, 0.9975), f), inv, c), a0 = c - inv, a3 = mad(2.0, inv, c);
     const float n = w / mad(wm.y, -wm.x, wm.x + wm.y);      // the five weights' sum
     const float nx = n * wm.y, ny = n * wm.x;
     float3 r = HIST.SampleLevel(sHIST, at, 0.0).rgb * (nx * wm.x);

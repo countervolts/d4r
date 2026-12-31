@@ -84,13 +84,18 @@ float3 unpack(float3 v) { return exp2(max(v * (3.3219281 / 0.36), 1e-4 * 3.32192
 #endif
 float3 fetchHistory(float x, float y) { return histTex.SampleLevel(histSampler, float2(x, y), 0.0).rgb; }
 
-// the previous result at q (pixels), five bilinear taps of a Catmull-Rom filter
+// NVIDIA's texture unit cuts a coordinate down to 21 binary places before it takes the nearest 1 / 256 of a texel, AMD's does not.
+// The cut always goes one way, and the history adds it up: without it the picture ends a hundredth of a pixel beside NVIDIA's in
+// a slow move. (tests/test_history_place.py)
+float2 place21(float2 uv) { return floor(uv * 2097152.0) * (1.0 / 2097152.0); }
+
+// the previous result at q (pixels), five bilinear taps of a Catmull-Rom filter. The middle one's place is base + w2 / w12, within 0.00006
 float3 history(float2 q, float2 inv)
 {
     const float2 base = floor(q - 0.5) + 0.5, t = q - base;
     const float2 h = 0.5 * mad(-t, t, t), w3 = -h * t, w0 = mad(h, t, -h), w12 = h + 1.0;
     const float2 w2 = t * mad(t, mad(t, -1.5, 2.0), 0.5);
-    const float2 mid = mad(w2, mad(h, h, 1.0 - h), base) * inv, lo = (base - 1.0) * inv, hi = (base + 2.0) * inv;
+    const float2 mid = place21(mad(w2, mad(h, mad(h, 0.852, -0.9948), 1.0), base) * inv), lo = (base - 1.0) * inv, hi = (base + 2.0) * inv;
     const float corners = h.x * h.y;
     const float2 n = w12 * mad(corners, corners + 1.0, 1.0);
     const float a = w0.x * n.y, b = w0.y * n.x, c = w12.x * n.y, d = w3.y * n.x, e = w3.x * n.y;
@@ -160,7 +165,8 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
             }
         }
     }
-    const float2 size = float2(p.hiSize), inv2 = 2.0 / size, invSize = 1.0 / size;
+    const float2 size = float2(p.hiSize), inv2 = 2.0 / size, about = 1.0 / size;
+    const float2 invSize = mad(about, mad(-size, about, 1.0), about);       // (the card's own 1 / 3840 is a last place short)
     const bool reset = p.reset != 0u, insideX = gid.x < p.hiSize.x;
     const float ratio = e1 / e2;
     float3 sum = 0.0;

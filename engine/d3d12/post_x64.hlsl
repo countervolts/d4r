@@ -84,13 +84,16 @@ float2 compress2(float2 v) { return v; }
 float2 compress2(float2 v) { return MUL(MUL(log2(max(mad(v, 100.0, 1.0), 1e-4)), 0.30103), 0.36); }
 #endif
 
+// the place that NVIDIA's texture unit takes of a coordinate (post_m64.hlsl)
+float2 place21(float2 uv) { return floor(uv * 2097152.0) * (1.0 / 2097152.0); }
+
 // the previous result at q (pixels), five bilinear taps of a Catmull-Rom filter
 float3 history(float2 q, float2 inv)
 {
     const float2 base = floor(q - 0.5) + 0.5, t = saturate(q - base), t2 = t * t, t3 = t * t2;
     const float2 w0 = mad(ADD(t, t3), -0.5, t2), w1 = ADD(ADD(MUL(t3, 1.5), -MUL(t2, 2.5)), 1.0);
     const float2 w3 = ADD(t3, -t2) * 0.5, w2 = ADD(ADD(1.0 - w0, -w1), -w3), w12 = w1 + w2;
-    const float2 mid = inv * ADD(w2 * (1.0 / w12), base), lo = inv * (base - 1.0), hi = inv * (base + 2.0);
+    const float2 mid = place21(inv * ADD(w2 * (1.0 / w12), base)), lo = inv * (base - 1.0), hi = inv * (base + 2.0);
 #define TAP_L fetchHistory(lo.x, mid.y)
 #define TAP_R fetchHistory(hi.x, mid.y)
 #define TAP_T fetchHistory(mid.x, lo.y)
@@ -238,7 +241,8 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         // them; the registers decide how many waves share a SIMD, and they wait for memory most of the time)
         [branch] if (opaqueZero != 0u) histOut[gid] = asfloat(uint4(s0[0] + s0[1], s1[0] + s1[1] + s2)) + W[0] + W[1];
     }
-    const float2 invSize = 1.0 / float2(p.hiSize);
+    const float2 size = float2(p.hiSize), about = 1.0 / size;
+    const float2 invSize = mad(about, mad(-size, about, 1.0), about);       // (the card's own 1 / 3840 is a last place short)
     const float edge = (p.flags & 1u) != 0u ? -1.0 : 0.49999;       // (a reset: everywhere)
     float3 h1[2], h2[2];
     float2 q2[2], b12[2];
