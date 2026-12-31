@@ -1974,13 +1974,14 @@ static NgxResult create_feature_locked(unsigned int featureId, void* parameters,
             feature->preset = 6;
         if (feature->preset == 0) feature->preset = rayReconstruction ? 4 : d4r_default_super_resolution_preset(presetSlot);
         const bool ldrFeature = (feature->flags & 1u) == 0;
-        // L's stages (and M's without the set for 64-lane waves) take neither an odd output size nor less than 64 rendered
-        // pixels: K runs such a feature, which would otherwise have every frame refused.
+        // Only the sets for a 64-lane wave take an odd output size, and only M's exact one less than 64 rendered pixels: K runs
+        // the other features of such sizes, which would otherwise have every frame refused.
         if (!rayReconstruction && (feature->preset == 12 || feature->preset == 13) && native_engine_available(ldrFeature) &&
             (createOutWidth % 2 != 0 || createOutHeight % 2 != 0 || createWidth < 64 || createHeight < 64))
         {
             const d4r::dx::MModel* const model = native_engine_m(ldrFeature, feature->preset == 12);
-            if (model == nullptr || model->isPresetL() || !model->has64Lanes())
+            const bool odd = createOutWidth % 2 != 0 || createOutHeight % 2 != 0;
+            if (model == nullptr || (odd && !model->has64Lanes()) || std::min(createWidth, createHeight) < model->leastRender())
             {
                 logf("native D3D12: %ux%u -> %ux%u is no size for preset %c; the feature runs K", createWidth, createHeight,
                      createOutWidth, createOutHeight, feature->preset == 12 ? 'L' : 'M');
