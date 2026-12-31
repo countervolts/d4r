@@ -100,4 +100,26 @@ public sealed class ReleaseCheckerTests : IDisposable
         Assert.False(ReleaseChecker.IsInstalled(official, local));
         Assert.True(ReleaseChecker.IsInstalled(official, new LocalVersionInfo("0.2.1", "stable", null)));   // a VERSION file
     }
+
+    [Fact]
+    public async Task A_checksum_server_that_never_answers_is_a_network_failure_not_a_cancel()
+    {
+        _web.NeverAnswers.Add(Official + ".sha256");
+        await Assert.ThrowsAsync<TimeoutException>(() => Install(Release(ReleaseChannel.Stable, Official, checksum: true)));
+    }
+
+    [Fact]
+    public async Task A_release_list_that_never_answers_is_a_network_failure_not_a_cancel()
+    {
+        _web.NeverAnswers.Add("https://api.github.com/repos/countervolts/d4r/releases?per_page=30");
+        await Assert.ThrowsAsync<TimeoutException>(() => ReleaseChecker.FetchWindowsReleasesAsync(ReleaseChannel.Stable));
+    }
+
+    [Fact]
+    public async Task The_users_cancel_stays_a_cancel()
+    {
+        _web.NeverAnswers.Add(Official);
+        using var cancel = new CancellationTokenSource(50);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Install(Release(ReleaseChannel.Stable, Official), ct: cancel.Token));
+    }
 }

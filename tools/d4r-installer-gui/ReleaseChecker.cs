@@ -513,6 +513,10 @@ internal static partial class ReleaseChecker
                 lastErr = ex;
                 await Task.Delay(350, ct).ConfigureAwait(false);
             }
+            catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("The request timed out.", ex);
+            }
             catch (HttpRequestException ex) when (attempt == 0)
             {
                 lastErr = ex;
@@ -580,6 +584,37 @@ internal static partial class ReleaseChecker
         Action<string, double> reportProgress,
         CancellationToken ct)
     {
+        try
+        {
+            return await DownloadAndExtractCoreAsync(release, workDir, userToken, reportProgress, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            // HttpClient reports its own timeouts as a cancellation too
+            throw new TimeoutException($"The server did not answer in time while downloading {release.AssetName} (request timed out).", ex);
+        }
+    }
+
+    private static async Task<string> FetchChecksumAsync(ReleaseInfo release, string? token, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, release.Sha256Url);
+        if (release.IsPrivateAuth && !string.IsNullOrEmpty(token))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
+        }
+        using var resp = await Http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        return (await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false)).Trim();
+    }
+
+    private static async Task<string> DownloadAndExtractCoreAsync(
+        ReleaseInfo release,
+        string workDir,
+        string? userToken,
+        Action<string, double> reportProgress,
+        CancellationToken ct)
+    {
         if (release.Kind == ReleaseKind.LocalFolder)
         {
             string root = LocatePackageRoot(release.DownloadUrl) ?? release.DownloadUrl;
@@ -616,15 +651,7 @@ internal static partial class ReleaseChecker
                 try
                 {
                     reportProgress($"Checking cached archive {release.AssetName}...", 14);
-                    using var shaReq = new HttpRequestMessage(HttpMethod.Get, release.Sha256Url);
-                    if (release.IsPrivateAuth && !string.IsNullOrEmpty(token))
-                    {
-                        shaReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                        shaReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
-                    }
-                    using var shaResp = await Http.SendAsync(shaReq, ct).ConfigureAwait(false);
-                    shaResp.EnsureSuccessStatusCode();
-                    string expectedLine = (await shaResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false)).Trim();
+                    string expectedLine = await FetchChecksumAsync(release, token, ct).ConfigureAwait(false);
                     var shaMatch = Sha256Regex().Match(expectedLine);
                     if (shaMatch.Success)
                     {
@@ -636,7 +663,7 @@ internal static partial class ReleaseChecker
                             InstallerLogger.Write("NET", $"Reusing already-downloaded archive (SHA-256 OK): {zipPath}");
                     }
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     InstallerLogger.Write("NET", $"Could not verify cached archive ({ex.Message}); re-downloading.");
@@ -677,7 +704,7 @@ internal static partial class ReleaseChecker
             {
                 parallelDone = await TryParallelRangeDownloadAsync(requestUrl, partPath, release, token, sw, reportProgress, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 InstallerLogger.Write("NET", $"Parallel range download unavailable ({ex.Message}); falling back to single high-buffer stream.");
@@ -706,15 +733,7 @@ internal static partial class ReleaseChecker
         if (!string.IsNullOrEmpty(release.Sha256Url))
         {
             reportProgress($"Verifying SHA-256 checksum for {release.ShortLabel}...", 16);
-            using var shaReq = new HttpRequestMessage(HttpMethod.Get, release.Sha256Url);
-            if (release.IsPrivateAuth && !string.IsNullOrEmpty(token))
-            {
-                shaReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                shaReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
-            }
-            using var shaResp = await Http.SendAsync(shaReq, ct).ConfigureAwait(false);
-            shaResp.EnsureSuccessStatusCode();
-            string expectedLine = (await shaResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false)).Trim();
+            string expectedLine = await FetchChecksumAsync(release, token, ct).ConfigureAwait(false);
 
             var shaMatch = Sha256Regex().Match(expectedLine);
             if (!shaMatch.Success)
@@ -840,7 +859,7 @@ internal static partial class ReleaseChecker
                         }
                         return;
                     }
-                    catch (Exception ex) when (attempt < 2 && !partCts.IsCancellationRequested && (ex is IOException or HttpRequestException))
+                    catch (Exception ex) when (attempt < 2 && !partCts.IsCancellationRequested && (ex is IOException or HttpRequestException or OperationCanceledException))
                     {
                         InstallerLogger.Write("NET", $"Part {idx} transient error ({ex.Message}); retrying ({attempt + 1}/2) from offset +{partDone}");
                         await Task.Delay(250 * (attempt + 1), partCts.Token).ConfigureAwait(false);

@@ -1383,7 +1383,7 @@ public partial class MainWindow : Window
                 _releaseCache.Remove(channel);
                 _selectedRelease.Remove(channel);
                 _fromDiskCache.Remove(channel);
-                _releaseErrors[channel] = ex is TaskCanceledException
+                _releaseErrors[channel] = ex is TimeoutException
                     ? "Request timed out — click ↻ to retry."
                     : ex.Message;
             }
@@ -1704,7 +1704,7 @@ public partial class MainWindow : Window
             InstallerLogger.Write("NET", $"Custom source check failed ({source}): {ex.Message}");
             _releaseCache.Remove(ReleaseChannel.Custom);
             _selectedRelease.Remove(ReleaseChannel.Custom);
-            _customError = ex is TaskCanceledException
+            _customError = ex is TimeoutException
                 ? "Request timed out — click Check to retry."
                 : (ex.Message.Length > 72 ? ex.Message[..72] + "…" : ex.Message);
         }
