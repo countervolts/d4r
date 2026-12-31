@@ -274,13 +274,16 @@ internal sealed partial class InstallEnvironment
     public required bool IsUniversal { get; init; }
     public required bool HasPackage { get; init; }
     public required bool HasOptiScalerIni { get; init; }
-    public required bool HasFrameGenSupport { get; init; }
     public required bool NvidiaCached { get; init; }
     public required bool FsrRrCached { get; init; }
     public required bool OptiPatcherCached { get; init; }
     public required bool StreamlineCached { get; init; }
     public required string? MissingReason { get; init; }
     public required double FreeDiskGb { get; init; }
+
+    public static readonly string[] NvidiaFiles = ["nvngx_dlss.dll", "nvngx_dlssd.dll", "_nvngx.dll"];
+    public static readonly string[] StreamlineFiles =
+        ["nvngx_dlssg.dll", "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
 
     public static string ResolveCacheDir()
     {
@@ -337,24 +340,14 @@ internal sealed partial class InstallEnvironment
             ? (FindGameDirAbove(installerRoot) ?? installerRoot)
             : installerRoot;
         bool hasOptiIni = !isUniversal && File.Exists(Path.Combine(gameDir, "OptiScaler.ini"));
-        bool hasFg = hasOptiIni && File.Exists(Path.Combine(runtime, "fg", "dlssg", "nvngx.dll_dlssg_host.dll"));
 
         string nvidiaDir = ResolveSubCacheDir(cache, "nvidia");
-        bool nvidiaCached =
-            IsNonEmpty(Path.Combine(nvidiaDir, "nvngx_dlss.dll")) &&
-            IsNonEmpty(Path.Combine(nvidiaDir, "nvngx_dlssd.dll")) &&
-            IsNonEmpty(Path.Combine(nvidiaDir, "_nvngx.dll"));
+        bool nvidiaCached = NvidiaFiles.All(f => IsNonEmpty(Path.Combine(nvidiaDir, f)));
 
         bool fsrRrCached = FindFsrRrCachedFile(cache) != null;
         bool optiPatcherCached = FindOptiPatcherCachedFile(cache) != null;
         string dlssgDir = ResolveSubCacheDir(cache, "nvidia", "dlssg");
-        bool streamlineCached =
-            IsNonEmpty(Path.Combine(dlssgDir, "nvngx_dlssg.dll")) &&
-            IsNonEmpty(Path.Combine(dlssgDir, "sl.interposer.dll")) &&
-            IsNonEmpty(Path.Combine(dlssgDir, "sl.common.dll")) &&
-            IsNonEmpty(Path.Combine(dlssgDir, "sl.dlss_g.dll")) &&
-            IsNonEmpty(Path.Combine(dlssgDir, "sl.reflex.dll")) &&
-            IsNonEmpty(Path.Combine(dlssgDir, "sl.pcl.dll"));
+        bool streamlineCached = StreamlineFiles.All(f => IsNonEmpty(Path.Combine(dlssgDir, f)));
 
         double freeGb = 999;
         try
@@ -377,7 +370,6 @@ internal sealed partial class InstallEnvironment
             IsUniversal = isUniversal,
             HasPackage = hasPackage || canRunScript,
             HasOptiScalerIni = hasOptiIni,
-            HasFrameGenSupport = hasFg,
             NvidiaCached = nvidiaCached,
             FsrRrCached = fsrRrCached,
             OptiPatcherCached = optiPatcherCached,
@@ -699,6 +691,11 @@ internal sealed partial class InstallEnvironment
     private static bool HasAlias(string paramBlock, string alias) =>
         Regex.IsMatch(paramBlock, $@"\[Alias\([^)]*['""]{Regex.Escape(alias)}['""][^)]*\)\]", RegexOptions.IgnoreCase);
 
+    /// <summary>Whether a package carries the DLSS Frame Generation host that install.ps1's frame generation step needs.</summary>
+    public static bool HasFrameGenHost(string root) =>
+        File.Exists(Path.Combine(root, "d4r", "fg", "dlssg", "nvngx.dll_dlssg_host.dll")) ||
+        File.Exists(Path.Combine(root, "fg", "dlssg", "nvngx.dll_dlssg_host.dll"));
+
     public static PackageLayoutKind DetectPackageLayout(string root)
     {
         if (File.Exists(Path.Combine(root, "OptiScaler", "plugins", "d4r.asi")) &&
@@ -990,6 +987,22 @@ internal sealed partial record DependencyManifest(
 
     public static DependencyManifest Resolve(InstallEnvironment env, string? selectedReleaseDir = null)
     {
+        // Inspect candidate scripts in priority order: selected cached release first, then local package script.
+        var candidateScripts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(selectedReleaseDir) && Directory.Exists(selectedReleaseDir))
+        {
+            var ep = InstallerEntrypoint.Discover(selectedReleaseDir, env.CacheDir);
+            if (ep != null && File.Exists(ep.ScriptPath))
+                candidateScripts.Add(ep.ScriptPath);
+        }
+        if (!string.IsNullOrWhiteSpace(env.InstallScriptPath) && File.Exists(env.InstallScriptPath))
+            candidateScripts.Add(env.InstallScriptPath);
+        return FromScripts(env, candidateScripts);
+    }
+
+    /// <summary>What SCRIPTS name, the first one that names a dependency wins.</summary>
+    public static DependencyManifest FromScripts(InstallEnvironment env, IReadOnlyList<string> scripts)
+    {
         string? dlssVer = null;
         string? dlssLic = null;
         string? driverVer = null;
@@ -1001,18 +1014,7 @@ internal sealed partial record DependencyManifest(
         string? slVer = null;
         string? slLic = null;
 
-        // Inspect candidate scripts in priority order: selected cached release first, then local package script.
-        var candidateScripts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(selectedReleaseDir) && Directory.Exists(selectedReleaseDir))
-        {
-            var ep = InstallerEntrypoint.Discover(selectedReleaseDir, env.CacheDir);
-            if (ep != null && File.Exists(ep.ScriptPath))
-                candidateScripts.Add(ep.ScriptPath);
-        }
-        if (!string.IsNullOrWhiteSpace(env.InstallScriptPath) && File.Exists(env.InstallScriptPath))
-            candidateScripts.Add(env.InstallScriptPath);
-
-        foreach (string path in candidateScripts)
+        foreach (string path in scripts)
         {
             string text;
             try { text = File.ReadAllText(path); }

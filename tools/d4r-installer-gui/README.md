@@ -13,7 +13,8 @@ It downloads D4R releases from GitHub (or accepts a local archive or folder), ve
 - Backwards compatible fallback for older releases (`install-dependencies.py`, `install-dlss.ps1`, `install.cmd`, `install.bat`, and proxy `dxgi.dll` layouts).
 - Automatic release checking for Stable (`countervolts/d4r`), Nightly (`countervolts/d4r-nightly`), and custom forks, URLs, or local archives/folders.
 - Shows real disk state per version (`Installed`, `Cached`, `Online`) with per item cache cleanup buttons.
-- All third party download and license checkboxes start unticked and clearly mark required first run acceptance before starting.
+- All third party download and license checkboxes start unticked and clearly mark required first run acceptance before starting. What is not ticked is left out of the install, and once a release is extracted the tool asks again before starting it if its script needs other files than you agreed to.
+- A Classic install also offers OptiPatcher and DLSS Frame Generation (NVIDIA Streamline).
 - Detects RDNA1, RDNA2, RDNA3, RDNA3.5, and RDNA4 via DXGI (read only) and queries `build-engine-models.py` when present.
 - Fast parallel HTTP Range downloads stored in `releases\<source>\<tag>\` beside the executable so manual scripts remain accessible.
 - Dedicated local log file (`d4r-installer-gui.log`) beside the executable (or in `%LOCALAPPDATA%\d4r` if not writable).

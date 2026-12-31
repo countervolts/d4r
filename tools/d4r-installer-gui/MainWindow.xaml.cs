@@ -47,6 +47,10 @@ public partial class MainWindow : Window
     private DependencyManifest _deps = DependencyManifest.Empty;
     private string? _lastNvidiaGuardrailKey;
     private string? _lastFsrGuardrailKey;
+    private string? _lastOptiPatcherGuardrailKey;
+    private string? _lastStreamlineGuardrailKey;
+    private bool? _nvidiaCacheMatches;   // the cached files are those the selected script installs; null: not known yet
+    private bool NvidiaUpdateNeeded => _env.NvidiaCached && (_nvidiaCacheMatches is bool matches ? !matches : _deps.HasUpdatedDlssVersion);
     private sealed record VersionListItem(ReleaseInfo Release, bool IsLatest, string Label)
     {
         public override string ToString() => Label;
@@ -482,44 +486,16 @@ public partial class MainWindow : Window
 
     private void RefreshDependencyManifest()
     {
-        string? selectedDir = null;
-        var sel = GetSelectedRelease();
-        if (sel != null)
-        {
-            if (sel.Kind == ReleaseKind.LocalFolder && Directory.Exists(sel.DownloadUrl))
-            {
-                selectedDir = sel.DownloadUrl;
-            }
-            else if (sel.Kind != ReleaseKind.LocalZip)
-            {
-                string workDir = GetReleaseWorkDir(sel);
-                string pkgDir = Path.Combine(workDir, "pkg");
-                if (Directory.Exists(pkgDir)) selectedDir = pkgDir;
-                else if (Directory.Exists(workDir)) selectedDir = workDir;
-            }
-        }
-
-        _deps = DependencyManifest.Resolve(_env, selectedDir);
+        var selected = SelectedPackage();
+        _deps = DependencyManifest.Resolve(_env, selected?.Root);
+        _nvidiaCacheMatches = selected != null ? InstallPlan.NvidiaCacheMatches(selected.Value.Script, _env.CacheDir) : null;
 
         // Update-proof consent guardrail: if a different release changes driver/DLSS/AMD versions,
         // reset any previously ticked acceptance so the user explicitly confirms the updated files.
-        if (_lastNvidiaGuardrailKey != null &&
-            !string.Equals(_lastNvidiaGuardrailKey, _deps.NvidiaGuardrailKey, StringComparison.OrdinalIgnoreCase) &&
-            NvidiaCheck.IsChecked == true)
-        {
-            NvidiaCheck.IsChecked = false;
-            InstallerLogger.Write("GUI", $"NVIDIA dependency version changed ({_lastNvidiaGuardrailKey} -> {_deps.NvidiaGuardrailKey}); reset consent.");
-        }
-        if (_lastFsrGuardrailKey != null &&
-            !string.Equals(_lastFsrGuardrailKey, _deps.FsrRrGuardrailKey, StringComparison.OrdinalIgnoreCase) &&
-            FsrRrCheck.IsChecked == true)
-        {
-            FsrRrCheck.IsChecked = false;
-            InstallerLogger.Write("GUI", $"AMD FSR RR dependency version changed ({_lastFsrGuardrailKey} -> {_deps.FsrRrGuardrailKey}); reset consent.");
-        }
-
-        _lastNvidiaGuardrailKey = _deps.NvidiaGuardrailKey;
-        _lastFsrGuardrailKey = _deps.FsrRrGuardrailKey;
+        ResetChangedConsent(NvidiaCheck, "NVIDIA", ref _lastNvidiaGuardrailKey, _deps.NvidiaGuardrailKey);
+        ResetChangedConsent(FsrRrCheck, "AMD FSR RR", ref _lastFsrGuardrailKey, _deps.FsrRrGuardrailKey);
+        ResetChangedConsent(OptiPatcherCheck, "OptiPatcher", ref _lastOptiPatcherGuardrailKey, _deps.OptiPatcherVersion ?? "unknown");
+        ResetChangedConsent(FrameGenCheck, "Streamline", ref _lastStreamlineGuardrailKey, _deps.StreamlineVersion ?? "unknown");
 
         DlssLicenseLink.Tag = _deps.DlssLicenseUrl;
         DriverLicenseLink.Tag = _deps.DriverLicenseUrl;
@@ -527,28 +503,42 @@ public partial class MainWindow : Window
         StreamlineLicenseLink.Tag = _deps.StreamlineLicenseUrl;
     }
 
+    private static void ResetChangedConsent(CheckBox check, string name, ref string? lastKey, string key)
+    {
+        if (lastKey != null && !string.Equals(lastKey, key, StringComparison.OrdinalIgnoreCase) && check.IsChecked == true)
+        {
+            check.IsChecked = false;
+            InstallerLogger.Write("GUI", $"{name} dependency version changed ({lastKey} -> {key}); reset consent.");
+        }
+        lastKey = key;
+    }
+
     private void RefreshCacheVisuals()
     {
         RefreshDependencyManifest();
         string nvDetails = _deps.FormatNvidiaDetails();
         string fsrDetails = _deps.FormatFsrRrDetails();
-        bool needNvidiaConsent = !_env.NvidiaCached || _deps.HasUpdatedDlssVersion;
+        bool needNvidiaConsent = !_env.NvidiaCached || NvidiaUpdateNeeded;
 
         if (!needNvidiaConsent)
         {
             long nvBytes = GetNvidiaCachedBytes();
             NvidiaLabel.Text = $"NVIDIA licensed files{nvDetails}";
             NvidiaSizeText.Text = nvBytes > 0 ? $" ({FormatBytes(nvBytes)} on disk)" : " (on disk)";
-            NvidiaSubText.Text = "Already downloaded & verified — no re-acceptance needed.  ";
+            NvidiaSubText.Text = _nvidiaCacheMatches == true
+                ? "Already downloaded & verified — no re-acceptance needed.  "
+                : "Already downloaded — you are asked again if this version needs other files.  ";
             NvidiaCachedBadge.Visibility = Visibility.Visible;
             OpenNvidiaFolderButton.Visibility = Visibility.Visible;
             DeleteNvidiaCacheButton.Visibility = Visibility.Visible;
         }
-        else if (_deps.HasUpdatedDlssVersion)
+        else if (NvidiaUpdateNeeded)
         {
             NvidiaLabel.Text = $"I agree to download updated licensed NVIDIA files{nvDetails}";
             NvidiaSizeText.Text = " (update)";
-            NvidiaSubText.Text = $"Cached DLSS {_deps.CachedDlssVersion} differs from selected release ({_deps.DlssVersion}) — confirm to update.  ";
+            NvidiaSubText.Text = _deps.HasUpdatedDlssVersion
+                ? $"Cached DLSS {_deps.CachedDlssVersion} differs from selected release ({_deps.DlssVersion}) — confirm to update.  "
+                : "The cached files could not be matched to this version — confirm to download what it needs.  ";
             NvidiaCachedBadge.Visibility = Visibility.Collapsed;
             OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
             DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
@@ -587,28 +577,20 @@ public partial class MainWindow : Window
         OptiPatcherLabel.Text = !string.IsNullOrWhiteSpace(_deps.OptiPatcherVersion)
             ? $"OptiPatcher v{_deps.OptiPatcherVersion}"
             : "OptiPatcher";
-        if (_env.HasOptiScalerIni)
-        {
-            OptiPatcherRow.Visibility = Visibility.Visible;
-            OptiPatcherCachedBadge.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
-            OpenOptiPatcherFolderButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
-            DeleteOptiPatcherCacheButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
-            long opBytes = _env.OptiPatcherCached ? GetPathSizeBytes(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "optipatcher")) : 0;
-            OptiPatcherSizeText.Text = _env.OptiPatcherCached ? (opBytes > 0 ? $" ({FormatBytes(opBytes)} on disk)  " : " (on disk)  ") : " (~105 KB)  ";
-        }
+        OptiPatcherCachedBadge.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
+        OpenOptiPatcherFolderButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
+        DeleteOptiPatcherCacheButton.Visibility = _env.OptiPatcherCached ? Visibility.Visible : Visibility.Collapsed;
+        long opBytes = _env.OptiPatcherCached ? GetPathSizeBytes(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "optipatcher")) : 0;
+        OptiPatcherSizeText.Text = _env.OptiPatcherCached ? (opBytes > 0 ? $" ({FormatBytes(opBytes)} on disk)  " : " (on disk)  ") : " (~105 KB)  ";
 
         StreamlineLabel.Text = !string.IsNullOrWhiteSpace(_deps.StreamlineVersion)
             ? $"DLSS Frame Generation / Streamline {_deps.StreamlineVersion}"
             : "DLSS Frame Generation / Streamline";
-        if (_env.HasFrameGenSupport)
-        {
-            FrameGenRow.Visibility = Visibility.Visible;
-            FrameGenCachedBadge.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
-            OpenFrameGenFolderButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
-            DeleteFrameGenCacheButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
-            long fgBytes = _env.StreamlineCached ? GetPathSizeBytes(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia", "dlssg")) : 0;
-            FrameGenSizeText.Text = _env.StreamlineCached ? (fgBytes > 0 ? $" ({FormatBytes(fgBytes)} on disk)  " : " (on disk)  ") : " (~263 MB)  ";
-        }
+        FrameGenCachedBadge.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
+        OpenFrameGenFolderButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
+        DeleteFrameGenCacheButton.Visibility = _env.StreamlineCached ? Visibility.Visible : Visibility.Collapsed;
+        long fgBytes = _env.StreamlineCached ? GetPathSizeBytes(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia", "dlssg")) : 0;
+        FrameGenSizeText.Text = _env.StreamlineCached ? (fgBytes > 0 ? $" ({FormatBytes(fgBytes)} on disk)  " : " (on disk)  ") : " (~263 MB)  ";
     }
 
     private long GetNvidiaCachedBytes()
@@ -904,40 +886,37 @@ public partial class MainWindow : Window
         UpdateInstallModeUi();
     }
 
-    private (bool UniversalAllowed, bool ClassicAllowed, string? LockReason) EvaluateModeSupport()
+    /// <summary>The installer script Install will run, and its folder; null while the selected release is not extracted.</summary>
+    private (string Script, string Root)? SelectedPackage()
     {
         var sel = GetSelectedRelease();
-        string? scriptPath = null;
-        string? rootDir = null;
+        if (sel == null)
+            return _env.HasPackage ? (_env.InstallScriptPath, _env.InstallerRoot) : null;
+        if (sel.Kind == ReleaseKind.LocalZip)
+            return null;
+        string root = sel.Kind == ReleaseKind.LocalFolder ? sel.DownloadUrl : Path.Combine(GetReleaseWorkDir(sel), "pkg");
+        var entrypoint = InstallerEntrypoint.Discover(root, _env.CacheDir);
+        return entrypoint != null ? (entrypoint.ScriptPath, entrypoint.RootDir) : null;
+    }
 
-        if (sel != null)
-        {
-            if (sel.Kind == ReleaseKind.LocalFolder && Directory.Exists(sel.DownloadUrl))
-            {
-                rootDir = sel.DownloadUrl;
-            }
-            else if (sel.Kind != ReleaseKind.LocalZip)
-            {
-                string workDir = GetReleaseWorkDir(sel);
-                string pkgDir = Path.Combine(workDir, "pkg");
-                if (Directory.Exists(pkgDir)) rootDir = pkgDir;
-                else if (Directory.Exists(workDir)) rootDir = workDir;
-            }
-            if (rootDir != null)
-            {
-                var ep = InstallerEntrypoint.Discover(rootDir, _env.CacheDir);
-                scriptPath = ep?.ScriptPath;
-                rootDir = ep?.RootDir ?? rootDir;
-            }
-        }
-        else if (_env.HasPackage)
-        {
-            scriptPath = _env.InstallScriptPath;
-            rootDir = _env.InstallerRoot;
-        }
+    /// <summary>
+    /// OptiPatcher and Frame Generation belong to a Classic install, also when the game folder is only picked during the
+    /// run: their choices show whenever Install would run in Classic mode.
+    /// </summary>
+    private void UpdateClassicOptionRows(bool universal)
+    {
+        var package = SelectedPackage();
+        var caps = package != null ? InstallEnvironment.ReadScriptCapabilities(package.Value.Script) : null;
+        OptiPatcherRow.Visibility = !universal && caps?.SupportsNoOptiPatcher != false ? Visibility.Visible : Visibility.Collapsed;
+        FrameGenRow.Visibility = !universal && caps?.SupportsNoFrameGeneration != false &&
+                                 (package == null || InstallEnvironment.HasFrameGenHost(package.Value.Root))
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
 
+    private (bool UniversalAllowed, bool ClassicAllowed, string? LockReason) EvaluateModeSupport()
+    {
         // Release not downloaded yet: keep both choices enabled until extracted.
-        if (scriptPath == null || rootDir == null)
+        if (SelectedPackage() is not var (scriptPath, rootDir))
             return (true, true, null);
 
         var layout = InstallEnvironment.DetectPackageLayout(rootDir);
@@ -962,6 +941,7 @@ public partial class MainWindow : Window
         var (univOk, classicOk, lockReason) = EvaluateModeSupport();
         ModeUniversalRadio.IsEnabled = univOk && !_isRunning;
         ModeClassicRadio.IsEnabled = classicOk && !_isRunning;
+        UpdateClassicOptionRows(universal: univOk && (!classicOk || _selectedInstallMode == InstallMode.Universal));
 
         if (!string.IsNullOrEmpty(lockReason))
         {
@@ -1181,7 +1161,7 @@ public partial class MainWindow : Window
         if (_isRunning || RequiredHint == null || PrimaryActionButton == null || NvidiaCheck == null) return;
         var selectedRelease = GetSelectedRelease();
         bool hasSource = _env.HasPackage || selectedRelease != null;
-        bool hasUpdatedDlss = _deps.HasUpdatedDlssVersion;
+        bool hasUpdatedDlss = NvidiaUpdateNeeded;
         bool nvidiaCached = _env.NvidiaCached && !hasUpdatedDlss;
         bool fsrCached = _env.FsrRrCached;
         bool needNvidia = !nvidiaCached && NvidiaCheck.IsChecked != true;
@@ -1482,6 +1462,7 @@ public partial class MainWindow : Window
             UpdateRow.Visibility = Visibility.Collapsed;
             InstalledBadge.Visibility = Visibility.Collapsed;
             UpdateBadge.Visibility = Visibility.Collapsed;
+            UpdateInstallModeUi();
             UpdateConsentGate();
             return;
         }
@@ -2049,6 +2030,10 @@ public partial class MainWindow : Window
         _runCts = new CancellationTokenSource();
         CancellationToken runToken = _runCts.Token;
         string? copyTarget = null;
+        // What the user agreed to, and for which versions, when pressing Install
+        var choices = new InstallChoices(NvidiaCheck.IsChecked == true, FsrRrCheck.IsChecked == true, OptiPatcherCheck.IsChecked == true, FrameGenCheck.IsChecked == true);
+        var agreedVersions = _deps;
+        bool consentChecked = false;
         _isFinished = false;
         _activeDownloadedRelease = null;
         _activeRunIsUniversal = false;
@@ -2179,6 +2164,14 @@ public partial class MainWindow : Window
                             return;
                         }
                     }
+                    if (!ConfirmMissingConsent(entrypoint, choices, universal: false, agreedVersions))
+                    {
+                        CleanupTempUpdate();
+                        _isCancelling = true;
+                        HandleProcessExit(1);
+                        return;
+                    }
+                    consentChecked = true;
                     SetStatusMessage($"Copying release into {Path.GetFileName(pickedGame.TrimEnd('\\', '/'))}...", immediate: true);
                     AppendLog($"> Copying proxy release into {pickedGame}");
                     string srcDir = folderArg;
@@ -2260,6 +2253,14 @@ public partial class MainWindow : Window
 
         entrypoint ??= InstallerEntrypoint.Discover(folderArg, _env.CacheDir)
                        ?? new InstallerEntrypoint(InstallerScriptKind.PowerShell, scriptPath, folderArg, null);
+
+        if (!consentChecked && !ConfirmMissingConsent(entrypoint, choices, useUniversal, agreedVersions))
+        {
+            CleanupTempUpdate();
+            _isCancelling = true;
+            HandleProcessExit(1);
+            return;
+        }
 
         _activeRunIsUniversal = useUniversal;
 
@@ -2391,9 +2392,7 @@ public partial class MainWindow : Window
                 }
             }
 
-            if (FsrRrCheck.IsChecked != true && caps.SupportsNoFsrRr) psArgs.Add("-NoFsrRr");
-            if (OptiPatcherRow.Visibility == Visibility.Visible && OptiPatcherCheck.IsChecked != true && caps.SupportsNoOptiPatcher) psArgs.Add("-NoOptiPatcher");
-            if (FrameGenRow.Visibility == Visibility.Visible && FrameGenCheck.IsChecked != true && caps.SupportsNoFrameGeneration) psArgs.Add("-NoFrameGeneration");
+            psArgs.AddRange(InstallPlan.SkipSwitches(caps, choices));
             writeYesToStdin = !caps.SupportsYes;
 
             psi = new ProcessStartInfo
@@ -2484,6 +2483,33 @@ public partial class MainWindow : Window
             AppendLog($"ERROR: {ex.Message}");
             HandleProcessExit(1);
         }
+    }
+
+    /// <summary>
+    /// Compares the script that is about to run with what the user agreed to: a release's script is only known once it is
+    /// extracted, and it may need other files than the window named. Asks for what is missing; false: do not start.
+    /// </summary>
+    private bool ConfirmMissingConsent(InstallerEntrypoint entrypoint, InstallChoices choices, bool universal, DependencyManifest agreed)
+    {
+        var caps = entrypoint.Kind == InstallerScriptKind.PowerShell
+            ? InstallEnvironment.ReadScriptCapabilities(entrypoint.ScriptPath)
+            : InstallScriptCapabilities.Empty;
+        var missing = InstallPlan.MissingConsent(entrypoint, caps, choices, universal, _env.CacheDir, agreed,
+            DependencyManifest.FromScripts(_env, [entrypoint.ScriptPath]));
+        if (missing.Count == 0) return true;
+
+        string list = string.Join("\n\n", missing.Select(m => $"• {m.Name}{(m.LicenseUrl.Length > 0 ? $"\n   License: {m.LicenseUrl}" : "")}"));
+        bool agreedNow = MessageBox.Show(
+            this,
+            $"This version's installer downloads files you have not agreed to yet:\n\n{list}\n\nDo you agree to download them under these licenses? With No, nothing is installed.",
+            "Agree to downloads",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question,
+            MessageBoxResult.No) == MessageBoxResult.Yes;
+        string log = $"Consent asked before launch: {string.Join("; ", missing.Select(m => m.Name))} -> {(agreedNow ? "yes" : "no")}";
+        AppendLog("> " + log);
+        InstallerLogger.Write("GUI", log);
+        return agreedNow;
     }
 
     private void CleanupTempUpdate()
