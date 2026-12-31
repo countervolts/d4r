@@ -21,9 +21,13 @@ It downloads D4R releases from GitHub (or accepts a local archive or folder), ve
 
 ## Privacy
 
-- No telemetry, analytics, or external requests beyond GitHub release metadata/assets and the URLs the release's own installer fetches after consent.
-- Optional GitHub tokens are held in memory only and never written to disk or logs.
-- Only `CustomSource` and `Theme` are stored in `%LOCALAPPDATA%\d4r\.d4r-gui.json`.
+- No telemetry or analytics. The tool itself only contacts GitHub (release lists, files and checksums) and an address you enter as a custom source. The release's own installer then fetches the third party files you agreed to.
+- GitHub tokens: `GH_TOKEN` or `GITHUB_TOKEN`, when set, goes with the release list requests to `api.github.com`, for the public repositories too (it raises the rate limit; if GitHub refuses it, the tool asks again without it). For a custom repository the token typed in the window comes first, and if GitHub refuses access without one, the tool runs `gh auth token` and uses the GitHub CLI's. Only custom repositories' files are downloaded with a token. The tool never writes a token to its settings or logs, but a custom address is saved as you typed it, so do not put one in there.
+- Files it stores in `%LOCALAPPDATA%\d4r` (or `D4R_HOME` / `D4R_CACHE_DIR`), besides what the release's installer keeps there:
+  - `.d4r-gui.json`: the last custom source, the theme and the install mode (`CustomSource`, `Theme`, `InstallMode`).
+  - `.d4r-version`: channel, version, date and source of the last Universal install.
+  - `.d4r-releases-cache.json`: the last Stable and Nightly release lists, shown when GitHub cannot be reached.
+- Beside the executable, or in the folder above if that is not writable: `releases\` (downloaded packages) and `d4r-installer-gui.log` (GPU name, local paths, custom source, the installer's output). After a Universal install a copy of `OptiScaler\` is put beside the executable.
 
 ## Building
 

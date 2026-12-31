@@ -372,8 +372,16 @@ internal static partial class ReleaseChecker
 
         HttpResponseMessage resp = await SendGitHubGetAsync(url, effectiveToken, ct).ConfigureAwait(false);
 
-        if ((resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) &&
-            !usedAuth && channel == ReleaseChannel.Custom)
+        // An expired GH_TOKEN / GITHUB_TOKEN is refused even for a public repository
+        if (usedAuth && string.IsNullOrWhiteSpace(token) && IsRefused(resp))
+        {
+            resp.Dispose();
+            effectiveToken = null;
+            usedAuth = false;
+            resp = await SendGitHubGetAsync(url, null, ct).ConfigureAwait(false);
+        }
+
+        if (IsRefused(resp) && !usedAuth && channel == ReleaseChannel.Custom)
         {
             string? ghToken = ResolveToken(null, allowGhFallback: true);
             if (!string.IsNullOrWhiteSpace(ghToken))
@@ -384,6 +392,9 @@ internal static partial class ReleaseChecker
                 resp = await SendGitHubGetAsync(url, effectiveToken, ct).ConfigureAwait(false);
             }
         }
+
+        // Stable and Nightly are public: their files need no token, only the release list may use one (for the rate limit)
+        bool downloadWithAuth = usedAuth && channel == ReleaseChannel.Custom;
 
         using (resp)
         {
@@ -434,7 +445,7 @@ internal static partial class ReleaseChecker
 
                     if (name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
                     {
-                        shaMap[name[..^7]] = usedAuth && !string.IsNullOrEmpty(apiUrl) ? apiUrl : dlUrl;
+                        shaMap[name[..^7]] = downloadWithAuth && !string.IsNullOrEmpty(apiUrl) ? apiUrl : dlUrl;
                         continue;
                     }
 
@@ -481,13 +492,16 @@ internal static partial class ReleaseChecker
                 shaMap.TryGetValue(chosenName, out string? shaUrl);
                 list.Add(new ReleaseInfo(
                     channel, ReleaseKind.GitHubAsset, tag, title, published, htmlUrl,
-                    chosenName, chosenUrl, chosenSize, shaUrl, chosenApiUrl, usedAuth));
+                    chosenName, chosenUrl, chosenSize, shaUrl, chosenApiUrl, downloadWithAuth));
             }
 
             list.Sort((a, b) => b.PublishedAt.CompareTo(a.PublishedAt));
             return list;
         }
     }
+
+    private static bool IsRefused(HttpResponseMessage resp) =>
+        resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
 
     private static async Task<HttpResponseMessage> SendGitHubGetAsync(string url, string? token, CancellationToken ct)
     {

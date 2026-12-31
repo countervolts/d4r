@@ -122,4 +122,23 @@ public sealed class ReleaseCheckerTests : IDisposable
         using var cancel = new CancellationTokenSource(50);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Install(Release(ReleaseChannel.Stable, Official), ct: cancel.Token));
     }
+
+    [Fact]
+    public async Task An_expired_token_variable_does_not_block_a_public_repository()
+    {
+        const string list = "https://api.github.com/repos/countervolts/d4r/releases?per_page=30";
+        _web.Files[list] = FakeWeb.Text($$"""
+            [{"tag_name":"v0.2.1","assets":[{"name":"d4r-windows.zip","browser_download_url":"{{Official}}","url":"https://api.github.com/a/1","size":5}]}]
+            """);
+        _web.Refuse = request => request.Headers.Authorization == null ? null : System.Net.HttpStatusCode.Unauthorized;
+        string? before = Environment.GetEnvironmentVariable("GH_TOKEN");
+        Environment.SetEnvironmentVariable("GH_TOKEN", "expired");
+        try
+        {
+            var release = Assert.Single(await ReleaseChecker.FetchWindowsReleasesAsync(ReleaseChannel.Stable));
+            Assert.False(release.IsPrivateAuth);
+            Assert.Equal(new[] { "expired", null }, _web.Requests.Select(r => r.Token));
+        }
+        finally { Environment.SetEnvironmentVariable("GH_TOKEN", before); }
+    }
 }
