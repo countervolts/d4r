@@ -12,6 +12,7 @@
 #define D4R_WMMA_SHARED_WORDS 1
 #include "ags_wmma.hlsli"
 #include "m_wmma.hlsli"
+#include "rtx_texture.hlsli"
 #define FOR(i, n) [unroll] for (uint i = 0u; i < uint(n); ++i)
 
 static uint lane, col, cb;
@@ -67,29 +68,23 @@ float2 unhalf(uint w) { return float2(f16tof32(w), f16tof32(w >> 16)); }
 // that are not running. A reduction over the wave keeps it outside.
 uint pinned(uint v) { return v | (WaveActiveBitOr(v) & opaqueZero); }
 
-// ---------------------------------------------------------------- ../w64_math.glsl (ACT_OPS 3, an operation less, is
-// 1% faster and 0.2 dB further from the exact network, and settles the picture a little brighter)
-#define ACT_SCALE 2.0
-#ifndef ACT_OPS
-#define ACT_OPS 4
-#endif
+// ---------------------------------------------------------------- activation and softmax
+// The activation x (0.5 + y (0.412109375 - 0.0810546875 |y|)), y = clamp(x, -2, 2), itself: twice of it (../w64_math.glsl) and
+// half of that again behind the matrix is another FP8 value below 2^-6, where FP8 has the fixed step 2^-9. |y| / 2 and the second
+// factor (0.5 + x / 4 beyond +-2) are saturations, which cost nothing
 float4 act2(float4 x)
 {
-    const float4 a = abs(x);
-#if ACT_OPS == 4
-    const float4 m = min(a, 2.0);
-    return mad(a, m * mad(-m, 0.162109375, 0.82421875), x);
-#else
-    const float4 t = saturate(mad(-a, 1.0 / 2.35, 1.0));
-    return mad(a, mad(-t, t, 1.0), x);
-#endif
+    const float4 a = saturate(abs(x) * 0.5);
+    return x * saturate(mad(x, mad(a, -0.162109375, 0.412109375), 0.5));
 }
+// A softmax's exponential, times a factor that the division by the sum takes out again: a cubic in steps of 2^-10, as in binary16.
+// Its last ten bits become the number's exponent and mantissa, five bits each
 float4 softmaxE(float4 s)
 {
-    const float L = 0.55615234375, K = 0.92730712890625;
-    const float4 u = saturate(mad(s, 0.0972222164273262 / 5.656854152679443 / (2.0 * L), 0.5));
-    const float4 v = mad(mad(mad(u, -8.0 * L * L * L, 12.0 * L * L * L), u, 2.0 * L * K - 6.0 * L * L * L), u, 1.375 - K * L + L * L * L);
-    return asfloat((asuint(v) << 5) + 0x48000000u);
+    const float L = 0.55615234375, K = 0.92724609375, SCALE = 0.017181396484375;       // the kernels' own: 0x3873, 0x3B6B, 0x2466
+    const float4 m = mad(saturate(mad(s, SCALE / (2.0 * L), 0.5)), 2.0 * L, -L);
+    const float4 v = mad(mad(-m, m, K), m, 1.375 + 12288.0);       // 12288: whose last place is 2^-10
+    return asfloat((asuint(v) << 18) + 0x28000000u);
 }
 // the sum of v over the four lanes that hold a matrix column
 float columnSum(float4 v)
@@ -100,14 +95,27 @@ float columnSum(float4 v)
     return s;
 }
 
-#if ROUNDED
-// ---------------------------------------------------------------- NVIDIA's binary16 roundings (nearest even)
 // An f32 value to binary16's precision, in f32 and two instructions of one cycle each (a conversion there and back takes
 // three): v * 8191 rounds away the bits that the exact v * 8192 minus it then lacks. Right for every f32 mantissa, ties
 // included; for results below binary16's normal range it keeps too many bits, which no sum of FP8 products reaches (they
 // are multiples of 2^-18). The zero, which the driver does not know, keeps it from adding the two factors up.
 float4 r16(float4 v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
 float r16(float v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
+// An RTX card's tanh and exponential in binary16 cut the rest off, as this driver's conversion does
+float4 cut16(float4 v) { return float4(f16tof32(f32tof16(v.x)), f16tof32(f32tof16(v.y)), f16tof32(f32tof16(v.z)), f16tof32(f32tof16(v.w))); }
+// tanh.approx.f16 in two words: the argument itself up to 1 / 256, one from 8 on. Right for every FP8 value and for half of it, which
+// are all that preset M's head has (99.3% of all others, the rest a last place off)
+uint2 tanh16(float4 v)
+{
+    const float4 a = abs(v), t = select(a >= 8.0, 1.0, select(a <= 0.00390625, a, min(mad(1.0 / (exp2(a * 2.88539) + 1.0), -2.000004, 1.000002), 0.9998)));
+    return uint2(f32tof16(t.x) | (f32tof16(t.y) << 16), f32tof16(t.z) | (f32tof16(t.w) << 16))
+         | uint2((asuint(v.x) >> 31 << 15) | (asuint(v.y) >> 31 << 31), (asuint(v.z) >> 31 << 15) | (asuint(v.w) >> 31 << 31));
+}
+
+half2 halves(uint w) { return asfloat16(uint16_t2(uint16_t(w & 0xffffu), uint16_t(w >> 16))); }
+
+#if ROUNDED
+// ---------------------------------------------------------------- NVIDIA's binary16 roundings (nearest even)
 // Arithmetic in binary16, four values in two words: AGS's element-wise operations are the only ones that AMD's D3D12
 // driver packs in a 64-lane wave (v_pk_add_f16, v_pk_mul_f16: two values an instruction of two cycles)
 uint2 element16(uint op, uint2 a, uint2 b)
@@ -143,7 +151,7 @@ uint exchange(uint v, uint lanes) { return WaveReadLaneAt(v, WaveGetLaneIndex() 
     FOR(i3, N) r[i3] = f16tof32(add16(uint2(s[i3], 0u), uint2(s[i3] >> 16, 0u)).x); \
 }
 COLUMN_SUMS(4) COLUMN_SUMS(2)
-// The softmax's numerator: v = 1.375 + (0.9273 - t t) t, whose bits shifted are its exponential; the even value's carry
+// The softmax's numerator: v = 1.375 + (0.92725 - t t) t, whose bits shifted are its exponential; the even value's carry
 // reaches the odd one, as in NVIDIA's
 uint2 softmax16(uint2 s)
 {
@@ -153,7 +161,6 @@ uint2 softmax16(uint2 s)
     const uint2 v = add16(mul16(t, sub16(TWICE(0x3B6Bu), mul16(t, t))), TWICE(0x3D80u));
     return (v << 5) + 0x7FF88000u;
 }
-half2 halves(uint w) { return asfloat16(uint16_t2(uint16_t(w & 0xffffu), uint16_t(w >> 16))); }
 // The activation of an f32 sum whose last rounding is still to come, in FP8: x (0.5 + y (0.412109375 - 0.0810546875 |y|)),
 // y = clamp(x, -2, 2). The two sums take their product unrounded, as in the machine code that NVIDIA's compiler makes of its kernels
 // for an RTX card; ZLUDA rounds it. |y| / 2 and the second factor (0.5 + x / 4 beyond +-2) are saturations, which cost nothing.

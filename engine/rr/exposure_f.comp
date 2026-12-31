@@ -4,7 +4,7 @@
 // NVIDIA's kernel sums a clamped luma per 16x16 block (a pairwise tree over the block's threads), converts each block
 // sum to fixed point (x 2^32 / 10000, round to nearest) and adds them with a 64-bit atomic; the last block to finish
 // turns the total into the exposure:
-//   exposure = 0.23547088 / max(mean luma, 0.005)               -> the 1x1 exposure image of this frame
+//   exposure = 0.23547089 / max(mean luma, 0.005)               -> the 1x1 exposure image of this frame
 //   values   = { e, p, 1 / e, clamp(log2(e / p), -6, 6) / 6 }   -> the 16-byte buffer encoder 0 and the output passes read
 // with e the exposure truncated to binary16 and p the previous frame's (1 where either is zero).
 // PASS 2 is that kernel (64-bit atomics on a storage buffer: shaderBufferInt64Atomics). Without them the runtime runs
@@ -87,7 +87,7 @@ layout(set = 0, binding = PASS + 3, r16f) uniform writeonly image2D current;
 void finish(uint64_t total)
 {
     precise float mean = p.invCount * float(total);
-    precise float e = 0.23547088 / max(mean, 0.005);
+    precise float e = 0.23547089 / max(mean, 0.005);
     imageStore(current, ivec2(0), vec4(e));
     // cvt.rz.f16.f32: toward zero (e > 0)
     float16_t h = float16_t(e);

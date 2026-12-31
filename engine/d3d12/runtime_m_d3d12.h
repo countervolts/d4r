@@ -44,6 +44,9 @@ struct MFrameSettings {
     int quality = 2;                                // NGX's quality mode (PerfQualityValue): the exposure's grid (exposure_grid.h)
     // the corners of the frame's rectangles in the game's textures; other than zero with MModel::hasOrigins() only
     int32_t colorOrigin[2] = {0, 0}, motionOrigin[2] = {0, 0}, depthOrigin[2] = {0, 0}, outputOrigin[2] = {0, 0};
+    // Round the history to the nearest binary16 as it is stored ([DLSS] RoundHistory). NVIDIA's store, and so the default, cuts
+    // toward zero, which takes a little off every frame. Read by the sets for a 64-lane wave only (MModel::has64Lanes())
+    bool roundHistory = false;
 };
 
 // The network run by something else (the native HIP layers, d3d12/hip_net_d3d12.h): ExternalNetworkDx, declared by

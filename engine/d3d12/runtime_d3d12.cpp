@@ -1024,7 +1024,9 @@ void Engine::setFrame(const FrameTextures& textures, const InputParams& input, c
     }
     e.current = size_t(found - e.bindings.begin());
     e.borrowedOutput = finalOutput.resource != nullptr;
-    e.rgb10 = e.borrowedOutput && (finalOutput.format != DXGI_FORMAT_UNKNOWN ? finalOutput.format : readFormat(finalOutput.resource->GetDesc().Format)) == DXGI_FORMAT_R10G10B10A2_UNORM;
+    const DXGI_FORMAT outFormat = !e.borrowedOutput ? DXGI_FORMAT_UNKNOWN : finalOutput.format != DXGI_FORMAT_UNKNOWN ? finalOutput.format : readFormat(finalOutput.resource->GetDesc().Format);
+    e.rgb10 = outFormat == DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (outFormat == DXGI_FORMAT_R8G8B8A8_UNORM || outFormat == DXGI_FORMAT_B8G8R8A8_UNORM) e.output.flags |= FrameFlagOutput8;
     e.reset = (input.flags & FrameFlagReset) != 0; e.frameSet = true;
 }
 

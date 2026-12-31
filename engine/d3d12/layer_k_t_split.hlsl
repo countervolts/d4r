@@ -129,7 +129,7 @@ f16vec4 softmax_exp4(f16vec4 s) {
 }
 f16vec4 gelu4(f16vec4 x) {
     const f16vec4 c = clamp(x, f16vec4(-2.0), f16vec4(2.0));
-    precise f16vec4 u = f16vec4(0.41216981) - f16vec4(0.08108133) * abs(c);
+    precise f16vec4 u = f16vec4(0.4121621549129486) - f16vec4(0.08108107745647430) * abs(c);
     precise f16vec4 y = f16vec4(0.5) + c * u;
     return x * y;
 }

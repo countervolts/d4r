@@ -1276,9 +1276,10 @@ true picture, which a synthetic scene has (mean of 15 frames out of 300):
 | M | 38.81 dB | 38.87 dB | 38.81 dB |
 | L | 34.41 dB | 34.47 dB | 34.39 dB |
 
-One finding that is not used: RADV's rgba16f image store truncates, in the exact stages as well, so M's and L's history
+One finding that is not used here: RADV's rgba16f image store truncates, in the exact stages as well, so M's and L's history
 loses half a binary16 step a frame. Rounding it brings both 0.25 dB closer to the true picture and makes it 0.003 brighter.
-What an NVIDIA card's store does has not been checked.
+NVIDIA's store truncates as well: a picture at rest gets as much darker on an RTX 4060 Ti as here. On native D3D12,
+`[DLSS] RoundHistory` rounds it ([windows-m-tuning.md](d3d12/windows-m-tuning.md#rounding-the-stored-history-2026-12-30)).
 
 ### Defaults on 2026-10-14
 

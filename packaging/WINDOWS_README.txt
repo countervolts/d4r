@@ -86,7 +86,9 @@ render size half the output (Performance mode):
   3840x2160           1.92 ms  2.85 ms  4.12 ms  5.07 ms
 
 On RDNA4, K and M compute what NVIDIA's own kernels do, to the last bit. [DLSS] Speed = fast in d4r.ini saves 15 to
-20 % of their time by leaving out some of the roundings, a difference that cannot be seen.
+20 % of their time by leaving out some of the roundings, a difference that cannot be seen. [DLSS] RoundHistory = true takes
+no time and leaves NVIDIA's picture for one closer to what the game draws: M and L no longer get darker while the
+camera stands still, and K draws thin lines smooth instead of dotted.
 
 Every DLSS frame is shown in the frame it belongs to, so there is no added latency.
 

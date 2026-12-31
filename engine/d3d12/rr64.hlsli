@@ -69,3 +69,32 @@ float4 scoreGet(uint hi, uint lo)
     FOR(i, 4) e[i] = asfloat(SM[at + SLOT(hi, lo) + i]);
     return e;
 }
+
+// ---------------------------------------------------------------- the guide: the picture itself on its way through the network, three
+// binary16 a token. With RTX-matched roundings, single binary16 operations: a mad is one rounding, every other product has its own.
+// The compiler regroups a chain of products, a * (b * c) to (a * b) * c, and in binary16 that is another value: up to a last place too
+// bright in 4 of 10 pixels. times(a, b) is a product fused with a zero that the driver does not know: it stays where it stands, in the
+// same time (`precise` does too, but it splits the multiply-adds of the whole network in front of it, 0.9% of the time)
+half3 times(half3 a, half3 b) { return mad(a, b, (half3)asfloat16(uint16_t(opaqueZero))); }
+// The mean of four, (a + b) + (c + d) of their quarters: the last sum is a product with a one that the driver does not know
+half3 mean4(half3 a, half3 b, half3 c, half3 d)
+{
+    const half3 q = half(0.25);
+    return mad(mad(a, q, times(b, q)), (half3)asfloat16(uint16_t(0x3C00u + opaqueZero)), mad(c, q, times(d, q)));
+}
+half3 guide3(uint at) { const uint2 a = arena.Load2(at); return half3(halves(a.x), halves(a.y).x); }
+uint2 words(half3 v) { const uint3 w = asuint16(v); return uint2(w.x | (w.y << 16), w.z); }
+half3 three(uint2 w) { return half3(halves(w.x), halves(w.y).x); }
+half4 sigmoid16(float4 h) { return half4(r16(1.0 / (exp2(h * asfloat(0xBFB8AA3Bu)) + 1.0))); }
+// the guide one level down, of the size h, at the token p of this one: bilinear, half-pixel centres
+half3 upsampled(uint low, int2 p, int2 h)
+{
+    const int2 i0 = max(p - 1, 0) >> 1, i1 = min(i0 + 1, h - 1);
+    const half2 f = select(p <= 0, (half2)half(0.0), select((p & 1) == 1, (half2)half(0.25), (half2)half(0.75))), u = half(1.0) - f;
+    const uint r0 = low + 8u * uint(i0.y * h.x), r1 = low + 8u * uint(i1.y * h.x);
+    half3 g = times(times(guide3(r0 + 8u * uint(i1.x)), (half3)f.x), (half3)u.y);
+    g = mad(times(guide3(r0 + 8u * uint(i0.x)), (half3)u.x), (half3)u.y, g);
+    g = mad(times(guide3(r1 + 8u * uint(i0.x)), (half3)u.x), (half3)f.y, g);
+    return mad(times(guide3(r1 + 8u * uint(i1.x)), (half3)f.x), (half3)f.y, g);
+}
+#define GUIDE_MAX ((half3)half(65504.0))

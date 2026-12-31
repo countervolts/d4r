@@ -108,6 +108,45 @@ pixel) and none where a group has no particles. Against the translated program t
 1706x960 to 2560x1440: the whole frame 3.55 ms before, 3.49 now. A game that gives the layer's own opacity or motion keeps the
 translated one (`downp_layer.dxil`).
 
+## Preset F: RTX arithmetic matching (RDNA 4, 2026-12-31)
+
+What still came from a fit or from this card, measured against an RTX 5070 Ti's pictures:
+- **The history's filter** uses a 513-row table: for each 1 / 512 of a texel three weights and the merged
+  tap's place (`PHASES` in `rr2_post64.hlsl`). Its places are whole 1 / 256 of a texel, which is what the sampler
+  can do, with weights to match; the formula before had places up to 0.003 texel beside them.
+- **Softmax, sigmoid, tanh** and the 8-bit and 10-bit images they are kept in: binary16 with the card's rounding (`rtx_texture.hlsli`).
+  A game's output of 8 or 10 bits is written the same way: one code less than before in 2 to 4% of the values, 18% with a particle layer.
+- **The network's activation** is applied directly instead of scaling by two and dividing behind the matrix: below 2^-6 FP8 has a fixed step,
+  and half of a rounded double is another value there. The **softmax's exponential** has five bits of mantissa. 0.24% less time.
+- **Filtered reads of 16-bit float images** (history, motion, particle layer) give binary16 on an RTX card. A `Texture2D<float16_t4>` does the
+  same here and costs nothing.
+- **The reconstruction's Gaussian and its sums** are binary16, every operation rounded (0.11% of the time), and so is **the guide**,
+  the small picture that goes through the network (0.07%). The compiler regroups products, `a * (b * c)` to `(a * b) * c`, and in binary16 that
+  is another value: the guide came out up to a last place too bright in 4 of 10 pixels. `times` and `mean4` (`rr64.hlsli`) hold the
+  order at no cost.
+- **The features' noise**, the coordinates of filtered reads, the downsample in binary16: as for M (`windows-m-tuning.md`).
+- **The exposure's constant** is 0.23547089, and the motion's scale a quotient of its own.
+
+RX 9070 XT against the RTX 5070 Ti, Cyberpunk 2077, 1706x960 -> 2560x1440, 6 sequences of 48 frames:
+
+| | before | now |
+|---|---:|---:|
+| first frame, mean from the ninth on (tone-mapped PSNR, dB) | 50.79, 53.62 | 50.88, 53.62 |
+| sharpness against the card's | -0.088% | -0.007% |
+| the same after 29 frames at rest | -0.49% | -0.03% |
+| place of that picture, 1/1000 pixel right, down | -8.5, -5.8 | +0.2, -0.2 |
+| GPU ms | 3.712 | 3.727 |
+
+What is gone is a drift that added up at rest. What is left is the arithmetic inside the network and the difference in matrix instructions:
+one FP8 value that falls the other way changes all that follow.
+
+A trap: a `static const` table with a variable index makes AMD's driver work an address out in the middle of the code, over the scalar condition
+bit that the test for "no history" had set. The first picture was then mixed with nothing (36.6 dB instead of 50.8). In a buffer it is not.
+
+Traps in the reconstruction's binary16 (AMD's driver): it regroups `(dx * dy) * xy.xx` around the repeated value (keep the number twice), turns
+`float(mad(...))` of halves into a mixed multiply-add without the rounding, adds constants up across a cast, and `precise` reaches back to
+the positions, whose multiply-adds it splits. An XOR with a zero that the driver does not know (`HIDE`) keeps each of the roundings.
+
 ## Preset F: memory of the network's layers
 
 The layers run without barriers between them (`flow.hlsli`), and layers that may run at the same time cannot share memory. One

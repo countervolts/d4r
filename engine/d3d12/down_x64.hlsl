@@ -6,7 +6,7 @@
 struct DownParams {
     int2 srcSize, outOrigin, colOrigin, colSize;
     float2 out2rnd, rndOffs;
-    float expo;
+    float expo, last;       // last: rtx_texture.hlsli's outputCode
 };
 #define BLOCK_X 64
 #define BLOCK_Y 8
@@ -120,7 +120,7 @@ void main(uint3 group : SV_GroupID, uint id : SV_GroupIndex)
         const float3 lin = expand(float3(v[r])) * (1.0 / (p.expo == 0.0 ? 1.0 : p.expo));
 #endif
         const int2 c = clamp(int2(floor(mad(float2(q) + 0.5, p.out2rnd, p.rndOffs))), 0, p.colSize - 1) + p.colOrigin;
-        [branch] if (3 * q.y + 1 < 2 * p.srcSize.y) outImg[p.outOrigin + q] = finalOutputValue(float4(lin, colorTex.Load(int3(c, 0)).a));
+        [branch] if (3 * q.y + 1 < 2 * p.srcSize.y) outImg[p.outOrigin + q] = finalOutputValue(float4(lin, colorTex.Load(int3(c, 0)).a), p.last);
     }
     }
 #if ROWS_FLOW

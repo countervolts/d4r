@@ -1238,6 +1238,9 @@ struct R2Engine
         downBlocks.assign(tiles, model.stages[R2Down].args);
         if (model.particles)
             downPBlocks.assign(tiles, model.stages[R2DownP].args);
+        for (auto *all : {&downBlocks, &downPBlocks})
+            for (auto &w : *all)
+                w.resize(std::max<size_t>(w.size(), 432), 0);       // NVIDIA's 416 bytes, and 424: lastOutputCode
         for (size_t i = 0; i < tiles; ++i)
         {
             postAt.push_back(place(postBlocks[i].size()));
@@ -1598,8 +1601,8 @@ struct R2Engine
         putF(p, 404, settings.jitter[1]);
         putF(p, 440, model.gfx11 ? pj[0] / fr : pj[0] * (1.0f / fr));
         putF(p, 444, model.gfx11 ? pj[1] / fh : pj[1] * (1.0f / fh));
-        putF(p, 448, settings.motionScale[0] * (fiw / fr));
-        putF(p, 452, settings.motionScale[1] * (fih / fh));
+        putF(p, 448, settings.motionScale[0] / (fr / fiw));
+        putF(p, 452, settings.motionScale[1] / (fh / fih));
         putF(p, 456, settings.motionOffset[0]);
         putF(p, 460, settings.motionOffset[1]);
         put32(p, 464, (rst ? 256u : 0u) | (settings.roughnessPacked ? 65536u : 0u));
@@ -1627,6 +1630,7 @@ struct R2Engine
                 putF(w, 124, settings.jitter[1]);
                 putF(w, 288, settings.jitter[0] * (few / fr));
                 putF(w, 292, settings.jitter[1] * (feh / fh));
+                putF(w, 424, lastOutputCode({output.resource, output.format}));
                 if (wb == &downBlocks[i])
                 {
                     put32(w, 196, rst ? 1u : 0u);

@@ -20,7 +20,7 @@ struct InputParams {
 struct OutputParams {
     float out2rnd[2], rndOffs[2], near2rnd[2], sub2rnd[2], out2tok[2], mvScale[2], mvOffs[2], invOut[2], invOutValid[2];
     int32_t colOrigin[2], colMax[2], depOrigin[2], depMax[2], mvOrigin[2], mvMax[2], outOrigin[2], outSize[2];
-    int32_t tokW, tokH; uint32_t flags; // as InputParams::flags (both must agree), plus the table bits
+    int32_t tokW, tokH; uint32_t flags; // as InputParams::flags (both must agree), plus the table bits and FrameFlagRoundHistory
     float expo, expoRatio, sharp, minAlpha, alphaThr, lutScale, kA, kB, c184, c186;
 };
 constexpr uint32_t FrameFlagReset = 1, FrameFlagRegularDepth = 2, FrameFlagDisplayMotion = 4;
@@ -31,6 +31,10 @@ constexpr uint32_t FrameFlagCanonicalColor = 16, FrameFlagCanonicalMotion = 32;
 // OutputParams::flags only: the reconstruction table of this frame, 0..15 (kReconstructionTable). A model
 // holding a single table ignores it.
 constexpr uint32_t FrameFlagTableShift = 8, FrameFlagTableMask = 15u << FrameFlagTableShift;
+// OutputParams::flags only: FrameSettings::roundHistory, for d3d12/output_k64.hlsl; the other stages ignore it.
+constexpr uint32_t FrameFlagRoundHistory = 0x1000;
+// OutputParams::flags only, from the D3D12 runtime: the output has 8 bits a channel, for d3d12/output_k64.hlsl as well.
+constexpr uint32_t FrameFlagOutput8 = 0x2000;
 constexpr uint32_t KTableBytes = 32768, KTableCount = 16;
 struct LayerShape { int32_t w, h, sx, sy; };
 struct Shape {
@@ -65,6 +69,10 @@ struct FrameSettings {
     // with NVIDIA's roundings (d3d12/input_k64.hlsl, dx::Model::strict()). The other backends keep the numbers they were checked with.
     bool strict = false;
     int quality = 2;            // with `strict`: NGX's quality mode (PerfQualityValue), which the exposure's grid depends on
+    // [DLSS] RoundHistory: the reconstruction's tables as if the history were rounded to the nearest binary16 as it is stored. NVIDIA's
+    // store, and so the default, cuts toward zero: a settled pixel's weight then lies just under alphaThr and takes tables of its
+    // own, which draw thin lines as rows of dots. Read by d3d12/output_k64.hlsl (dx::Model::strict()) only.
+    bool roundHistory = false;
 };
 struct FrameParams { InputParams input; OutputParams output; };
 

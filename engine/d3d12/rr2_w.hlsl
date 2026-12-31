@@ -41,7 +41,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 #if RR2_FLOW && KIND != 4
     flowWait(index, x0, y0);
 #endif
-    const float f1 = s1, f2 = s23.x / ACT_SCALE, g1 = 1.0 / f1, g2 = f1 / f2;   // (rr2_x.hlsl)
+    const float f1 = s1, f2 = s23.x, g1 = 1.0 / f1, g2 = f1 / f2;   // (rr2_x.hlsl)
     uint x[4][MT];
     float4 AT[4][MT], bo[MT];
 #if KIND == 4
@@ -50,7 +50,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         uint fb[4][3];
         float4 X[4][MT];
         FOR(wv, 4) FOR(kt, 3) fb[wv][kt] = SM[(16u * wv + col) * 12u + cb / 4u + 4u * kt];
-        FOR(m, MT) { const float4 b = ACT_SCALE * bias(W_EBU_F + 64u * m); FOR(wv, 4) X[wv][m] = b; }
+        FOR(m, MT) { const float4 b = bias(W_EBU_F + 64u * m); FOR(wv, 4) X[wv][m] = b; }
         FOR(br, 2) {
             uint wd[2][3], wu[MT][2];
             float4 bd[2];
@@ -62,7 +62,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 FOR(m, MT) X[wv][m] = k32(X[wv][m], wu[m][0], h[0], wu[m][1], h[1]);
             }
         }
-        FOR(wv, 4) FOR(m, MT) x[wv][m] = q8(X[wv][m] * (1.0 / ACT_SCALE));
+        FOR(wv, 4) FOR(m, MT) x[wv][m] = q8(X[wv][m]);
 #ifdef RR2_KEEP_X       // (development, rr2_fold_fit.py: the tokens of the upper two thirds, in arena words nothing holds yet)
         FOR(wv, 4) if (win_in[wv] && y0 + 8 < ey * 2 / 3) FOR(m, MT) arena.Store(4u * win_at[wv] + outOff + plane / 2u * 3u + cb + 16u * m, x[wv][m]);
 #endif
@@ -138,9 +138,9 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
 
     // ---------------------------------------------------------------- r = x + attention * s1; y = r + MLP(r) * s2
-    float4 ML[4][MT];            // times ACT_SCALE
+    float4 ML[4][MT];
     FOR(m, MT) {
-        const float4 b = ACT_SCALE * bias(W_BU_F + 64u * m);
+        const float4 b = bias(W_BU_F + 64u * m);
         FOR(wv, 4) { x[wv][m] = q8(AT[wv][m] * f1); ML[wv][m] = mad(AT[wv][m], g2, b); }
     }
     ROLLED(bn, NB) {
@@ -183,7 +183,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             if (win_in[wv]) FOR(m, MT) arena.Store(o + 16u * m, w[m]);
         }
 #if KIND == 4
-        float4 hv = k32(bh, wh[0], w[0], wh[1], w[1]);
+        float4 hv = r16(k32(bh, wh[0], w[0], wh[1], w[1]));
         hv = asfloat(asuint(hv) | opaqueZero);
         if (lane < 16u) HD[inter(16u * wv + col)] = hv;
 #endif

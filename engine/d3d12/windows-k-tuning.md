@@ -58,6 +58,60 @@ and refused 19; `Speed = fast` is 66 dB from it and refuses none.
 Tried without gain: FP8 weights, a rounding in one instruction, shorter activation functions, 64-lane groups for the
 reconstruction, packed bilinear colour.
 
+## Settled pixels and `[DLSS] RoundHistory` (2026-12-30)
+
+NVIDIA's reconstruction has filter tables of their own for a settled pixel, one whose weight in the history is below `alphaThr`. The
+smallest weight, `minAlpha`, is 0.02, and `alphaThr` is 0.02 in binary16: a pixel only settles because the store cuts its weight
+to the step below. After about 50 frames at rest, these tables draw thin lines and fine patterns as rows of dots, on an RTX 4060 Ti as
+well. `[DLSS] RoundHistory = true` (`D4R_ENGINE_ROUND_HISTORY=1`, off by default) leaves them out, as a rounded weight would
+(`FrameFlagRoundHistory`, `output_k64.hlsl`). The store itself stays NVIDIA's: rounding K's colours changes nothing that can be
+measured, and a rounded weight comes a frame late to the switch at 0.25 after a reset.
+
+The harness's scene against the true picture (mean of the last 17 of 300 frames, `Speed = fast`; `exact` gains the same):
+
+| dB, off -> on | whole picture | thin horizontal lines |
+|---|---:|---:|
+| 1706x960 -> 2560x1440, still | 28.69 -> 31.86 | 27.19 -> 34.11 |
+| panning by 1,0 | 29.70 -> 33.36 | 27.30 -> 34.46 |
+| panning by 3,2 | 21.35 -> 21.41 | 14.34 -> 14.40 |
+| panning by 5,3 | 37.48 -> 45.97 | 27.91 -> 36.52 |
+| inverse, panning by 2,1 | 30.60 -> 32.50 | 26.36 -> 28.33 |
+| 1280x720 -> 2560x1440, LDR, still | 24.00 -> 24.35 | 30.74 -> 37.86 |
+| 1280x720 -> 1920x1080, no automatic exposure, panning by 2,1 | 31.90 -> 33.70 | 28.71 -> 33.04 |
+| 1920x1080 -> 1920x1080, still | 25.98 -> 26.44 | 27.95 -> 27.26 |
+
+In Spider-Man 2 (recorded, 1280x720 -> 2560x1440) railings, slats and blinds lose their dots, and with them the picture 2 to 3% of its
+edge contrast. It moves away from an RTX 4060 Ti's: 66.4 -> 59.3 dB over 240 frames, 50.6 at the end, where the camera stands
+still. Nothing changes where the picture moves, and GPU time stays (RX 9070 XT, `fast`, 1706x960 -> 2560x1440: 0.812 ->
+0.813 ms). Off, the output is byte-identical to the build before.
+
+## RTX arithmetic matching (2026-12-31)
+
+What still came from a fit or from this card, measured against an RTX 5070 Ti's pictures (both sets unless it says `fast`):
+- **Query and key matrices** (`fast`): the middle layers had them in 16 of their 32 columns, a fit that gives nearly the same scores
+  (`compile_k.py qk16`). They are the full matrices now; `K_QK16=1` builds the others.
+- **GELU's polynomial** (`fast`): 0.41216215 and 0.081081077 instead of the earlier fit 0.41216981 and 0.08108133.
+- **Exponentials** in binary16 (the attention's, the reconstruction's weights) cut the rest off on an RTX card, they do not round.
+- **Filtered reads** cut the coordinate down to 21 binary places first (`rtx_texture.hlsli place21`), and give binary16 of a 16-bit float image:
+  the history's and the features' are `Texture2D<float16_t4>` (0.4% of the time).
+- **Outputs of 8 or 10 bits** get the code that an RTX card's write makes of a value: cut to 12 or 14 binary places, the nearest code of
+  that, of a tie the lower one (`outputCode`). This card's own write takes the nearest: one code more in 2.5% of the values. The rule is
+  measured on the card's 8-bit and 10-bit images inside M, L and F; there is no picture of a card with such an output.
+
+RX 9070 XT against the RTX 5070 Ti, Cyberpunk 2077, 1706x960 -> 2560x1440, 4 sequences of 48 frames, tone-mapped PSNR of the first frame and
+the mean from the ninth on:
+
+| | before | now | GPU ms |
+|---|---:|---:|---:|
+| `Speed = fast` | 64.53, 71.78 | 64.64, 72.17 | 0.821 -> 0.836 |
+| exact | 67.08, 72.40 | 67.20, 72.98 | 0.995 -> 1.006 |
+
+Additional modes (`fast`, 8 to 10 frames): LDR 83, DLAA 74, 1280x720 72, 853x480 70, output-resolution motion and jittered vectors 73, the
+game's own exposure and a part of the render size 72 dB, a render size that changes every frame 66, a cut to another scene without a
+reset 66 in its first frame and 70 three frames later.
+Tried without gain: the two factors of the `fast` network (1 / sqrt of a token's squares, 1 / the softmax's sum) rounded to the nearest
+binary16 (-0.06 dB).
+
 ## First version (2026-10-22)
 
 2026-10-22, RX 9070 XT. D3D12 is a native alternative to K's Vulkan kernels.

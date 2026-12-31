@@ -222,12 +222,13 @@ vec4 q_unorm1010102(vec4 v)
     const float third[4] = float[4](0.0, 0.3333333432674408, 0.6666666865348816, 1.0);
     return vec4(Q1023[q.x], Q1023[q.y], Q1023[q.z], third[q.w]);
 }
-// for a real UNORM 10:10:10:2 image: the reference's rounding (half away from zero) here, and any value within half a
-// step of q / 1023 for the store, which the hardware quantises back to q
+// for a real UNORM 10:10:10:2 image: the code that an RTX card's write takes (it cuts the value to 14 binary places, then
+// the nearest code, of a tie the smaller one), and any value within half a step of q / 1023 for the store, which the hardware
+// quantises back to q
 vec4 q_unorm1010102_hw(vec4 v)
 {
     v = clamp(mix(v, vec4(0.0), isnan(v)), vec4(0.0), vec4(1.0));
-    precise vec4 a = v * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5;
+    precise vec4 a = floor(v * 16384.0) * (vec4(1023.0, 1023.0, 1023.0, 3.0) / 16384.0) + 8191.0 / 16384.0;
     return floor(a) * vec4(1.0 / 1023.0, 1.0 / 1023.0, 1.0 / 1023.0, 1.0 / 3.0);
 }
 // Binary stores write the halves' bits. RADV folds float(float16_t(x)) back to x when the half came from a

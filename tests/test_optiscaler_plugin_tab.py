@@ -79,7 +79,8 @@ def child(asi, saved, clicks):
 
     def environment():
         values = {}
-        for name in ('D4R_LOG', 'D4R_FG_MODEL', 'D4R_FG_EXACT', 'D4R_FG_MULTI_FRAME_MAX', 'D4R_DLSS_PRESET', 'D4R_ENGINE_K_LINEAR_LIGHTING'):
+        for name in ('D4R_LOG', 'D4R_FG_MODEL', 'D4R_FG_EXACT', 'D4R_FG_MULTI_FRAME_MAX', 'D4R_DLSS_PRESET', 'D4R_ENGINE_K_LINEAR_LIGHTING',
+                     'D4R_ENGINE_ROUND_HISTORY'):
             buffer = C.create_unicode_buffer(64)
             values[name] = buffer.value if get(name, buffer, 64) else None
         return values
@@ -124,7 +125,7 @@ class PluginTabTests(unittest.TestCase):
         self.assertEqual([item[1] for item in frame if item[0] == 'section'],
                          ['Super Resolution', 'Ray Reconstruction', "Frame Generation (D4R's DLSS-G)", 'Share Performance', 'Logging & Status', 'Contributors'])
         widgets = self.widgets(frame)
-        self.assertTrue({'DLSS Model', 'RR Model', 'FG Model', 'FG Speed', 'FG Maximum', "Write D4R's log"} <= set(widgets))
+        self.assertTrue({'DLSS Model', 'Round history', 'RR Model', 'FG Model', 'FG Speed', 'FG Maximum', "Write D4R's log"} <= set(widgets))
         self.assertFalse([label for label in widgets if 'Linear' in label])
         for index, item in enumerate(frame):   # every setting has a tooltip
             if item[0] in ('combo', 'checkbox'):
@@ -144,6 +145,17 @@ class PluginTabTests(unittest.TestCase):
         start = self.draw(saved=out['saved'])['start']
         self.assertEqual((start['D4R_FG_MODEL'], start['D4R_FG_EXACT'], start['D4R_FG_MULTI_FRAME_MAX']), ('lite', 'true', '3'))
         self.assertIsNone(self.draw(saved=out['saved'], clicks=[['FG Model', 0]])['end']['D4R_FG_MODEL'])
+
+    def test_round_history_is_saved_and_kept(self):
+        out = self.draw(clicks=[['Round history', True]])
+        self.assertEqual([self.widgets(frame)['Round history'][2] for frame in out['frames']], [False, True])
+        self.assertEqual((out['start']['D4R_ENGINE_ROUND_HISTORY'], out['end']['D4R_ENGINE_ROUND_HISTORY']), ('0', '1'))
+        self.assertEqual((out['saved'], out['reinit']), ({'RoundHistory': 'true'}, 0))      # at once, without a restart
+        self.assertEqual(self.draw(saved=out['saved'])['start']['D4R_ENGINE_ROUND_HISTORY'], '1')
+        ini = self.tmp / 'd4r' / 'd4r.ini'
+        ini.write_text(ini.read_text(encoding='utf-8').replace('RoundHistory = false', 'RoundHistory = true'), encoding='utf-8')
+        self.assertEqual(self.draw()['start']['D4R_ENGINE_ROUND_HISTORY'], '1')             # d4r.ini's,
+        self.assertEqual(self.draw(saved={'RoundHistory': 'false'})['start']['D4R_ENGINE_ROUND_HISTORY'], '0')     # unless the menu has one
 
     def test_sharing_needs_a_press(self):
         share_id, link = self.tmp / 'd4r' / 'share-id', 'Your report: http://127.0.0.1:1/'

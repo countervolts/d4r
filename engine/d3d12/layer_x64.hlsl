@@ -145,9 +145,6 @@ float4 tanhL(float4 t)
     const float4 near = mad(mad(mad(mad(mad(0.01573968306183815, s, -0.05230396240949631), s, 0.13315297663211823), s, -0.33332768082618713), s, 0.0), t, t);
     return select(m >= 0.6, select(t < 0.0, -big, big), near);
 }
-// values as 8-bit images keep them, rounded half away from zero
-float3 unorm8(float3 v) { return floor(ADD(MUL(saturate(v), 255.0), 0.5)) * (1.0 / 255.0); }
-float4 snorm8(float4 v) { return sign(v) * floor(ADD(MUL(min(abs(v), 1.0), 127.0), 0.5)) * (1.0 / 127.0); }
 #endif
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
@@ -403,10 +400,10 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const float corr = tanhL(MUL(HEAD(24u), d.rho).xxxx).x;
         [branch] if (pix.x >= 0 && pix.y >= 0 && pix.x < d.size.x && pix.y < d.size.y)
         {
-            gateOut[pix] = float4(unorm8(s.xyz), 0.0);
-            mixOut[pix] = float4(unorm8(ex * (1.0 / ADD(ex.z, ADD(ex.x, ex.y)))), 0.0);
+            gateOut[pix] = float4(UNORM8(s.xyz), 0.0);
+            mixOut[pix] = float4(UNORM8(ex * (1.0 / ADD(ex.z, ADD(ex.x, ex.y)))), 0.0);
             covOut[pix] = float4(a * a, b * b, MUL(a, b) * corr, 0.0);
-            featOut[pix] = snorm8(feature);
+            featOut[pix] = SNORM8(feature);
         }
     }
 #else
@@ -448,7 +445,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
         const uint o = uint(ym * W2 + xm) * UXC + cb;
         uint z[LT];
-        FOR(u, LT) z[u] = q8(clamp(y[u], -6.2831855, 6.2831855));     // NVIDIA's encoders clamp the merged tokens
+        FOR(u, LT) z[u] = q8(clamp(y[u], -6.28125, 6.28125));     // encoders clamp the merged tokens
         [branch] if (whole) { FOR(u, LT) out1.Store(o + 16u * u, z[u]); }
         else
         {
