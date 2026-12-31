@@ -50,3 +50,14 @@ jobs:
           echo "CPATH=$(cygpath -m "$RUNNER_TEMP/vulkan/include")" >> "$GITHUB_ENV"
       - run: python -m pip install -q pytest pytest-xdist numpy
       - run: python -m pytest tests -n auto -q -rfEs --durations=5
+
+  installer-gui:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build tools/d4r-installer-gui -c Release -warnaserror
+      - run: dotnet test tests/installer-gui

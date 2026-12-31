@@ -39,3 +39,9 @@ dotnet publish tools\d4r-installer-gui\D4RInstaller.csproj -c Release -r win-x64
 ```
 
 Can also be trimmed down or modified to run strictly against local files by removing the release download calls in `ReleaseChecker.cs`.
+
+The logic has tests that need no network, GPU or window (`tests/installer-gui`):
+
+```powershell
+dotnet test tests\installer-gui
+```
