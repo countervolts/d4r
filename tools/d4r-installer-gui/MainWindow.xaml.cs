@@ -9,15 +9,12 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace D4RInstaller;
 
 public partial class MainWindow : Window
 {
-    private readonly string? _demoMode;
-    private readonly string? _capturePath;
     private readonly ProcessJob _job = new();
     private InstallEnvironment _env;
     private readonly ObservableCollection<ModelOption> _allModels = [];
@@ -95,10 +92,8 @@ public partial class MainWindow : Window
     private InstallMode _selectedInstallMode = InstallMode.Universal;
     private bool _updatingInstallMode;
 
-    public MainWindow(string? demoMode = null, string? capturePath = null)
+    public MainWindow()
     {
-        _demoMode = demoMode;
-        _capturePath = capturePath;
         _env = InstallEnvironment.Probe(AppContext.BaseDirectory);
         _localVersion = ReleaseChecker.ReadLocalVersion(_env);
         _settings = GuiSettings.Load(_env.CacheDir);
@@ -145,7 +140,7 @@ public partial class MainWindow : Window
         _lastRunLayout = _env.Layout;
         _lastRunGameDir = _env.GameDir;
         _lastRunDropDir = _env.OptiScalerDropDir;
-        _detectedGpu = _demoMode == null ? GpuDetector.DetectPrimaryAmd() : null;
+        _detectedGpu = GpuDetector.DetectPrimaryAmd();
         if (_detectedGpu != null)
         {
             InstallerLogger.Write("GPU", $"Detected: {_detectedGpu.Label} · {_detectedGpu.Name} ({_detectedGpu.PciIdText}, vram={_detectedGpu.DedicatedVramBytes / (1024 * 1024)} MiB, arch={_detectedGpu.ArchHint ?? "unknown"}, amdCount={_detectedGpu.AmdAdapterCount})");
@@ -457,27 +452,16 @@ public partial class MainWindow : Window
     {
         UpdateResponsiveMetrics();
 
-        if (!string.IsNullOrEmpty(_demoMode))
-        {
-            ApplyDemoMode(_demoMode);
-            if (!string.IsNullOrEmpty(_capturePath))
-                await CaptureAfterDelayAsync(_capturePath);
-            return;
-        }
-
         // Probe real GPU-supported models & check GitHub for D4R updates on launch
         InstallerLogger.Write("NET", "Checking D4R updates on launch...");
         var modelTask = ProbeGpuModelsAsync();
         var releaseTask = RefreshReleasesAsync(force: true);
         await Task.WhenAll(modelTask, releaseTask);
-
-        if (!string.IsNullOrEmpty(_capturePath))
-            await CaptureAfterDelayAsync(_capturePath);
     }
 
     private void ApplyEnvironmentState()
     {
-        if (!_env.HasPackage && string.IsNullOrEmpty(_demoMode))
+        if (!_env.HasPackage)
         {
             ErrorBanner.Visibility = Visibility.Visible;
             ErrorBannerText.Text = _env.MissingReason ?? "Installer files are missing.";
@@ -915,19 +899,13 @@ public partial class MainWindow : Window
     {
         if (_updatingInstallMode || ModeUniversalRadio == null || ModeClassicRadio == null) return;
         _selectedInstallMode = ModeClassicRadio.IsChecked == true ? InstallMode.Classic : InstallMode.Universal;
-        if (string.IsNullOrEmpty(_demoMode))
-        {
-            _settings.InstallMode = _selectedInstallMode == InstallMode.Classic ? "classic" : "universal";
-            _settings.Save(_env.CacheDir);
-        }
+        _settings.InstallMode = _selectedInstallMode == InstallMode.Classic ? "classic" : "universal";
+        _settings.Save(_env.CacheDir);
         UpdateInstallModeUi();
     }
 
     private (bool UniversalAllowed, bool ClassicAllowed, string? LockReason) EvaluateModeSupport()
     {
-        if (!string.IsNullOrEmpty(_demoMode))
-            return (true, true, null);
-
         var sel = GetSelectedRelease();
         string? scriptPath = null;
         string? rootDir = null;
@@ -1206,11 +1184,10 @@ public partial class MainWindow : Window
     {
         if (_isRunning || RequiredHint == null || PrimaryActionButton == null || NvidiaCheck == null) return;
         var selectedRelease = GetSelectedRelease();
-        bool hasSource = _env.HasPackage || selectedRelease != null || !string.IsNullOrEmpty(_demoMode);
-        bool isDemoFirstTime = string.Equals(_demoMode, "firsttime", StringComparison.OrdinalIgnoreCase);
-        bool hasUpdatedDlss = !isDemoFirstTime && _deps.HasUpdatedDlssVersion;
-        bool nvidiaCached = !isDemoFirstTime && _env.NvidiaCached && !hasUpdatedDlss;
-        bool fsrCached = !isDemoFirstTime && _env.FsrRrCached;
+        bool hasSource = _env.HasPackage || selectedRelease != null;
+        bool hasUpdatedDlss = _deps.HasUpdatedDlssVersion;
+        bool nvidiaCached = _env.NvidiaCached && !hasUpdatedDlss;
+        bool fsrCached = _env.FsrRrCached;
         bool needNvidia = !nvidiaCached && NvidiaCheck.IsChecked != true;
         RequiredHint.Text = needNvidia
             ? (hasUpdatedDlss
@@ -1454,8 +1431,7 @@ public partial class MainWindow : Window
         if (_updatingVersionCombo || VersionComboBox.SelectedItem is not VersionListItem item) return;
         _selectedRelease[_selectedChannel] = item.Release;
         _isFinished = false;
-        if (string.IsNullOrEmpty(_demoMode))
-            RefreshCacheVisuals();
+        RefreshCacheVisuals();
         ApplyReleaseChannelUi();
     }
 
@@ -1635,11 +1611,6 @@ public partial class MainWindow : Window
             : ChannelCustomRadio.IsChecked == true
                 ? ReleaseChannel.Custom
                 : ReleaseChannel.Stable;
-        if (!string.IsNullOrEmpty(_demoMode))
-        {
-            ApplyDemoChannel();
-            return;
-        }
         ApplyReleaseChannelUi();
         // If this channel has no fresh data yet and no check is running, retry automatically on switch.
         if (_selectedChannel != ReleaseChannel.Custom &&
@@ -1652,7 +1623,6 @@ public partial class MainWindow : Window
 
     private async void RefreshRelease_Click(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrEmpty(_demoMode)) return;
         if (_selectedChannel == ReleaseChannel.Custom)
             await ResolveCustomAsync();
         else
@@ -1752,54 +1722,6 @@ public partial class MainWindow : Window
         }
         if (myGen == _releaseCheckGen)
             ApplyReleaseChannelUi();
-    }
-
-    private void ApplyDemoChannel()
-    {
-        CustomSourceBar.Visibility = _selectedChannel == ReleaseChannel.Custom ? Visibility.Visible : Visibility.Collapsed;
-        VersionComboBox.Visibility = Visibility.Visible;
-        _updatingVersionCombo = true;
-        VersionComboBox.Items.Clear();
-        if (_selectedChannel == ReleaseChannel.Stable)
-        {
-            VersionComboBox.Items.Add("v0.2.1 · 2026-12-28  · Installed");
-            VersionComboBox.Items.Add("v0.2.0 · 2026-12-10  · Cached");
-            VersionComboBox.Items.Add("v0.1.5a · 2026-11-28");
-            VersionComboBox.SelectedIndex = 0;
-            UpdateStatusText.Text = "Version:";
-            UpdateCheckLabel.Text = "v0.2.1 — installed & saved locally";
-            UpdateCheckSize.Text = "  (420.0 MB on disk)";
-            InstalledBadge.Visibility = Visibility.Visible;
-            UpdateBadge.Visibility = Visibility.Visible;
-            UpdateBadgeText.Text = "Cached";
-            ReleaseNotesButton.Visibility = Visibility.Visible;
-        }
-        else if (_selectedChannel == ReleaseChannel.Nightly)
-        {
-            VersionComboBox.Items.Add("nightly 12.29 · 2026-12-29");
-            VersionComboBox.Items.Add("nightly 12.24 · 2026-12-24");
-            VersionComboBox.SelectedIndex = 0;
-            UpdateStatusText.Text = "Version:";
-            UpdateCheckLabel.Text = "Nightly 12.29 — ready to download";
-            UpdateCheckSize.Text = "  (~124 MB)";
-            InstalledBadge.Visibility = Visibility.Collapsed;
-            UpdateBadge.Visibility = Visibility.Visible;
-            UpdateBadgeText.Text = "Online";
-            ReleaseNotesButton.Visibility = Visibility.Visible;
-        }
-        else
-        {
-            VersionComboBox.Items.Add("windows-k-rdna4-20261121 🔒");
-            VersionComboBox.SelectedIndex = 0;
-            UpdateStatusText.Text = "Source 🔒:";
-            UpdateCheckLabel.Text = "Custom windows-k-rdna4-20261121 — ready to download";
-            UpdateCheckSize.Text = "  (~125 MB)";
-            InstalledBadge.Visibility = Visibility.Collapsed;
-            UpdateBadge.Visibility = Visibility.Visible;
-            UpdateBadgeText.Text = "Private";
-            ReleaseNotesButton.Visibility = Visibility.Visible;
-        }
-        _updatingVersionCombo = false;
     }
 
     private void ModelsDropdownToggle_Checked(object sender, RoutedEventArgs e) => UpdateModelsLabel();
@@ -2821,20 +2743,12 @@ public partial class MainWindow : Window
 
     private void RescanOpti_Click(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrEmpty(_demoMode)) return;
         _ = ScanOptiScalerGamesAsync();
     }
 
     private void CopyPluginToGame_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: DetectedOptiGameVm vm }) return;
-        if (!string.IsNullOrEmpty(_demoMode))
-        {
-            OptiCopyStatusText.Foreground = (Brush)FindResource("StatusOk");
-            OptiCopyStatusText.Text = $"✓ Copied d4r.asi and d4r.ini to {vm.DisplayName}!";
-            OptiCopyStatusText.Visibility = Visibility.Visible;
-            return;
-        }
 
         string dropDir = !string.IsNullOrEmpty(_lastRunDropDir) ? _lastRunDropDir : _env.OptiScalerDropDir;
         var res = OptiScalerScanner.CopyUniversalPluginFiles(dropDir, vm.PluginsDir);
@@ -2921,208 +2835,5 @@ public partial class MainWindow : Window
         LogTextBox.AppendText(line + Environment.NewLine);
         if (LogDrawer.Visibility == Visibility.Visible)
             LogTextBox.ScrollToEnd();
-    }
-
-    private void ApplyDemoMode(string mode)
-    {
-        SetGpuBadge("RDNA4", "RX 9060 XT", "AMD Radeon RX 9060 XT · gfx1200");
-        NvidiaCachedBadge.Visibility = Visibility.Visible;
-        NvidiaSizeText.Text = " (106.5 MB on disk)";
-        FsrRrCachedBadge.Visibility = Visibility.Visible;
-        FsrRrSizeText.Text = " (9.1 MB on disk)  ";
-        PrimaryActionButton.IsEnabled = true;
-
-        switch (mode)
-        {
-            case "running":
-                ProgressSection.Visibility = Visibility.Visible;
-                ProgressSection.Opacity = 1;
-                ProgressSlide.Y = 0;
-                LiquidBar.Value = 48;
-                LiquidBar.IsActive = true;
-                StatusTooltipText.Text = "Translating Super Resolution math into Radeon silicon...";
-                ProgressPercentText.Text = "48%";
-                ElapsedText.Text = " · 01:14";
-                PrimaryActionButton.Content = "Cancel";
-                PrimaryActionButton.Style = (Style)FindResource("CancelButtonStyle");
-                break;
-
-            case "update":
-                UpdateRow.Visibility = Visibility.Visible;
-                NvidiaCheck.IsChecked = true;
-                FsrRrCheck.IsChecked = true;
-                OpenReleaseFolderButton.Visibility = Visibility.Visible;
-                DeleteReleaseCacheButton.Visibility = Visibility.Visible;
-                OpenNvidiaFolderButton.Visibility = Visibility.Visible;
-                DeleteNvidiaCacheButton.Visibility = Visibility.Visible;
-                OpenFsrRrFolderButton.Visibility = Visibility.Visible;
-                DeleteFsrRrCacheButton.Visibility = Visibility.Visible;
-                ApplyDemoChannel();
-                PrimaryActionButton.Content = "Reinstall v0.2.1";
-                SecondaryActionsPanel.Visibility = Visibility.Collapsed;
-                break;
-
-            case "firsttime":
-                UpdateRow.Visibility = Visibility.Visible;
-                NvidiaCachedBadge.Visibility = Visibility.Collapsed;
-                OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
-                DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
-                FsrRrCachedBadge.Visibility = Visibility.Collapsed;
-                OpenFsrRrFolderButton.Visibility = Visibility.Collapsed;
-                DeleteFsrRrCacheButton.Visibility = Visibility.Collapsed;
-                RefreshDependencyManifest();
-                NvidiaLabel.Text = $"I agree to download licensed NVIDIA files{_deps.FormatNvidiaDetails()}";
-                NvidiaSizeText.Text = " (~1.1 GB)";
-                NvidiaSubText.Text = "Required on first download — driver archive is extracted only, never installed.  ";
-                FsrRrLabel.Text = $"I agree to download licensed AMD files — FSR Ray Regeneration{_deps.FormatFsrRrDetails()}";
-                FsrRrSizeText.Text = " (~9 MB)  ";
-                NvidiaCheck.IsChecked = false;
-                FsrRrCheck.IsChecked = false;
-                ApplyDemoChannel();
-                InstalledBadge.Visibility = Visibility.Collapsed;
-                UpdateBadge.Background = new SolidColorBrush(Color.FromRgb(0x24, 0x1C, 0x16));
-                UpdateBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x4A, 0x37, 0x28));
-                UpdateBadgeText.Foreground = (Brush)FindResource("StatusWarn");
-                UpdateBadgeText.Text = "Online";
-                UpdateCheckLabel.Text = "Stable v0.2.1 — ready to download";
-                UpdateCheckSize.Text = "  (~126 MB)";
-                PrimaryActionButton.Content = "Install v0.2.1";
-                UpdateConsentGate();
-                break;
-
-            case "custom":
-                ChannelCustomRadio.IsChecked = true;
-                CustomSourceBox.Text = "owner/d4r-fork";
-                UpdateRow.Visibility = Visibility.Visible;
-                ApplyDemoChannel();
-                PrimaryActionButton.Content = "Compile";
-                break;
-
-            case "done":
-                UpdateRow.Visibility = Visibility.Visible;
-                ApplyDemoChannel();
-                ProgressSection.Visibility = Visibility.Visible;
-                ProgressSection.Opacity = 1;
-                ProgressSlide.Y = 0;
-                LiquidBar.Value = 100;
-                LiquidBar.IsActive = false;
-                StatusTooltipText.Text = "All done — green math is now speaking Radeon!";
-                ProgressPercentText.Text = "100%";
-                ElapsedText.Text = " · 02:38";
-                PrimaryActionButton.Content = "✓ Done";
-                PrimaryActionButton.Style = (Style)FindResource("DoneButtonStyle");
-                SecondaryActionsPanel.Visibility = Visibility.Visible;
-                CompletionCard.Visibility = Visibility.Visible;
-                CompletionCard.Opacity = 1;
-                CompletionSlide.Y = 0;
-                DetectedOptiScalerPanel.Visibility = Visibility.Visible;
-                _detectedOptiGames.Clear();
-                _detectedOptiGames.Add(new DetectedOptiGameVm(new DetectedOptiScalerGame(
-                    @"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64",
-                    "Cyberpunk 2077", "Steam",
-                    @"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\dxgi.dll",
-                    @"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\OptiScaler\plugins",
-                    "v10.0-nightly", false, false, false)));
-                _detectedOptiGames.Add(new DetectedOptiGameVm(new DetectedOptiScalerGame(
-                    @"E:\Epic Games\AlanWake2",
-                    "Alan Wake 2", "Epic",
-                    @"E:\Epic Games\AlanWake2\winmm.dll",
-                    @"E:\Epic Games\AlanWake2\OptiScaler\plugins",
-                    "v10.0-nightly", true, true, true)));
-                _detectedOptiGames.Add(new DetectedOptiGameVm(new DetectedOptiScalerGame(
-                    @"F:\Games\Witcher 3\bin\x64_dx12",
-                    "Witcher 3", "F:",
-                    @"F:\Games\Witcher 3\bin\x64_dx12\dxgi.dll",
-                    @"F:\Games\Witcher 3\bin\x64_dx12\OptiScaler\plugins",
-                    "v10.0-nightly", true, true, false)));
-                OptiScanStatusText.Text = "3 found · 0.3s";
-                Dispatcher.BeginInvoke(() => MainScrollViewer.ScrollToEnd(), DispatcherPriority.Loaded);
-                break;
-
-            case "warn":
-                ProgressSection.Visibility = Visibility.Visible;
-                ProgressSection.Opacity = 1;
-                ProgressSlide.Y = 0;
-                LiquidBar.IsWarning = true;
-                LiquidBar.Value = 100;
-                StatusTooltipText.Text = "Finished with a warning — expand details below to review.";
-                ProgressPercentText.Text = "100%";
-                ElapsedText.Text = " · 02:51";
-                SecondaryActionsPanel.Visibility = Visibility.Visible;
-                CompletionCard.Visibility = Visibility.Visible;
-                CompletionCard.Opacity = 1;
-                CompletionSlide.Y = 0;
-                break;
-
-            case "dropdown":
-                ModelsDropdownToggle.IsChecked = true;
-                break;
-
-            case "dforr":
-                HeroLogoControl.ShowDForRSnapshot();
-                break;
-
-            case "colorswap":
-                HeroLogoControl.ShowColorSwapSnapshot();
-                break;
-
-            case "pacradeon":
-                HeroLogoControl.ShowPacRadeonSnapshot(1.45);
-                break;
-
-            case "pacradeon-hold":
-                HeroLogoControl.ShowPacRadeonSnapshot(4.80);
-                break;
-
-            case "pacradeon-eject":
-                HeroLogoControl.ShowPacRadeonSnapshot(6.70);
-                break;
-
-            case "glitch":
-                HeroLogoControl.ShowGlitchSnapshot();
-                ProgressSection.Visibility = Visibility.Visible;
-                ProgressSection.Opacity = 1;
-                ProgressSlide.Y = 0;
-                LiquidBar.Value = 72;
-                LiquidBar.IsActive = true;
-                StatusTooltipText.Text = "Forging native D3D12 shaders (k-ldr)...";
-                ProgressPercentText.Text = "72%";
-                ElapsedText.Text = " · 01:58";
-                PrimaryActionButton.Content = "Cancel";
-                PrimaryActionButton.Style = (Style)FindResource("CancelButtonStyle");
-                break;
-        }
-    }
-
-    private async Task CaptureAfterDelayAsync(string outputPath)
-    {
-        await Task.Delay(350);
-        try
-        {
-            UpdateLayout();
-            double dpiX = 1.0, dpiY = 1.0;
-            var src = PresentationSource.FromVisual(this);
-            if (src?.CompositionTarget != null)
-            {
-                dpiX = src.CompositionTarget.TransformToDevice.M11;
-                dpiY = src.CompositionTarget.TransformToDevice.M22;
-            }
-            int pxW = Math.Max(1, (int)Math.Round(ActualWidth * dpiX));
-            int pxH = Math.Max(1, (int)Math.Round(ActualHeight * dpiY));
-            var rtb = new RenderTargetBitmap(pxW, pxH, 96 * dpiX, 96 * dpiY, PixelFormats.Pbgra32);
-            rtb.Render(this);
-
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(rtb));
-            using var fs = File.Create(outputPath);
-            encoder.Save(fs);
-        }
-        catch { /* ignore */ }
-        finally
-        {
-            _allowClose = true;
-            Close();
-        }
     }
 }

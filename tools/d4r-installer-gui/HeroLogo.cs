@@ -470,61 +470,6 @@ public sealed class HeroLogo : Grid
         BeginEffect(ActiveEffect.PacRadeon, fixedDurationMs ?? 7600);
     }
 
-    public void ShowColorSwapSnapshot()
-    {
-        _primaryCadenceTimer.Stop();
-        _animTimer.Stop();
-        _pathD.Fill = RedBrush;
-        _pathR.Fill = GreenBrush;
-        _glowD.Opacity = 0;
-        _glowR.Opacity = 0;
-        _greenGlow.Opacity = 0;
-        _redGlow.Opacity = 0;
-        ((TranslateTransform)_greenGlow.RenderTransform).X = 0;
-        ((TranslateTransform)_redGlow.RenderTransform).X = 0;
-    }
-
-    public void ShowPacRadeonSnapshot(double? sec = null)
-    {
-        _primaryCadenceTimer.Stop();
-        _animTimer.Stop();
-        _chompD = true;
-        _chomp4 = true;
-        _ejectD = true;
-        _eject4 = true;
-        _hiccupDone = true;
-        TickPacRadeon(sec ?? 1.45, 0.0);
-    }
-
-    public void ShowGlitchSnapshot()
-    {
-        _primaryCadenceTimer.Stop();
-        _animTimer.Stop();
-        _d4rBox.Opacity = 0.0;
-        _expandedText.Opacity = 1.0;
-        _expandedGhostGreen.Opacity = 0.55;
-        ((TranslateTransform)_expandedGhostGreen.RenderTransform).X = -4.5;
-        _expandedGhostRed.Opacity = 0.55;
-        ((TranslateTransform)_expandedGhostRed.RenderTransform).X = 4.5;
-        _scanlineBar.Opacity = 0.55;
-        ((TranslateTransform)_scanlineBar.RenderTransform).Y = Height * 0.44;
-        DrawSlices(3);
-    }
-
-    public void ShowDForRSnapshot()
-    {
-        _primaryCadenceTimer.Stop();
-        _animTimer.Stop();
-        _dMove.X = -28;
-        _rMove.X = 28;
-        _path4.Opacity = 0;
-        _forText.Opacity = 1;
-        _forScale.ScaleX = 1;
-        _forScale.ScaleY = 1;
-        ((TranslateTransform)_greenGlow.RenderTransform).X = -18;
-        ((TranslateTransform)_redGlow.RenderTransform).X = 18;
-    }
-
     private void OnEffectTick(object? sender, EventArgs e)
     {
         if (_activeEffect == ActiveEffect.None)
