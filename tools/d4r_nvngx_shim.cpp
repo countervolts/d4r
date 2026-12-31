@@ -1196,15 +1196,20 @@ static NgxResult native_optimal_settings(void* parameters)
         d4r_ngx_get_uint(parameters, "Height", &height) != NGX_SUCCESS || !width || !height)
         return NGX_FAIL_INVALID_PARAMETER;
     d4r_ngx_get_int(parameters, "PerfQualityValue", &quality);
-    const double ratios[] = {0.5, 0.58, 2.0 / 3.0, 1.0 / 3.0, 0.77, 1.0};
     if (quality < 0 || quality > 5) return NGX_FAIL_INVALID_PARAMETER;
-    const unsigned int rw = std::max(1u, unsigned(std::lround(width * ratios[quality])));
-    const unsigned int rh = std::max(1u, unsigned(std::lround(height * ratios[quality])));
-    d4r_ngx_set_uint(parameters, "OutWidth", rw); d4r_ngx_set_uint(parameters, "OutHeight", rh);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Max.Render.Width", width);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Max.Render.Height", height);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Min.Render.Width", rw);
-    d4r_ngx_set_uint(parameters, "DLSS.Get.Dynamic.Min.Render.Height", rh);
+    // The render size of each mode, and the range a game with dynamic resolution may choose from in it, as nvngx_dlss.dll and
+    // nvngx_dlssd.dll 310.9.16 answer: from half the output to all of it, one size for Ultra Performance, nearly one for DLAA.
+    // (They have no Ultra Quality and answer 0 for it; it stays on offer here.)
+    static const struct { double render, least, most; } modes[] = {
+        {0.5, 0.5, 1.0}, {0.58, 0.5, 1.0}, {2.0 / 3.0, 0.5, 1.0}, {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0}, {0.77, 0.5, 1.0}, {1.0, 0.99, 1.0}};
+    const auto set = [&](const char* name, unsigned int size, double scale) {
+        d4r_ngx_set_uint(parameters, name, std::max(1u, unsigned(std::lround(size * scale))));
+    };
+    set("OutWidth", width, modes[quality].render); set("OutHeight", height, modes[quality].render);
+    set("DLSS.Get.Dynamic.Max.Render.Width", width, modes[quality].most);
+    set("DLSS.Get.Dynamic.Max.Render.Height", height, modes[quality].most);
+    set("DLSS.Get.Dynamic.Min.Render.Width", width, modes[quality].least);
+    set("DLSS.Get.Dynamic.Min.Render.Height", height, modes[quality].least);
     d4r_ngx_set_float(parameters, "Sharpness", 0.0f);
     return NGX_SUCCESS;
 }
