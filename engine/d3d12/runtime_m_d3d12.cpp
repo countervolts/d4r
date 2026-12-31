@@ -291,6 +291,7 @@ bool MModel::isLdr() const { return impl->ldr; }
 bool MModel::isPresetL() const { return impl->presetL; }
 bool MModel::isFast() const { return impl->fast; }
 bool MModel::has64Lanes() const { return impl->lanes64; }
+uint32_t MModel::leastRender() const { return impl->leastRender(); }
 bool MModel::hasDisplayMotion() const { return impl->displayMotion; }
 bool MModel::hasOrigins() const { return impl->origins; }
 bool MModel::hasRgb10Output() const { return bool(impl->downRgb10); }
