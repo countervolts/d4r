@@ -156,8 +156,8 @@ class OptiScalerConfigTests(unittest.TestCase):
             fixture(repo / 'build/d4r_boot.dll')
             # DLSS frame generation's built parts and the sources that go along
             fixture(repo / 'fg/dlssg/nvxrt/build/libVkLayer_nvxrt.so', elf.read_bytes())
-            for name in ('LICENSE', 'NOTICE', 'README.md', 'host/dlssg_host.cpp', 'host/camera_fix.h', 'host/build.sh',
-                         'host/build/nvngx.dll_dlssg_host.dll', 'nvxrt/layer.cpp', 'nvxrt/layer.h', 'nvxrt/Makefile',
+            for name in ('LICENSE', 'NOTICE', 'README.md', 'host/dlssg_host.cpp', 'host/camera_fix.h', 'host/hud_coverage.h',
+                         'host/build.sh', 'host/build/nvngx.dll_dlssg_host.dll', 'nvxrt/layer.cpp', 'nvxrt/layer.h', 'nvxrt/Makefile',
                          'nvxrt/nvxrt_layer.json', 'nvxrt/build/nvxrt_layer.json', 'nvxrt/build/nvxrt-scan',
                          'tools/dlssg-setup', 'translator/translate.py', 't1/kernel.hsaco'):
                 fixture(repo / 'fg/dlssg' / name)
@@ -301,7 +301,8 @@ class OptiScalerConfigTests(unittest.TestCase):
                         self.assertEqual(archive.read('d4r/nvcuda.dll.so'), elf.read_bytes())
                         self.assertNotIn('d4r/nvcuda.dll', archive.namelist())
                         for part in ('nvngx.dll_dlssg_host.dll', 'layer/libVkLayer_nvxrt.so', 'layer/nvxrt_layer.json',
-                                     'tools/dlssg-setup', 'translator/translate.py', 'source/host/dlssg_host.cpp', 'source/host/camera_fix.h'):
+                                     'tools/dlssg-setup', 'translator/translate.py', 'source/host/dlssg_host.cpp', 'source/host/camera_fix.h',
+                                     'source/host/hud_coverage.h'):
                             self.assertIn('d4r/fg/dlssg/' + part, archive.namelist())
                         # its own Python, whole, in every variant
                         self.assertEqual({n for n in archive.namelist() if n.startswith('d4r/python/')},

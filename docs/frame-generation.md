@@ -89,6 +89,26 @@ Besides the route, the installer picks Anti-Lag 2 for the game's Reflex (`[faken
 which the normal pacing uses, the driver's took 64 ms to the screen. A change you make to these keys in OptiScaler's menu
 stays, as everywhere.
 
+### The game's HUD (Windows)
+
+A HUD that stands still over a moving scene is hard for DLSS-G: parts of it are dragged along, and the scene next to it smears.
+Its full model can keep the two apart when it is told how much of the scene the HUD covers. Few games say so, but many hand
+over their picture without the HUD, and d4r works the rest out from that: behind a HUD that stays as it is, the finished
+picture changes only by what the HUD lets through.
+
+| RX 9070 XT, 1440p, generated frames against the real ones they stand for | before | now |
+|---|---:|---:|
+| Phantom Blade Zero, 12 recorded fights and runs: the HUD | 30.3 dB | 32.4 dB |
+| the 20 pixels around it | 26.5 dB | 27.7 dB |
+| patches of the HUD that are visibly too bright or too dark | 5.9 % | 2.2 % |
+| Cyberpunk 2077 with a made-up HUD: letters | 38.8 dB | 55.5 dB |
+| a see-through map | 42.6 dB | 50.9 dB |
+
+It is on by default and takes 0.02 ms per real frame (1.49 instead of 1.47 ms). What moves with the scene (names, marks over
+enemies) gains nothing, and a menu over the whole screen looks as it did. It needs the full model with `Exact = false`, and a
+game that hands over its picture without the HUD, in SDR or HDR10. `dlssg_host.log` says when it starts, usually a few frames
+after the HUD appears. `KeepHud = false` under `[FrameGeneration]` in `d4r.ini` turns it off.
+
 ## Latency and GPU identity
 
 v10 integrates Fakenvapi and hooks latency interfaces on the system NVAPI. Keep

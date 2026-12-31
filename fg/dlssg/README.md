@@ -73,6 +73,15 @@ NVIDIA's FG Lite or the full model at the next launch (it overrides `dlssg_host.
   of place; `dlssg_host.log` says so. Generated frames of recorded Cyberpunk 2077 scenes came 0.1 to 0.8 dB closer to the real
   ones, as close as with the game's own matrices. `CameraMotion=0` in `dlssg_host.ini` turns it off, `CameraMotion=2` skips the
   check. The full Windows release's OptiScaler hands over the game's own matrices where it has them (patch 0010).
+- The HUD (Windows): the host creates DLSS-G's full model with its HUD model on
+  (`DLSSG.UserInterfaceRecompositionEnabled`) and gives it the HUD's coverage (`DLSSG.UIAlpha`), which a compute pass
+  works out from the game's pictures with and without the HUD, once per real frame (`host/hud_coverage.h`). It does so
+  after eight real frames in a row in which the pictures differed by a HUD: on less than half of the screen, and mostly as
+  in the frame before. After that more of it may change, and 1 % of the screen always. Until then, and again from the
+  first frame that fails the check, the coverage is 0 and the finished picture stands in for the one without the HUD:
+  DLSS-G starts anew, and shows a real frame instead of a generated one, whenever one of the two comes or goes. A game
+  that shows no such HUD for 300 real frames gets the model's frames without it. Not with Lite, `Exact`, FP16 pictures, or
+  where the game chose the HUD model itself. `KeepHud=0` in `dlssg_host.ini` turns it off, `KeepHud=2` skips the check.
 - A frame that cannot be generated is not shown as one: when DLSS-G refuses an evaluate, or one of its kernels did not run,
   the host writes 1 into the caller's `DLSSG.OutputDisableInterpolation` buffer and the real frame into the output. The
   next real frame starts DLSS-G's history anew, so it is shown without generated frames as well. Kernels that did not run

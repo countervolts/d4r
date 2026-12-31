@@ -86,6 +86,10 @@ KernelCache = auto
 ; Generated frames per real frame offered to the game (Streamline / OptiScaler cap their frame count with it). auto:
 ; what DLSS-G reports, kept at its highest for the session; 1-5 forces it (3 = up to 4x). Env: D4R_FG_MULTI_FRAME_MAX
 MultiFrameCountMax = auto
+; Full model, Exact = false: d4r works out how much of the scene the game's HUD covers and gives that to DLSS-G, which then
+; smears the HUD and the picture around it less. Needs a game that hands over its picture without the HUD.
+; false: DLSS-G gets the game's two pictures only. Env: D4R_FG_KEEP_HUD
+KeepHud = true
 """
 
 # HIP's devices through AMD's driver runtime (as packaging/build_engine_models.py lists them): "bytes target" each

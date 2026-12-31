@@ -19,8 +19,9 @@
 // when present, else none; none as d4r.asi's DLSS-G provider, D4R_DLSSG_PLUGIN=1), FG=<DLSS-G DLL> (default
 // nvngx_dlssg.dll; relative paths are taken from this DLL's folder when the file is there, else from the game's
 // executable folder), ArchID=0x1b0, FlipMeterBridge=1 and CameraMotion=1 (see EvalFixup; CameraMotion=2: without the check),
-// FGEnabled=1, LogLevel=1 (0 off, 1 on, 2 verbose), Timing=1, Log=1, Lite=0 (1: FG Lite, DLSS-G >= 310.9.16, UI
-// recomposition off), RrCreateMatrices=1 (see rrCreateMatrices), DumpDir/DumpAt/DumpReal (test captures).
+// KeepHud=1 (see HudStep; 2: without the check), FGEnabled=1, LogLevel=1 (0 off, 1 on, 2 verbose), Timing=1, Log=1, Lite=0
+// (1: FG Lite, DLSS-G >= 310.9.16, UI recomposition off), RrCreateMatrices=1 (see rrCreateMatrices), DumpDir/DumpAt/DumpReal
+// (test captures).
 // Log: dlssg_host.log next to this DLL.
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #include <windows.h>
@@ -37,12 +38,14 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "camera_fix.h"
 #include "cubin_d3d12.h"
+#include "hud_coverage.h"
 #include "../../../tools/windows/driver_profile.h"
 
 using NgxResult = unsigned int;
@@ -73,6 +76,7 @@ NgxResult getULL(void* p, const char* n, unsigned long long* v)
 }
 NgxResult getPtr(void* p, const char* n, void** v) { return slot<NgxResult (*)(void*, const char*, void**)>(p, kGetPtr)(p, n, v); }
 NgxResult getF(void* p, const char* n, float* v) { return slot<NgxResult (*)(void*, const char*, float*)>(p, kGetF)(p, n, v); }
+void setD3D12(void* p, const char* n, ID3D12Resource* v) { slot<void (*)(void*, const char*, ID3D12Resource*)>(p, kSetD3D12)(p, n, v); }
 NgxResult getD3D12(void* p, const char* n, ID3D12Resource** v)
 {
     return slot<NgxResult (*)(void*, const char*, ID3D12Resource**)>(p, kGetD3D12)(p, n, v);
@@ -134,6 +138,8 @@ std::wstring g_dumpDir;          // DumpDir=<dir>: write the inputs + parameters
 unsigned g_dumpAt = 600, g_dumpReal = 0;
 bool g_flipMeterBridge = true;   // FlipMeterBridge=0: leave the inputs of IsRecording = 1 evaluates as they come (EvalFixup)
 unsigned g_cameraMotion = 1;     // CameraMotion=0: leave ClipToPrevClip an identity when the caller does (EvalFixup::fixMotion)
+unsigned g_keepHud = 0;          // d4r.ini [FrameGeneration] KeepHud: DLSS-G's HUD model, with the HUD's coverage (HudStep)
+std::atomic<unsigned> g_hudFrames{0};   // real frames in which it got that since the last GPU time in the log
 unsigned g_mfcOverride = 0;      // d4r.ini [FrameGeneration] MultiFrameCountMax (0 = auto): the multi-frame capability published
 unsigned g_mfcSeen = 0;          // the highest DLSSG.MultiFrameCountMax DLSS-G reported in this process
 void* g_device = nullptr;
@@ -154,6 +160,9 @@ struct FgHandle
     bool cameraSet = false;
     bool cameraMoved = false;                  // the two matrices below hold the way from the frame before
     float clipToPrevClip[16], prevClipToClip[16];
+    bool hudModel = false;                     // d4r chose DLSS-G's HUD model, not the caller. The rest: HudStep
+    std::unique_ptr<hud::Pass> hudPass{};      // once the caller gives a picture without the HUD
+    enum { kNew, kHeld, kHud, kNoHud } hud = kNew;
 };
 std::map<const void*, FgHandle*> g_handles; // keyed by the public handle pointer
 
@@ -293,6 +302,8 @@ int gpuGeneration()
     return generation;
 }
 
+bool exactWanted() { return iniUInt(L"Exact", d4rBool(L"Exact", L"D4R_FG_EXACT", false) ? 1 : 0) != 0; }
+
 // Cubin=auto (default): on unless running under Wine; 0 / 1 force it.
 void setupCubin(const std::wstring& dir)
 {
@@ -305,7 +316,7 @@ void setupCubin(const std::wstring& dir)
     cux::Config c;
     c.cacheDir = fgCacheDir();
     if (loggingOn()) c.logPath = dir + L"nvxrt.log";
-    bool exact = iniUInt(L"Exact", d4rBool(L"Exact", L"D4R_FG_EXACT", false) ? 1 : 0) != 0;
+    const bool exact = exactWanted();
     c.accFast = !exact && iniUInt(L"AccFast", 1) != 0;
     c.texHw = !exact && iniUInt(L"TexHw", 1) != 0;
     c.groups = iniUInt(L"Groups", 1) != 0;
@@ -441,6 +452,8 @@ void load()
         g_mfcOverride = iniUInt(L"MultiFrameCountMax", g_mfcOverride);
     }
     setupCubin(dir);
+    // not with Exact (the HUD as the caller has it done), nor under Wine, where it has not been tried
+    g_keepHud = iniUInt(L"KeepHud", g_cubin && !exactWanted() && d4rBool(L"KeepHud", L"D4R_FG_KEEP_HUD", true) ? 1 : 0);
     // Next=none: no next core (test harness); this DLL then hands out its own parameter maps
     g_standalone = _wcsicmp(next.c_str(), L"none") == 0;
     if (!g_standalone) {
@@ -903,6 +916,13 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
             ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 0);
             logf("CreateFeature(FG): Lite=1: DLSSG.LiteCandidateBlendingEnabled = 1, UserInterfaceRecompositionEnabled = 0");
         }
+        // DLSS-G's HUD model ("UI recomposition") is chosen here; what it needs comes with each evaluate (HudStep). Lite has none
+        bool hudModel = false;
+        if (params && g_keepHud && !g_lite) {
+            unsigned own = 0;
+            hudModel = failed(ms::getU(params, "DLSSG.UserInterfaceRecompositionEnabled", &own)) || !own;
+            if (hudModel) ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 1);
+        }
         auto f = fn<T>(g_fg, "NVSDK_NGX_D3D12_CreateFeature");
         NgxHandle* inner = nullptr;
         NgxResult r;
@@ -923,8 +943,10 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
         // the kernels compiled before are being loaded since; creating a feature is the moment to wait for that (not for
         // kernels that an evaluate found missing: compiling those takes long)
         if (g_cubin && !failed(r) && !compiling) cux::waitKernels(1000);
+        if (hudModel) ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 0);   // it is the caller's, for the next one, too
         if (!failed(r) && inner && handle) {
             auto* h = new FgHandle{{0}, inner};
+            h->hudModel = hudModel;
             std::lock_guard<std::mutex> l(g_lock);
             h->pub.Id = g_nextId++;
             g_handles[&h->pub] = h;
@@ -1039,8 +1061,10 @@ struct GpuTimer {
         }
         ULONGLONG now = GetTickCount64();
         double secs = lastReportMs ? (now - lastReportMs) / 1000.0 : 0;
-        snprintf(buf + o, sizeof buf - o, "; per real frame %.3f ms; %.1f real frames/s", total,
-                 secs > 0 ? realFrames / secs : 0.0);
+        o += snprintf(buf + o, sizeof buf - o, "; per real frame %.3f ms; %.1f real frames/s", total,
+                      secs > 0 ? realFrames / secs : 0.0);
+        if (const unsigned hud = g_hudFrames.exchange(0))
+            snprintf(buf + o, sizeof buf - o, "; with the HUD's coverage in %.0f %% of them", 100.0 * hud / std::max<uint64_t>(realFrames, hud));
         lastReportMs = now;
         realFrames = 0;
         logf("%s", buf);
@@ -1623,6 +1647,122 @@ struct EvalFixup {
     }
 };
 
+// The back buffer's part DLSS-G takes (OptiScaler's flip meter sets BackbufferSubrect* only, see EvalFixup)
+static D3D12_BOX backRectangle(void* params, const D3D12_RESOURCE_DESC& d)
+{
+    unsigned own = 0;
+    ms::getU(params, "DLSSG.InputBackbufferSubrectWidth", &own);
+    return rectangle(params, own ? "DLSSG.InputBackbuffer" : "DLSSG.Backbuffer", d);
+}
+
+// The HUD for DLSS-G's HUD model, for one evaluate: its coverage, worked out from the caller's pictures with and without the HUD
+// (hud_coverage.h). Only where d4r chose that model (CreateFeature).
+// DLSS-G starts anew, and shows a real frame instead of a generated one, whenever the coverage or the picture without the HUD
+// comes or goes. So both stay once DLSS-G has them. While the two pictures do not differ by a HUD (a fade, a menu over the whole
+// screen), the finished one stands in for the other and the coverage is 0: that is a picture without a HUD.
+// A game whose pictures never differ by a HUD soon gets the frames DLSS-G makes without its HUD model: for them it must miss
+// either the picture without the HUD or the HUD and its coverage.
+struct HudStep {
+    enum { kAlpha, kHud, kBare, kInputs };
+    static constexpr const char* kInput[kInputs] = {"DLSSG.UIAlpha", "DLSSG.UI", "DLSSG.HUDLess"};
+    static constexpr const char* kPlace[8] = {"DLSSG.UIAlphaSubrectBaseX", "DLSSG.UIAlphaSubrectBaseY", "DLSSG.UIAlphaSubrectWidth",
+                                              "DLSSG.UIAlphaSubrectHeight", "DLSSG.HUDLessSubrectBaseX", "DLSSG.HUDLessSubrectBaseY",
+                                              "DLSSG.HUDLessSubrectWidth", "DLSSG.HUDLessSubrectHeight"};
+    static constexpr unsigned kPatience = 300;   // real frames for a HUD to show up, a few seconds
+    void* p = nullptr;   // null: DLSS-G gets the caller's inputs as they are
+    ID3D12Resource* given[kInputs] = {};
+    unsigned place[8] = {};
+
+    // newFrame: the first generated frame of a real one. After EvalFixup, which brings the inputs into the state DLSS-G takes.
+    HudStep(void* params, ID3D12GraphicsCommandList* cl, FgHandle& feature, bool newFrame)
+    {
+        if (!feature.hudModel || !params || !cl || !g_device) return;
+        for (int i = 0; i < kInputs; ++i)
+            if (failed(ms::getD3D12(params, kInput[i], &given[i]))) given[i] = nullptr;
+        ID3D12Resource* back = nullptr;
+        if (failed(ms::getD3D12(params, "DLSSG.Backbuffer", &back))) back = nullptr;
+        const bool keep = feature.hud == FgHandle::kHeld || feature.hud == FgHandle::kHud;   // DLSS-G has both
+        if (!given[kBare] && !keep) return;
+        hud::Picture finished, bare;
+        unsigned size[2] = {};
+        const bool usable = back && (keep || given[kBare] != back) && pictures(params, back, finished, bare, size) && ready(feature, size);
+        if (usable && newFrame) look(feature, cl, finished, bare);
+        const bool known = usable && feature.hud != FgHandle::kNoHud;
+        if (!known && !given[kAlpha] && !given[kHud]) return;
+        p = params;
+        for (int i = 0; i < 8; ++i) ms::getU(p, kPlace[i], &place[i]);
+        if (!known) {
+            ms::setD3D12(p, kInput[kBare], nullptr);
+            return;
+        }
+        ms::setD3D12(p, kInput[kAlpha], feature.hudPass->coverage());
+        ms::setD3D12(p, kInput[kHud], nullptr);
+        for (int i = 0; i < 4; ++i) ms::setU(p, kPlace[i], i < 2 ? 0 : size[i - 2]);
+        if (feature.hud == FgHandle::kHud && given[kBare]) return;
+        ms::setD3D12(p, kInput[kBare], finished.texture);
+        const unsigned at[4] = {finished.x, finished.y, size[0], size[1]};
+        for (int i = 0; i < 4; ++i) ms::setU(p, kPlace[4 + i], at[i]);
+    }
+
+    ~HudStep()
+    {
+        if (!p) return;
+        for (int i = 0; i < kInputs; ++i) ms::setD3D12(p, kInput[i], given[i]);
+        for (int i = 0; i < 8; ++i) ms::setU(p, kPlace[i], place[i]);
+    }
+
+private:
+    // Two pictures of the same size in formats the pass takes. Without one without the HUD, both are the finished one.
+    bool pictures(void* params, ID3D12Resource* back, hud::Picture& finished, hud::Picture& bare, unsigned (&size)[2]) const
+    {
+        for (int i = 0; i < 2; ++i) {
+            ID3D12Resource* const r = i && given[kBare] ? given[kBare] : back;
+            const D3D12_RESOURCE_DESC d = r->GetDesc();
+            const D3D12_BOX box = r == back ? backRectangle(params, d) : rectangle(params, "DLSSG.HUDLess", d);
+            const unsigned w = box.right - box.left, h = box.bottom - box.top;
+            if (!i) size[0] = w, size[1] = h;
+            hud::Picture& picture = i ? bare : finished;
+            picture = {r, hud::viewFormat(d.Format), box.left, box.top};
+            const bool plain = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1;
+            if (!plain || picture.format == DXGI_FORMAT_UNKNOWN || !w || !h || w != size[0] || h != size[1]) return false;
+        }
+        return true;
+    }
+
+    static bool ready(FgHandle& feature, const unsigned (&size)[2])
+    {
+        if (!feature.hudPass) feature.hudPass = std::make_unique<hud::Pass>();
+        hud::Pass& pass = *feature.hudPass;
+        const bool told = pass.problem;
+        const bool r = pass.prepare(static_cast<ID3D12Device*>(g_device), size[0], size[1]);
+        if (!r && !told) logf("Evaluate(FG): no coverage of the HUD for DLSS-G: %s", pass.problem);
+        return r;
+    }
+
+    static void look(FgHandle& feature, ID3D12GraphicsCommandList* cl, const hud::Picture& finished, const hud::Picture& bare)
+    {
+        static std::atomic<int> game{0};   // 1: its pictures do differ by a HUD; -1: they have not, for kPatience
+        hud::Pass& pass = *feature.hudPass;
+        pass.judge();
+        const auto was = feature.hud;
+        if (g_keepHud == 2 || pass.trust.hud()) feature.hud = FgHandle::kHud, game = 1;
+        else if (was == FgHandle::kNew) feature.hud = game < 0 ? FgHandle::kNoHud : FgHandle::kHeld;
+        else if (was == FgHandle::kHud) feature.hud = FgHandle::kHeld;
+        else if (was == FgHandle::kHeld && !game && pass.trust.known >= kPatience) feature.hud = FgHandle::kNoHud, game = -1;
+        // The first frame after kHud keeps its coverage: DLSS-G still has a picture without the HUD of the frame before
+        pass.record(static_cast<ID3D12Device*>(g_device), cl, finished, bare, feature.hud != FgHandle::kHud && was != FgHandle::kHud);
+        g_hudFrames += feature.hud == FgHandle::kHud;
+        static std::atomic<unsigned> lines{0};
+        if (feature.hud == was || was == FgHandle::kNew || lines++ >= 8) return;
+        const hud::Trust& now = pass.trust;
+        logf("Evaluate(FG): the picture without the HUD differs from the finished one on %.1f %% of the screen, %.0f %% of that is "
+             "the same from frame to frame: %s", now.covered * 100.0f, now.covered > 0.0f ? now.stayed / now.covered * 100.0f : 100.0f,
+             feature.hud == FgHandle::kHud    ? "DLSS-G's HUD model gets the HUD's coverage (KeepHud = false in d4r.ini turns this off)"
+             : feature.hud == FgHandle::kHeld ? "that is no HUD, or a menu; DLSS-G gets the finished picture only"
+                                              : "that is no HUD; DLSS-G works without its HUD model");
+    }
+};
+
 // A frame that was not generated (DLSS-G refused the evaluate, or a kernel did not run) must not be shown: its texture
 // holds an older frame or half of one. Streamline drops a generated frame when DLSSG.OutputDisableInterpolation, a buffer
 // of the caller's, holds 1; DLSS-G writes it in the same list, so this comes after it. A caller without that buffer
@@ -1658,9 +1798,7 @@ static bool showRealFrame(ID3D12GraphicsCommandList* cl, void* params)
     ID3D12Resource* back = nullptr;
     if (failed(ms::getD3D12(params, "DLSSG.Backbuffer", &back)) || !back) return safe;
     const D3D12_RESOURCE_DESC from = back->GetDesc();
-    unsigned own = 0;   // (OptiScaler's flip meter sets BackbufferSubrect* only, see EvalFixup)
-    ms::getU(params, "DLSSG.InputBackbufferSubrectWidth", &own);
-    const D3D12_BOX source = rectangle(params, own ? "DLSSG.InputBackbuffer" : "DLSSG.Backbuffer", from);
+    const D3D12_BOX source = backRectangle(params, from);
     // a copy takes formats of one family (typeless, unorm, srgb)
     auto family = [](DXGI_FORMAT f) {
         switch (f) {
@@ -1788,6 +1926,7 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
         }
         {
             EvalFixup fixup(params, cl, *h, n, idx);
+            HudStep hud(params, cl, *h, idx <= 1);
             cux::FgScope scope(g_cubin ? list : nullptr);
             r = f ? f(list, h->inner, params, cb) : kFail;
         }
@@ -1985,6 +2124,7 @@ EXPORT int D4R_DLSSG_CompileKernels()
                                          (void**)&list)))
         return 3;
     cux::compileOnly();
+    g_keepHud = 0;   // each model as recordFrames asks for it
     initFg(0, L"", device, 0x15);
     if (!g_fgInited) return 4;
     for (bool lite : {false, true})
