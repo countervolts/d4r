@@ -2771,9 +2771,10 @@ public partial class MainWindow : Window
 
         var sw = Stopwatch.StartNew();
         IReadOnlyList<DetectedOptiScalerGame> found = [];
+        bool timedOut = false;
         try
         {
-            found = await Task.Run(() => OptiScalerScanner.Scan(dropDir, cts.Token), cts.Token);
+            (found, timedOut) = await Task.Run(() => OptiScalerScanner.Scan(dropDir, cts.Token), cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -2792,7 +2793,10 @@ public partial class MainWindow : Window
             _detectedOptiGames.Add(new DetectedOptiGameVm(g));
 
         RescanOptiButton.IsEnabled = true;
-        OptiScanStatusText.Text = $"{found.Count} found · {sw.Elapsed.TotalSeconds:F1}s";
+        OptiScanStatusText.Text = $"{found.Count} found · {sw.Elapsed.TotalSeconds:F1}s{(timedOut ? " · stopped at the time limit, list may be incomplete" : "")}";
+        OptiEmptyText.Text = timedOut
+            ? "No OptiScaler v10+ installs found in the time the scan has — copy the OptiScaler folder above into your game folder."
+            : "No OptiScaler v10+ installs found — copy the OptiScaler folder above into your game folder.";
         OptiEmptyText.Visibility = found.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 

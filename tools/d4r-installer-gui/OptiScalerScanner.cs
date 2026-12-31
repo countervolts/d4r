@@ -23,6 +23,9 @@ internal sealed record DetectedOptiScalerGame(
         $"{GameDir}\nOptiScaler: {Path.GetFileName(OptiDllPath)}{(string.IsNullOrEmpty(OptiVersion) ? "" : $" ({OptiVersion})")}\nPlugins: {PluginsDir}";
 }
 
+/// <summary>TimedOut: the scan stopped at its time limit, so games may be missing.</summary>
+internal sealed record OptiScalerScanResult(IReadOnlyList<DetectedOptiScalerGame> Games, bool TimedOut);
+
 internal sealed record PluginCopyResult(bool Success, string Message, bool KeptExistingIni);
 
 internal static partial class OptiScalerScanner
@@ -71,9 +74,9 @@ internal static partial class OptiScalerScanner
     private const long MaxDllScanBytes = 40L * 1024 * 1024;
     private const int MaxDepth = 4;
 
-    public static IReadOnlyList<DetectedOptiScalerGame> Scan(string? sourceDropDir, CancellationToken ct = default)
+    public static OptiScalerScanResult Scan(string? sourceDropDir, CancellationToken ct = default)
     {
-        var clock = Stopwatch.StartNew();
+        var clock = new ScanClock(MaxScanDuration);
         var results = new List<DetectedOptiScalerGame>();
         var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var scannedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -107,7 +110,7 @@ internal static partial class OptiScalerScanner
 
         foreach (var (root, source) in phase1Roots)
         {
-            if (ct.IsCancellationRequested || clock.Elapsed > MaxScanDuration)
+            if (ct.IsCancellationRequested || clock.IsOver())
                 break;
             string norm = NormalizePath(root);
             if (!scannedRoots.Add(norm))
@@ -131,7 +134,7 @@ internal static partial class OptiScalerScanner
 
         foreach (var (root, source) in phase2Roots)
         {
-            if (ct.IsCancellationRequested || clock.Elapsed > MaxScanDuration)
+            if (ct.IsCancellationRequested || clock.IsOver())
                 break;
             string norm = NormalizePath(root);
             if (!scannedRoots.Add(norm))
@@ -146,7 +149,14 @@ internal static partial class OptiScalerScanner
             return string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
         });
 
-        return results;
+        return new OptiScalerScanResult(results, clock.CutShort);
+    }
+
+    internal sealed class ScanClock(TimeSpan limit)
+    {
+        private readonly Stopwatch _watch = Stopwatch.StartNew();
+        public bool CutShort { get; private set; }
+        public bool IsOver() => CutShort |= _watch.Elapsed > limit;   // asked only while there is more to scan
     }
 
     private static int SourceRank(string source) => source switch
@@ -285,7 +295,7 @@ internal static partial class OptiScalerScanner
         string rootDir,
         string source,
         int maxDepth,
-        Stopwatch clock,
+        ScanClock clock,
         CancellationToken ct,
         HashSet<string> seenDirs,
         List<DetectedOptiScalerGame> results,
@@ -296,7 +306,7 @@ internal static partial class OptiScalerScanner
 
         while (queue.Count > 0)
         {
-            if (ct.IsCancellationRequested || clock.Elapsed > MaxScanDuration)
+            if (ct.IsCancellationRequested || clock.IsOver())
                 return;
 
             var (dir, depth) = queue.Dequeue();
