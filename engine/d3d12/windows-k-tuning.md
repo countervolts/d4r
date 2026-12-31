@@ -112,6 +112,36 @@ reset 66 in its first frame and 70 three frames later.
 Tried without gain: the two factors of the `fast` network (1 / sqrt of a token's squares, 1 / the softmax's sum) rounded to the nearest
 binary16 (-0.06 dB).
 
+## The same pictures in less time (2026-12-31)
+
+Every picture is byte for byte the one of the build before (39 cases in both sets: four recorded Cyberpunk 2077 sequences, ratios from 1 to 3,
+odd sizes, 4K, LDR, outputs of 8, 10 and 11 bits, output-resolution motion, resets, changing render sizes, broken texels, `RoundHistory`).
+
+GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by turns in one process, each step measured by itself:
+
+| | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+|---|---:|---:|---:|
+| two taps a row, `fast` | 0.773 -> 0.759 | 0.810 -> 0.797 | 1.610 -> 1.574 |
+| exact | 0.924 -> 0.909 | 0.960 -> 0.947 | 1.943 -> 1.908 |
+| motion chosen once, `fast` | 0.758 -> 0.754 | 0.797 -> 0.788 | 1.582 -> 1.567 |
+| exact | 0.909 -> 0.905 | 0.948 -> 0.939 | 1.912 -> 1.897 |
+| cheaper instructions, `fast` | 0.753 -> 0.751 | 0.788 -> 0.785 | 1.561 -> 1.557 |
+| exact | 0.905 -> 0.903 | 0.939 -> 0.937 | 1.896 -> 1.889 |
+
+- **Two taps a row:** the filter of the current picture has rows of three. Where in a whole wave no kernel gives a row's farthest tap a weight
+  above zero (binary16, cut), a path of its own takes only the two on either side of the row's peak.
+- **A pixel's motion chosen once:** both stages looked for the nearest diagonal depth neighbour of every pixel. The input stage now leaves its choice for
+  the output stage, which reads no depth any more: a bit for every 2 x 2 pixels, and 2 bytes where one of them takes a neighbour's motion
+  (`nearest_k.hlsli`). Where the two stages' roundings could lead to another texel, the input stage chooses again from the output stage's. This rare
+  path stands at the shader's end: in the middle its mere code (2 KB) cost 3 to 6 us, although it hardly ever runs. The package's marker is D4RCBV10: an
+  older DLL refuses such a package, this one still runs the older ones. More gain at small ratios (2560x1440 -> 2560x1440 0.922 -> 0.904, -> 4K 1.683 -> 1.662).
+- **The output stage is at the memory's limit** now: 182 MB a frame at 1706x960 -> 2560x1440, 262 us at the bus's theoretical 696 GB/s, 272 measured.
+
+Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
+stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
+a copy that takes 80.5 as it is); a branch around the third tap in every row; the taps chosen in binary16; the hand-over with four bits for every
+pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bookkeeping by the wave (99% of the waves need it).
+
 ## First version (2026-10-22)
 
 2026-10-22, RX 9070 XT. D3D12 is a native alternative to K's Vulkan kernels.

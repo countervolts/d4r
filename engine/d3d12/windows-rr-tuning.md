@@ -153,6 +153,25 @@ Traps in the reconstruction's binary16 (AMD's driver): it regroups `(dx * dy) * 
 `float(mad(...))` of halves into a mixed multiply-add without the rounding, adds constants up across a cast, and `precise` reaches back to
 the positions, whose multiply-adds it splits. An XOR with a zero that the driver does not know (`HIDE`) keeps each of the roundings.
 
+## Preset F: the same pictures in less time (RDNA 4, 2026-12-31)
+
+Byte for byte the pictures of the build before (33 cases: six recorded Cyberpunk 2077 sequences, ratios from 1 to 3, odd sizes, 4K, with and without
+the particle layer and the other guides, resets, broken texels, without the chain). GPU ms, RX 9070 XT, undervolted (compare within a pair only), both
+builds by turns in one process, and the mean of the differences between neighbouring blocks:
+
+| | before | now | |
+|---|---:|---:|---:|
+| 1280x720 -> 2560x1440 | 2.155 | 2.143 | -1.4% (sum of the passes -0.5%) |
+| 1706x960 -> 2560x1440 | 3.407 | 3.338 | -2.2% |
+| 1920x1080 -> 3840x2160 | 4.833 | 4.739 | -1.9% |
+
+- **Four weight tiles a load** in the 64-lane stages with 32, 64 and 96 channels (`rr2_x.hlsl`, `rr2_w.hlsl`): `compile_rr_dxil.py` weaves the tiles
+  (`woven`), as M's runtime does ([windows-m-tuning.md](windows-m-tuning.md)).
+- **Short loops in fewer turns:** both heads of the 32-channel stages without a loop, two heads and two branches a turn in the decoders.
+
+Tried without gain (% of the pass): the same in encoder 1 (+0.9) and encoder 2 (+0.2 to +2.1); encoder 0's branches without a loop (+1.6); fewer
+registers for more waves (encoder 0 with six +3.4, decoder 0 with seven +2.0); decoder 0's output matrix asked for earlier (+0.4 to +1.2).
+
 ## Preset F: memory of the network's layers
 
 The layers run without barriers between them (`flow.hlsli`), and layers that may run at the same time cannot share memory. One

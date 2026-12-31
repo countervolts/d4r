@@ -214,6 +214,50 @@ A trap: AMD's compiler folds `float16_t(asfloat(asuint(x) + 0x1000u))` into a mi
 mask of the low 13 bits holds. Tried without gain in `fast`: exponentials cut to binary16, the softmax's three roundings in between (0.4% of M's
 time, 0.5% of L's), the reconstruction's exponent in binary16 (1.0%, 0.5%).
 
+## The same pictures in less time (2026-12-31)
+
+Every picture is byte for byte the one of the build before: 38 cases each for M and L in both sets (four recorded Cyberpunk 2077 sequences,
+ratios from 1 to 3, odd sizes, 4K, LDR, outputs of 8, 10 and 11 bits, output-resolution motion, resets, changing render sizes, broken
+texels, `RoundHistory`, without the chain and without the turns).
+
+GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by turns in one process, each step measured by itself:
+
+| | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+|---|---:|---:|---:|
+| network, M `fast` | 1.037 -> 1.012 | 1.551 -> 1.503 | 2.309 -> 2.247 |
+| M exact | 1.278 -> 1.250 | 1.962 -> 1.909 | 2.854 -> 2.792 |
+| L `fast` | 1.539 -> 1.490 | 2.351 -> 2.262 | 3.370 -> 3.262 |
+| L exact | 1.909 -> 1.863 | 2.997 -> 2.902 | 4.226 -> 4.113 |
+| reconstruction, M `fast` | 1.004 -> 0.983 | 1.472 -> 1.447 | 2.234 -> 2.186 |
+| L `fast` | 1.480 -> 1.446 | 2.249 -> 2.223 | 3.257 -> 3.184 |
+| downsample, M `fast` | 0.992 -> 0.985 | 1.479 -> 1.469 | 2.209 -> 2.186 |
+| M exact | 1.244 -> 1.238 | 1.901 -> 1.896 | 2.774 -> 2.752 |
+| L `fast` | 1.460 -> 1.444 | 2.238 -> 2.231 | 3.195 -> 3.176 |
+| L exact | 1.864 -> 1.851 | 2.905 -> 2.896 | 4.113 -> 4.086 |
+
+What changed:
+- **Vectors in f32** (gains, offsets, biases): the runtime widens them once (`widen`), where every wave converted them at each use. Only the
+  norms of the exact set and of the `fast` tube stay binary16 (in f32 the tube takes 255 registers, two waves a SIMD, 8.5% of its time).
+- **Four weight tiles a load** (`layOut`, `RW4`): the tiles lie in the order of use, four side by side. A SIMD spends about as long on a
+  load of 4 bytes as on one of 16.
+- **Short loops in fewer turns** (`MLP_STEPS`, `HEAD_STEPS`): at a rolled loop's back edge the driver copies the running sums. Chosen by
+  timing for each layer: past about 48 KB of machine code the instruction cache costs more (50 KB 3 to 6%, 67 KB 17 to 22% of the pass).
+- **The `fast` reconstruction** in 1071 instead of 1468 cycles a wave (L 1327 instead of 1702), **the downsample** with twice as many
+  pixels a thread (847 instead of 1196 cycles for 64 x 8 pixels, exact 910 instead of 1258).
+
+What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
+fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
+conversions between binary16 and f32, `floor`, packed 16-bit pairs and 24-bit products; 8 for a 32-bit product (an address `y * width + x`,
+a `/` or `%` by a constant), for `rcp`, `exp2`, `log2` and `rsqrt` (on a unit of their own) and for a product of FP8 matrices, 16 of binary16
+ones; **61 for anything in f64**, which is what a bare `(c ? 2.0 : 1.0) * x` compiles to: write `2.0f`. Two casts to 16 bits in the same
+expression as their product and its sum (`uint(uint16_t(a)) * uint(uint16_t(b)) + c`) make one instruction of 2.
+
+Tried without gain (% of the pass): the layers' loops in still fewer turns (exact `enc2` and `dec2` with four chunks a turn +17 to +22, one or four
+MLP chunks a turn in the `fast` tube +1.5); L's own stages with the single tile group asked for later (+0.09 of the frame) or without holding the
+norms (+0.06); in the reconstruction the exponent's factors as f32, one branch for both rows' motion (10 waves a SIMD instead of 12); in the
+downsample shared memory in halves (14 cycles less, no time). What limits the reconstruction is its vector work: without any history reads,
+history stores and packed store it would still take 92% of its time (1706x960), as a mere copy 35%.
+
 ## First version (2026-10-23)
 
 2026-10-23, RX 9070 XT, AMD D3D12 driver 32.0.32015. Replay runner `d4r-m-d3d12` on the Linux handoff's
