@@ -269,10 +269,12 @@ preserving its logical matrix. Biases, gains, attention tables, embedding,
 patch merge/expand and head matrices retain their layout. Tensor offsets and
 payload size are unchanged.
 
-`d3d12_layer_cbv.bin` contains `D4RCBV02`, selecting root CBVs and the tiled
-weight file. The runtime validates the weight header and exact size. Old
-runtimes reject this version rather than combining the new shaders with
-canonical weights. The current runtime still reads legacy `D4RCBV01` packages
+`d3d12_layer_cbv.bin` contains `D4RCBV` and the revision of the shaders' bindings:
+02 selects root CBVs and the tiled weight file, and 10 is RDNA 4's, whose input
+stage tells the output stage the texels of the motion (`nearest_k.hlsli`). The
+runtime validates the weight header and exact size. Old runtimes reject a newer
+revision rather than combining the new shaders with canonical weights or other
+bindings. The current runtime still reads legacy `D4RCBV01` packages
 (CBVs/canonical weights) and packages without a marker (structured parameters).
 Those compatibility contracts do not expose compiler profiles.
 

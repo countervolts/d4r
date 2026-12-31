@@ -194,9 +194,11 @@ std::vector<Binding> layerSplitBindings(bool cbv = false) {
     return {cbv ? N : rw(sizeof(KLayerParams)), {Bind::Raw}, tok, tok, tok, tok, tok};
 }
 // planes: the colour history as three images (d3d12_history_planes.bin): input binding 7 and output bindings 12 - 15
-std::vector<Binding> inputBindings(bool srvParams = false, bool cbvParams = false, bool planes = false) {
+// nearest: the input stage (binding 8) tells the output stage (binding 5, else the depth texture) which texel has a pixel's motion
+std::vector<Binding> inputBindings(bool srvParams = false, bool cbvParams = false, bool planes = false, bool nearest = false) {
     std::vector<Binding> b{cbvParams ? Binding{Bind::None} : (srvParams ? Binding{Bind::Raw} : rw(sizeof(InputParams))), T, TL, T, T, TL, rw(8)};
     if (planes) b.push_back(TL);
+    if (nearest) { b.resize(8); b.push_back({Bind::RwRaw}); }
     return b;
 }
 std::vector<Binding> outputBindings(bool srvParamsHead = false, bool cbvParams = false, bool planes = false) {
@@ -276,7 +278,7 @@ struct Model::Impl {
     Pipeline outputH40, outputRgb10H40;
     std::array<Pipeline, 2> exposure;
     Pipeline exposureOne;
-    bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false, compactHead = false, historyPlanes = false;
+    bool uploaded = false, hasExposure = false, hasExpOne = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false, rawLayerTokens = false, hiresR16G16 = false, compactHead = false, historyPlanes = false, nearestTexels = false;
     bool dxilNetwork = true, portableRelu = false;
     unsigned linearLighting = 0;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
@@ -311,20 +313,18 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     bool tiledWeights = false;
     if (m.layerCbv) {
         const auto marker = readFile(directory + "/d3d12_layer_cbv.bin");
-        if (marker.size() != 8 || (std::memcmp(marker.data(), "D4RCBV01", 8) && std::memcmp(marker.data(), "D4RCBV02", 8) &&
-                                    std::memcmp(marker.data(), "D4RCBV03", 8) && std::memcmp(marker.data(), "D4RCBV04", 8) &&
-                                    std::memcmp(marker.data(), "D4RCBV05", 8) && std::memcmp(marker.data(), "D4RCBV06", 8) &&
-                                    std::memcmp(marker.data(), "D4RCBV07", 8) && std::memcmp(marker.data(), "D4RCBV08", 8) &&
-                                    std::memcmp(marker.data(), "D4RCBV09", 8)))
+        const unsigned revision = marker.size() == 8 && !std::memcmp(marker.data(), "D4RCBV", 6) ? unsigned(marker[6] - '0') * 10 + unsigned(marker[7] - '0') : 0;
+        if (revision < 1 || revision > 10)
             throw std::runtime_error("incompatible D3D12 layer constant-buffer marker");
-        tiledWeights = std::memcmp(marker.data(), "D4RCBV01", 8) != 0;
-        m.srvParamsHead = !std::memcmp(marker.data(), "D4RCBV03", 8) || !std::memcmp(marker.data(), "D4RCBV04", 8) || !std::memcmp(marker.data(), "D4RCBV05", 8) || !std::memcmp(marker.data(), "D4RCBV06", 8) || !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
-        m.srvLayerInputs = !std::memcmp(marker.data(), "D4RCBV04", 8);
-        m.cbvParams = !std::memcmp(marker.data(), "D4RCBV05", 8);
-        m.dec0TokOut = !std::memcmp(marker.data(), "D4RCBV06", 8) || !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
-        m.rawLayerTokens = !std::memcmp(marker.data(), "D4RCBV07", 8) || !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
-        m.hiresR16G16 = !std::memcmp(marker.data(), "D4RCBV08", 8) || !std::memcmp(marker.data(), "D4RCBV09", 8);
-        m.compactHead = !std::memcmp(marker.data(), "D4RCBV09", 8);
+        tiledWeights = revision >= 2;
+        m.srvParamsHead = revision >= 3;
+        m.srvLayerInputs = revision == 4;
+        m.cbvParams = revision == 5;
+        m.dec0TokOut = revision >= 6;
+        m.rawLayerTokens = revision >= 7;
+        m.hiresR16G16 = revision >= 8;
+        m.compactHead = revision >= 9;
+        m.nearestTexels = revision >= 10;
     }
     if (fileExists(directory + "/d3d12_history_planes.bin")) {
         const auto marker = readFile(directory + "/d3d12_history_planes.bin");
@@ -426,11 +426,11 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         }
     }
     for (unsigned i = 1; i < KLayers; ++i) m.hasChain = m.hasChain || m.chained(i);
-    m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, "input_k");
+    m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes, m.nearestTexels), true, m.cbvParams, "input_k");
     for (size_t i = 0; i < m.InputRows.size(); ++i) {
         const std::string name = "input_k_r" + std::to_string(m.InputRows[i]);
         if (fileExists(directory + "/" + name + ".dxil"))
-            m.inputRows[i].create(device, shader(name), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, name.c_str());
+            m.inputRows[i].create(device, shader(name), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes, m.nearestTexels), true, m.cbvParams, name.c_str());
     }
     m.strict = m.inputRows[0].state && m.inputRows[1].state;
     unsigned linear = 0;
@@ -613,6 +613,9 @@ struct Engine::Impl {
     bool exposureOn = false, initialized = false, frameSet = false, reset = false, rgb10 = false, borrowedOutput = false;
     bool trim = true;
     bool external = false, frontDone = false;
+    // where the input stage leaves the motion's texels (nearest_k.hlsli: 34 bytes for 4 tokens) in the head's buffer: it has room for
+    // the 40 values of a whole head, of which a compact one takes 16. An external network's output stage reads the depth
+    UINT64 nearestAt = 0, nearestBytes = 0;
     // the output stage for this engine's head: the external network's 40 values of a compact-head package
     const Pipeline& outputStage(bool rgb10) const {
         if (external && (model.compactHead || model.dec0TokOut)) return rgb10 ? model.outputRgb10H40 : model.outputH40;
@@ -744,7 +747,7 @@ void Engine::Impl::writeBindings(Bindings& b) {
         bufferView(base + ExposureOneSlot + 5, params.Get(), e2[5], OutputOffset, sizeof(OutputParams));
         exposureView(base + ExposureOneSlot + 6);
     }
-    const auto in = inputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes), ou = outputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes);
+    const auto in = inputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes, model.nearestTexels), ou = outputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes);
     for (unsigned i = 0; i < 2; ++i) {
         const UINT si = base + InputSlot + i * 12, so = base + OutputSlot + i * OutputStride;
         auto& h = history[i]; auto& dest = history[1 - i];
@@ -756,12 +759,14 @@ void Engine::Impl::writeBindings(Bindings& b) {
         textureView(si + 5, h.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         bufferView(si + 6, external ? externalTokens : main[0].Get(), in[6]);
         if (model.historyPlanes) textureView(si + 7, h.cg.Get(), DXGI_FORMAT_R16_FLOAT);
+        if (model.nearestTexels) bufferView(si + 8, external ? dummy.Get() : main[1].Get(), in[8], nearestAt, nearestBytes);
         if (!model.cbvParams) bufferView(so + 0, params.Get(), ou[0], OutputOffset, sizeof(OutputParams));
         textureView(so + 1, t.color.resource, color);
         textureView(so + 2, h.color.Get(), colorFormat());
         textureView(so + 3, h.luma.Get(), model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_FLOAT);
         textureView(so + 4, t.motion.resource, motion);
-        textureView(so + 5, t.depth.resource, depth);
+        if (nearestBytes) bufferView(so + 5, main[1].Get(), {Bind::Raw}, nearestAt, nearestBytes);
+        else textureView(so + 5, t.depth.resource, depth);
         imageView(heap.cpuHandle(so + 6), dest.color.Get(), colorFormat());
         imageView(heap.cpuHandle(so + 7), dest.luma.Get(), model.hiresR16G16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_UINT);
         imageView(heap.cpuHandle(so + 8), dest.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -804,6 +809,10 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
     if (!e.external) {
         for (unsigned i = 0; i < 2; ++i)
             e.main[i] = buffer(d, capacity[i], D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (e.model.nearestTexels) {
+            e.nearestBytes = UINT64(base.w) * base.h / 4 * 34;
+            e.nearestAt = (capacity[1] - e.nearestBytes) / 256 * 256;
+        }
         for (unsigned i = 0; i < 5; ++i)
             e.skip[i] = buffer(d, kSkipBytes(shape, i), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (e.model.hasChain) {

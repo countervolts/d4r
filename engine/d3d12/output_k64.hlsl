@@ -8,6 +8,7 @@
 //   - the driver fuses and reorders plain sums and products: MUL and ADD keep a rounding
 #define ROUNDED 1
 #include "w64.hlsli"
+#include "nearest_k.hlsli"
 #define MUL(a, b) mad(a, b, asfloat(opaqueZero))
 #define ADD(a, b) mad(a, opaqueOne, b)
 #define SUB(a, b) mad(b, -opaqueOne, a)
@@ -30,7 +31,7 @@ Texture2D<float4> colorTex : register(t1);
 Texture2D<float16_t4> histTex : register(t2);   SamplerState histS : register(s2);    // (filtered in binary16, as an RTX card does)
 Texture2D<float2> hiresTex : register(t3);      SamplerState hiresS : register(s3);
 Texture2D<float4> motionTex : register(t4);
-Texture2D<float4> depthTex : register(t5);
+ByteAddressBuffer nearest_b : register(t5);     // which texel has a pixel's motion (nearest_k.hlsli)
 RWTexture2D<float2> histOut : register(u6);
 RWTexture2D<half2> hiresOut : register(u7);
 #if OUTPUT_RGB10
@@ -53,7 +54,6 @@ static Params p;
 // and columns exchanged (Y, Co alone), so that the taps of a row of the filter lie side by side in either direction
 #define TILE (ROW * ROW)
 groupshared uint2 tileC[2 * TILE];
-groupshared float tileD[TILE];
 groupshared uint4 unbounded;             // a wave's component: whether one of its texels is infinite
 
 static const float KNEE = asfloat(0x3F7FBE88u), INF = asfloat(0x7F800000u);      // KNEE: the compressed luma of 1000
@@ -242,6 +242,8 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     const int2 pix = int2(corner + uint2((index & 1u) | ((index >> 1) & 6u), ((index >> 1) & 1u) | ((index >> 3) & 6u)));
     const float2 pc = float2(pix) + 0.5;
     const bool displayMv = (p.flags & 4u) != 0u;
+    const uint2 bits = nearest_b.Load2(nearestBits(group.xy, uint(p.tokW)));
+    const uint moved = ((quadrant & 2u) != 0u ? bits.y : bits.x) >> ((quadrant & 1u) * 16u) & 0xffffu;      // the wave's sub-blocks with a neighbour's motion
 
     // ------------------------------------------------------------ 1. the block's footprint of the current frame
     const int2 t0 = int2(roundHalfAway((block + 0.5) * p.out2rnd + p.rndOffs) - 4.0);          // (the reference's first texel)
@@ -279,12 +281,6 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             [branch] if (WaveActiveAnyTrue(infinite)) unbounded[quadrant] = 1u;
         }
         tileC[at] = stored; tileC[TILE + TI(t.x, t.y)].x = stored.x;
-        // larger = nearer: regular depth is negated
-        [branch] if (!displayMv)
-        {
-            const float depth = depthTex.Load(int3(clampOrigin(t + t0, p.depOrigin, p.depMax), 0)).r;
-            tileD[at] = (p.flags & 2u) != 0u ? -depth : depth;
-        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -295,20 +291,21 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     const float x = clamp(0.5 * f16tof32(hw.y), -3.0, 3.0), x2 = MUL(x, x);
     const float sig = saturate(mad(MUL(MUL(x, ADD(x2, 27.0)), 1.0 / mad(x2, 9.0, 27.0)), 0.5, 0.5));
 
-    // ------------------------------------------------------------ 2. motion: the nearest diagonal depth neighbour's
+    // ------------------------------------------------------------ 2. motion: the nearest diagonal depth neighbour's, as the input stage chose it
     int2 mvAt = pix;
     [branch] if (!displayMv)
     {
         const int2 ni = int2(roundHalfAway(pc * p.near2rnd + p.rndOffs));
-        const uint di = TI(ni.y - t0.y, ni.x - t0.x);
-        const float d0 = tileD[di], dmm = tileD[di - ROW - 1], dpp = tileD[di + ROW + 1], dpm = tileD[di - ROW + 1], dmp = tileD[di + ROW - 1];
-        // the nearest of the diagonal neighbours, the first of equal ones, where the surface bends towards them. (One of the two
-        // factors is 0: the reference fuses the product with regular depth, and rounds it with inverted depth.)
-        const bool regular = (p.flags & 2u) != 0u;
-        const float edge = mad(d0, regular ? 0.001 : 0.0, mad(max(dmm + dpp, dpm + dmp), 0.5, -MUL(d0, regular ? 0.0 : 0.001)));
-        const float most = max(max(dmm, dpm), max(dmp, dpp));
-        const bool mm = dmm == most, up = mm || dpm == most, left = up ? mm : dmp == most, away = d0 < edge + min(most - edge, 0.0);
-        mvAt = ni + (away ? int2(left ? -1 : 1, up ? -1 : 1) : int2(0, 0));
+        mvAt = ni;
+        [branch] if (moved != 0u)
+        {
+            const uint sub = ((index >> 2) & 1u) | ((index >> 3) & 2u) | ((index >> 1) & 4u) | ((index >> 2) & 8u);
+            [branch] if ((moved >> sub & 1u) != 0u)
+            {
+                const uint code = uint(nearest_b.Load<uint16_t>(nearestCodes(group.xy, uint(p.tokW)) + (quadrant * 16u + sub) * 2u)) >> ((index & 3u) * 4u);
+                mvAt += int2(code & 3u, (code >> 2) & 3u) - 1;
+            }
+        }
     }
     const float2 mv = motionTex.Load(int3(clampOrigin(mvAt, p.mvOrigin, p.mvMax), 0)).xy;
     const float2 q = mad(p.mvScale, mv + p.mvOffs, pc);                 // where this pixel was, in output pixels
