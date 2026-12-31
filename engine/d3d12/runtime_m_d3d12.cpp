@@ -1,5 +1,6 @@
 #include "runtime_m_d3d12.h"
 #include "parameter_writer.h"
+#include "rtx_rcp.h"
 #include "../exposure_grid.h"
 #include "../m_sizes.h"
 #include <algorithm>
@@ -34,18 +35,20 @@ struct MEnc0Params {
     float halfInv[2], renderInv[2];
     uint32_t displayMv; int32_t mvMax[2]; float mvPix[2];
     int32_t colOrigin[2], mvOrigin[2], depOrigin[2];    // front_x64.hlsl and front_m64.hlsl only
+    float rcpHi[2], rcpSize[2];                         // rtxRcp of hiSize and size: front_x64.hlsl only
 };
-struct MDec0Params { int32_t size[2], tokW; uint32_t reset; float rndOffs[2], rnd2hi[2], hiSize[2], histOffs[2], sigma, rho, renderInv[2]; };
+struct MDec0Params { int32_t size[2], tokW; uint32_t reset; float rndOffs[2], rnd2hi[2], hiSize[2], histOffs[2], sigma, rho, renderInv[2],
+    rcpHi[2], rcpSize[2]; };        // (these two: front_x64.hlsl only)
 struct MPostParams {
     int32_t colOrigin[2], hiSize[2], rndSize[2]; float hi2rnd[2], rndOffs[2], invRnd[2], gain; uint32_t reset; float expo, expoPrev;
     int32_t mvSize[2]; float mvScale[2], mvOffs[2]; float sigma;
-    int32_t mvOrigin[2]; uint32_t historyUp;            // post_x64.hlsl and post_m64.hlsl only
+    float rcpHi[2]; int32_t mvOrigin[2]; uint32_t historyUp;            // post_x64.hlsl and post_m64.hlsl only
 };
-struct MDownParams { int32_t srcSize[2], outOrigin[2], colOrigin[2], colSize[2]; float out2rnd[2], rndOffs[2], expo; };
+struct MDownParams { int32_t srcSize[2], outOrigin[2], colOrigin[2], colSize[2]; float out2rnd[2], rndOffs[2], expo; float last; };     // (last: down_m64.hlsl and down_x64.hlsl)
 struct MLayerParams { int32_t w, h, sx, sy; uint32_t o[72]; };
 struct MExposureParams { int32_t origin[2], size[2]; float invCount, scale, key; uint32_t flags, blocks, blocksX; int32_t sampleSize[2];
                          float gameScale = 1, invPre = 1; };
-static_assert(sizeof(MEnc0Params) == 168 && sizeof(MDec0Params) == 64 && sizeof(MPostParams) == 104 && sizeof(MDownParams) == 52 &&
+static_assert(sizeof(MEnc0Params) == 184 && sizeof(MDec0Params) == 80 && sizeof(MPostParams) == 112 && sizeof(MDownParams) == 56 &&
               sizeof(MLayerParams) == 304 && sizeof(MExposureParams) == 56, "the stages' parameter blocks");
 
 const std::vector<Binding> LayerB{R, R, R, R, R, UR, UR};
@@ -840,6 +843,8 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
     // (runtime_m.inc setFrame) Each ratio as NVIDIA's parameters have it, to the last bit: none is the reciprocal of another,
     // and the motion's scale is a quotient
     const float fx = float(e.hw) / float(rw), fy = float(e.hh) / float(rh), sx = float(rw) / float(e.hw), sy = float(rh) / float(e.hh);
+    // (what the kernels work out themselves, with the RTX cards' reciprocal)
+    const float rcpHi[2] = {rtxRcp(float(e.hw)), rtxRcp(float(e.hh))}, rcpSize[2] = {rtxRcp(float(rw)), rtxRcp(float(rh))};
     const MSizes sizes(e.ow, e.oh);
     const float mx = s.displayMotion ? float(e.ow) / float(e.hw) : sx, my = s.displayMotion ? float(e.oh) / float(e.hh) : sy;
     e.enc0 = {{int32_t(rw), int32_t(rh)}, {2, 2}, {int32_t(e.gw / 2), int32_t(e.gh / 2)}, {s.jitter[0], s.jitter[1]}, {e.prevJitter[0], e.prevJitter[1]},
@@ -847,9 +852,11 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
               {float(e.hw), float(e.hh)}, m.consts[0], m.consts[1], s.depthInverted ? 1u : 0u, reset ? 1u : 0u, e.frame & 7u,
               1.f, 0.f, {1.f / float(2 * sizes.halfW), 1.f / float(2 * sizes.halfH)}, {1.f / float(e.maxRw), 1.f / float(e.maxRh)},
               s.displayMotion ? 1u : 0u, {int32_t(e.ow) - 1, int32_t(e.oh) - 1}, {float(e.ow) / float(rw), float(e.oh) / float(rh)},
-              {s.colorOrigin[0], s.colorOrigin[1]}, {s.motionOrigin[0], s.motionOrigin[1]}, {s.depthOrigin[0], s.depthOrigin[1]}};
+              {s.colorOrigin[0], s.colorOrigin[1]}, {s.motionOrigin[0], s.motionOrigin[1]}, {s.depthOrigin[0], s.depthOrigin[1]},
+              {rcpHi[0], rcpHi[1]}, {rcpSize[0], rcpSize[1]}};
     e.dec0 = {{int32_t(rw), int32_t(rh)}, int32_t(e.gw / 2), reset ? 1u : 0u, {s.jitter[0], s.jitter[1]}, {fx, fy}, {float(e.hw), float(e.hh)},
-              {e.prevJitter[0], e.prevJitter[1]}, m.consts[2], m.consts[3], {1.f / float(e.maxRw), 1.f / float(e.maxRh)}};
+              {e.prevJitter[0], e.prevJitter[1]}, m.consts[2], m.consts[3], {1.f / float(e.maxRw), 1.f / float(e.maxRh)},
+              {rcpHi[0], rcpHi[1]}, {rcpSize[0], rcpSize[1]}};
     // L's input stage alternates its horizontal window shift every frame, (2, 2) / (0, 2); its feature slots follow it
     if (m.presetL) e.enc0.shift[0] = 2 ^ int32_t((e.frame & 1u) * 2u);
     // (render-resolution motion has its scale from the input stage; post_x64.hlsl applies this one to both)
@@ -857,7 +864,8 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
     e.post = {{s.colorOrigin[0], s.colorOrigin[1]}, {int32_t(e.hw), int32_t(e.hh)}, {int32_t(rw), int32_t(rh)}, {sx, sy}, {s.jitter[0], s.jitter[1]},
               {1.f / float(e.maxRw), 1.f / float(e.maxRh)}, m.consts[4], (reset ? 1u : 0u) | (m.exact64 && m.halfF32 ? 2u : 0u), 1.f, 0.f,
               {display ? int32_t(e.ow) : 0, display ? int32_t(e.oh) : 0}, {display ? e.enc0.mvScale[0] : 1.f, display ? e.enc0.mvScale[1] : 1.f},
-              {display ? s.motionOffset[0] : 0.f, display ? s.motionOffset[1] : 0.f}, m.consts[2], {s.motionOrigin[0], s.motionOrigin[1]},
+              {display ? s.motionOffset[0] : 0.f, display ? s.motionOffset[1] : 0.f}, m.consts[2], {rcpHi[0], rcpHi[1]},
+              {s.motionOrigin[0], s.motionOrigin[1]},
               s.roundHistory ? 0x1000u : 0u};
     e.down = {{int32_t(e.hw), int32_t(e.hh)}, {s.outputOrigin[0], s.outputOrigin[1]}, {s.colorOrigin[0], s.colorOrigin[1]}, {int32_t(rw), int32_t(rh)}, {float(rw) / float(sizes.evenW), float(rh) / float(sizes.evenH)},
               {s.jitter[0], s.jitter[1]}, 1.f};
@@ -870,6 +878,7 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
     e.prevJitter[0] = s.jitter[0]; e.prevJitter[1] = s.jitter[1];
     const DXGI_FORMAT outFormat = viewFormat(FrameTexture{output.resource, output.format});
     e.rgb10 = outFormat == DXGI_FORMAT_R10G10B10A2_UNORM && m.downRgb10;
+    e.down.last = lastOutputCode(FrameTexture{output.resource, output.format});
     e.e5 = e.e5Output(output);
     if (e.e5) for (int a = 0; a < 2; ++a) { e.e5At[a] = uint32_t(s.outputOrigin[a]); e.down.outOrigin[a] = 0; }
     if (e.e5 && !e.e5Out) e.e5Out = e.tex(e.ow, e.oh, DXGI_FORMAT_R32_UINT);

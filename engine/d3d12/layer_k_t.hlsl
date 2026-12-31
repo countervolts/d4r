@@ -207,7 +207,7 @@ f16vec4 softmax_exp4(f16vec4 s) {
 
 f16vec4 gelu4(f16vec4 x) {
     const f16vec4 c = clamp(x, f16vec4(-2.0), f16vec4(2.0));
-    precise f16vec4 u = f16vec4(0.41216981) - f16vec4(0.08108133) * abs(c);
+    precise f16vec4 u = f16vec4(0.4121621549129486) - f16vec4(0.08108107745647430) * abs(c);
     precise f16vec4 y = f16vec4(0.5) + c * u;
     return x * y;
 }
@@ -216,7 +216,7 @@ f16vec4 gelu4(f16vec4 x) {
 MatH gelu2(MatH x) {
     [unroll] for (uint i = 0; i < 4; ++i) {
         const float16_t2 v = halves(x.reg[i]), a = abs(v), m = min(a, float16_t(2.0));
-        const float16_t2 u = mad(m, float16_t(-0.16216266), float16_t(0.82433962));
+        const float16_t2 u = mad(m, float16_t(-0.1621621549129486), float16_t(0.8243243098258972));
         x.reg[i] = bits(mad(a, m * u, v));
     }
     return x;

@@ -33,6 +33,8 @@ constexpr uint32_t FrameFlagCanonicalColor = 16, FrameFlagCanonicalMotion = 32;
 constexpr uint32_t FrameFlagTableShift = 8, FrameFlagTableMask = 15u << FrameFlagTableShift;
 // OutputParams::flags only: FrameSettings::roundHistory, for d3d12/output_k64.hlsl; the other stages ignore it.
 constexpr uint32_t FrameFlagRoundHistory = 0x1000;
+// OutputParams::flags only, from the D3D12 runtime: the output has 8 bits a channel, for d3d12/output_k64.hlsl as well.
+constexpr uint32_t FrameFlagOutput8 = 0x2000;
 constexpr uint32_t KTableBytes = 32768, KTableCount = 16;
 struct LayerShape { int32_t w, h, sx, sy; };
 struct Shape {

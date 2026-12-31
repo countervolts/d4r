@@ -85,6 +85,33 @@ edge contrast. It moves away from an RTX 4060 Ti's: 66.4 -> 59.3 dB over 240 fra
 still. Nothing changes where the picture moves, and GPU time stays (RX 9070 XT, `fast`, 1706x960 -> 2560x1440: 0.812 ->
 0.813 ms). Off, the output is byte-identical to the build before.
 
+## RTX arithmetic matching (2026-12-31)
+
+What still came from a fit or from this card, measured against an RTX 5070 Ti's pictures (both sets unless it says `fast`):
+- **Query and key matrices** (`fast`): the middle layers had them in 16 of their 32 columns, a fit that gives nearly the same scores
+  (`compile_k.py qk16`). They are the full matrices now; `K_QK16=1` builds the others.
+- **GELU's polynomial** (`fast`): 0.41216215 and 0.081081077 instead of the earlier fit 0.41216981 and 0.08108133.
+- **Exponentials** in binary16 (the attention's, the reconstruction's weights) cut the rest off on an RTX card, they do not round.
+- **Filtered reads** cut the coordinate down to 21 binary places first (`rtx_texture.hlsli place21`), and give binary16 of a 16-bit float image:
+  the history's and the features' are `Texture2D<float16_t4>` (0.4% of the time).
+- **Outputs of 8 or 10 bits** get the code that an RTX card's write makes of a value: cut to 12 or 14 binary places, the nearest code of
+  that, of a tie the lower one (`outputCode`). This card's own write takes the nearest: one code more in 2.5% of the values. The rule is
+  measured on the card's 8-bit and 10-bit images inside M, L and F; there is no picture of a card with such an output.
+
+RX 9070 XT against the RTX 5070 Ti, Cyberpunk 2077, 1706x960 -> 2560x1440, 4 sequences of 48 frames, tone-mapped PSNR of the first frame and
+the mean from the ninth on:
+
+| | before | now | GPU ms |
+|---|---:|---:|---:|
+| `Speed = fast` | 64.53, 71.78 | 64.64, 72.17 | 0.821 -> 0.836 |
+| exact | 67.08, 72.40 | 67.20, 72.98 | 0.995 -> 1.006 |
+
+Additional modes (`fast`, 8 to 10 frames): LDR 83, DLAA 74, 1280x720 72, 853x480 70, output-resolution motion and jittered vectors 73, the
+game's own exposure and a part of the render size 72 dB, a render size that changes every frame 66, a cut to another scene without a
+reset 66 in its first frame and 70 three frames later.
+Tried without gain: the two factors of the `fast` network (1 / sqrt of a token's squares, 1 / the softmax's sum) rounded to the nearest
+binary16 (-0.06 dB).
+
 ## First version (2026-10-22)
 
 2026-10-22, RX 9070 XT. D3D12 is a native alternative to K's Vulkan kernels.

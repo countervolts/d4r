@@ -151,6 +151,44 @@ It leaves NVIDIA's picture for that: 240 frames of that clip are 53.5 -> 50.7 dB
 GPU time stays (RX 9070 XT, `fast`, 1706x960 -> 2560x1440): M 1.609 -> 1.613 ms, L 2.514 -> 2.519 ms. Off, the output is
 byte-identical to the build before.
 
+## RTX arithmetic matching in M and L (2026-12-31)
+
+What still came from a fit or from this card, measured against an RTX 5070 Ti's pictures (both sets unless it says `fast`):
+- **Output-resolution motion** took the neighbour's vector in up to a third of the reconstruction's rows and columns. Its pixel x reads
+  texel int((x + 0.5) * (1 / width) * motion width), and at 3 : 2 that is a whole number for every third x: a last place less is the texel
+  before. The runtime works the sizes' reciprocals out as an RTX card does (`rtx_rcp.h`; this card's own 1 / 3840 is a last place short).
+- **The features' noise** (`fast`): the value in binary16, plus the noise, cut to FP8, then converted. The 1e-20 that kept
+  zeros away from the conversion is gone.
+- **Softmax** (`fast`): constants (0x3873, 0x3B6B, 0x2466 in binary16) instead of a fit of the same curve, and five bits of
+  mantissa in its exponential.
+- **The activation** (`fast`) itself, where it was twice of it with half of that behind the matrix: below 2^-6 FP8 has a fixed step, and half of a
+  rounded double is another value there. With the softmax 0.5% (M) and 0.3% (L) less time, and steadier long runs.
+- **Filtered reads of 16-bit float images** (history, motion) give binary16 on an RTX card. A `Texture2D<float16_t4>` does the same here for free.
+- **Merged multiply-adds** (exact): the reconstruction's Gaussian and the features' blend take one product of each sum unrounded.
+- **tanh** in binary16 (`w64.hlsli tanh16`): the argument itself below 1 / 256, 1 from 8 on, cut and not rounded. Right for all FP8 values and
+  their halves, which are all that comes there: a table would give the same.
+- **Writes into 8-bit and 10-bit images** and **filtered reads** have the card's rounding (`rtx_texture.hlsli`), and so has the game's
+  output if it is of 8 or 10 bits: one code less than before in 1.5% of the values.
+- **The downsample** (`fast`) adds in binary16 from the first texel on, as the exact set does.
+- **The merged tokens' limit** is 6.28125, 2 pi in binary16.
+
+RX 9070 XT, 1706x960 -> 2560x1440, tone-mapped PSNR of the first frame with a history and the mean from the fourth on, against an RTX 5070 Ti:
+
+| before -> now | M `fast` | M exact | L `fast` | L exact |
+|---|---:|---:|---:|---:|
+| render-resolution motion | 57.0, 58.2 -> 56.8, 58.2 | 58.7, 58.4 -> 58.9, 58.5 | 58.4, 59.3 -> 58.4, 59.3 | 60.4, 59.6 -> 60.4, 59.7 |
+| **output-resolution motion** | 56.3, 55.5 -> **56.9, 57.7** | 57.8, 55.8 -> **58.9, 58.0** | 57.3, 56.4 -> **58.5, 59.4** | 58.5, 56.7 -> **60.4, 59.5** |
+| LDR | 65.7, 66.9 -> 65.8, 67.0 | 67.6, 67.3 -> 67.7, 67.2 | 67.4, 68.1 -> 67.7, 68.5 | 69.6, 68.8 -> 69.6, 68.8 |
+
+What else changes in `fast` does not show in PSNR (which moves by 0.3 dB with any change at all): a drift of the picture by 2 to 3 thousandths of
+a pixel up and left is gone, and so is its loss of sharpness (M -0.09 -> +0.01%, L -0.06 -> -0.01%) and LDR's brightness (-0.022% -> 0).
+
+GPU ms in a game's command list, before -> now: M `fast` 1.617 -> 1.628, exact 2.098 -> 2.101; L `fast` 2.489 -> 2.498, exact 3.212 -> 3.205.
+
+A trap: AMD's compiler folds `float16_t(asfloat(asuint(x) + 0x1000u))` into a mixed-precision multiply-add that takes x as it was. `h4` (AGS) or a
+mask of the low 13 bits holds. Tried without gain in `fast`: exponentials cut to binary16, the softmax's three roundings in between (0.4% of M's
+time, 0.5% of L's), the reconstruction's exponent in binary16 (1.0%, 0.5%).
+
 ## First version (2026-10-23)
 
 2026-10-23, RX 9070 XT, AMD D3D12 driver 32.0.32015. Replay runner `d4r-m-d3d12` on the Linux handoff's

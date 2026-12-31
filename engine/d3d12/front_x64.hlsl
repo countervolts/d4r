@@ -19,12 +19,13 @@ struct InputParams {
     int2 mvMax;
     float2 mvPix;
     int2 colOrigin, mvOrigin, depOrigin;        // of the frame's rectangles in the game's textures
+    float2 rcpHi, rcpSize;                      // 1 / hiSize and 1 / size as an RTX card has them (rtx_rcp.h)
 };
 ByteAddressBuffer params : register(t0);
 Texture2D<float4> colorTex : register(t1);
 Texture2D<float4> motionTex : register(t2);
 Texture2D<float4> depthTex : register(t3);
-Texture2D<float4> prevMvTex : register(t4);
+Texture2D<float16_t4> prevMvTex : register(t4);
 Texture2D<float4> halfTex : register(t5);
 Texture2D<float4> featTex : register(t6);
 SamplerState prevMvSampler : register(s4);
@@ -87,7 +88,7 @@ void gather(int2 raw, uint row, out uint o[5])
     mvAOut[m] = float4(unhalf(ab16.x), 0.0, 0.0); mvBOut[m] = float4(unhalf(ab16.y), 0.0, 0.0); mvCOut[m] = float4(unhalf(c16.x), 0.0, 0.0);
     // how much the motion changed since the previous frame
     const float2 moved = MUL(mvA, p.hi2rnd), at = clamp(MUL(ADD(ADD(f, p.prevJitter), moved), inv), 0.0, size * inv);
-    const float2 dm = MUL(ADD(moved, -MUL(prevMvTex.SampleLevel(prevMvSampler, at, 0.0).xy, p.hi2rnd)), MUL(p.changeScale * 540.0, 1.0 / size.y));
+    const float2 dm = MUL(ADD(moved, -MUL(float2(prevMvTex.SampleLevel(prevMvSampler, place21(at), 0.0).xy), p.hi2rnd)), MUL(p.changeScale * 540.0, p.rcpSize.y));
     const float d2 = mad(dm.x, dm.x, dm.y * dm.y);
     const bool reset = p.reset != 0u;
     const float mf = reset ? 0.0 : min(MUL(log2(d2 > 0.0 ? ADD(sqrt(d2), 1.0) : 1.0), 0.6931472) * p.changeGain, MOST);
@@ -99,9 +100,9 @@ void gather(int2 raw, uint row, out uint o[5])
     const float2 qD = row < 4u ? mad(centre, p.rnd2hi, mvC) : ADD(MUL(centre, p.rnd2hi), mvC);
 #define GOUT(q) (reset || q.x < 0.0 || q.y < 0.0 || q.x > p.hiSize.x || q.y > p.hiSize.y)
     const bool oA = GOUT(qA), oC = GOUT(qC), oB = GOUT(qB), oD = GOUT(qD);
-#define GHIST(q) g_hist(halfTex.SampleLevel(halfSampler, q * p.halfInv, 0.0).rgb, e1, r2)
+#define GHIST(q) g_hist(halfTex.SampleLevel(halfSampler, place21(q * p.halfInv), 0.0).rgb, e1, r2)
     float3 h0 = GHIST(qA), h1 = GHIST(qC), h2 = GHIST(qB), h3 = GHIST(qD);
-    float4 ft = featTex.SampleLevel(featSampler, MUL(MUL(mad(qA, 1.0 / p.hiSize, MUL(p.prevJitter, 1.0 / size)), size), inv), 0.0);
+    float4 ft = featTex.SampleLevel(featSampler, place21(MUL(MUL(mad(qA, p.rcpHi, MUL(p.prevJitter, p.rcpSize)), size), inv)), 0.0);
     if (oA) { h0 = c; ft = 0.0; }
     if (oC) h1 = c;
     if (oB) h2 = c;
@@ -140,7 +141,7 @@ void main(uint3 group : SV_GroupID)
         const uint rest = w8.Load(RW + 256u * (16u + n));
         float4 y = float4(unhalf(bias.x), unhalf(bias.y));
         FOR(k, 4) y = r16(mma(kq == k ? rest : 0u, b[4], mma(w8.Load(RW + 256u * (k * 4u + n)), b[k], y)));
-        const uint v = pinned(q8(clamp(y, -6.2831855, 6.2831855)));
+        const uint v = pinned(q8(clamp(y, -6.28125, 6.28125)));
         [branch] if (inside) outTokens.Store(token * 64u + cb + 16u * n, v);
     }
 }
@@ -151,7 +152,7 @@ struct ExpandParams {
     uint reset;
     float2 rndOffs, rnd2hi, hiSize, histOffs;
     float sigma, rho;
-    float2 renderInv;
+    float2 renderInv, rcpHi, rcpSize;           // (the last two as in InputParams)
 };
 ByteAddressBuffer params : register(t0);
 Texture2D<float4> motionTex : register(t1);
@@ -176,10 +177,8 @@ ByteAddressBuffer postParams : register(t11);   // the reconstruction's: the col
 groupshared uint SM[16 * 20];                   // the expansion's values, FP8
 
 float4 sigmoid(float4 v) { return 1.0 / (exp2(v * -1.442695) + 1.0); }
-// a value as an 8-bit image keeps it
-float3 code8(float3 v) { return floor(ADD(MUL(v, 255.0), 0.5)) * (1.0 / 255.0); }
-// tanh, in binary16 (the arguments are FP8 values or half of them)
-uint2 tanh16(float4 v) { return h4(mad(1.0 / (exp2(v * 2.88539) + 1.0), -2.0, 1.0)); }
+// a value as an RTX card's 8-bit image keeps it
+float3 code8(float3 v) { return CODE8(v) * (1.0 / 255.0); }
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID)
@@ -253,11 +252,11 @@ void main(uint3 group : SV_GroupID)
     const uint2 tc = uint2((e.x >> 16) | (e.y & 0xffff0000u), (e.y & 0xffffu) | (e.x << 16));
     // the recurrent feature: the new value and its reprojected history, NVIDIA's four operations in binary16
     const float2 f = mad(float2(at) + 0.5 - p.rndOffs, p.rnd2hi, motion), size = float2(p.size);
-    float4 hist = featTex.SampleLevel(featSampler, MUL(MUL(mad(f, 1.0 / p.hiSize, MUL(p.histOffs, 1.0 / size)), size), p.renderInv), 0.0);
+    float4 hist = featTex.SampleLevel(featSampler, place21(MUL(MUL(mad(f, p.rcpHi, MUL(p.histOffs, p.rcpSize)), size), p.renderInv)), 0.0);
     if (p.reset != 0u || f.x < 0.0 || f.y < 0.0 || f.x > p.hiSize.x || f.y > p.hiSize.y) hist = 0.0;
     const uint2 now = tanh16(float4(v[0].zw, v[1].xy)), one = TWICE(0x3C00u), half = TWICE(0x3800u);
     const uint2 gate = add16(mulr16(tanh16(0.5 * float4(v[1].zw, v[2].xy)), half), half);
-    const float4 feature = f32(add16(mulr16(sub16(one, gate), h4(hist)), mulr16(gate, now)));
+    const float4 feature = SNORM8(f32(add16(mul16(sub16(one, gate), h4(hist)), mulr16(gate, now))));      // (the sum takes the first product unrounded)
     [branch] if (at.x < p.size.x && at.y < p.size.y)
     {
         const uint i = texelAt(at, p.size.x);

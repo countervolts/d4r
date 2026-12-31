@@ -248,6 +248,8 @@ An RGBA16F store is half in any case, with hardware rounding toward zero. Roundi
 | R11G11B10F | toward zero, which is what the hardware store does | Exact | Not checked |
 | RGB9E5 | to nearest, as the Vulkan specification encodes it | Exact | Not checked |
 
+An RTX card's store into 8 and 10 bits is not quite that. It cuts the value to 12 or 14 binary places, takes the nearest code of the result, and takes the lower code of a tie (measured on the 8-bit and 10-bit images that M, L and F keep). K, M, L and Ray Reconstruction F on the native D3D12 route for RDNA 4 write that code: 1 less than the nearest on 1 to 4% of values (18% in a test scene under Ray Reconstruction's particle layer), and never more. The other routes store the nearest.
+
 ### What f32 costs
 
 **K costs nothing.** Removing the half step made no measurable difference on direct stores, and the raw copy is faster than the half store and blit it replaces:

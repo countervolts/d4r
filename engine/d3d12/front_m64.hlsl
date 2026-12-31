@@ -20,7 +20,7 @@ ByteAddressBuffer params : register(t0);
 Texture2D<float4> colorTex : register(t1);
 Texture2D<float4> motionTex : register(t2);
 Texture2D<float4> depthTex : register(t3);
-Texture2D<float4> prevMvTex : register(t4);
+Texture2D<float16_t4> prevMvTex : register(t4);
 Texture2D<float4> halfTex : register(t5);
 Texture2D<float4> featTex : register(t6);
 SamplerState prevMvSampler : register(s4);
@@ -90,7 +90,7 @@ void main(uint3 group : SV_GroupID)
         float4 y = float4(unhalf(bias.x), unhalf(bias.y));
         FOR(k, KT) y = mma(w8.Load(RW + 256u * (k * NT + n)), b[k], y);
 #if STAGE == 0
-        const uint v = pinned(q8(clamp(y, -6.2831855, 6.2831855)));
+        const uint v = pinned(q8(clamp(y, -6.28125, 6.28125)));
         [branch] if (inside) outTokens.Store(token * 64u + cb + 16u * n, v);
 #else
         SM[col * 20u + (4u * n + cb / 4u)] = q8sat(y);
@@ -104,15 +104,15 @@ void main(uint3 group : SV_GroupID)
     if (at.x >= p.size.x || at.y >= p.size.y) return;
     // values: 0, 1, 10 gates; 2..5 feature; 6..9 its blend; 11..13 mix; 14, 15, 16 covariance
     const float K = 1.442695;
-    const float3 gates = 1.0 / (exp2(float3(v[0].xy, v[2].z) * -K) + 1.0), m = float3(v[2].w, v[3].xy), ex = exp2((m - max(max(m.x, m.y), m.z)) * K);
+    const float3 gates = r16(1.0 / (exp2(float4(v[0].xy, v[2].z, 0.0) * -K) + 1.0)).xyz, m = float3(v[2].w, v[3].xy), ex = exp2((m - max(max(m.x, m.y), m.z)) * K);
     const float2 mix2 = ex.xy * (1.0 / (ex.x + ex.y + ex.z)), dev = rsqrt(exp2(v[3].zw * -K) + 1.0);
     STORE_HEAD(at, gates, mix2, dev, 1.0 / (exp2(v[4].x * (p.rho * -2.0 * K)) + 1.0))
     // the recurrent feature: the new value and its reprojected history
     const float2 f = mad(float2(at) + 0.5 - p.rndOffs, p.rnd2hi, motionTex.Load(int3(at, 0)).xy), ih = 2.0 / p.hiSize, size = float2(p.size);
-    float4 hist = featTex.SampleLevel(featSampler, clamp(mad(f, size / p.hiSize, p.histOffs) * p.renderInv, 0.5 * p.renderInv, (size - 0.5) * p.renderInv), 0.0);
+    float4 hist = featTex.SampleLevel(featSampler, place21(clamp(mad(f, size / p.hiSize, p.histOffs) * p.renderInv, 0.5 * p.renderInv, (size - 0.5) * p.renderInv)), 0.0);
     if (p.reset != 0u || !(max(abs(mad(f.x, ih.x, -1.0)), abs(mad(f.y, ih.y, -1.0))) <= 1.0)) hist = 0.0;
-    const float4 now = mad(1.0 / (exp2(float4(v[0].zw, v[1].xy) * (2.0 * K)) + 1.0), -2.0, 1.0);
-    const float4 gate = 1.0 / (exp2(float4(v[1].zw, v[2].xy) * -K) + 1.0);
-    featOut[at] = mad(now - hist, gate, hist);
+    const uint2 now2 = tanh16(float4(v[0].zw, v[1].xy)), gate2 = tanh16(0.5 * float4(v[1].zw, v[2].xy));
+    const float4 now = float4(unhalf(now2.x), unhalf(now2.y)), gate = r16(mad(float4(unhalf(gate2.x), unhalf(gate2.y)), 0.5, 0.5));
+    featOut[at] = SNORM8(mad(now - hist, gate, hist));
 #endif
 }

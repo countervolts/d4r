@@ -503,7 +503,8 @@ STREAM_LAYERS = ('enc1', 'enc2', 'enc3', 'dec3', 'dec2', 'dec1')
 def qk16(e, source, limit=1e-3):
     """A layer's query and key matrices (C x 32 each) as C x 16 with the same scores, or None. The scores need the product
     Wq Wk^T only, and in the middle layers that has rank 16: what the rest holds (its share of the energy) is below LIMIT in
-    every head. The directions are mixed by an orthogonal matrix, so that no column carries most of a score."""
+    every head. The directions are mixed by an orthogonal matrix, so that no column carries most of a score.
+    It is close to the full matrices, not the same, so stream_weights takes the whole ones; K_QK16=1 asks for these."""
     if e['posattn']:
         return None
     mix, pairs, c = np.ones((1, 1)), [], e['C']
@@ -550,7 +551,7 @@ def stream_weights(index, weights, names):
         # a head: Q, K, V by channel tile (a constant attention: V), then O by output tile; an MLP branch: the same
         projected = lambda o: tiles(o, 32, c).transpose(1, 0, 2, 3).ravel()
         half = lambda w: (w.view('<f2') * np.float16(0.5)).view('<u2')
-        low = qk16(e, source) if os.environ.get('K_QK16', '1') != '0' else None
+        low = qk16(e, source) if os.environ.get('K_QK16', '0') != '0' else None
         narrow = lambda m: m.reshape(c // 16, 16, 16).transpose(0, 2, 1)       # C x 16 -> [C / 16][n][k]
         # (in 16 directions: a tile of Q and one of K by turns)
         asked = lambda h: ([np.stack([narrow(m) for m in low[h]], 1).ravel(), tiles(e['qkv'][3 * h + 2], c, 32).ravel()] if low else

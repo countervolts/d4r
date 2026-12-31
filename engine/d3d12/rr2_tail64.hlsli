@@ -5,7 +5,6 @@ RWTexture2D<float4> S192 : register(u5);
 RWTexture2D<float4> S200 : register(u6);
 #define TPF(o) asfloat(params.Load(o))
 #define TSIG(x) (1.0 / (exp2((x) * asfloat(0xBFB8AA3Bu)) + 1.0))
-float3 t_guide(uint at) { const uint2 w = arena.Load2(at); return float3(unhalf(w.x), unhalf(w.y).x); }
 void rr2_tail(int2 origin)
 {
     const int2 W = int2(PRM(0u), PRM(1u)), p = origin + int2(lane & 7u, lane >> 3);
@@ -13,28 +12,23 @@ void rr2_tail(int2 origin)
     const uint4 b = uint4(SM[12u * lane + 4u], SM[12u * lane + 5u], SM[12u * lane + 6u], SM[12u * lane + 7u]);
     const float2 c0 = unhalf(a.x), c1 = unhalf(a.y), c2 = unhalf(a.z), c3 = unhalf(a.w), c4 = unhalf(b.x), c8 = unhalf(SM[12u * lane + 8u]);
     const float4 c56 = float4(unhalf(b.y), unhalf(b.z)), c78 = float4(unhalf(b.w), c8);
+    // (the softmax in binary16, whose constant is 1.442695's: 0x3DC5)
     const float mx = max(max(c56.x, c56.y), max(c56.z, c56.w));
-    float4 w = exp2((c56 - mx) * asfloat(0x3FB8AA3Bu));
-    w *= 1.0 / ((w.x + w.y) + (w.z + w.w));
-    const float2 ab = unhalf(h4(float4(TPF(208u) * TSIG(clamp(float2(c3.y, c4.x), -20.0, 20.0)), 0.0, 0.0)).x);
+    float4 w = cut16(exp2(r16(r16(c56 - mx) * 1.4423828125)));
+    w = r16(w * r16(1.0 / r16(r16(w.x + w.z) + r16(w.y + w.w))));
+    const float2 ab = TPF(208u) * r16(float4(TSIG(clamp(float2(c3.y, c4.x), -20.0, 20.0)), 0.0, 0.0)).xy;
     const float t = 2.0 / (exp2(c4.y * (TPF(212u) * 2.0 * asfloat(0xBFB8AA3Bu))) + 1.0) - 1.0;
     // the guide: the pixel's own (encoder 0's), and the half-resolution one sampled bilinearly and tinted
-    const float2 tz = TSIG(c1);
-    const float3 tint = float3(TSIG(c0), tz.x) * unhalf(PRM(23u)).x;
-    const int2 h = W >> 1, i0 = max(p - 1, 0) >> 1, i1 = min(i0 + 1, h - 1);
-    const float2 f = select(p <= 0, 0.0, select((p & 1) == 1, 0.25, 0.75));
-    const uint lo = PRM(12u), r0 = lo + 8u * uint(i0.y * h.x), r1 = lo + 8u * uint(i1.y * h.x);
-    const float3 g = lerp(lerp(t_guide(r0 + 8u * uint(i0.x)), t_guide(r0 + 8u * uint(i1.x)), f.x),
-                          lerp(t_guide(r1 + 8u * uint(i0.x)), t_guide(r1 + 8u * uint(i1.x)), f.x), f.y);
+    const half4 s = sigmoid16(float4(c0, c1));
     const uint px = 8u * uint(W.x * p.y + p.x);
-    uint2 y = h4(float4(min(lerp(t_guide(PRM(14u) + px), g * tint, tz.y), 65504.0), 0.0));
+    const uint2 y = words(min(mad(guide3(PRM(14u) + px), (half3)(half(1.0) - s.w), times(times(upsampled(PRM(12u), p, W >> 1), times(s.xyz, (half3)halves(PRM(23u)).x)), (half3)s.w)), GUIDE_MAX));
     uint2 cov = h4(float4(ab * ab, t * (ab.x * ab.y), 0.0));   // NVIDIA rounds this image itself; the store cuts the others
-    [branch] if (!win_whole) { y.x = pinned(y.x); y.y = pinned(y.y); cov.x = pinned(cov.x); cov.y = pinned(cov.y); }
+    [branch] if (!win_whole) { cov.x = pinned(cov.x); cov.y = pinned(cov.y); }
     if (win_whole || all(uint2(p) < uint2(W)))
     {
-        S184[p] = float4(TSIG(float3(c2, c3.x)), 0.0);
-        S192[p] = w;
-        S176[p] = 2.0 / (exp2(c78 * (2.0 * asfloat(0xBFB8AA3Bu))) + 1.0) - 1.0;
+        S184[p] = UNORM8(r16(float4(TSIG(float3(c2, c3.x)), 0.0)));
+        S192[p] = UNORM8(w);
+        S176[p] = SNORM8(2.0 / (exp2(c78 * (2.0 * asfloat(0xBFB8AA3Bu))) + 1.0) - 1.0);
         S200[p] = float4(unhalf(cov.x), unhalf(cov.y));
         arena.Store2(PRM(16u) + px, y);
     }

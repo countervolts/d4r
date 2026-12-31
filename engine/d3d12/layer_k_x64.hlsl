@@ -278,7 +278,7 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
             {
                 const uint2 x = h4(clamp(s[t4], -21.640625, 21.640625));
                 const uint2 v = add16(mul16(mulr16(x, x), TWICE(0x91D5u)), TWICE(0x3C00u));
-                p[t4] = h4(exp2(f32(add16(mul16(x, v), TWICE(0xC50Du)))));
+                p[t4] = pack16(exp2(f32(add16(mul16(x, v), TWICE(0xC50Du)))));       // (cut toward zero, as the card's)
             }
             const float all = columnSum16(add16(add16(p[0], p[1]), add16(p[2], p[3])));
             const uint rc = h4(float4(1.0 / all, 0.0, 0.0, 0.0)).x;         // (below 2^-14 for a sum above 2^14: not r16)

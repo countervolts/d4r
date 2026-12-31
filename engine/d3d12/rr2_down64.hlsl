@@ -17,8 +17,8 @@ RWByteAddressBuffer arena : register(u2);
 #define PU(o) params.Load(o)
 #if LAYER
 Texture2D<float4> MOTION : register(t3);        // the picture's motion, at the render size
-Texture2D<float4> LAYER_IN : register(t4);      // the layer, its opacity in w
-Texture2D<float4> LAYER_OLD : register(t7);     // what the frame before made of it, at the output's size
+Texture2D<float16_t4> LAYER_IN : register(t4);  // the layer, its opacity in w
+Texture2D<float16_t4> LAYER_OLD : register(t7); // what the frame before made of it, at the output's size
 SamplerState sLINEAR : register(s7);
 RWTexture2D<float4> S40 : register(u14);        // rgba16f
 RWTexture2D<float4> LAYER_OUT : register(u16);  // rgba16f
@@ -39,13 +39,18 @@ half4 texel(int x, int y)
 RWTexture2D<float4> S40 : register(u3);   // rgba16f
 RWByteAddressBuffer values : register(u5);
 #endif
-groupshared float rows[32 * 16 * 3];
+#include "rtx_texture.hlsli"
+groupshared uint rows[32 * 16 * 3 / 2];      // two binary16 a word, of a pair of columns: red green, blue red, green blue
 
-float3 rgb(uint rg, uint b) { return float3(f16tof32(rg), f16tof32(rg >> 16), f16tof32(b)); }
-// the five taps of an even output coordinate; an odd one takes them mirrored
-float3 taps(float3 a, float3 b, float3 c, float3 d, float3 e)
+float16_t3 rgb(uint rg, uint b) { return asfloat16(uint16_t3(uint16_t(rg), uint16_t(rg >> 16), uint16_t(b))); }
+// the five taps of an even output coordinate, in binary16 from the first texel on; an odd one has the weights mirrored
+float16_t3 taps(float16_t3 a, float16_t3 b, float16_t3 c, float16_t3 d, float16_t3 e)
 {
-    return mad(e, -0.038299560546875, mad(d, 0.3720703125, mad(c, 0.6201171875, mad(b, 0.08728027343750, a * -0.041351318359375))));
+    return mad(e, -0.038299560546875h, mad(d, 0.3720703125h, mad(c, 0.6201171875h, mad(b, 0.0872802734375h, a * -0.041351318359375h))));
+}
+float16_t3 odds(float16_t3 a, float16_t3 b, float16_t3 c, float16_t3 d, float16_t3 e)
+{
+    return mad(e, -0.041351318359375h, mad(d, 0.0872802734375h, mad(c, 0.6201171875h, mad(b, 0.3720703125h, a * -0.038299560546875h))));
 }
 
 [WaveSize(64)]
@@ -68,7 +73,7 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
     {
         const int x0 = base.x + 6 * int(item & 3u), row = stride * (clamp(base.y + int(item >> 2), src0.y, last.y) - src0.y) - src0.x;
         const uint rgAt = PU(24), bAt = PU(32);
-        float3 t[10];
+        float16_t3 t[10];
         // away from the rectangle's sides the ten texels are one run
         [branch] if (base.x >= src0.x && base.x + 27 <= last.x)
         {
@@ -93,26 +98,30 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
             }
         }
         // four outputs, each within the range of its taps: centred on texels 2, 4, 5 and 7, or 3, 4, 6 and 7 from an odd column on
-        float3 v[4];
-        const float3 a1 = min(t[5], t[6]), b1 = max(t[5], t[6]);
+        float16_t3 v[4];
+        const float16_t3 a1 = min(t[5], t[6]), b1 = max(t[5], t[6]);
         [branch] if ((block.x & 1) == 0)
         {
-            const float3 a0 = min(t[3], t[4]), a2 = min(a0, a1), b0 = max(t[3], t[4]), b2 = max(b0, b1);
+            const float16_t3 a0 = min(t[3], t[4]), a2 = min(a0, a1), b0 = max(t[3], t[4]), b2 = max(b0, b1);
             v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), min(t[2], a0)), max(max(t[0], t[1]), max(t[2], b0)));
-            v[1] = clamp(taps(t[6], t[5], t[4], t[3], t[2]), min(t[2], a2), max(t[2], b2));
+            v[1] = clamp(odds(t[2], t[3], t[4], t[5], t[6]), min(t[2], a2), max(t[2], b2));
             v[2] = clamp(taps(t[3], t[4], t[5], t[6], t[7]), min(t[7], a2), max(t[7], b2));
-            v[3] = clamp(taps(t[9], t[8], t[7], t[6], t[5]), min(min(t[7], t[8]), min(t[9], a1)), max(max(t[7], t[8]), max(t[9], b1)));
+            v[3] = clamp(odds(t[5], t[6], t[7], t[8], t[9]), min(min(t[7], t[8]), min(t[9], a1)), max(max(t[7], t[8]), max(t[9], b1)));
         }
         else
         {
-            const float3 a0 = min(min(t[2], t[3]), t[4]), a2 = min(min(t[7], t[8]), a1), b0 = max(max(t[2], t[3]), t[4]), b2 = max(max(t[7], t[8]), b1);
-            v[0] = clamp(taps(t[5], t[4], t[3], t[2], t[1]), min(min(t[1], t[5]), a0), max(max(t[1], t[5]), b0));
+            const float16_t3 a0 = min(min(t[2], t[3]), t[4]), a2 = min(min(t[7], t[8]), a1), b0 = max(max(t[2], t[3]), t[4]), b2 = max(max(t[7], t[8]), b1);
+            v[0] = clamp(odds(t[1], t[2], t[3], t[4], t[5]), min(min(t[1], t[5]), a0), max(max(t[1], t[5]), b0));
             v[1] = clamp(taps(t[2], t[3], t[4], t[5], t[6]), min(a0, a1), max(b0, b1));
-            v[2] = clamp(taps(t[8], t[7], t[6], t[5], t[4]), min(t[4], a2), max(t[4], b2));
+            v[2] = clamp(odds(t[4], t[5], t[6], t[7], t[8]), min(t[4], a2), max(t[4], b2));
             v[3] = clamp(taps(t[5], t[6], t[7], t[8], t[9]), min(t[9], a2), max(t[9], b2));
         }
-        const uint at = item * 12u;
-        [unroll] for (uint q = 0u; q < 4u; ++q) { rows[at + 3u * q] = v[q].x; rows[at + 3u * q + 1u] = v[q].y; rows[at + 3u * q + 2u] = v[q].z; }
+        [unroll] for (uint q = 0u; q < 2u; ++q)
+        {
+            const uint3 a = asuint16(v[2u * q]), b = asuint16(v[2u * q + 1u]);
+            const uint at = item * 6u + 3u * q;
+            rows[at] = a.x | (a.y << 16); rows[at + 1u] = a.z | (b.x << 16); rows[at + 2u] = b.y | (b.z << 16);
+        }
     }
 #if LAYER
     const int2 low = texelOf(block) - 1, side = min(texelOf(block + 15) + 2 - low, SIDE);
@@ -126,7 +135,7 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
                 const int2 cell = from + lid;
                 [branch] if (all(cell < side))
                 {
-                    const float4 v = LAYER_IN.Load(int3(at0 + clamp(low + cell, 0, end), 0));
+                    const float4 v = float4(LAYER_IN.Load(int3(at0 + clamp(low + cell, 0, end), 0)));
                     texels[cell.y * SIDE + cell.x] = uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16));
                 }
             }
@@ -136,22 +145,24 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
     GroupMemoryBarrierWithGroupSync();
     const int2 pix = block + int2(lid.x, 2 * lid.y);
     if (any(pix >= dst1)) return;
-    const uint o = uint(3 * lid.y * 16 + lid.x) * 3u;
-    float3 t[7];
-    { [unroll] for (uint k = 0u; k < 7u; ++k) { const uint i = o + k * 48u; t[k] = float3(rows[i], rows[i + 1u], rows[i + 2u]); } }
-    float3 v[2];
+    const bool second = (lid.x & 1) != 0;       // of the pair of columns
+    const uint o = uint(3 * lid.y * 8 + (lid.x >> 1)) * 3u + uint(lid.x & 1);
+    float16_t3 t[7];
+    { [unroll] for (uint k = 0u; k < 7u; ++k) { const uint a = rows[o + k * 24u], b = rows[o + k * 24u + 1u]; t[k] = second ? rgb((a >> 16) | (b << 16), b >> 16) : rgb(a, b); } }
+    float16_t3 v[2];
     [branch] if ((block.y & 1) == 0)
     {
-        const float3 lo = min(min(t[2], t[3]), t[4]), hi = max(max(t[2], t[3]), t[4]);
+        const float16_t3 lo = min(min(t[2], t[3]), t[4]), hi = max(max(t[2], t[3]), t[4]);
         v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), lo), max(max(t[0], t[1]), hi));
-        v[1] = clamp(taps(t[6], t[5], t[4], t[3], t[2]), min(min(t[5], t[6]), lo), max(max(t[5], t[6]), hi));
+        v[1] = clamp(odds(t[2], t[3], t[4], t[5], t[6]), min(min(t[5], t[6]), lo), max(max(t[5], t[6]), hi));
     }
     else
     {
-        const float3 lo = min(min(t[2], t[3]), min(t[4], t[5])), hi = max(max(t[2], t[3]), max(t[4], t[5]));
-        v[0] = clamp(taps(t[5], t[4], t[3], t[2], t[1]), min(t[1], lo), max(t[1], hi));
+        const float16_t3 lo = min(min(t[2], t[3]), min(t[4], t[5])), hi = max(max(t[2], t[3]), max(t[4], t[5]));
+        v[0] = clamp(odds(t[1], t[2], t[3], t[4], t[5]), min(t[1], lo), max(t[1], hi));
         v[1] = clamp(taps(t[2], t[3], t[4], t[5], t[6]), min(t[6], lo), max(t[6], hi));
     }
+    const float lastCode = asfloat(params.Load(424));       // outputCode's
     // the curve's inverse, (10^(v / 0.36) - 1) / 100, and the exposure
     const float K = 3.3219280948873622 / 0.36;
 #if LAYER
@@ -171,7 +182,8 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
     // most blocks without particles are empty: nothing to read or blend there
     const bool some = WaveActiveAnyTrue(any(max(hiMid, max(hi[0], hi[3])) > half(0.0)) || any(min(loMid, min(lo[0], lo[3])) < half(0.0)));
     const bool moved = any(params.Load2(80) != 0u), history = (PU(196) & 0xffffu) == 0u;
-    const float2 size = 1.0 / float2(PI2(8)), jitter = PF2(288);
+    const float2 area = float2(PI2(8)), about = 1.0 / area, jitter = PF2(288);
+    const float2 size = mad(about, mad(-area, about, 1.0), about);        // (rounded as an RTX card's; this card's own may be a last place short)
     // the layer's picture may be larger than the part in use, which begins at its origin: Unreal Engine pads its targets
     uint2 whole;
     LAYER_IN.GetDimensions(whole.x, whole.y);
@@ -179,7 +191,7 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
     [unroll] for (int r = 0; r < 2; ++r)
     {
         const int2 p = pix + int2(0, r);
-        float3 lin = mad(exp2(clamp(v[r], 1e-4, 3.0) * K), 0.01, -0.01);
+        float3 lin = mad(exp2(clamp(float3(v[r]), 1e-4, 3.0) * K), 0.01, -0.01);
         float4 over = 0.0;
         [branch] if (some)
         {
@@ -187,13 +199,13 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
             const float a = all(abs(float2(away(qj)) - qj) < 0.5) ? share : share * share;
             float2 at = size * (jitter + qc);
             if (any(whole != used)) at = min(at * float2(used), float2(used) - 0.5) / float2(whole);
-            const float4 now = LAYER_IN.SampleLevel(sLINEAR, at, 0.0) * float4(exposure.xxx, 1.0);
+            const float4 now = float4(LAYER_IN.SampleLevel(sLINEAR, place21(at), 0.0)) * float4(exposure.xxx, 1.0);
             float4 old = now;
             [branch] if (history)
             {
                 float2 motion = 0.0;
                 [branch] if (moved) motion = PF2(112) * MOTION.Load(int3(PI2(88) + clamp(r == 0 ? c0 + low : c1 + low, 0, PI2(96)), 0)).xy;
-                old = LAYER_OLD.SampleLevel(sLINEAR, size * (motion + qc), 0.0) * float4((1.0 / max(exposure.y, 0.005) * exposure.x).xxx, 1.0);
+                old = float4(LAYER_OLD.SampleLevel(sLINEAR, place21(size * (motion + qc)), 0.0)) * float4((1.0 / max(exposure.y, 0.005) * exposure.x).xxx, 1.0);
                 const bool next = c1.y > c0.y;
                 const float4 a0 = float4(r == 0 || !next ? min(loMid, lo[0]) : min(loMid, lo[3])), b0 = float4(r == 0 || !next ? max(hiMid, hi[0]) : max(hiMid, hi[3]));
                 old = clamp(old, a0 * float4(exposure.xxx, 1.0), max(b0 * float4(exposure.xxx, 1.0), 1.17549435e-38));
@@ -204,16 +216,16 @@ void d4r_entry(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID, ui
         if (p.y < dst1.y)
         {
             LAYER_OUT[p] = over;
-            S40[PI2(48) + p] = float4(lin * back, 1.0);
+            S40[PI2(48) + p] = float4(outputCode(lin * back, lastCode), 1.0);
         }
     }
 #else
     const float inv = 0.01 / asfloat(values.Load(0));
     [unroll] for (int r = 0; r < 2; ++r)
     {
-        const float3 lin = mad(exp2(clamp(v[r], 1e-4, 3.0) * K), inv, -inv);
+        const float3 lin = mad(exp2(clamp(float3(v[r]), 1e-4, 3.0) * K), inv, -inv);
         // (the store truncates to binary16, as the formatted one of NVIDIA's kernel does)
-        if (pix.y + r < dst1.y) S40[PI2(48) + pix + int2(0, r)] = float4(lin, 1.0);
+        if (pix.y + r < dst1.y) S40[PI2(48) + pix + int2(0, r)] = float4(outputCode(lin, lastCode), 1.0);
     }
 #endif
 }
