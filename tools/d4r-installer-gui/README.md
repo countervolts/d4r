@@ -15,7 +15,7 @@ It downloads D4R releases from GitHub (or accepts a local archive or folder), ve
 - Shows real disk state per version (`Installed`, `Cached`, `Online`) with per item cache cleanup buttons.
 - All third party download and license checkboxes start unticked and clearly mark required first run acceptance before starting.
 - Detects RDNA1, RDNA2, RDNA3, RDNA3.5, and RDNA4 via DXGI (read only) and queries `build-engine-models.py` when present.
-- Fast parallel HTTP Range downloads stored in `releases\<tag>\` beside the executable so manual scripts remain accessible.
+- Fast parallel HTTP Range downloads stored in `releases\<source>\<tag>\` beside the executable so manual scripts remain accessible.
 - Dedicated local log file (`d4r-installer-gui.log`) beside the executable (or in `%LOCALAPPDATA%\d4r` if not writable).
 - Three dark themes (`Warm`, `Black`, `Slate`) toggled from the footer.
 

@@ -1,0 +1,103 @@
+namespace D4RInstaller.Tests;
+
+public sealed class ReleaseCheckerTests : IDisposable
+{
+    private const string Official = "https://example.test/official/d4r-windows.zip";
+    private const string Fork = "https://example.test/fork/d4r-windows.zip";
+
+    private readonly TempDir _dir = new();
+    private readonly FakeWeb _web = new();
+    private readonly HttpClient _http = ReleaseChecker.Http, _downloadHttp = ReleaseChecker.DownloadHttp;
+
+    public ReleaseCheckerTests()
+    {
+        ReleaseChecker.Http = new HttpClient(_web) { Timeout = TimeSpan.FromSeconds(0.3) };
+        ReleaseChecker.DownloadHttp = new HttpClient(_web);
+        _web.Files[Official] = FakeWeb.Zip(("install.ps1", "# official"), ("d4r/last.txt", "official"));
+        _web.Files[Fork] = FakeWeb.Zip(("install.ps1", "# fork"), ("d4r/last.txt", "fork"));
+        _web.Files[Official + ".sha256"] = FakeWeb.Text(FakeWeb.Sha256(_web.Files[Official]) + "  d4r-windows.zip");
+    }
+
+    public void Dispose()
+    {
+        (ReleaseChecker.Http, ReleaseChecker.DownloadHttp) = (_http, _downloadHttp);
+        _dir.Dispose();
+    }
+
+    private ReleaseInfo Release(ReleaseChannel channel, string url, bool checksum = false) =>
+        new(channel, ReleaseKind.GitHubAsset, "v0.2.1", "t", DateTimeOffset.Now, "", "d4r-windows.zip", url,
+            _web.Files[url].Length, checksum ? url + ".sha256" : null);
+
+    private string WorkDir(ReleaseInfo release) => ReleaseChecker.GetWorkDir(_dir["releases"], release);
+
+    private async Task<string> Install(ReleaseInfo release, string? workDir = null, CancellationToken ct = default)
+    {
+        string root = await ReleaseChecker.DownloadAndExtractAsync(release, workDir ?? WorkDir(release), null, (_, _) => { }, ct);
+        return File.ReadAllText(Path.Combine(root, "install.ps1"));
+    }
+
+    [Fact]
+    public async Task A_fork_with_the_same_tag_and_file_name_never_replaces_the_official_package()
+    {
+        var official = Release(ReleaseChannel.Stable, Official, checksum: true);
+        var fork = Release(ReleaseChannel.Custom, Fork);
+        Assert.NotEqual(WorkDir(official), WorkDir(fork));
+        Assert.Equal("# official", await Install(official));
+        Assert.Equal("# fork", await Install(fork));
+        Assert.Equal("# official", await Install(official));
+    }
+
+    [Fact]
+    public async Task An_extracted_package_is_reused_only_for_the_archive_it_came_from()
+    {
+        var official = Release(ReleaseChannel.Stable, Official, checksum: true);
+        await Install(official, _dir["one"]);
+        await Install(Release(ReleaseChannel.Custom, Fork), _dir["two"]);
+        Directory.Delete(_dir[@"one\pkg"], true);
+        Directory.Move(_dir[@"two\pkg"], _dir[@"one\pkg"]);
+        File.Copy(_dir[@"two\pkg.sha256"], _dir[@"one\pkg.sha256"], true);
+        Assert.Equal("# official", await Install(official, _dir["one"]));
+    }
+
+    [Fact]
+    public async Task A_partly_extracted_package_is_extracted_again()
+    {
+        var official = Release(ReleaseChannel.Stable, Official, checksum: true);
+        string work = WorkDir(official);
+        Directory.CreateDirectory(Path.Combine(work, "pkg"));
+        File.WriteAllBytes(Path.Combine(work, "d4r-windows.zip"), _web.Files[Official]);
+        File.WriteAllText(Path.Combine(work, "pkg", "install.ps1"), "# official");
+        await Install(official);
+        Assert.True(File.Exists(Path.Combine(work, "pkg", "d4r", "last.txt")));
+    }
+
+    [Fact]
+    public async Task A_complete_package_is_reused()
+    {
+        var official = Release(ReleaseChannel.Stable, Official, checksum: true);
+        await Install(official);
+        string script = Path.Combine(WorkDir(official), "pkg", "install.ps1");
+        File.WriteAllText(script, "# edited by the user");
+        Assert.Equal("# edited by the user", await Install(official));
+    }
+
+    [Fact]
+    public async Task A_wrong_checksum_is_refused()
+    {
+        _web.Files[Official + ".sha256"] = FakeWeb.Text(new string('0', 64));
+        await Assert.ThrowsAsync<InvalidDataException>(() => Install(Release(ReleaseChannel.Stable, Official, checksum: true)));
+    }
+
+    [Fact]
+    public void The_installed_marker_keeps_the_source()
+    {
+        var official = Release(ReleaseChannel.Stable, Official);
+        var fork = Release(ReleaseChannel.Custom, Fork);
+        ReleaseChecker.SaveLocalVersion(_dir.Path, fork);
+        var parts = File.ReadAllText(_dir[".d4r-version"]).Split('|');
+        var local = new LocalVersionInfo(parts[1], parts[0], parts[2], parts[3]);
+        Assert.True(ReleaseChecker.IsInstalled(fork, local));
+        Assert.False(ReleaseChecker.IsInstalled(official, local));
+        Assert.True(ReleaseChecker.IsInstalled(official, new LocalVersionInfo("0.2.1", "stable", null)));   // a VERSION file
+    }
+}

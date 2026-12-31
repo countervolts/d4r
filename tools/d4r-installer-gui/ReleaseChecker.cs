@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -55,7 +56,7 @@ internal sealed record ReleaseInfo(
     }
 }
 
-internal sealed record LocalVersionInfo(string? Version, string? Channel, string? PublishedDate);
+internal sealed record LocalVersionInfo(string? Version, string? Channel, string? PublishedDate, string? SourceId = null);
 
 internal enum InstallMode
 {
@@ -101,8 +102,8 @@ internal static partial class ReleaseChecker
     private const string MarkerFileName = ".d4r-version";
     private const string ReleasesCacheFileName = ".d4r-releases-cache.json";
 
-    private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(10), maxConns: 4);
-    private static readonly HttpClient DownloadHttp = CreateClient(Timeout.InfiniteTimeSpan, maxConns: 20);
+    internal static HttpClient Http { get; set; } = CreateClient(TimeSpan.FromSeconds(10), maxConns: 4);   // settable for the tests
+    internal static HttpClient DownloadHttp { get; set; } = CreateClient(Timeout.InfiniteTimeSpan, maxConns: 20);
     private static string? _cachedGhToken;
     private static bool _ghTokenChecked;
 
@@ -182,7 +183,7 @@ internal static partial class ReleaseChecker
             {
                 var parts = File.ReadAllText(markerPath).Trim().Split('|');
                 if (parts.Length >= 2 && !string.IsNullOrWhiteSpace(parts[1]))
-                    return new LocalVersionInfo(parts[1], parts[0], parts.Length >= 3 ? parts[2] : null);
+                    return new LocalVersionInfo(parts[1], parts[0], parts.Length >= 3 ? parts[2] : null, parts.Length >= 4 ? parts[3] : null);
             }
             catch { /* ignore */ }
         }
@@ -215,17 +216,37 @@ internal static partial class ReleaseChecker
         try
         {
             Directory.CreateDirectory(cacheDir);
-            string channel = release.Channel switch
-            {
-                ReleaseChannel.Stable => "stable",
-                ReleaseChannel.Nightly => "nightly",
-                _ => "custom"
-            };
-            string text = $"{channel}|{release.Tag}|{release.PublishedAt:yyyy-MM-dd}";
+            string text = $"{ChannelId(release.Channel)}|{release.Tag}|{release.PublishedAt:yyyy-MM-dd}|{SourceId(release)}";
             File.WriteAllText(Path.Combine(cacheDir, MarkerFileName), text);
         }
         catch { /* non-fatal */ }
     }
+
+    private static string ChannelId(ReleaseChannel channel) => channel switch
+    {
+        ReleaseChannel.Stable => "stable",
+        ReleaseChannel.Nightly => "nightly",
+        _ => "custom"
+    };
+
+    /// <summary>
+    /// Names the place a release comes from. Custom sources get a hash of their address, because a fork can publish
+    /// the same tag and file name as the official repository (and an address may hold a token, so it is not stored).
+    /// </summary>
+    public static string SourceId(ReleaseInfo release) =>
+        release.Channel == ReleaseChannel.Custom
+            ? "custom-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(release.DownloadUrl)))[..12].ToLowerInvariant()
+            : ChannelId(release.Channel);
+
+    /// <summary>The only place that decides where a release is downloaded and extracted.</summary>
+    public static string GetWorkDir(string releasesRoot, ReleaseInfo release) =>
+        Path.Combine(releasesRoot, SourceId(release), SanitizeFolderName(release.Tag));
+
+    /// <summary>Same version from the same source. A VERSION file or an older marker names only the channel.</summary>
+    public static bool IsInstalled(ReleaseInfo release, LocalVersionInfo local) =>
+        !string.IsNullOrWhiteSpace(local.Version) &&
+        string.Equals(local.Version.Trim().TrimStart('v', 'V'), release.Tag.Trim().TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(local.SourceId ?? local.Channel, SourceId(release), StringComparison.OrdinalIgnoreCase);
 
     public static bool IsNewerThanLocal(ReleaseInfo latest, LocalVersionInfo local)
     {
@@ -545,7 +566,7 @@ internal static partial class ReleaseChecker
     public static string SanitizeFolderName(string tag)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var sb = new System.Text.StringBuilder(tag.Length);
+        var sb = new StringBuilder(tag.Length);
         foreach (char c in tag)
             sb.Append(invalid.Contains(c) ? '_' : c);
         string result = sb.ToString().Trim(' ', '.');
@@ -568,19 +589,17 @@ internal static partial class ReleaseChecker
         }
 
         Directory.CreateDirectory(workDir);
-        string extractDir = Path.Combine(workDir, "pkg");
+        string extractDir = Path.Combine(workDir, PackageDirName);
 
         if (release.Kind == ReleaseKind.LocalZip)
         {
             InstallerLogger.Write("NET", $"Extracting local zip: {release.DownloadUrl} -> {extractDir}");
             reportProgress($"Extracting {release.AssetName}...", 10);
-            if (Directory.Exists(extractDir)) SafeDeleteDirectory(extractDir);
-            Directory.CreateDirectory(extractDir);
-            SafeExtractZip(release.DownloadUrl, extractDir, ct);
-            return LocatePackageRoot(extractDir) ?? UnwrapSingleFolder(extractDir);
+            return ExtractPackage(release.DownloadUrl, workDir, HashFile(release.DownloadUrl), ct);
         }
 
         string zipPath = Path.Combine(workDir, release.AssetName);
+        string partPath = zipPath + ".part";   // allocated at its full size, so its length says nothing
         reportProgress($"Downloading {release.ShortLabel}...", 3);
 
         string? token = release.IsPrivateAuth ? ResolveToken(userToken, allowGhFallback: true) : null;
@@ -588,7 +607,7 @@ internal static partial class ReleaseChecker
             ? release.ApiAssetUrl
             : release.DownloadUrl;
 
-        // Reuse an already-downloaded verified archive in releases\<tag>\ instead of re-downloading
+        // Reuse an already-downloaded verified archive in its release folder instead of re-downloading
         bool reuseExisting = false;
         if (File.Exists(zipPath) && release.AssetSizeBytes > 0 && new FileInfo(zipPath).Length == release.AssetSizeBytes)
         {
@@ -632,7 +651,8 @@ internal static partial class ReleaseChecker
 
         if (reuseExisting)
         {
-            string? existingRoot = Directory.Exists(extractDir) ? LocatePackageRoot(extractDir) : null;
+            string archiveHash = HashFile(zipPath);
+            string? existingRoot = FindExtractedPackage(workDir, archiveHash);
             if (existingRoot != null)
             {
                 InstallerLogger.Write("NET", $"Reusing already-extracted package: {existingRoot}");
@@ -641,11 +661,9 @@ internal static partial class ReleaseChecker
             }
             ct.ThrowIfCancellationRequested();
             reportProgress($"Extracting cached {release.AssetName}...", 18);
-            if (Directory.Exists(extractDir)) SafeDeleteDirectory(extractDir);
-            Directory.CreateDirectory(extractDir);
-            SafeExtractZip(zipPath, extractDir, ct);
+            string cachedRoot = ExtractPackage(zipPath, workDir, archiveHash, ct);
             InstallerLogger.Write("NET", $"Extracted cached {release.AssetName} -> {extractDir}");
-            return LocatePackageRoot(extractDir) ?? UnwrapSingleFolder(extractDir);
+            return cachedRoot;
         }
 
         InstallerLogger.Write("NET", $"Starting download: {release.AssetName} ({release.SizeMb:F1} MB) -> {zipPath}");
@@ -657,7 +675,7 @@ internal static partial class ReleaseChecker
         {
             try
             {
-                parallelDone = await TryParallelRangeDownloadAsync(requestUrl, zipPath, release, token, sw, reportProgress, ct).ConfigureAwait(false);
+                parallelDone = await TryParallelRangeDownloadAsync(requestUrl, partPath, release, token, sw, reportProgress, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -670,15 +688,16 @@ internal static partial class ReleaseChecker
         {
             try
             {
-                await SingleStreamDownloadAsync(requestUrl, zipPath, release, token, sw, reportProgress, ct).ConfigureAwait(false);
+                await SingleStreamDownloadAsync(requestUrl, partPath, release, token, sw, reportProgress, ct).ConfigureAwait(false);
             }
             catch
             {
-                try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { /* ignore */ }
+                try { File.Delete(partPath); } catch { /* ignore */ }
                 throw;
             }
         }
 
+        File.Move(partPath, zipPath, overwrite: true);
         sw.Stop();
         long finalBytes = File.Exists(zipPath) ? new FileInfo(zipPath).Length : 0;
         double avgMbps = sw.Elapsed.TotalSeconds > 0.05 ? (finalBytes / (1024.0 * 1024.0)) / sw.Elapsed.TotalSeconds : 0;
@@ -720,12 +739,9 @@ internal static partial class ReleaseChecker
 
         ct.ThrowIfCancellationRequested();
         reportProgress($"Extracting {release.AssetName}...", 18);
-        if (Directory.Exists(extractDir)) SafeDeleteDirectory(extractDir);
-        Directory.CreateDirectory(extractDir);
-        SafeExtractZip(zipPath, extractDir, ct);
+        string packageRoot = ExtractPackage(zipPath, workDir, HashFile(zipPath), ct);
         InstallerLogger.Write("NET", $"Extracted {release.AssetName} -> {extractDir}");
-
-        return LocatePackageRoot(extractDir) ?? UnwrapSingleFolder(extractDir);
+        return packageRoot;
     }
 
     private static async Task<bool> TryParallelRangeDownloadAsync(
@@ -954,6 +970,34 @@ internal static partial class ReleaseChecker
                 Thread.Sleep(150);
             }
         }
+    }
+
+    private const string PackageDirName = "pkg";
+    private const string PackageMarkerName = "pkg.sha256";   // written last: the archive the complete pkg folder came from
+
+    private static string HashFile(string path)
+    {
+        using var fs = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+    }
+
+    private static string? FindExtractedPackage(string workDir, string archiveHash)
+    {
+        string marker = Path.Combine(workDir, PackageMarkerName);
+        if (!File.Exists(marker) || File.ReadAllText(marker).Trim() != archiveHash) return null;
+        return LocatePackageRoot(Path.Combine(workDir, PackageDirName));
+    }
+
+    private static string ExtractPackage(string zipPath, string workDir, string archiveHash, CancellationToken ct)
+    {
+        string extractDir = Path.Combine(workDir, PackageDirName);
+        string marker = Path.Combine(workDir, PackageMarkerName);
+        File.Delete(marker);
+        SafeDeleteDirectory(extractDir);
+        Directory.CreateDirectory(extractDir);
+        SafeExtractZip(zipPath, extractDir, ct);
+        File.WriteAllText(marker, archiveHash);
+        return LocatePackageRoot(extractDir) ?? UnwrapSingleFolder(extractDir);
     }
 
     private static string? LocatePackageRoot(string dir) =>

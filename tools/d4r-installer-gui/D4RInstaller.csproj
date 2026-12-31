@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <Resource Include="d4r_installer.ico" />
+    <InternalsVisibleTo Include="D4RInstaller.Tests" />
   </ItemGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">

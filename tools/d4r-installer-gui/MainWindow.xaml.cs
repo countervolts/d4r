@@ -1153,18 +1153,14 @@ public partial class MainWindow : Window
         }
     }
 
-    private bool IsReleaseInstalled(ReleaseInfo info) =>
-        !string.IsNullOrWhiteSpace(_localVersion.Version) &&
-        string.Equals(_localVersion.Version.Trim().TrimStart('v', 'V'),
-                      info.Tag.Trim().TrimStart('v', 'V'),
-                      StringComparison.OrdinalIgnoreCase);
+    private bool IsReleaseInstalled(ReleaseInfo info) => ReleaseChecker.IsInstalled(info, _localVersion);
 
     private string GetReleaseWorkDir(ReleaseInfo info)
     {
         string baseReleasesRoot = InstallerLogger.CanWriteToDir(AppContext.BaseDirectory)
             ? Path.Combine(AppContext.BaseDirectory, "releases")
             : Path.Combine(_env.CacheDir, "releases");
-        return Path.Combine(baseReleasesRoot, ReleaseChecker.SanitizeFolderName(info.Tag));
+        return ReleaseChecker.GetWorkDir(baseReleasesRoot, info);
     }
 
     private bool IsReleaseDownloadedLocally(ReleaseInfo info)
@@ -2100,10 +2096,7 @@ public partial class MainWindow : Window
         {
             _updateCts?.Dispose();
             _updateCts = new CancellationTokenSource();
-            string baseReleasesRoot = InstallerLogger.CanWriteToDir(AppContext.BaseDirectory)
-                ? Path.Combine(AppContext.BaseDirectory, "releases")
-                : Path.Combine(_env.CacheDir, "releases");
-            string releaseWorkDir = Path.Combine(baseReleasesRoot, ReleaseChecker.SanitizeFolderName(downloadRelease.Tag));
+            string releaseWorkDir = GetReleaseWorkDir(downloadRelease);
             _activeTempUpdateDir = null; // keep downloaded & extracted release beside D4RInstaller.exe so scripts can be run manually
 
             try
