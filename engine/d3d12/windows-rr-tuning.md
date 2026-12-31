@@ -90,6 +90,12 @@ What was different, all of it for RDNA 4 only (`!RModel::gfx11()`); a model for 
   RTX 5070 Ti (Cyberpunk 2077, 1706x960 to 2560x1440, 6 sequences of 48 frames, mean PSNR, tone-mapped): 51.7 dB before, 53.3
   now, and 41.2 before, 51.8 now in the frame where it showed most. Of a picture larger than the render size only the first
   texels are read (`compile_rr_dxil.py within_render_size`; RDNA 3's program still takes the whole of it for the frame).
+- **The output filter's merged tap** was up to 0.0012 texel beside its place. The sampler has steps of 0.0039, so some motions took
+  the next one, in every frame again: a scene almost at rest drifted and got softer. A closer formula, within 0.00005, cured
+  it; the table of "RTX arithmetic matching" below has replaced that since. Measured with the formula: thirty frames of Cyberpunk
+  2077 with the camera at rest, against an RTX 5070 Ti: the sharpness fell in a straight line to -0.49%, then it was at -0.09%, and the
+  shift 0.4 thousandths of a pixel instead of 8.5. Moving sequences keep their PSNR (53.6 dB), and the time stays (3.76 ms).
+  (The Vulkan shader is as before.)
 - **Values out of range.** NVIDIA's conversions to FP8 saturate. The network's do not here (that costs 5 to 24 %), and one infinite
   texel blackened the picture. The input stage limits what it reads to where NVIDIA's result no longer changes instead.
 

@@ -72,6 +72,31 @@ the chain, `m_enc1` and `m_dec1` take 3% longer with 109 than with 108, but unde
 Differences of `Speed = fast` that are not roundings: its network leaves out the tokens past the picture, and it refuses render sizes
 under 64.
 
+## The place in the previous picture (2026-12-31)
+
+The reconstruction reads the previous picture between its pixels, and what it reads becomes the next frame's previous picture. An
+error to one side adds up that way, most of all in a slow move. Three were left, each far below one of the sampler's 256 steps:
+- NVIDIA's texture unit cuts a coordinate down to 21 binary places first: up to 0.0018 texel in the 3840 that 1440p output has here.
+  `place21` cuts it as well. The sampler then takes the step of NVIDIA's for 98 to 100% of the places, instead of 68 to 92%.
+- `1.0 / size` in a shader is a last place short on this card for some sizes (3840, not 2160). The runtime works it out now
+  (`rtx_rcp.h`).
+- `Speed = fast` had the middle tap's place within 0.0011 texel, always to one side; now it divides, as the exact set does.
+
+Measured with these three alone, before the arithmetic below ("RTX arithmetic matching"): with one Newton step for the size,
+exact, and a polynomial within 0.00006 texel for the middle tap. Shift against the pictures of an RTX 5070 Ti (four Cyberpunk
+2077 sequences, 1706x960 -> 2560x1440, every fourth frame from the eighth), across and down, in thousandths of a pixel:
+
+| | M | L |
+|---|---:|---:|
+| `Speed = fast`, before | -2.2, -2.3 | -3.0, -2.8 |
+| **now** | **0.3, 0.0** | **0.2, 0.1** |
+| exact, before | -1.1, -1.3 | -1.5, -1.4 |
+| **now** | **0.3, 0.0** | **0.4, 0.1** |
+
+M against NVIDIA's kernels after 23 frames of a picture that moves by 0.14, 0.09 pixels a frame: -10.4, -1.2 before, 0.4, -0.8 now.
+None of it can be seen. The PSNR stays (M 56.2 dB, L 57.0; two builds of NVIDIA's own kernels are as far from each other, because the
+history feeds every rounding back), and so does the time (M 1.610 and 1.614 ms, L 2.497 and 2.508). The Vulkan shaders are as before.
+
 ## Preset L for a 64-lane wave (2026-12-28)
 
 L has both sets as well. Network and downsample are M's shaders with L's weights; its own are the input stage and the expansion
