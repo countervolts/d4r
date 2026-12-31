@@ -2396,13 +2396,6 @@ public partial class MainWindow : Window
             if (FrameGenRow.Visibility == Visibility.Visible && FrameGenCheck.IsChecked != true && caps.SupportsNoFrameGeneration) psArgs.Add("-NoFrameGeneration");
             writeYesToStdin = !caps.SupportsYes;
 
-            // Wrap via -Command with $ProgressPreference='SilentlyContinue' so Invoke-WebRequest in older/future scripts
-            // never stalls burning 100% CPU rendering hidden console progress bars. Leave $ErrorActionPreference untouched
-            // so each script keeps its own error-handling semantics.
-            static string PsQuote(string s) => "'" + s.Replace("'", "''") + "'";
-            string invokedArgs = string.Join(" ", psArgs.Select(a => a.StartsWith('-') ? a : PsQuote(a)));
-            string psCommand = $"$ProgressPreference='SilentlyContinue'; & {PsQuote(scriptPath)} {invokedArgs}; if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}";
-
             psi = new ProcessStartInfo
             {
                 FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -2419,9 +2412,9 @@ public partial class MainWindow : Window
             psi.ArgumentList.Add("-ExecutionPolicy");
             psi.ArgumentList.Add("Bypass");
             psi.ArgumentList.Add("-Command");
-            psi.ArgumentList.Add(psCommand);
+            psi.ArgumentList.Add(InstallPlan.PowerShellCommand(scriptPath, psArgs));
 
-            AppendLog($"> powershell.exe -File {scriptPath} {string.Join(" ", psArgs)}");
+            AppendLog($"> powershell.exe {scriptPath} {string.Join(" ", psArgs)}");
             InstallerLogger.Write("GUI", $"Launching PowerShell runner: {scriptPath} {string.Join(" ", psArgs)}");
         }
 
