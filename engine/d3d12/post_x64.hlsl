@@ -13,6 +13,7 @@ struct PostParams {
     float2 mvScale, mvOffs;
     float sigma;
     int2 mvOrigin;      // of the motion's rectangle in the game's texture
+    uint historyUp;     // added to the history's bits as it is stored: 0, or half a step of binary16 (0x1000), which rounds it
 };
 #ifndef DISPLAY_MV
 #define DISPLAY_MV 1
@@ -49,7 +50,7 @@ Texture2D<float4> mvCTex : register(t8);
 Texture2D<float4> motionTex : register(t12);
 SamplerState histSampler : register(s5);
 SamplerState mvCSampler : register(s8);
-RWTexture2D<float4> histOut : register(u9);     // rgba16f: the driver's store truncates, as NVIDIA's
+RWTexture2D<float4> histOut : register(u9);     // rgba16f: the driver's store truncates, as NVIDIA's (PostParams.historyUp rounds)
 RWTexture2D<float4> halfOut : register(u10);    // rgb10a2, NVIDIA's format, or rgba32f (runtime_m_d3d12.cpp)
 #if ROWS_FLOW       // in turns with the downsample, without a barrier
 globallycoherent
@@ -334,7 +335,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         const int2 pix = int2(gid.x, y0 + int(r));
         [branch] if (keep[r])
         {
-            histOut[pix] = float4(compress(outA[r]), 0.0);
+            histOut[pix] = float4(asfloat(asuint(compress(outA[r])) + p.historyUp), 0.0);
             packedOut.Store(4u * (rowAt + r * width + uint(pix.x)), (u.b & 0xFFC00000u) | ((u.g << 11) | (u.r >> 21)));
         }
     }

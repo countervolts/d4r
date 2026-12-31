@@ -421,6 +421,8 @@ void load_portable_config()
             portable_set(fast, speed == "fast" ? "1" : "0");
     else
         g_portable.notes.push_back("d4r.ini: [DLSS] Speed must be exact or fast, not '" + speed + "'");
+    // [DLSS] RoundHistory: for the same K, M and L, in either speed (round_history)
+    portable_set("D4R_ENGINE_ROUND_HISTORY", ini_flag(ini, "dlss", "RoundHistory", 0) ? "1" : "0");
     if (ini_flag(ini, "optiscaler", "FollowPresets", 1) == 0)
         portable_set("D4R_FOLLOW_OPTISCALER", "0");
     if (ini_flag(ini, "optiscaler", "Fsr4", 1) == 0)
@@ -773,6 +775,8 @@ bool d4r_reload_ini(bool* outLogging, std::string* outSummary)
         set_both("D4R_ENGINE_M_FAST", fast ? "1" : "0");
         set_both("D4R_ENGINE_K_FAST", fast ? "1" : "0");
     }
+    const bool roundHistory = ini_flag(ini, "dlss", "RoundHistory", 0) != 0;
+    set_both("D4R_ENGINE_ROUND_HISTORY", roundHistory ? "1" : "0");
 
     set_both("D4R_FOLLOW_OPTISCALER", ini_flag(ini, "optiscaler", "FollowPresets", 1) == 0 ? "0" : "");
 
@@ -811,6 +815,7 @@ bool d4r_reload_ini(bool* outLogging, std::string* outSummary)
         *outSummary = "Logging=" + std::string(logging ? "true" : "false") +
                       " Model=" + (model.empty() ? "game" : model) +
                       " Speed=" + (fast ? "fast" : "exact") +
+                      " RoundHistory=" + (roundHistory ? "true" : "false") +
                       " RR=" + (rrModel.empty() ? "auto" : rrModel) +
                       " RRSpeed=" + (rrSpeed.empty() ? "exact" : rrSpeed);
     }

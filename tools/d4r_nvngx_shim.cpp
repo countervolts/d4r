@@ -3865,6 +3865,27 @@ void plugin_draw_tab(void*)
                             "Fast: less GPU time with minor numeric differences.\n\n"
                             "Save Settings and restart the game to apply (model weights are loaded once).");
     }
+    // K's, M's and L's stages for RDNA 4 on native D3D12 have it (round_history)
+    if (!under_wine() && OPTI_API_HAS(&api, Checkbox))
+    {
+        const bool rounded = env_string("D4R_ENGINE_ROUND_HISTORY") == "1";
+        bool next = rounded;
+        if (api.Checkbox("Round history", &next) && next != rounded)
+        {
+            plugin_set_env("D4R_ENGINE_ROUND_HISTORY", next ? "1" : "0");
+            if (OPTI_API_HAS(&api, SetString))
+                api.SetString(g_optiPlugin, "RoundHistory", next ? "true" : "false");
+            plugin_log(OptiLog_Info, std::string("DLSS Super Resolution round history: ") + (next ? "on" : "off"));
+        }
+        if (OPTI_API_HAS(&api, ItemTooltip))
+            api.ItemTooltip("For K, M and L on RDNA 4, with either DLSS Speed.\n\n"
+                            "DLSS keeps its last picture for the next frame, and NVIDIA cuts off its last bits. "
+                            "This rounds them instead.\n\n"
+                            "M and L: the picture no longer gets darker while the camera stands still.\n"
+                            "K: thin lines and fine patterns are smooth instead of dotted.\n\n"
+                            "Off: as on an NVIDIA card. On: closer to what the game draws, for the same GPU time.\n\n"
+                            "Applies at once. Save Settings keeps it.");
+    }
     if (OPTI_API_HAS(&api, TextDisabled))
     {
         const uint32_t srP = g_liveSrPreset.load(std::memory_order_relaxed);
@@ -4220,6 +4241,9 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
             plugin_set_env("D4R_ENGINE_K_FAST", fast ? "1" : "0");
             plugin_set_env("D4R_ENGINE_M_FAST", fast ? "1" : "0");
         }
+        if (api->GetString(plugin, "RoundHistory", saved, sizeof(saved), "auto") &&
+            (_stricmp(saved, "true") == 0 || _stricmp(saved, "false") == 0))
+            plugin_set_env("D4R_ENGINE_ROUND_HISTORY", _stricmp(saved, "true") == 0 ? "1" : "0");
         // before the DLSS-G host loads, which reads them once
         for (const PluginFgSetting& setting : kPluginFgSettings)
             if (api->GetString(plugin, setting.key, saved, sizeof(saved), "auto"))

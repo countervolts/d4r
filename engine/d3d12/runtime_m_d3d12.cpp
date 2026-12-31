@@ -39,13 +39,13 @@ struct MDec0Params { int32_t size[2], tokW; uint32_t reset; float rndOffs[2], rn
 struct MPostParams {
     int32_t colOrigin[2], hiSize[2], rndSize[2]; float hi2rnd[2], rndOffs[2], invRnd[2], gain; uint32_t reset; float expo, expoPrev;
     int32_t mvSize[2]; float mvScale[2], mvOffs[2]; float sigma;
-    int32_t mvOrigin[2];                                // post_x64.hlsl and post_m64.hlsl only
+    int32_t mvOrigin[2]; uint32_t historyUp;            // post_x64.hlsl and post_m64.hlsl only
 };
 struct MDownParams { int32_t srcSize[2], outOrigin[2], colOrigin[2], colSize[2]; float out2rnd[2], rndOffs[2], expo; };
 struct MLayerParams { int32_t w, h, sx, sy; uint32_t o[72]; };
 struct MExposureParams { int32_t origin[2], size[2]; float invCount, scale, key; uint32_t flags, blocks, blocksX; int32_t sampleSize[2];
                          float gameScale = 1, invPre = 1; };
-static_assert(sizeof(MEnc0Params) == 168 && sizeof(MDec0Params) == 64 && sizeof(MPostParams) == 100 && sizeof(MDownParams) == 52 &&
+static_assert(sizeof(MEnc0Params) == 168 && sizeof(MDec0Params) == 64 && sizeof(MPostParams) == 104 && sizeof(MDownParams) == 52 &&
               sizeof(MLayerParams) == 304 && sizeof(MExposureParams) == 56, "the stages' parameter blocks");
 
 const std::vector<Binding> LayerB{R, R, R, R, R, UR, UR};
@@ -857,7 +857,8 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
     e.post = {{s.colorOrigin[0], s.colorOrigin[1]}, {int32_t(e.hw), int32_t(e.hh)}, {int32_t(rw), int32_t(rh)}, {sx, sy}, {s.jitter[0], s.jitter[1]},
               {1.f / float(e.maxRw), 1.f / float(e.maxRh)}, m.consts[4], (reset ? 1u : 0u) | (m.exact64 && m.halfF32 ? 2u : 0u), 1.f, 0.f,
               {display ? int32_t(e.ow) : 0, display ? int32_t(e.oh) : 0}, {display ? e.enc0.mvScale[0] : 1.f, display ? e.enc0.mvScale[1] : 1.f},
-              {display ? s.motionOffset[0] : 0.f, display ? s.motionOffset[1] : 0.f}, m.consts[2], {s.motionOrigin[0], s.motionOrigin[1]}};
+              {display ? s.motionOffset[0] : 0.f, display ? s.motionOffset[1] : 0.f}, m.consts[2], {s.motionOrigin[0], s.motionOrigin[1]},
+              s.roundHistory ? 0x1000u : 0u};
     e.down = {{int32_t(e.hw), int32_t(e.hh)}, {s.outputOrigin[0], s.outputOrigin[1]}, {s.colorOrigin[0], s.colorOrigin[1]}, {int32_t(rw), int32_t(rh)}, {float(rw) / float(sizes.evenW), float(rh) / float(sizes.evenH)},
               {s.jitter[0], s.jitter[1]}, 1.f};
     if (m.exact64) e.chooseRings();

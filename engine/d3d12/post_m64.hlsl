@@ -2,7 +2,8 @@
 // That file describes the method. Against it:
 //   - the driver truncates f32 to binary16 in casts: a texel's values get half a place first, and its weight is truncated
 //     before it is added to the weights' sum, so that sum and colours have the same weights. The history's store truncates
-//     as well, and must: so does the exact set's, and rounded to nearest the picture settles 0.7% brighter in 100 frames;
+//     as well, as the exact set's and NVIDIA's do, and a picture at rest gets darker. PostParams.historyUp ([DLSS] RoundHistory)
+//     rounds it (windows-m-tuning.md has the numbers);
 //   - PRESET_L is preset L's, as there;
 //   - the picture goes to a buffer (PostParams.hiSize.x words a row), as on Vulkan, where the exact set has an image.
 struct PostParams {
@@ -15,6 +16,7 @@ struct PostParams {
     float2 mvScale, mvOffs;
     float sigma;
     int2 mvOrigin;      // of the motion's rectangle in the game's texture
+    uint historyUp;     // added to the history's bits as it is stored: 0, or half a step of binary16 (0x1000), which rounds it
 };
 #ifndef DISPLAY_MV
 #define DISPLAY_MV 1
@@ -241,7 +243,7 @@ void main(uint3 group : SV_GroupID, uint li : SV_GroupIndex)
         const uint3 u = uint3(clamp(mad(pack(outB), PACK * top, 0.5), 0.0, top));
         [branch] if (insideX && pix.y < p.hiSize.y)
         {
-            histOut[pix] = float4(pack(outA), 0.0);
+            histOut[pix] = float4(asfloat(asuint(pack(outA)) + p.historyUp), 0.0);
             packedOut.Store(4u * uint(pix.y * p.hiSize.x + pix.x), u.r | (u.g << 11) | (u.b << 22));
             sum += outA;
         }

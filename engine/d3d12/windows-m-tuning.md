@@ -117,6 +117,40 @@ Against the pictures of an RTX 5070 Ti (DLSS 310.9.16) for two recorded Cyberpun
 | **exact** | **62.10** | **60.43** |
 | `Speed = fast` | 61.79 | 60.05 |
 
+## Rounding the stored history (2026-12-30)
+
+M and L keep their picture as binary16 for the next frame, and the store cuts it toward zero: AMD's driver does so, and an NVIDIA
+card too. Each frame loses a little that way and the next one builds on it, so a picture at rest gets darker.
+`[DLSS] RoundHistory = true` (`D4R_ENGINE_ROUND_HISTORY=1`, off by default) rounds instead: `PostParams.historyUp` adds half a step
+(0x1000) to the f32 before the store cuts it, in both sets for a 64-lane wave. It is read every frame, so the menu can switch it
+in the game. (K has no such loss; what the setting does there is in [windows-k-tuning.md](windows-k-tuning.md).)
+
+Brightness in Spider-Man 2 (DLSS 310.7.0, recorded, 1280x720 -> 2560x1440) against the game's own frames of the same moment, median of
+32x32 blocks in linear light: the end of a clip whose camera has stood still for two seconds, and frame 64 of a still scene.
+
+| | M, clip | L, clip | M, still | L, still |
+|---|---:|---:|---:|---:|
+| RTX 4060 Ti | -1.46% | -3.82% | -0.45% | -0.81% |
+| `Speed = fast` | -1.48% | -3.94% | -0.45% | -0.87% |
+| **with `RoundHistory`** | **-0.23%** | **-0.12%** | **-0.19%** | **-0.14%** |
+
+The harness's scene against the true picture (mean of the last 17 of 300 frames, `Speed = fast`; `exact` gains the same):
+
+| dB, off -> on | M | L |
+|---|---:|---:|
+| 1706x960 -> 2560x1440, still | 23.79 -> 24.26 | 24.38 -> 26.28 |
+| panning by 1,0 | 24.90 -> 25.26 | 22.42 -> 23.56 |
+| panning by 3,2 | 21.63 -> 21.75 | 19.68 -> 19.75 |
+| panning by 5,3 | 30.77 -> 31.20 | 29.93 -> 31.38 |
+| inverse, panning by 2,1 | 19.62 -> 19.73 | 18.72 -> 19.00 |
+| 1920x1080 -> 3840x2160, still | 21.53 -> 21.65 | 20.35 -> 20.46 |
+| 1280x720 -> 1920x1080, no automatic exposure, panning by 2,1 | 23.42 -> 23.57 | 23.01 -> 22.98 |
+| 1280x720 -> 2560x1440, LDR, panning by 2,1 | 20.55 -> 20.54 | 20.82 -> 20.82 |
+
+It leaves NVIDIA's picture for that: 240 frames of that clip are 53.5 -> 50.7 dB (M) and 54.6 -> 49.0 dB (L) from the RTX 4060 Ti's.
+GPU time stays (RX 9070 XT, `fast`, 1706x960 -> 2560x1440): M 1.609 -> 1.613 ms, L 2.514 -> 2.519 ms. Off, the output is
+byte-identical to the build before.
+
 ## First version (2026-10-23)
 
 2026-10-23, RX 9070 XT, AMD D3D12 driver 32.0.32015. Replay runner `d4r-m-d3d12` on the Linux handoff's

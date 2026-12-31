@@ -382,7 +382,10 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     const half2 hm = halves(hw.x), hd = half(1.0) + abs(hm);
     const half2 m = round16(float2(hm) * (1.0 / float2(hd))) * half(p.lutScale);
     const uint2 mi = uint2(clamp(float2(round(m)) + 8.0, 0.0, 15.0));
-    const uint fl = (lit > 0.8 ? 1024u : 0u) + ((sig < 0.25 && f343 < 0.25) ? 512u : 0u) + (p.alphaThr > f343 ? 256u : 0u);
+    // 256: the tables of a settled pixel. Its weight in the history is minAlpha, which the store cuts to just under alphaThr; rounded it
+    // would be alphaThr itself, and no pixel settled. 0x1000 (FrameFlagRoundHistory) leaves these tables out: they draw thin lines as dots
+    const bool settled = p.alphaThr > f343 && (p.flags & 0x1000u) == 0u;
+    const uint fl = (lit > 0.8 ? 1024u : 0u) + ((sig < 0.25 && f343 < 0.25) ? 512u : 0u) + (settled ? 256u : 0u);
     const uint4 le = lut_e[(((p.flags >> 8) & 15u) << 11) + fl + mi.x * 16u + mi.y];
     Kernel k;
     k.e0 = halves(le.x).x; k.e1 = halves(le.x).y; k.e2 = halves(le.y).x; k.slope = halves(le.y).y;

@@ -58,6 +58,33 @@ and refused 19; `Speed = fast` is 66 dB from it and refuses none.
 Tried without gain: FP8 weights, a rounding in one instruction, shorter activation functions, 64-lane groups for the
 reconstruction, packed bilinear colour.
 
+## Settled pixels and `[DLSS] RoundHistory` (2026-12-30)
+
+NVIDIA's reconstruction has filter tables of their own for a settled pixel, one whose weight in the history is below `alphaThr`. The
+smallest weight, `minAlpha`, is 0.02, and `alphaThr` is 0.02 in binary16: a pixel only settles because the store cuts its weight
+to the step below. After about 50 frames at rest, these tables draw thin lines and fine patterns as rows of dots, on an RTX 4060 Ti as
+well. `[DLSS] RoundHistory = true` (`D4R_ENGINE_ROUND_HISTORY=1`, off by default) leaves them out, as a rounded weight would
+(`FrameFlagRoundHistory`, `output_k64.hlsl`). The store itself stays NVIDIA's: rounding K's colours changes nothing that can be
+measured, and a rounded weight comes a frame late to the switch at 0.25 after a reset.
+
+The harness's scene against the true picture (mean of the last 17 of 300 frames, `Speed = fast`; `exact` gains the same):
+
+| dB, off -> on | whole picture | thin horizontal lines |
+|---|---:|---:|
+| 1706x960 -> 2560x1440, still | 28.69 -> 31.86 | 27.19 -> 34.11 |
+| panning by 1,0 | 29.70 -> 33.36 | 27.30 -> 34.46 |
+| panning by 3,2 | 21.35 -> 21.41 | 14.34 -> 14.40 |
+| panning by 5,3 | 37.48 -> 45.97 | 27.91 -> 36.52 |
+| inverse, panning by 2,1 | 30.60 -> 32.50 | 26.36 -> 28.33 |
+| 1280x720 -> 2560x1440, LDR, still | 24.00 -> 24.35 | 30.74 -> 37.86 |
+| 1280x720 -> 1920x1080, no automatic exposure, panning by 2,1 | 31.90 -> 33.70 | 28.71 -> 33.04 |
+| 1920x1080 -> 1920x1080, still | 25.98 -> 26.44 | 27.95 -> 27.26 |
+
+In Spider-Man 2 (recorded, 1280x720 -> 2560x1440) railings, slats and blinds lose their dots, and with them the picture 2 to 3% of its
+edge contrast. It moves away from an RTX 4060 Ti's: 66.4 -> 59.3 dB over 240 frames, 50.6 at the end, where the camera stands
+still. Nothing changes where the picture moves, and GPU time stays (RX 9070 XT, `fast`, 1706x960 -> 2560x1440: 0.812 ->
+0.813 ms). Off, the output is byte-identical to the build before.
+
 ## First version (2026-10-22)
 
 2026-10-22, RX 9070 XT. D3D12 is a native alternative to K's Vulkan kernels.
