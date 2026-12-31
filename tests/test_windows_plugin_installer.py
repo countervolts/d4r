@@ -665,8 +665,9 @@ class FrameGenerationTests(PluginCase):
                     def run(native):
                         if name == 'ps':
                             return self.keys(game, plugins, 'native' if native else 'fg')
+                        # on Linux the game's own DLSS-G is only used when asked for (d4r_asi_install.py own_dlssg)
                         result = subprocess.run([sys.executable, '-B', str(plugins / 'd4r/d4r_asi_install.py'), '--fg', str(plugins)],
-                                                capture_output=True, text=True)
+                                                capture_output=True, text=True, env={**os.environ, 'D4R_OWN_DLSSG': '1'})
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     if first:
                         run(False)
