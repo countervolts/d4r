@@ -270,6 +270,9 @@ What changed:
 - **Behind L's last layer** (`dec0_l`): only the 16 channels that the reconstruction's inputs are made of are converted and stored, and the picture's edge
   is one question a wave. 2% fewer cycles of the layer. L `fast` 1.503 -> 1.497, 2.316 -> 2.313, 3.324 -> 3.316; L exact 1.905 -> 1.898, 2.993 ->
   2.991, 4.208 -> 4.199.
+- **A shorter rounding in the exact sets** (`r16`, `w64.hlsli`): a number written into an instruction makes it four bytes longer, and every rounding to
+  binary16 had two of them. 8191 from a register takes a twelfth off the layers' code. A wave of the longest ones runs about 32 KB, which is what the
+  instruction cache holds. M exact 1.2631 -> 1.2626, 1.9487 -> 1.9465, 2.8211 -> 2.8190; L exact 1.898 -> 1.896, 2.990 -> 2.983, 4.202 -> 4.197.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,

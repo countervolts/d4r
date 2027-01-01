@@ -19,14 +19,16 @@ static uint lane, col, cb;
 static uint opaqueWord;      // 0, of which the driver knows no bit: a constant added to a sum with it stays the instruction's offset, not an OR
 static uint opaqueZero;      // 0 (the driver does not know): keeps it from unrolling the loops over heads and branches
 #if ROUNDED
-static float opaque8192, opaqueOne;      // 8192 and 1, the same way: r16, f32
+static float opaque8191, opaque8192, opaqueOne;      // 8191, 8192 and 1, the same way: r16, f32
+#else
+static const float opaque8191 = 8191.0;
 #endif
 void lanes(uint2 group)
 {
     opaqueZero = group.x >> 31;
     opaqueWord = group.x >> 16;
 #if ROUNDED
-    opaque8192 = asfloat(0x46000000u + opaqueZero); opaqueOne = asfloat(0x3F800000u + opaqueZero);
+    opaque8191 = asfloat(0x45FFF800u + opaqueZero); opaque8192 = asfloat(0x46000000u + opaqueZero); opaqueOne = asfloat(0x3F800000u + opaqueZero);
 #endif
     lane = WaveGetLaneIndex(); col = lane & 15u; cb = (((lane & 16u) >> 1) | ((lane & 32u) >> 3)) + opaqueWord;
 }
@@ -109,9 +111,10 @@ float columnSum(float4 v)
 // An f32 value to binary16's precision, in f32 and two instructions of one cycle each (a conversion there and back takes
 // three): v * 8191 rounds away the bits that the exact v * 8192 minus it then lacks. Right for every f32 mantissa, ties
 // included; for results below binary16's normal range it keeps too many bits, which no sum of FP8 products reaches (they
-// are multiples of 2^-18). The zero, which the driver does not know, keeps it from adding the two factors up.
-float4 r16(float4 v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
-float r16(float v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
+// are multiples of 2^-18). The zero, which the driver does not know, keeps it from adding the two factors up. (So it does not
+// know 8191 in the exact sets: as a literal it takes four bytes more each time, a twelfth of all the code of their layers)
+float4 r16(float4 v) { return mad(v, 8192.0, mad(v, -opaque8191, asfloat(opaqueZero))); }
+float r16(float v) { return mad(v, 8192.0, mad(v, -opaque8191, asfloat(opaqueZero))); }
 // An RTX card's tanh and exponential in binary16 cut the rest off, as this driver's conversion does
 float4 cut16(float4 v) { return float4(f16tof32(f32tof16(v.x)), f16tof32(f32tof16(v.y)), f16tof32(f32tof16(v.z)), f16tof32(f32tof16(v.w))); }
 // tanh.approx.f16: the argument itself up to 1 / 256, one from 8 on, the rest cut off. Right for every FP8 value and for half of it, which are
