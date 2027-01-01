@@ -135,7 +135,8 @@ GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by tur
   (`nearest_k.hlsli`). Where the two stages' roundings could lead to another texel, the input stage chooses again from the output stage's. This rare
   path stands at the shader's end: in the middle its mere code (2 KB) cost 3 to 6 us, although it hardly ever runs. The package's marker is D4RCBV10: an
   older DLL refuses such a package, this one still runs the older ones. More gain at small ratios (2560x1440 -> 2560x1440 0.922 -> 0.904, -> 4K 1.683 -> 1.662).
-- **The output stage is at the memory's limit** now: 182 MB a frame at 1706x960 -> 2560x1440, 262 us at the bus's theoretical 696 GB/s, 272 measured.
+- **The output stage moves much memory:** 182 MB a frame at 1706x960 -> 2560x1440 before the card's own compression, 262 us at the bus's theoretical 696
+  GB/s, 272 measured.
 
 The steps since then, GPU ms in the sizes of the table, at AMD's default settings and with the game's images compressed as a game's are:
 - **The `fast` set's outer layers** in 5 to 10% fewer cycles a wave. An address is the lane's own part, one product of 24-bit factors, plus one that the
@@ -152,13 +153,25 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
 - **The exposure** (`exposure_sum.hlsli`, M's and L's too) asks for a lane's sixteen texels at once: each stood in a branch of its own and waited for the one
   before. And 8 KB of shared memory that only the last workgroup used kept half of the others waiting; that one now reads the sums into
   registers. The stage takes 12 instead of 16 us, 17 instead of 22 and 24 instead of 29: 0.1 to 0.3% of the frame.
+- **The output stage** waits for memory longer than it computes. What no earlier read decides (the group's texels, the network's outputs, a pixel's own motion)
+  is asked for first, the histories before the tile's barrier, and the work that needs none of them is done meanwhile. A texel that plays another part on
+  each side of a branch is copied where the sides join, and the wave waits for it there: the parts are told apart behind the wait. The ways that few waves
+  take (the picture's edge, a very bright history) read and compute their inputs again, instead of every wave keeping them: 57 registers instead of 84. And a
+  wave whose pixels all begin at a texel's first stored value, or all at its second one, moves no columns. 1214 cycles a wave instead of 1436.
+  The registers would allow six groups a compute unit, where there were four, but six wait for the memory and for each other: 2 KB of shared memory
+  that nobody uses keep them at five (the stage at 1440p and 4K with a cold cache: 241 and 520 us with six, 236 and 510 with five, 239 and 536 with four,
+  264 and 599 with three).
+  The stage takes 248 instead of 285 us, 252 instead of 294 and 556 instead of 637. `fast` 0.730 -> 0.696, 0.753 -> 0.716, 1.546 -> 1.469;
+  exact 0.922 -> 0.892, 0.946 -> 0.912, 1.957 -> 1.891.
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
 a copy that takes 80.5 as it is); a branch around the third tap in every row; the taps chosen in binary16; the hand-over with four bits for every
 pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bookkeeping by the wave (99% of the waves need it); more heads or
 branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame); `enc3` and `dec3` of the `fast` set in several dispatches too
-(-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K); `enc2` and `dec2` of the exact one (+1.1 to +1.6%).
+(-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K); `enc2` and `dec2` of the exact one (+1.1 to +1.6%); in the output stage the luma history stored in whole
+blocks of 8 x 8 texels, which the card compresses by (+0.1 to +0.3%), and a way of its own for waves whose kernels take one texel alone (nothing); the last
+layer and the output stage by turns, band by band (0 to +3%).
 
 ## First version (2026-10-22)
 
