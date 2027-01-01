@@ -9,7 +9,7 @@ D4R_SAMPLER(gameExposure, t6, s6)
 
 float sampleValue(float3 c, Params p) {
     const float luma = MUL(p.scale, mad(c.b, 0.25, mad(c.r, 0.25, 0.5 * c.g)));
-    return luma > 0.0 && !isinf(luma) ? MUL(MUL(log2(luma + 1e-6), asfloat(0x3F317218u)), p.invCount) : 0.0;
+    return select(and(luma > 0.0, !isinf(luma)), MUL(MUL(log2(luma + 1e-6), asfloat(0x3F317218u)), p.invCount), 0.0);
 }
 
 [WaveSize(32)] [numthreads(64, 1, 1)]

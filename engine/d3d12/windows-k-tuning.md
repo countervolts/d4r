@@ -149,6 +149,9 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   0.764 -> 0.730, 0.789 -> 0.755, 1.585 -> 1.534 (the barriers alone are 1% of the frame, the groups' order 0.1 to 0.3%).
 - **The exact set's five middle layers** the same way: `enc3` and `dec3` in several dispatches too, the patch expansion in one of its own, and 4 to 10 waves
   instead of two for the projection and the MLP of 16 tokens. 0.940 -> 0.921, 0.964 -> 0.946, 1.972 -> 1.957.
+- **The exposure** (`exposure_sum.hlsli`, M's and L's too) asks for a lane's sixteen texels at once: each stood in a branch of its own and waited for the one
+  before. And 8 KB of shared memory that only the last workgroup used kept half of the others waiting; that one now reads the sums into
+  registers. The stage takes 12 instead of 16 us, 17 instead of 22 and 24 instead of 29: 0.1 to 0.3% of the frame.
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for

@@ -252,6 +252,7 @@ What changed:
   front of both roundings (the same result for all 65,536 scores). GPU ms at AMD's default settings, in the sizes of the table: M `fast`
   1.036 -> 1.028, 1.533 -> 1.521, 2.283 -> 2.266; M exact 1.309 -> 1.300, 2.008 -> 1.980, 2.902 -> 2.871; L `fast` 1.544 -> 1.527, 2.377 -> 2.344,
   3.388 -> 3.354; L exact 1.957 -> 1.919, 3.075 -> 3.015, 4.322 -> 4.245.
+- **The exposure** as K's (`windows-k-tuning.md`): 4 us less, 0.1 to 0.2% of the frame at 1440p.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
