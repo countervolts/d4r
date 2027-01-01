@@ -257,6 +257,9 @@ What changed:
   farthest of 3 x 3 pixels is one number through the eight comparisons, and the features are mirrored, replaced and limited pixel by pixel only
   where one test of the wave finds a block at the picture's edge, a position outside of the previous picture or a value beyond FP8's range. GPU ms
   as above: M `fast` 1.018 -> 1.010, 1.503 -> 1.495, 2.252 -> 2.242; L `fast` 1.508 -> 1.507, 2.335 -> 2.328, 3.328 -> 3.318.
+- **The `fast` expansion** in a quarter fewer cycles: addresses, limits and the picture's edge as in the layers, and a pixel's words in shared memory
+  at a multiple of its lane. Its tanh (`tanhCut`) has no comparisons: one formula with two limits gives the same bits for every FP8 value and for
+  half of it, which are all that reach it. M `fast` 1.015 -> 1.011, 1.504 -> 1.498, 2.258 -> 2.255.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,

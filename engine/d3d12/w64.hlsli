@@ -122,6 +122,13 @@ uint2 tanh16(float4 v)
     return uint2(f32tof16(t.x) | (f32tof16(t.y) << 16), f32tof16(t.z) | (f32tof16(t.w) << 16))
          | uint2((asuint(v.x) >> 31 << 15) | (asuint(v.y) >> 31 << 31), (asuint(v.z) >> 31 << 15) | (asuint(v.w) >> 31 << 31));
 }
+// The same in f32, without compares. Of these arguments' magnitudes 7.5 and 8 lie on the two sides of 8: a line between them, limited to one,
+// is above the formula or cut to the same value at the first and one at the second
+float4 tanhCut(float4 v)
+{
+    const float4 a = abs(v), t = max(min(mad(1.0 / (exp2(a * 2.88539) + 1.0), -2.000004, 1.000002), saturate(mad(a, 0.0001220703125, 0.999053955078125))), min(a, 0.00390625));
+    return asfloat((asuint(t) & 0x7FFFE000u) | (asuint(v) & ~0x7FFFE000u));
+}
 
 half2 halves(uint w) { return asfloat16(uint16_t2(uint16_t(w & 0xffffu), uint16_t(w >> 16))); }
 
