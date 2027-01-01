@@ -260,6 +260,10 @@ What changed:
 - **The `fast` expansion** in a quarter fewer cycles: addresses, limits and the picture's edge as in the layers, and a pixel's words in shared memory
   at a multiple of its lane. Its tanh (`tanhCut`) has no comparisons: one formula with two limits gives the same bits for every FP8 value and for
   half of it, which are all that reach it. M `fast` 1.015 -> 1.011, 1.504 -> 1.498, 2.258 -> 2.255.
+- **The exact input stage** in a fifth fewer cycles, in the same way (1100 instead of 1381 for M; L's first layer has it too). NVIDIA's dither adds
+  the noise to a value's binary16 form and cuts that to FP8's three bits: one sum in f32 gives the same bits for every value and every noise,
+  where the conversions there and back took six instructions' time a pair. M exact 1.281 -> 1.266, 1.972 -> 1.952, 2.853 -> 2.840; L exact 1.909
+  -> 1.905, 3.005 -> 2.999, 4.223 -> 4.211.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,

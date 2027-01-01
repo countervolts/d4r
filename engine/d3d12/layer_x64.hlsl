@@ -51,6 +51,7 @@
 #undef w32
 #undef SM
 #undef main
+#undef HOLD_IN
 #else
 #include "w64.hlsli"
 #endif
@@ -207,9 +208,8 @@ void main(uint3 group : SV_GroupID)
     // embedding: 32 values, 32 hidden ones that are not negative, the block's input
     {
         p = params.Load<InputParams>(0u);
-        const uint px = lane & 7u, py = lane >> 3;
         uint o[5];
-        gather(8 * int2(group.xy) - p.shift + int2(px, py), py, o);
+        gather(8 * int2(group.xy) - p.shift, o);
         FOR(i, 5) FE[lane * 5u + i] = o[i];
     }
     WAVE_SYNC
