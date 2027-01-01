@@ -51,7 +51,8 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         uint fb[4][3];
         float4 X[4][MT];
-        FOR(wv, 4) FOR(kt, 3) fb[wv][kt] = SM[(16u * wv + col) * 12u + cb / 4u + 4u * kt];
+        const uint fat = (RW + opaqueWord) / 4u;
+        FOR(wv, 4) FOR(kt, 3) fb[wv][kt] = SM[fat + 256u * kt + 64u * wv];
         FOR(m, MT) { const float4 b = bias(W_EBU_F + 64u * m); FOR(wv, 4) X[wv][m] = b; }
         FOR(br, 2) {
             uint4 wd[2];
@@ -184,6 +185,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint wh[MT];
     FOR(kt, MT) wh[kt] = TA(RW, W_WH, C, 0u, kt);
     const float4 bh = bias(W_BH_F);
+    const uint hat = inter(col) + opaqueWord;
     win_find(x0, y0, ex, ey);           // (not needed earlier, and it keeps eight registers)
 #endif
     FOR(wv, 4) {
@@ -196,9 +198,8 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             if (win_in[wv]) FOR(m, MT) arena.Store(o + 16u * m, w[m]);
         }
 #if KIND == 4
-        float4 hv = r16(k32(bh, wh[0], w[0], wh[1], w[1]));
-        hv = asfloat(asuint(hv) | opaqueZero);
-        if (lane < 16u) HD[inter(16u * wv + col)] = hv;
+        const float4 hv = k32(bh, wh[0], w[0], wh[1], w[1]);
+        if (lane < 16u) HD[hat + 8u * (wv & 1u) + 32u * (wv >> 1)] = hv;
 #endif
     }
 #if KIND == 4
