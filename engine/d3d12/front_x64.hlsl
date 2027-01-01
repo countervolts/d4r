@@ -218,7 +218,7 @@ ByteAddressBuffer w8 : register(t8);            // [5][4] tiles, four side by si
 ByteAddressBuffer w32 : register(t9);           // the bias, 16 equal rows of 80
 Texture2D<float4> colorTex : register(t10);
 ByteAddressBuffer postParams : register(t11);   // the reconstruction's: the colour's origin and exposure
-groupshared uint SM[16 * 20];                   // the expansion's values, FP8
+groupshared uint SM[64 * 5];                    // the expansion's values, FP8
 
 float4 sigmoid(float4 v) { return 1.0 / (exp2(v * -1.442695) + 1.0); }
 // a value as an RTX card's 8-bit image keeps it
@@ -231,7 +231,6 @@ void main(uint3 group : SV_GroupID)
 #if ROWS_FLOW
     group.y += turn.row;
 #endif
-    const uint px = lane & 7u, py = lane >> 3, slot = (((py >> 1) * 4u + (px >> 1)) * 4u + (py & 1u) * 2u + (px & 1u)) * 5u;
     const ExpandParams p = params.Load<ExpandParams>(0u);
     const PostHead q = postParams.Load<PostHead>(0u);
 #if ROWS_FLOW
@@ -244,18 +243,21 @@ void main(uint3 group : SV_GroupID)
         DeviceMemoryBarrierWithGroupSync();
     }
 #endif
-    const int2 at = 8 * int2(group.xy) + int2(px, py);
+    const int2 corner = 8 * int2(group.xy), at = corner + int2(lane & 7u, lane >> 3);
+    const bool whole = all(corner + 8 <= p.size);       // no pixel of the block lies beyond the picture's edge
     // everything the wave reads, asked for at once: the driver would wait for each load where it is used
     uint b[4];
     uint4 wt[5];
     float4 bias[5];
     {
-        const uint2 t = 4u * group.xy + uint2(col & 3u, col >> 2);
-        const uint from = (t.y * uint(p.tokW) + t.x) * 64u + cb;
+        // the lane's part of its token's address, a product of 24 bits, and the group's, which all lanes share
+        const uint from = ((lane & 12u) * ((uint(p.tokW) << 4) & 0xffffffu) + (64u * (lane & 3u) + cb)) + 256u * (group.y * uint(p.tokW) + group.x);
         FOR(k, 4) b[k] = tokens.Load(from + 16u * k);
         FOR(n, 5) { bias[n] = asfloat(w32.Load4(64u * n + 4u * cb)); wt[n] = w8.Load4(RW4 + 1024u * n); }
     }
-    const float3 colour = colorTex.Load(int3(q.colOrigin + min(at, p.size - 1), 0)).rgb;
+    int2 lit = at;
+    [branch] if (!whole) lit = min(at, p.size - 1);
+    const float3 colour = colorTex.Load(int3(q.colOrigin + lit, 0)).rgb;
     const float2 motion = motionTex.Load(int3(at, 0)).xy;
     [branch] if (opaqueZero != 0u)
     {
@@ -264,49 +266,69 @@ void main(uint3 group : SV_GroupID)
         FOR(k, 4) keep ^= b[k];
         texels.Store2(0u, uint2(keep, asuint(colour.x + colour.y + colour.z + motion.x + motion.y)));
     }
+    uint v[5];
+    float squares = 0.0;
     FOR(n, 5)
     {
         float4 y = bias[n];
         FOR(k, 2) y = r16(k32(y, wt[n][2u * k], b[2u * k], wt[n][2u * k + 1u], b[2u * k + 1u]));
-        SM[col * 20u + (4u * n + cb / 4u)] = q8sat(y);
+        v[n] = q8(y);
+        FOR(i, 4) squares = mad(y[i], y[i], squares);
+    }
+    // (FP8 ends at 448, and a limit takes two instructions' time a value: the sum of the squares shows that none needs it)
+    [branch] if (WaveActiveAnyTrue(!(squares <= 448.0 * 448.0))) FOR(n1, 5) v[n1] = limited(v[n1]);
+    // A pixel's five words lie at 20 bytes times its lane. Of a token's twenty the first ten belong to the pixels of two lanes side by side,
+    // the others to those a row of eight lanes further, 120 bytes more: a lane's third word lies on either side
+    {
+        const uint high = (lane & 16u) >> 1, word = high | ((lane & 32u) >> 3), to = (lane & 12u) * 80u + ((lane & 3u) * 40u + word), mid = high * 15u + to;
+        SM[to >> 2] = v[0]; SM[(to >> 2) + 4u] = v[1]; SM[(mid >> 2) + 8u] = v[2]; SM[(to >> 2) + 42u] = v[3]; SM[(to >> 2) + 46u] = v[4];
     }
     WAVE_SYNC
-    float4 v[5];
-    { FOR(k, 5) v[k] = e4(SM[slot + k]); }
+    float4 x[5];
+    { const uint from = mul24(lane, 20u); FOR(k, 5) x[k] = e4(SM[(from >> 2) + k]); }
     // values: 0, 1, 10 gates; 2..5 feature; 6..9 its blend; 11..13 mix; 14, 15, 16 covariance
-    const uint2 s0 = h4(sigmoid(float4(v[0].xy, v[2].z, v[3].z))), s1 = h4(float4(sigmoid(v[3].wwww).x, 0.0, 0.0, 0.0));
-    const float4 sg = f32(s0);
-    const float sd = f32(s1).x;
-    const float3 gates = code8(sg.xyz);
-    const float3 m = float3(v[2].w, v[3].xy), ex = exp2(ADD(m, -max(max(m.x, m.y), m.z)) * 1.442695);
+    const float3 gates = code8(r16(sigmoid(float4(x[0].xy, x[2].z, 0.0))).xyz);
+    const float3 m = float3(x[2].w, x[3].xy), ex = exp2(ADD(m, -max(max(m.x, m.y), m.z)) * 1.442695);
     const float3 mix = code8(ex * (1.0 / ADD(ex.z, ADD(ex.x, ex.y))));
-    // the texel's extent: its variances, and their covariance by a tanh
-    const float dx = MUL(sg.w, p.sigma), dy = MUL(sd, p.sigma), r = MUL(v[4].x, p.rho), r2 = MUL(r, r), ra = abs(r);
-    const float far = ra >= 9.0109138 ? 1.0 : mad(1.0 / (exp2(ra * 2.88539) + 1.0), -2.0, 1.0);
+    // the texel's extent: its variances, and their covariance by a tanh. Beyond 9.0109138 that is one: a line which gets there above it
+    const uint s = h4(float4(sigmoid(x[3].zwzw).xy, 0.0, 0.0)).x;
+    const float dx = MUL(f16tof32(s), p.sigma), dy = MUL(f16tof32(s >> 16), p.sigma), r = MUL(x[4].x, p.rho), r2 = MUL(r, r), ra = abs(r);
+    const float far = max(mad(1.0 / (exp2(ra * 2.88539) + 1.0), -2.0, 1.0), saturate(ra - asfloat(0x41002cb4u)));
     const float near = mad(mad(mad(mad(mad(0.01573968306183815, r2, -0.05230396240949631), r2, 0.13315297663211823), r2, -0.33332768082618713), r2, 0.0), r, r);
-    const float corr = ra >= 0.6 ? (r < 0.0 ? -far : far) : near;
+    const float corr = select(ra >= 0.6, asfloat((asuint(far) & 0x7fffffffu) | (asuint(r) & 0x80000000u)), near);
     // rounded to f32 (the limit keeps the two roundings apart), then truncated as the image that NVIDIA keeps them in does
-    const uint2 cov = pack16(min(float4(dx * dx, dy * dy, MUL(dx, dy) * corr, 0.0), opaque8192));
-    // the texel's colour, range-compressed
+    const float3 cov = min(float3(dx * dx, dy * dy, MUL(dx, dy) * corr), opaque8192);
+    const uint cov2 = f32tof16(cov.x) | (f32tof16(cov.y) << 16);
+    // the texel's colour; the recurrent feature's place in the previous picture, and its history there
 #if LDR
     const float e1 = 1.0;
 #else
     const float e1 = q.expo == 0.0 ? 1.0 : q.expo;
 #endif
-    const float3 c = MUL(colour, e1), l = compress(select(isnan(c), 0.0, min(c, COLOUR_MOST)));
-    const uint2 ta = h4(float4(l, mix.x)), tb = h4(float4(mix.yz, gates.xy)), e = h4(float4(f32(cov).xyz * float3(-0.721325, -0.721325, -1.44265), gates.z));
-    const uint2 tc = uint2((e.x >> 16) | (e.y & 0xffff0000u), (e.y & 0xffffu) | (e.x << 16));
-    // the recurrent feature: the new value and its reprojected history, NVIDIA's four operations in binary16
+    const float3 raw = MUL(colour, e1);
+    float3 c = min(raw, COLOUR_MOST);
     const float2 f = mad(float2(at) + 0.5 - p.rndOffs, p.rnd2hi, motion), size = float2(p.size);
     float4 hist = featTex.SampleLevel(featSampler, place21(MUL(MUL(mad(f, p.rcpHi, MUL(p.histOffs, p.rcpSize)), size), p.renderInv)), 0.0);
-    if (p.reset != 0u || f.x < 0.0 || f.y < 0.0 || f.x > p.hiSize.x || f.y > p.hiSize.y) hist = 0.0;
-    const uint2 now = tanh16(float4(v[0].zw, v[1].xy)), one = TWICE(0x3C00u), half = TWICE(0x3800u);
-    const uint2 gate = add16(mulr16(tanh16(0.5 * float4(v[1].zw, v[2].xy)), half), half);
-    const float4 feature = SNORM8(f32(add16(mul16(sub16(one, gate), h4(hist)), mulr16(gate, now))));      // (the sum takes the first product unrounded)
-    [branch] if (at.x < p.size.x && at.y < p.size.y)
+    // Usually that place lies inside and the colour is a number: one test of the wave
+    const float beyond = max(max(f.x - p.hiSize.x, f.y - p.hiSize.y), -min(f.x, f.y));
+    [branch] if (or(p.reset != 0u, WaveActiveAnyTrue(!(mad(raw.x + raw.y + raw.z, asfloat(opaqueZero), beyond) <= 0.0))))
     {
-        const uint i = texelAt(at, p.size.x);
-        texels.Store4(16u * i, uint4(ta, tb)); texels.Store2(texelsC(p.size) + 8u * i, tc);
+        c = select(isnan(raw), 0.0, c);
+        if (p.reset != 0u || f.x < 0.0 || f.y < 0.0 || f.x > p.hiSize.x || f.y > p.hiSize.y) hist = 0.0;
+    }
+    // the texel in binary16: the colour range-compressed, the weights, the gates, the exponent's factors
+    const float3 l = compress(c), k = float3(unhalf(cov2), f16tof32(f32tof16(cov.z))) * float3(-0.721325, -0.721325, -1.44265);
+    const uint2 ta = h4(float4(l, mix.x)), tb = h4(float4(mix.yz, gates.xy)), tc = h4(float4(k.y, gates.z, k.z, k.x));
+    // the feature: the new value and its reprojected history, NVIDIA's four operations in binary16
+    const uint2 now = pack16(tanhCut(float4(x[0].zw, x[1].xy))), one = TWICE(0x3C00u), half = TWICE(0x3800u);
+    const uint2 gate = add16(mul16(pack16(tanhCut(0.5 * float4(x[1].zw, x[2].xy))), half), half);
+    const uint2 sum = add16(mul16(sub16(one, gate), h4(hist)), mulr16(gate, now));      // (the sum takes the first product unrounded)
+    const float4 feature = trunc(float4(unhalf(sum.x), unhalf(sum.y)) * 2048.0) * (0.99999904632568359375 / 2048.0);      // (SNORM8)
+    {
+        // 16 bytes times texelAt's number: the lane's part, a product of 24 bits, and the block's
+        const uint i = ((lane & 56u) * ((uint(p.size.x) << 1) & 0xffffffu) + 16u * (lane & 7u)) + 16u * texelAt(corner, p.size.x), iC = (i >> 1) + texelsC(p.size);
+        [branch] if (whole) { texels.Store4(i, uint4(ta, tb)); texels.Store2(iC, tc); }
+        else if (at.x < p.size.x && at.y < p.size.y) { texels.Store4(i, uint4(ta, tb)); texels.Store2(iC, tc); }
     }
     featOut[at] = feature;      // (past a picture smaller than the image too, where a later, larger one's history may be)
 #if ROWS_FLOW

@@ -190,7 +190,7 @@ What still came from a fit or from this card, measured against an RTX 5070 Ti's 
   rounded double is another value there. With the softmax 0.5% (M) and 0.3% (L) less time, and steadier long runs.
 - **Filtered reads of 16-bit float images** (history, motion) give binary16 on an RTX card. A `Texture2D<float16_t4>` does the same here for free.
 - **Merged multiply-adds** (exact): the reconstruction's Gaussian and the features' blend take one product of each sum unrounded.
-- **tanh** in binary16 (`w64.hlsli tanh16`): the argument itself below 1 / 256, 1 from 8 on, cut and not rounded. Right for all FP8 values and
+- **tanh** in binary16 (`w64.hlsli tanhCut`): the argument itself below 1 / 256, 1 from 8 on, cut and not rounded. Right for all FP8 values and
   their halves, which are all that comes there: a table would give the same.
 - **Writes into 8-bit and 10-bit images** and **filtered reads** have the card's rounding (`rtx_texture.hlsli`), and so has the game's
   output if it is of 8 or 10 bits: one code less than before in 1.5% of the values.
@@ -264,6 +264,9 @@ What changed:
   the noise to a value's binary16 form and cuts that to FP8's three bits: one sum in f32 gives the same bits for every value and every noise,
   where the conversions there and back took six instructions' time a pair. M exact 1.281 -> 1.266, 1.972 -> 1.952, 2.853 -> 2.840; L exact 1.909
   -> 1.905, 3.005 -> 2.999, 4.223 -> 4.211.
+- **The exact expansion** in a fifth fewer cycles (751 instead of 923) in the same way; its tanh is `tanhCut` too. Little of that is left in
+  the frame, for the stage waits for memory: it stores 24 bytes a pixel in a buffer that the card does not compress. M exact 1.2586 -> 1.2575,
+  1.9405 -> 1.9389, 2.8164 -> 2.8122.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,

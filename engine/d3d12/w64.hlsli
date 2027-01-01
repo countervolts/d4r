@@ -114,16 +114,9 @@ float4 r16(float4 v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero)
 float r16(float v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
 // An RTX card's tanh and exponential in binary16 cut the rest off, as this driver's conversion does
 float4 cut16(float4 v) { return float4(f16tof32(f32tof16(v.x)), f16tof32(f32tof16(v.y)), f16tof32(f32tof16(v.z)), f16tof32(f32tof16(v.w))); }
-// tanh.approx.f16 in two words: the argument itself up to 1 / 256, one from 8 on. Right for every FP8 value and for half of it, which
-// are all that preset M's head has (99.3% of all others, the rest a last place off)
-uint2 tanh16(float4 v)
-{
-    const float4 a = abs(v), t = select(a >= 8.0, 1.0, select(a <= 0.00390625, a, min(mad(1.0 / (exp2(a * 2.88539) + 1.0), -2.000004, 1.000002), 0.9998)));
-    return uint2(f32tof16(t.x) | (f32tof16(t.y) << 16), f32tof16(t.z) | (f32tof16(t.w) << 16))
-         | uint2((asuint(v.x) >> 31 << 15) | (asuint(v.y) >> 31 << 31), (asuint(v.z) >> 31 << 15) | (asuint(v.w) >> 31 << 31));
-}
-// The same in f32, without compares. Of these arguments' magnitudes 7.5 and 8 lie on the two sides of 8: a line between them, limited to one,
-// is above the formula or cut to the same value at the first and one at the second
+// tanh.approx.f16: the argument itself up to 1 / 256, one from 8 on, the rest cut off. Right for every FP8 value and for half of it, which are
+// all that preset M's head has. Of their magnitudes 7.5 and 8 lie on the two sides of 8: a line between them, limited to one, is above the
+// formula or cut to the same value at the first and one at the second
 float4 tanhCut(float4 v)
 {
     const float4 a = abs(v), t = max(min(mad(1.0 / (exp2(a * 2.88539) + 1.0), -2.000004, 1.000002), saturate(mad(a, 0.0001220703125, 0.999053955078125))), min(a, 0.00390625));
