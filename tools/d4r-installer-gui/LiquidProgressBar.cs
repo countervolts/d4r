@@ -64,19 +64,22 @@ public sealed class LiquidProgressBar : FrameworkElement
     private bool _subscribed;
 
     private static readonly Color NvidiaGreen = Color.FromRgb(0x76, 0xB9, 0x00);
-    private static readonly Color MidChartreuse = Color.FromRgb(0x9E, 0xB8, 0x00);
-    private static readonly Color MidAmber = Color.FromRgb(0xDE, 0x6E, 0x0A);
+    private static readonly Color MidChartreuse = Color.FromRgb(0x9C, 0xBD, 0x0E);
+    private static readonly Color MidAmber = Color.FromRgb(0xE0, 0x82, 0x16);
     private static readonly Color WarmAccent = Color.FromRgb(0xE8, 0xA8, 0x38);
     private static readonly Color RadeonRed = Color.FromRgb(0xED, 0x1C, 0x24);
 
-    private static readonly SolidColorBrush TrackBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x23, 0x1C, 0x1C)));
-    private static readonly Pen TrackBorderPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(0xE6, 0x38, 0x2C, 0x2C))), 1.0));
+    private static readonly SolidColorBrush TrackBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x1B, 0x15, 0x15)));
+    private static readonly Pen TrackInnerShadowPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(0x66, 0x00, 0x00, 0x00))), 1.0));
+    private static readonly Pen TrackBorderPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(0xF0, 0x42, 0x35, 0x35))), 1.0));
+    private static readonly Pen CrestPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(0x95, 0xFF, 0xFF, 0xFF))), 1.0));
     private static readonly SolidColorBrush ErrorBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFF, 0x4D, 0x4F)));
 
     public LiquidProgressBar()
     {
-        Height = 16;
-        SnapsToDevicePixels = false;
+        Height = 14;
+        SnapsToDevicePixels = true;
+        UseLayoutRounding = true;
         Unloaded += (_, _) => SetSubscription(false);
         Loaded += (_, _) => UpdateSubscription();
     }
@@ -126,39 +129,43 @@ public sealed class LiquidProgressBar : FrameworkElement
 
         double r = h * 0.5;
         var trackRect = new Rect(0.5, 0.5, w - 1, h - 1);
-        var trackClip = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
+        var trackClip = new RectangleGeometry(new Rect(1, 1, Math.Max(0, w - 2), Math.Max(0, h - 2)), Math.Max(0, r - 1), Math.Max(0, r - 1));
 
-        // Track background
+        // Crisp recessed track background
         dc.DrawRoundedRectangle(TrackBrush, null, trackRect, r, r);
+
+        dc.PushClip(trackClip);
+
+        // Subtle recessed top edge inside track
+        dc.DrawLine(TrackInnerShadowPen, new Point(r, 1.0), new Point(w - r, 1.0));
 
         double progress = Math.Clamp(Value / 100.0, 0.0, 1.0);
         if (progress > 0.002)
         {
-            double fillW = Math.Max(h * 0.8, progress * w);
+            double fillW = Math.Max(h * 0.65, progress * (w - 2));
             bool animateWave = IsActive && !ReducedMotion && progress > 0.01 && progress < 0.996;
 
-            dc.PushClip(trackClip);
-
-            // Soft leading-edge radial glow inside track
+            // Tight leading-edge tint (refined, never muddy)
             if (!IsError)
             {
                 Color edgeColor = InterpolateBrandColor(progress);
+                double edgeX = Math.Min(w, fillW + 1);
                 var glowBrush = new RadialGradientBrush(
-                    Color.FromArgb(0x55, edgeColor.R, edgeColor.G, edgeColor.B),
+                    Color.FromArgb(0x2E, edgeColor.R, edgeColor.G, edgeColor.B),
                     Color.FromArgb(0x00, edgeColor.R, edgeColor.G, edgeColor.B))
                 {
-                    Center = new Point(Math.Min(w, fillW) / w, 0.5),
-                    GradientOrigin = new Point(Math.Min(w, fillW) / w, 0.5),
-                    RadiusX = 0.14,
-                    RadiusY = 1.6
+                    Center = new Point(edgeX / w, 0.5),
+                    GradientOrigin = new Point(edgeX / w, 0.5),
+                    RadiusX = 0.075,
+                    RadiusY = 1.1
                 };
                 dc.DrawRectangle(glowBrush, null, new Rect(0, 0, w, h));
             }
 
-            // Build fill geometry (rounded on left, calm dual-sine vertical wave along leading edge when active)
+            // Build crisp fill geometry
             Geometry fillGeom = animateWave
-                ? BuildWaveFillGeometry(fillW, h, _phase)
-                : new RectangleGeometry(new Rect(0, 0, fillW, h), progress >= 0.998 ? r : r * 0.65, r * 0.65);
+                ? BuildWaveFillGeometry(fillW + 1, h, _phase)
+                : new RectangleGeometry(new Rect(1, 1, fillW, Math.Max(0, h - 2)), progress >= 0.998 ? r - 1 : r * 0.45, r * 0.45);
 
             Brush fillBrush;
             if (IsError)
@@ -177,13 +184,12 @@ public sealed class LiquidProgressBar : FrameworkElement
             }
             else
             {
-                // Direct vibrant gradient: NVIDIA Green -> warm amber -> Radeon Red (no white band)
                 fillBrush = new LinearGradientBrush(new GradientStopCollection
                 {
                     new(NvidiaGreen, 0.0),
-                    new(MidChartreuse, 0.34),
-                    new(MidAmber, 0.56),
-                    new(Color.FromRgb(0xED, 0x38, 0x1C), 0.78),
+                    new(MidChartreuse, 0.32),
+                    new(MidAmber, 0.55),
+                    new(Color.FromRgb(0xED, 0x3A, 0x1E), 0.78),
                     new(RadeonRed, 1.0)
                 }, new Point(0, 0), new Point(w, 0))
                 { MappingMode = BrushMappingMode.Absolute };
@@ -191,39 +197,37 @@ public sealed class LiquidProgressBar : FrameworkElement
 
             dc.DrawGeometry(fillBrush, null, fillGeom);
 
-            // Soft translucent caustic sheen drifting smoothly inside the liquid fill
             dc.PushClip(fillGeom);
+            // Tight, clean sheen pass
             if (!ReducedMotion && (IsActive || progress >= 0.999))
             {
-                double shimmerOffset = IsActive ? ((_phase * 0.16) % 1.4) - 0.2 : 0.65;
+                double shimmerOffset = IsActive ? ((_phase * 0.14) % 1.35) - 0.18 : 0.72;
                 var sheen = new LinearGradientBrush(new GradientStopCollection
                 {
                     new(Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 0.0),
-                    new(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF), 0.5),
+                    new(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF), 0.5),
                     new(Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 1.0)
-                }, new Point(shimmerOffset - 0.18, 0), new Point(shimmerOffset + 0.18, 1));
-                dc.DrawRectangle(sheen, null, new Rect(0, 0, Math.Min(w, fillW + 6), h));
+                }, new Point(shimmerOffset - 0.12, 0), new Point(shimmerOffset + 0.12, 1));
+                dc.DrawRectangle(sheen, null, new Rect(0, 0, Math.Min(w, fillW + 4), h));
             }
 
-            // Subtle upper meniscus highlight (glass tube feel)
+            // Crisp upper specular band
             var topHighlight = new LinearGradientBrush(
-                Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF),
+                Color.FromArgb(0x32, 0xFF, 0xFF, 0xFF),
                 Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF),
                 new Point(0, 0), new Point(0, 1));
-            dc.DrawRectangle(topHighlight, null, new Rect(0, 0, Math.Min(w, fillW + 6), h * 0.45));
+            dc.DrawRectangle(topHighlight, null, new Rect(1, 1, Math.Min(w, fillW + 4), (h - 2) * 0.42));
 
-            // Bright leading-edge crest glint while flowing
+            // Sharp 1px leading edge crest line while active
             if (animateWave && !IsError)
-            {
-                var crestPen = new Pen(new SolidColorBrush(Color.FromArgb(0x70, 0xFF, 0xFF, 0xFF)), 1.5);
-                dc.DrawGeometry(null, crestPen, BuildWaveCrest(fillW, h, _phase));
-            }
+                dc.DrawGeometry(null, CrestPen, BuildWaveCrest(fillW + 1, h, _phase));
 
             dc.Pop(); // fillGeom clip
-            dc.Pop(); // track clip
         }
 
-        // Subtle outer border on top
+        dc.Pop(); // trackClip
+
+        // Sharp outer border on top
         dc.DrawRoundedRectangle(null, TrackBorderPen, trackRect, r, r);
     }
 
@@ -267,8 +271,8 @@ public sealed class LiquidProgressBar : FrameworkElement
     private static double WaveEdgeX(double fillW, double y, double h, double phase)
     {
         double ny = y / h;
-        double w1 = Math.Sin(ny * Math.PI * 2.0 + phase) * 2.2;
-        double w2 = Math.Sin(ny * Math.PI * 4.0 - phase * 1.45) * 0.9;
+        double w1 = Math.Sin(ny * Math.PI * 2.0 + phase) * 1.4;
+        double w2 = Math.Sin(ny * Math.PI * 4.0 - phase * 1.4) * 0.55;
         return Math.Max(4, fillW + w1 + w2);
     }
 

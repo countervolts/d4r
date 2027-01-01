@@ -82,6 +82,56 @@ public sealed class ConsentTests : IDisposable
     }
 
     [Fact]
+    public void Installed_runtime_and_nested_cache_dlls_satisfy_sha256_check()
+    {
+        string pad = new('p', 1200);
+        string script = Script("rt", "ok" + pad);
+        _dir.Write(@"rtcache\nvngx_dlss.dll", "ok" + pad + "nvngx_dlss.dll");
+        _dir.Write(@"rtcache\nvngx_dlssd.dll", "ok" + pad + "nvngx_dlssd.dll");
+        _dir.Write(@"rtcache\ngx\_nvngx.dll", "ok" + pad + "_nvngx.dll");
+        // Simulate an older stale copy sitting inside cache\nvidia\
+        _dir.Write(@"rtcache\cache\nvidia\nvngx_dlss.dll", "old" + pad);
+        Assert.True(InstallPlan.NvidiaCacheMatches(script, _dir["rtcache"]));
+        Assert.All(InstallEnvironment.NvidiaFiles, f => Assert.NotNull(InstallEnvironment.FindNvidiaCachedFile(_dir["rtcache"], f)));
+        Assert.Equal(4, InstallEnvironment.FindAllNvidiaFiles(_dir["rtcache"]).Count);
+
+        _dir.Write(@"rtcache\amd_fidelityfx_denoiser_dx12.dll", "fsr" + pad);
+        Assert.Equal(Path.GetFullPath(_dir[@"rtcache\amd_fidelityfx_denoiser_dx12.dll"]), Path.GetFullPath(InstallEnvironment.FindFsrRrCachedFile(_dir["rtcache"])!));
+        Assert.Single(InstallEnvironment.FindAllFsrRrFiles(_dir["rtcache"]));
+    }
+
+    [Fact]
+    public void Probe_detects_runtime_nvidia_and_fsr_rr_when_download_cache_is_empty()
+    {
+        string pad = new('r', 1200);
+        string cache = InstallEnvironment.ResolveCacheDir();
+        string[] created =
+        [
+            Path.Combine(cache, "nvngx_dlss.dll"),
+            Path.Combine(cache, "nvngx_dlssd.dll"),
+            Path.Combine(cache, "ngx", "_nvngx.dll"),
+            Path.Combine(cache, "amd_fidelityfx_denoiser_dx12.dll"),
+        ];
+        try
+        {
+            foreach (string path in created)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, pad);
+            }
+            _dir.Write(@"pkg\install.ps1", "param([switch]$Yes)");
+            var env = InstallEnvironment.Probe(_dir["pkg"]);
+            Assert.True(env.NvidiaCached);
+            Assert.True(env.FsrRrCached);
+        }
+        finally
+        {
+            foreach (string path in created)
+                try { if (File.Exists(path)) File.Delete(path); } catch { /* ignore */ }
+        }
+    }
+
+    [Fact]
     public void A_batch_file_always_asks()
     {
         string script = _dir.Write(@"bat\install.cmd", "@echo off");

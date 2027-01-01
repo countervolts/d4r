@@ -45,16 +45,41 @@ public partial class MainWindow : Window
     private ReleaseInfo? _activeDownloadedRelease;
     private bool _activeRunIsUniversal;
     private DependencyManifest _deps = DependencyManifest.Empty;
+    private bool _restoringConsent;
     private string? _lastNvidiaGuardrailKey;
     private string? _lastFsrGuardrailKey;
     private string? _lastOptiPatcherGuardrailKey;
     private string? _lastStreamlineGuardrailKey;
     private bool? _nvidiaCacheMatches;   // the cached files are those the selected script installs; null: not known yet
     private bool NvidiaUpdateNeeded => _env.NvidiaCached && (_nvidiaCacheMatches is bool matches ? !matches : _deps.HasUpdatedDlssVersion);
-    private sealed record VersionListItem(ReleaseInfo Release, bool IsLatest, string Label)
+    private sealed record VersionListItem(
+        ReleaseInfo Release,
+        bool IsLatest,
+        string Label,
+        string DisplayTag,
+        string ShortDate,
+        string ChipText,
+        Visibility ChipVisibility,
+        Brush ChipBackground,
+        Brush ChipBorder,
+        Brush ChipForeground,
+        string LockMark,
+        Visibility LockVisibility)
     {
         public override string ToString() => Label;
     }
+
+    private static readonly Brush ChipInstalledBg = Freeze(new SolidColorBrush(Color.FromRgb(0x14, 0x29, 0x1E)));
+    private static readonly Brush ChipInstalledBorder = Freeze(new SolidColorBrush(Color.FromRgb(0x24, 0x53, 0x39)));
+    private static readonly Brush ChipInstalledFg = Freeze(new SolidColorBrush(Color.FromRgb(0x2E, 0xCC, 0x71)));
+    private static readonly Brush ChipCachedBg = Freeze(new SolidColorBrush(Color.FromRgb(0x16, 0x22, 0x30)));
+    private static readonly Brush ChipCachedBorder = Freeze(new SolidColorBrush(Color.FromRgb(0x2B, 0x46, 0x66)));
+    private static readonly Brush ChipCachedFg = Freeze(new SolidColorBrush(Color.FromRgb(0x79, 0xB8, 0xFF)));
+    private static readonly Brush ChipLatestBg = Freeze(new SolidColorBrush(Color.FromRgb(0x24, 0x1E, 0x16)));
+    private static readonly Brush ChipLatestBorder = Freeze(new SolidColorBrush(Color.FromRgb(0x4E, 0x3A, 0x22)));
+    private static readonly Brush ChipLatestFg = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0xA6, 0x23)));
+
+    private static Brush Freeze(SolidColorBrush b) { b.Freeze(); return b; }
 
     private ReleaseChannel _selectedChannel = ReleaseChannel.Stable;
     private readonly Dictionary<ReleaseChannel, IReadOnlyList<ReleaseInfo>> _releaseCache = new();
@@ -72,8 +97,9 @@ public partial class MainWindow : Window
     private double _targetProgress;
     private double _displayProgress;
     private double _stepCap = 20;
-    private int _completedModels;
-    private int _totalSelectedModels;
+    private readonly StageTranslator.CompileProgressTracker _progressTracker = new();
+    private bool _completionMinimized;
+    private string? _completionVersionKey;
     private bool _isRunning;
     private bool _isFinished;
     private bool _isCancelling;
@@ -490,12 +516,20 @@ public partial class MainWindow : Window
         _deps = DependencyManifest.Resolve(_env, selected?.Root);
         _nvidiaCacheMatches = selected != null ? InstallPlan.NvidiaCacheMatches(selected.Value.Script, _env.CacheDir) : null;
 
-        // Update-proof consent guardrail: if a different release changes driver/DLSS/AMD versions,
-        // reset any previously ticked acceptance so the user explicitly confirms the updated files.
-        ResetChangedConsent(NvidiaCheck, "NVIDIA", ref _lastNvidiaGuardrailKey, _deps.NvidiaGuardrailKey);
-        ResetChangedConsent(FsrRrCheck, "AMD FSR RR", ref _lastFsrGuardrailKey, _deps.FsrRrGuardrailKey);
-        ResetChangedConsent(OptiPatcherCheck, "OptiPatcher", ref _lastOptiPatcherGuardrailKey, _deps.OptiPatcherVersion ?? "unknown");
-        ResetChangedConsent(FrameGenCheck, "Streamline", ref _lastStreamlineGuardrailKey, _deps.StreamlineVersion ?? "unknown");
+        // Update-proof consent persistence: remember explicit acceptance for the exact dependency
+        // versions, and automatically clear/reset the checkbox when a release updates those versions.
+        _restoringConsent = true;
+        try
+        {
+            SyncPersistentConsent(NvidiaCheck, "NVIDIA", ref _lastNvidiaGuardrailKey, _deps.NvidiaGuardrailKey, _settings.AcceptedNvidiaKey);
+            SyncPersistentConsent(FsrRrCheck, "AMD FSR RR", ref _lastFsrGuardrailKey, _deps.FsrRrGuardrailKey, _settings.AcceptedFsrRrKey);
+            SyncPersistentConsent(OptiPatcherCheck, "OptiPatcher", ref _lastOptiPatcherGuardrailKey, _deps.OptiPatcherVersion ?? "unknown", _settings.AcceptedOptiPatcherKey);
+            SyncPersistentConsent(FrameGenCheck, "Streamline", ref _lastStreamlineGuardrailKey, _deps.StreamlineVersion ?? "unknown", _settings.AcceptedStreamlineKey);
+        }
+        finally
+        {
+            _restoringConsent = false;
+        }
 
         DlssLicenseLink.Tag = _deps.DlssLicenseUrl;
         DriverLicenseLink.Tag = _deps.DriverLicenseUrl;
@@ -503,9 +537,22 @@ public partial class MainWindow : Window
         StreamlineLicenseLink.Tag = _deps.StreamlineLicenseUrl;
     }
 
-    private static void ResetChangedConsent(CheckBox check, string name, ref string? lastKey, string key)
+    private static bool IsKnownVersionKey(string? key) =>
+        !string.IsNullOrWhiteSpace(key) &&
+        !string.Equals(key, "unknown", StringComparison.OrdinalIgnoreCase) &&
+        !string.Equals(key, "unknown|unknown", StringComparison.OrdinalIgnoreCase);
+
+    private static void SyncPersistentConsent(CheckBox check, string name, ref string? lastKey, string key, string? savedKey)
     {
-        if (lastKey != null && !string.Equals(lastKey, key, StringComparison.OrdinalIgnoreCase) && check.IsChecked == true)
+        bool keyChanged = lastKey != null && !string.Equals(lastKey, key, StringComparison.OrdinalIgnoreCase);
+        bool matchesSaved = IsKnownVersionKey(key) && string.Equals(savedKey, key, StringComparison.OrdinalIgnoreCase);
+
+        if (matchesSaved)
+        {
+            if (check.IsChecked != true)
+                check.IsChecked = true;
+        }
+        else if (keyChanged && check.IsChecked == true)
         {
             check.IsChecked = false;
             InstallerLogger.Write("GUI", $"{name} dependency version changed ({lastKey} -> {key}); reset consent.");
@@ -523,22 +570,22 @@ public partial class MainWindow : Window
         if (!needNvidiaConsent)
         {
             long nvBytes = GetNvidiaCachedBytes();
-            NvidiaLabel.Text = $"NVIDIA licensed files{nvDetails}";
+            NvidiaLabel.Text = $"NVIDIA DLSS & NGX files{nvDetails}";
             NvidiaSizeText.Text = nvBytes > 0 ? $" ({FormatBytes(nvBytes)} on disk)" : " (on disk)";
             NvidiaSubText.Text = _nvidiaCacheMatches == true
-                ? "Already downloaded & verified — no re-acceptance needed.  "
-                : "Already downloaded — you are asked again if this version needs other files.  ";
+                ? "Already installed and SHA-256 verified for this version.  "
+                : "Already downloaded. You'll be asked again if a version needs different files.  ";
             NvidiaCachedBadge.Visibility = Visibility.Visible;
             OpenNvidiaFolderButton.Visibility = Visibility.Visible;
             DeleteNvidiaCacheButton.Visibility = Visibility.Visible;
         }
         else if (NvidiaUpdateNeeded)
         {
-            NvidiaLabel.Text = $"I agree to download updated licensed NVIDIA files{nvDetails}";
-            NvidiaSizeText.Text = " (update)";
+            NvidiaLabel.Text = $"I agree to download NVIDIA files for this version{nvDetails}";
+            NvidiaSizeText.Text = " (different version)";
             NvidiaSubText.Text = _deps.HasUpdatedDlssVersion
-                ? $"Cached DLSS {_deps.CachedDlssVersion} differs from selected release ({_deps.DlssVersion}) — confirm to update.  "
-                : "The cached files could not be matched to this version — confirm to download what it needs.  ";
+                ? $"Installed DLSS {_deps.CachedDlssVersion} differs from this release ({_deps.DlssVersion}). Tick to update.  "
+                : "Your cached copy differs from the files this release needs. Tick to download them.  ";
             NvidiaCachedBadge.Visibility = Visibility.Collapsed;
             OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
             DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
@@ -546,8 +593,8 @@ public partial class MainWindow : Window
         else
         {
             NvidiaLabel.Text = $"I agree to download licensed NVIDIA files{nvDetails}";
-            NvidiaSizeText.Text = " (~1.1 GB)";
-            NvidiaSubText.Text = "Required on first download — driver archive is extracted only, never installed.  ";
+            NvidiaSizeText.Text = " (~1.06 GB download, 104 MB kept)";
+            NvidiaSubText.Text = "First download only. The driver archive is extracted, never installed.  ";
             NvidiaCachedBadge.Visibility = Visibility.Collapsed;
             OpenNvidiaFolderButton.Visibility = Visibility.Collapsed;
             DeleteNvidiaCacheButton.Visibility = Visibility.Collapsed;
@@ -566,8 +613,8 @@ public partial class MainWindow : Window
         }
         else
         {
-            FsrRrLabel.Text = $"I agree to download licensed AMD files — FSR Ray Regeneration{fsrDetails}";
-            FsrRrSizeText.Text = " (~9 MB)  ";
+            FsrRrLabel.Text = $"I agree to download AMD FSR Ray Regeneration{fsrDetails}";
+            FsrRrSizeText.Text = " (~8.6 MB)  ";
             FsrRrCachedBadge.Visibility = Visibility.Collapsed;
             OpenFsrRrFolderButton.Visibility = Visibility.Collapsed;
             DeleteFsrRrCacheButton.Visibility = Visibility.Collapsed;
@@ -595,12 +642,9 @@ public partial class MainWindow : Window
 
     private long GetNvidiaCachedBytes()
     {
-        string nvidiaDir = InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia");
         try
         {
-            if (!Directory.Exists(nvidiaDir)) return 0;
-            // Count top-level NVIDIA DLLs (excluding dlssg/ Streamline subfolder so sizes stay separate).
-            return Directory.GetFiles(nvidiaDir, "*.dll", SearchOption.TopDirectoryOnly)
+            return InstallEnvironment.FindAllNvidiaFiles(_env.CacheDir)
                 .Sum(f => { try { return new FileInfo(f).Length; } catch { return 0L; } });
         }
         catch { return 0; }
@@ -661,11 +705,17 @@ public partial class MainWindow : Window
         OpenDirectoryInExplorer(dir);
     }
 
-    private void OpenNvidiaFolder_Click(object sender, RoutedEventArgs e) =>
-        OpenDirectoryInExplorer(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia"));
+    private void OpenNvidiaFolder_Click(object sender, RoutedEventArgs e)
+    {
+        string? hit = InstallEnvironment.FindNvidiaCachedFile(_env.CacheDir, "nvngx_dlss.dll");
+        OpenDirectoryInExplorer(hit != null ? (Path.GetDirectoryName(hit) ?? _env.CacheDir) : InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia"));
+    }
 
-    private void OpenFsrRrFolder_Click(object sender, RoutedEventArgs e) =>
-        OpenDirectoryInExplorer(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "amd"));
+    private void OpenFsrRrFolder_Click(object sender, RoutedEventArgs e)
+    {
+        string? hit = InstallEnvironment.FindFsrRrCachedFile(_env.CacheDir);
+        OpenDirectoryInExplorer(hit != null ? (Path.GetDirectoryName(hit) ?? _env.CacheDir) : InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "amd"));
+    }
 
     private void OpenOptiPatcherFolder_Click(object sender, RoutedEventArgs e) =>
         OpenDirectoryInExplorer(InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "optipatcher"));
@@ -706,15 +756,12 @@ public partial class MainWindow : Window
     private void DeleteNvidiaCache_Click(object sender, RoutedEventArgs e)
     {
         if (_isRunning) return;
-        string nvidiaDir = InstallEnvironment.ResolveSubCacheDir(_env.CacheDir, "nvidia");
-        string[] files = Directory.Exists(nvidiaDir)
-            ? Directory.GetFiles(nvidiaDir, "*.dll", SearchOption.TopDirectoryOnly)
-            : [];
-        if (files.Length == 0) return;
+        var files = InstallEnvironment.FindAllNvidiaFiles(_env.CacheDir);
+        if (files.Count == 0) return;
         long size = files.Sum(GetPathSizeBytes);
         var confirm = MessageBox.Show(
             this,
-            $"Delete cached NVIDIA licensed files ({FormatBytes(size)})?\n\nNext install will ask you to agree to download licensed NVIDIA files again (~1.1 GB).",
+            $"Delete installed and cached NVIDIA licensed files ({FormatBytes(size)})?\n\nNext install will ask you to agree to download licensed NVIDIA files again (~1.06 GB download, 104 MB kept).",
             "Delete NVIDIA cache",
             MessageBoxButton.YesNo,
             MessageBoxImage.Question,
@@ -726,7 +773,7 @@ public partial class MainWindow : Window
             foreach (var f in files)
                 if (File.Exists(f)) DeletePathReadOnlySafe(f);
             NvidiaCheck.IsChecked = false;
-            InstallerLogger.Write("CACHE", $"Deleted NVIDIA DLL cache ({FormatBytes(size)})");
+            InstallerLogger.Write("CACHE", $"Deleted NVIDIA DLL files ({FormatBytes(size)})");
             ReloadEnvironmentAndRefresh();
         }
         catch (Exception ex)
@@ -738,12 +785,12 @@ public partial class MainWindow : Window
     private void DeleteFsrRrCache_Click(object sender, RoutedEventArgs e)
     {
         if (_isRunning) return;
-        string? path = InstallEnvironment.FindFsrRrCachedFile(_env.CacheDir);
-        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-        long size = GetPathSizeBytes(path);
+        var files = InstallEnvironment.FindAllFsrRrFiles(_env.CacheDir);
+        if (files.Count == 0) return;
+        long size = files.Sum(GetPathSizeBytes);
         var confirm = MessageBox.Show(
             this,
-            $"Delete cached AMD FSR Ray Regeneration denoiser ({FormatBytes(size)})?",
+            $"Delete installed and cached AMD FSR Ray Regeneration denoiser ({FormatBytes(size)})?",
             "Delete AMD FSR RR cache",
             MessageBoxButton.YesNo,
             MessageBoxImage.Question,
@@ -752,9 +799,10 @@ public partial class MainWindow : Window
 
         try
         {
-            DeletePathReadOnlySafe(path);
+            foreach (var f in files)
+                if (File.Exists(f)) DeletePathReadOnlySafe(f);
             FsrRrCheck.IsChecked = false;
-            InstallerLogger.Write("CACHE", $"Deleted AMD FSR RR cache ({FormatBytes(size)})");
+            InstallerLogger.Write("CACHE", $"Deleted AMD FSR RR files ({FormatBytes(size)})");
             ReloadEnvironmentAndRefresh();
         }
         catch (Exception ex)
@@ -941,7 +989,7 @@ public partial class MainWindow : Window
 
         var layout = InstallEnvironment.DetectPackageLayout(rootDir);
         if (layout == PackageLayoutKind.Proxy)
-            return (false, true, "Proxy release — installs directly into the game folder.");
+            return (false, true, "Proxy release. Installs directly into the game folder.");
 
         var caps = InstallEnvironment.ReadScriptCapabilities(scriptPath);
         if (!caps.SupportsUniversal)
@@ -971,7 +1019,7 @@ public partial class MainWindow : Window
 
         InstallModeHintText.Text = _selectedInstallMode == InstallMode.Universal
             ? "Universal: 2 files (d4r.asi + d4r.ini) with shared cache in %LOCALAPPDATA%\\d4r."
-            : "Classic: installs per game folder (OptiScaler.ini) — supports OptiPatcher & Frame Gen.";
+            : "Classic: installs per game folder (OptiScaler.ini), with OptiPatcher & Frame Gen.";
     }
 
     private void ApplyDetectedGpuUi(GpuInfo gpu)
@@ -994,7 +1042,7 @@ public partial class MainWindow : Window
             _isRdna2 = true;
             _isUnsupportedGpu = true;
             ModelsDropdownToggle.IsEnabled = false;
-            ModelsDropdownToggle.Content = $"{gpu.Label} (unsupported — no WMMA)";
+            ModelsDropdownToggle.Content = $"{gpu.Label} (unsupported, no WMMA)";
             Rdna2Hint.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0xD3, 0x94));
             Rdna2Hint.Text = $"{gpu.Label} and older GPUs are not officially supported by D4R (no WMMA). Install may fall back or fail to run.";
             Rdna2Hint.Visibility = Visibility.Visible;
@@ -1065,7 +1113,7 @@ public partial class MainWindow : Window
 
                 if (_isUnsupportedGpu && _detectedGpu != null)
                 {
-                    ModelsDropdownToggle.Content = $"{_detectedGpu.Label} (unsupported — no WMMA)";
+                    ModelsDropdownToggle.Content = $"{_detectedGpu.Label} (unsupported, no WMMA)";
                     SetGpuBadge(_detectedGpu.Label, _detectedGpu.ShortModelName, _detectedGpu.TooltipText);
                 }
                 else
@@ -1384,7 +1432,7 @@ public partial class MainWindow : Window
                 _selectedRelease.Remove(channel);
                 _fromDiskCache.Remove(channel);
                 _releaseErrors[channel] = ex is TimeoutException
-                    ? "Request timed out — click ↻ to retry."
+                    ? "Request timed out. Click ↻ to retry."
                     : ex.Message;
             }
         }
@@ -1406,10 +1454,34 @@ public partial class MainWindow : Window
             {
                 var rel = list[i];
                 bool isLatest = i == 0 && _selectedChannel != ReleaseChannel.Custom;
+                bool isInstalled = IsReleaseInstalled(rel);
+                bool isCached = !isInstalled && IsReleaseDownloadedLocally(rel);
                 string label = rel.VersionListLabel(isLatest);
-                if (IsReleaseInstalled(rel)) label += "  · Installed";
-                else if (IsReleaseDownloadedLocally(rel)) label += "  · Cached";
-                VersionComboBox.Items.Add(new VersionListItem(rel, isLatest, label));
+                if (isInstalled) label += "  · Installed";
+                else if (isCached) label += "  · Cached";
+
+                string shortDate = rel.PublishedAt > DateTimeOffset.MinValue
+                    ? rel.PublishedAt.ToLocalTime().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
+                    : "";
+                string chipText = isInstalled ? "Installed" : (isCached ? "Cached" : (isLatest ? "Latest" : ""));
+                Visibility chipVis = chipText.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                Brush chipBg = isInstalled ? ChipInstalledBg : (isCached ? ChipCachedBg : ChipLatestBg);
+                Brush chipBorder = isInstalled ? ChipInstalledBorder : (isCached ? ChipCachedBorder : ChipLatestBorder);
+                Brush chipFg = isInstalled ? ChipInstalledFg : (isCached ? ChipCachedFg : ChipLatestFg);
+
+                VersionComboBox.Items.Add(new VersionListItem(
+                    rel,
+                    isLatest,
+                    label,
+                    rel.ShortLabel,
+                    shortDate,
+                    chipText,
+                    chipVis,
+                    chipBg,
+                    chipBorder,
+                    chipFg,
+                    rel.IsPrivateAuth ? "🔒" : "",
+                    rel.IsPrivateAuth ? Visibility.Visible : Visibility.Collapsed));
                 if (selected != null && string.Equals(rel.Tag, selected.Tag, StringComparison.OrdinalIgnoreCase))
                     selIdx = i;
             }
@@ -1422,6 +1494,60 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string VersionKeyFor(ReleaseInfo info) =>
+        $"{ReleaseChecker.SourceId(info)}|{info.Tag.Trim().TrimStart('v', 'V').ToLowerInvariant()}";
+
+    private string CurrentVersionKey()
+    {
+        var sel = GetSelectedRelease();
+        return sel != null ? VersionKeyFor(sel) : "local";
+    }
+
+    private void SyncCompletionForSelectedVersion()
+    {
+        if (RestoreCompletionBar == null || CompletionCard == null || _isRunning) return;
+
+        var sel = GetSelectedRelease();
+        bool isInstalled = sel != null ? IsReleaseInstalled(sel) : (_env.IsUniversal && _env.HasPackage);
+        bool matchesSessionRun = _completionVersionKey != null &&
+                                 string.Equals(_completionVersionKey, CurrentVersionKey(), StringComparison.OrdinalIgnoreCase);
+
+        if (!isInstalled && !matchesSessionRun)
+        {
+            _isFinished = false;
+            SecondaryActionsPanel.Visibility = Visibility.Collapsed;
+            HideCompletionOverlay(clearVersion: false);
+            return;
+        }
+
+        // Always expose the minimized Activate D4R bar when viewing an already-installed version
+        if (matchesSessionRun && !_completionMinimized && CompletionCard.Visibility == Visibility.Visible)
+        {
+            SecondaryActionsPanel.Visibility = Visibility.Visible;
+            return;
+        }
+
+        CompletionCard.BeginAnimation(OpacityProperty, null);
+        CompletionCard.Visibility = Visibility.Collapsed;
+        CompletionCard.Opacity = 0;
+        _completionMinimized = true;
+        PopulateCompletionCard(scanGames: false, forceUniversal: matchesSessionRun ? null : true);
+        RestoreCompletionText.Text = CompletionHeading.Text;
+        RestoreCompletionBar.Visibility = Visibility.Visible;
+        SecondaryActionsPanel.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateContentCentering_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (MainScrollViewer == null || ContentHost == null) return;
+        double vp = MainScrollViewer.ViewportHeight;
+        double h = ContentHost.ActualHeight;
+        if (vp <= 0 || h <= 0) return;
+        double top = h < vp - 24 ? Math.Max(10, Math.Round((vp - h) * 0.42)) : 10;
+        if (Math.Abs(ContentHost.Margin.Top - top) > 0.5)
+            ContentHost.Margin = new Thickness(0, top, 0, 22);
+    }
+
     private void VersionComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingVersionCombo || VersionComboBox.SelectedItem is not VersionListItem item) return;
@@ -1429,6 +1555,7 @@ public partial class MainWindow : Window
         _isFinished = false;
         RefreshCacheVisuals();
         ApplyReleaseChannelUi();
+        SyncCompletionForSelectedVersion();
     }
 
     private void ApplyReleaseChannelUi()
@@ -1500,7 +1627,7 @@ public partial class MainWindow : Window
             ? $"Source{privateMark}:"
             : $"Version{privateMark}:";
         UpdateStatusText.ToolTip = isFromCache && !string.IsNullOrEmpty(cachedErr)
-            ? $"Offline version list — {cachedErr}\n{info.AssetName} · {(info.SizeMb > 0 ? $"{info.SizeMb:F1} MB" : "local folder")} · {dateText}{localNote}"
+            ? $"Offline version list ({cachedErr})\n{info.AssetName} · {(info.SizeMb > 0 ? $"{info.SizeMb:F1} MB" : "local folder")} · {dateText}{localNote}"
             : $"{info.AssetName} · {(info.SizeMb > 0 ? $"{info.SizeMb:F1} MB" : "local folder")} · {dateText}{localNote}";
 
         if (!string.IsNullOrEmpty(info.HtmlUrl) && info.HtmlUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
@@ -1533,27 +1660,27 @@ public partial class MainWindow : Window
         else if (matchesLocal && isCachedZip)
         {
             long diskBytes = GetPathSizeBytes(GetReleaseWorkDir(info));
-            UpdateCheckLabel.Text = $"{info.ShortLabel} — installed & saved locally";
+            UpdateCheckLabel.Text = $"{info.ShortLabel} is installed and saved locally";
             UpdateCheckSize.Text = diskBytes > 0 ? $"  ({FormatBytes(diskBytes)} on disk)" : "";
         }
         else if (matchesLocal)
         {
-            UpdateCheckLabel.Text = $"{info.ShortLabel} — installed";
+            UpdateCheckLabel.Text = $"{info.ShortLabel} is installed";
             UpdateCheckSize.Text = info.SizeMb > 0 ? $"  (~{info.SizeMb:F0} MB to re-download)" : "";
         }
         else if (isCachedZip)
         {
             long diskBytes = GetPathSizeBytes(GetReleaseWorkDir(info));
             UpdateCheckLabel.Text = isUpdateAvailable
-                ? $"Update available: {info.ShortLabel} — downloaded locally, ready to install"
-                : $"{info.ShortLabel} — downloaded locally, ready to install";
+                ? $"Update ready: {info.ShortLabel} (already downloaded)"
+                : $"{info.ShortLabel} (downloaded locally)";
             UpdateCheckSize.Text = diskBytes > 0 ? $"  ({FormatBytes(diskBytes)} on disk)" : "";
         }
         else
         {
             UpdateCheckLabel.Text = isUpdateAvailable
                 ? $"Update available: {channelName} {info.ShortLabel}"
-                : $"{channelName} {info.ShortLabel} — ready to download";
+                : $"{channelName} {info.ShortLabel} ready to download";
             UpdateCheckSize.Text = info.SizeMb > 0 ? $"  (~{info.SizeMb:F0} MB)" : "";
         }
 
@@ -1601,6 +1728,7 @@ public partial class MainWindow : Window
 
         UpdateInstallModeUi();
         UpdateConsentGate();
+        SyncCompletionForSelectedVersion();
     }
 
     private void Channel_Changed(object sender, RoutedEventArgs e)
@@ -1612,6 +1740,7 @@ public partial class MainWindow : Window
                 ? ReleaseChannel.Custom
                 : ReleaseChannel.Stable;
         ApplyReleaseChannelUi();
+        SyncCompletionForSelectedVersion();
         // If this channel has no fresh data yet and no check is running, retry automatically on switch.
         if (_selectedChannel != ReleaseChannel.Custom &&
             !_releaseCheckInProgress &&
@@ -1630,6 +1759,108 @@ public partial class MainWindow : Window
     }
 
     private async void CheckCustom_Click(object sender, RoutedEventArgs e) => await ResolveCustomAsync();
+
+    private async void LoadForks_Click(object sender, RoutedEventArgs e)
+    {
+        if (!ForksPickerButton.IsEnabled) return;
+        ForksPickerButton.IsEnabled = false;
+        ForksPopup.IsOpen = true;
+        ForksStatusText.Text = "Loading forks of countervolts/d4r...";
+        ForksListControl.ItemsSource = null;
+        try
+        {
+            var forks = await ReleaseChecker.FetchForksAsync();
+            ForksListControl.ItemsSource = forks;
+            ForksStatusText.Text = forks.Count > 0 ? $"Found {forks.Count} forks (click to load):" : "No public forks found.";
+        }
+        catch (Exception ex)
+        {
+            ForksStatusText.Text = ex.Message;
+        }
+        finally
+        {
+            ForksPickerButton.IsEnabled = true;
+        }
+    }
+
+    private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key != System.Windows.Input.Key.Escape) return;
+        if (SettingsOverlay.Visibility == Visibility.Visible)
+        {
+            SettingsOverlay.Visibility = Visibility.Collapsed;
+            e.Handled = true;
+        }
+        else if (ForksPopup.IsOpen)
+        {
+            ForksPopup.IsOpen = false;
+            e.Handled = true;
+        }
+        else if (ModelsDropdownToggle.IsChecked == true)
+        {
+            ModelsDropdownToggle.IsChecked = false;
+            e.Handled = true;
+        }
+    }
+
+    private void ForkPick_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string fullName }) return;
+        ForksPopup.IsOpen = false;
+        CustomSourceBox.Text = fullName;
+        _ = ResolveCustomAsync();
+    }
+
+    private void SettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        SyncSettingsOverlay();
+        SettingsOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void CloseSettings_Click(object sender, RoutedEventArgs e) =>
+        SettingsOverlay.Visibility = Visibility.Collapsed;
+
+    private void SettingsBackdrop_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e) =>
+        SettingsOverlay.Visibility = Visibility.Collapsed;
+
+    private void SettingsCard_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e) =>
+        e.Handled = true;
+
+    private void SyncSettingsOverlay()
+    {
+        SettingsThemeWarm.IsChecked = _activeTheme == "warm";
+        SettingsThemeBlack.IsChecked = _activeTheme == "pitch";
+        SettingsThemeSlate.IsChecked = _activeTheme == "slate";
+        SettingsModeUniversal.IsChecked = _selectedInstallMode == InstallMode.Universal;
+        SettingsModeClassic.IsChecked = _selectedInstallMode == InstallMode.Classic;
+        SettingsModeUniversal.IsEnabled = ModeUniversalRadio.IsEnabled;
+        SettingsModeClassic.IsEnabled = ModeClassicRadio.IsEnabled;
+    }
+
+    private void SettingsTheme_Click(object sender, RoutedEventArgs e)
+    {
+        string theme = SettingsThemeBlack.IsChecked == true ? "pitch"
+            : SettingsThemeSlate.IsChecked == true ? "slate"
+            : "warm";
+        _activeTheme = theme;
+        ApplyTheme(theme);
+        _settings.Theme = theme;
+        _settings.Save(_env.CacheDir);
+    }
+
+    private void SettingsMode_Click(object sender, RoutedEventArgs e)
+    {
+        if (SettingsModeClassic.IsChecked == true && ModeClassicRadio.IsEnabled)
+            ModeClassicRadio.IsChecked = true;
+        else if (ModeUniversalRadio.IsEnabled)
+            ModeUniversalRadio.IsChecked = true;
+    }
+
+    private void OpenCacheFolder_Click(object sender, RoutedEventArgs e) =>
+        OpenDirectoryInExplorer(_env.CacheDir);
+
+    private void OpenAppFolder_Click(object sender, RoutedEventArgs e) =>
+        OpenDirectoryInExplorer(AppContext.BaseDirectory);
 
     private void BrowseCustom_Click(object sender, RoutedEventArgs e)
     {
@@ -1709,7 +1940,7 @@ public partial class MainWindow : Window
             _releaseCache.Remove(ReleaseChannel.Custom);
             _selectedRelease.Remove(ReleaseChannel.Custom);
             _customError = ex is TimeoutException
-                ? "Request timed out — click Check to retry."
+                ? "Request timed out. Click Check to retry."
                 : (ex.Message.Length > 72 ? ex.Message[..72] + "…" : ex.Message);
         }
         finally
@@ -1726,7 +1957,22 @@ public partial class MainWindow : Window
 
     private void ModelsDropdownToggle_Checked(object sender, RoutedEventArgs e) => UpdateModelsLabel();
     private void ModelCheck_Changed(object sender, RoutedEventArgs e) => UpdateModelsLabel();
-    private void ConsentCheck_Changed(object sender, RoutedEventArgs e) => UpdateConsentGate();
+    private void ConsentCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_restoringConsent)
+        {
+            if (ReferenceEquals(sender, NvidiaCheck))
+                _settings.AcceptedNvidiaKey = NvidiaCheck.IsChecked == true && IsKnownVersionKey(_deps.NvidiaGuardrailKey) ? _deps.NvidiaGuardrailKey : null;
+            else if (ReferenceEquals(sender, FsrRrCheck))
+                _settings.AcceptedFsrRrKey = FsrRrCheck.IsChecked == true && IsKnownVersionKey(_deps.FsrRrGuardrailKey) ? _deps.FsrRrGuardrailKey : null;
+            else if (ReferenceEquals(sender, OptiPatcherCheck))
+                _settings.AcceptedOptiPatcherKey = OptiPatcherCheck.IsChecked == true && IsKnownVersionKey(_deps.OptiPatcherVersion) ? _deps.OptiPatcherVersion : null;
+            else if (ReferenceEquals(sender, FrameGenCheck))
+                _settings.AcceptedStreamlineKey = FrameGenCheck.IsChecked == true && IsKnownVersionKey(_deps.StreamlineVersion) ? _deps.StreamlineVersion : null;
+            _settings.Save(_env.CacheDir);
+        }
+        UpdateConsentGate();
+    }
 
     private void SelectAllModels_Click(object sender, RoutedEventArgs e)
     {
@@ -2028,9 +2274,6 @@ public partial class MainWindow : Window
         StartCompilation(rebuildEngine: false, downloadRelease: selectedRelease);
     }
 
-    private void ReinstallLocal_Click(object sender, RoutedEventArgs e) =>
-        StartCompilation(rebuildEngine: false, downloadRelease: null);
-
     private void Recompile_Click(object sender, RoutedEventArgs e) =>
         StartCompilation(rebuildEngine: true, downloadRelease: GetSelectedRelease());
 
@@ -2046,7 +2289,6 @@ public partial class MainWindow : Window
 
         _logBuffer.Clear();
         LogTextBox.Clear();
-        _completedModels = 0;
         _isCancelling = false;
         _isRunning = true;
         _runCts?.Dispose();
@@ -2067,23 +2309,25 @@ public partial class MainWindow : Window
         _stepCap = downloadRelease != null ? 18 : 6;
 
         var selected = _allModels.Where(m => m.IsSelected).Select(m => m.Id).ToList();
-        _totalSelectedModels = selected.Count;
+        int expectedRr = selected.Count(id => id.StartsWith("rr-", StringComparison.OrdinalIgnoreCase));
+        int expectedSr = selected.Count - expectedRr;
+        _progressTracker.Reset(expectedRr, expectedSr);
 
         LiquidBar.IsError = false;
         LiquidBar.IsWarning = false;
         LiquidBar.Value = 0;
         LiquidBar.IsActive = true;
-        SetStatusMessage(downloadRelease != null ? $"Downloading {downloadRelease.ShortLabel}..." : "Starting D4R installer...", immediate: true);
+        string startVerb = StageTranslator.PickPhrase(["Downloading", "Fetching"]);
+        SetStatusMessage(downloadRelease != null ? $"{startVerb} {downloadRelease.ShortLabel}..." : "Starting installer...", immediate: true);
         ProgressPercentText.Text = "0%";
-        ElapsedText.Text = " · 00:00";
+        ElapsedText.Text = "00:00";
 
         PrimaryActionButton.Content = "Cancel";
         PrimaryActionButton.Style = (Style)FindResource("CancelButtonStyle");
         PrimaryActionButton.IsEnabled = true;
 
+        HideCompletionOverlay();
         RevealElement(ProgressSection, ProgressSlide);
-        CompletionCard.Visibility = Visibility.Collapsed;
-        CompletionCard.Opacity = 0;
 
         _tickTimer.Start();
 
@@ -2145,7 +2389,7 @@ public partial class MainWindow : Window
                     InstallerLogger.Write("GUI", $"No installer entrypoint found in {extractedRoot}; completing cleanly as extracted package.");
                     _state = RunState.Warning;
                     HandleProcessExit(0);
-                    SetStatusMessage("Release extracted — no auto-installer script found. Open folder to use manually.", immediate: true);
+                    SetStatusMessage("Extracted. No auto-installer script found, open the folder to finish manually.", immediate: true);
                     return;
                 }
 
@@ -2575,12 +2819,9 @@ public partial class MainWindow : Window
         InstallerLogger.Write(isError ? "PS1-ERR" : "PS1", line);
         AppendLog(isError ? $"[stderr] {line}" : line);
 
-        var update = StageTranslator.Parse(line, _completedModels, Math.Max(1, _totalSelectedModels));
+        var update = _progressTracker.Parse(line);
         if (update != null)
         {
-            if (update.ActiveModel != null)
-                _completedModels++;
-
             if (update.ProgressFloor is double floor && floor > _targetProgress)
                 _targetProgress = Math.Min(99, floor);
             if (update.ProgressCap is double cap)
@@ -2616,6 +2857,7 @@ public partial class MainWindow : Window
         {
             ReloadEnvironmentAndRefresh();
         }
+        var completedRelease = _activeDownloadedRelease;
         _activeDownloadedRelease = null;
         _activeRunIsUniversal = false;
         CleanupTempUpdate();
@@ -2625,7 +2867,7 @@ public partial class MainWindow : Window
             _state = RunState.Cancelled;
             _isFinished = false;
             UpdateConsentGate();
-            SetStatusMessage("Cancelled cleanly. Nothing left running in the background.", immediate: true);
+            SetStatusMessage("Cancelled. Nothing left running.", immediate: true);
             return;
         }
 
@@ -2633,17 +2875,17 @@ public partial class MainWindow : Window
         {
             MirrorUniversalDropIfLocal();
             _isFinished = true;
+            _completionVersionKey = completedRelease != null ? VersionKeyFor(completedRelease) : "local";
             _targetProgress = _displayProgress = 100;
             LiquidBar.IsWarning = true;
             LiquidBar.Value = 100;
             ProgressPercentText.Text = "100%";
-            SetStatusMessage("Finished with a warning — expand details below to review.", immediate: true);
+            SetStatusMessage("Done with a warning. Open details to check.", immediate: true);
             PrimaryActionButton.Content = "Reinstall";
             PrimaryActionButton.Style = (Style)FindResource("PrimaryCtaStyle");
             SecondaryActionsPanel.Visibility = Visibility.Visible;
             PopulateCompletionCard();
-            RevealElement(CompletionCard, CompletionSlide);
-            Dispatcher.BeginInvoke(() => MainScrollViewer.ScrollToEnd(), DispatcherPriority.Loaded);
+            ShowCompletionOverlay();
             return;
         }
 
@@ -2652,23 +2894,23 @@ public partial class MainWindow : Window
             MirrorUniversalDropIfLocal();
             _state = RunState.Done;
             _isFinished = true;
+            _completionVersionKey = completedRelease != null ? VersionKeyFor(completedRelease) : "local";
             _targetProgress = _displayProgress = 100;
             LiquidBar.Value = 100;
             ProgressPercentText.Text = "100%";
-            SetStatusMessage("All done — green math is now speaking Radeon!", immediate: true);
+            SetStatusMessage(StageTranslator.PickDoneMessage(), immediate: true);
             PrimaryActionButton.Content = "✓ Done";
             PrimaryActionButton.Style = (Style)FindResource("DoneButtonStyle");
             SecondaryActionsPanel.Visibility = Visibility.Visible;
             PopulateCompletionCard();
-            RevealElement(CompletionCard, CompletionSlide);
-            Dispatcher.BeginInvoke(() => MainScrollViewer.ScrollToEnd(), DispatcherPriority.Loaded);
+            ShowCompletionOverlay();
         }
         else
         {
             _state = RunState.Error;
             _isFinished = false;
             LiquidBar.IsError = true;
-            SetStatusMessage("Something went sideways — open details below to see why.", immediate: true);
+            SetStatusMessage("Install stopped with an error. Open details to see why.", immediate: true);
             UpdateConsentGate();
             LogDrawer.Visibility = Visibility.Visible;
             DetailsToggleButton.Content = "▾ Hide details";
@@ -2722,28 +2964,32 @@ public partial class MainWindow : Window
         }
     }
 
-    private void PopulateCompletionCard()
+    private void PopulateCompletionCard(bool scanGames = true, bool? forceUniversal = null)
     {
+        bool useUniversalView = forceUniversal ?? _lastRunUniversal;
         string gameName = Path.GetFileName((!string.IsNullOrEmpty(_lastRunGameDir) ? _lastRunGameDir : _env.GameDir).TrimEnd('\\', '/'));
         if (string.IsNullOrEmpty(gameName)) gameName = _lastRunGameDir;
 
-        if (_lastRunUniversal)
+        if (useUniversalView)
         {
-            CompletionHeading.Text = "Activate D4R in OptiScaler";
+            CompletionHeading.Text = "Activate D4R (ASI plugin) in OptiScaler";
             FolderTreeText.Text = "OptiScaler\\\n└── plugins\\\n    ├── d4r.asi\n    └── d4r.ini";
-            FolderCaptionText.Text = "Paste next to your game's .exe (merge with existing OptiScaler\\).";
-            Step1Text.Text = "1.  Start the game and press Insert for OptiScaler's menu.";
+            FolderCaptionText.Text = "";
+            FolderCaptionText.Visibility = Visibility.Collapsed;
+            Step1Text.Text = "Make sure LoadAsiPlugins=true is enabled in OptiScaler.ini.";
             CopyFolderButton.Content = "Copy OptiScaler folder";
             OpenFolderButton.Visibility = Visibility.Visible;
             DetectedOptiScalerPanel.Visibility = Visibility.Visible;
-            _ = ScanOptiScalerGamesAsync();
+            if (scanGames)
+                _ = ScanOptiScalerGamesAsync();
         }
         else if (_lastRunLayout == PackageLayoutKind.ClassicAsi)
         {
-            CompletionHeading.Text = "Ready to launch";
+            CompletionHeading.Text = "Ready to launch (ASI plugin)";
             FolderTreeText.Text = "OptiScaler\\\n└── plugins\\\n    ├── d4r.asi\n    └── d4r\\";
-            FolderCaptionText.Text = $"Installed directly in {gameName}.";
-            Step1Text.Text = $"1.  Installed in {gameName} — launch the game and press Insert.";
+            FolderCaptionText.Text = $"ASI plugin installed in {gameName}.";
+            FolderCaptionText.Visibility = Visibility.Visible;
+            Step1Text.Text = "Make sure LoadAsiPlugins=true is enabled in OptiScaler.ini.";
             CopyFolderButton.Content = "Open game folder";
             OpenFolderButton.Visibility = Visibility.Collapsed;
             DetectedOptiScalerPanel.Visibility = Visibility.Collapsed;
@@ -2753,7 +2999,8 @@ public partial class MainWindow : Window
             CompletionHeading.Text = "Ready to launch";
             FolderTreeText.Text = $"{gameName}\\\n├── dxgi.dll (OptiScaler)\n└── d4r\\";
             FolderCaptionText.Text = $"Installed directly in {gameName}.";
-            Step1Text.Text = $"1.  Installed in {gameName} — launch the game and press Insert.";
+            FolderCaptionText.Visibility = Visibility.Visible;
+            Step1Text.Text = "Make sure LoadAsiPlugins=true is enabled in OptiScaler.ini.";
             CopyFolderButton.Content = "Open game folder";
             OpenFolderButton.Visibility = Visibility.Collapsed;
             DetectedOptiScalerPanel.Visibility = Visibility.Collapsed;
@@ -2800,9 +3047,43 @@ public partial class MainWindow : Window
         RescanOptiButton.IsEnabled = true;
         OptiScanStatusText.Text = $"{found.Count} found · {sw.Elapsed.TotalSeconds:F1}s{(timedOut ? " · stopped at the time limit, list may be incomplete" : "")}";
         OptiEmptyText.Text = timedOut
-            ? "No OptiScaler v10+ installs found in the time the scan has — copy the OptiScaler folder above into your game folder."
-            : "No OptiScaler v10+ installs found — copy the OptiScaler folder above into your game folder.";
+            ? "Scan hit the time limit before finding any OptiScaler v10+ installs. Copy the OptiScaler folder above into your game folder."
+            : "No OptiScaler v10+ installs found. Copy the OptiScaler folder above into your game folder.";
         OptiEmptyText.Visibility = found.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        _ = Dispatcher.BeginInvoke(UpdateOptiScrollHint, DispatcherPriority.Loaded);
+    }
+
+    private void OptiGamesScrollViewer_ScrollChanged(object sender, ScrollChangedEventArgs e) =>
+        UpdateOptiScrollHint();
+
+    private void UpdateOptiScrollHint()
+    {
+        if (OptiGamesScrollViewer == null || OptiScrollFade == null || OptiMoreHint == null) return;
+        bool hasMore = OptiGamesScrollViewer.ScrollableHeight > 2 &&
+                       OptiGamesScrollViewer.VerticalOffset < OptiGamesScrollViewer.ScrollableHeight - 2;
+
+        if (OptiScrollFadeStop != null && Application.Current.Resources["BgElevatedColor"] is Color elev)
+            OptiScrollFadeStop.Color = Color.FromArgb(0xEE, elev.R, elev.G, elev.B);
+
+        OptiScrollFade.Visibility = hasMore ? Visibility.Visible : Visibility.Collapsed;
+        if (hasMore)
+        {
+            int total = _detectedOptiGames.Count;
+            int hiddenBelow = Math.Max(1, total - 3);
+            if (OptiGamesScrollViewer.VerticalOffset > 20 && OptiGamesScrollViewer.ExtentHeight > 0)
+            {
+                double fracRemaining = (OptiGamesScrollViewer.ScrollableHeight - OptiGamesScrollViewer.VerticalOffset) / OptiGamesScrollViewer.ScrollableHeight;
+                hiddenBelow = Math.Max(1, (int)Math.Ceiling(fracRemaining * Math.Max(1, total - 3)));
+            }
+            OptiMoreHintText.Text = hiddenBelow == 1
+                ? "↓ 1 more game below · scroll"
+                : $"↓ {hiddenBelow} more games below · scroll";
+            OptiMoreHint.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            OptiMoreHint.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void RescanOpti_Click(object sender, RoutedEventArgs e)
@@ -2846,14 +3127,84 @@ public partial class MainWindow : Window
             OpenDirectoryInExplorer(dir);
     }
 
+    private void ShowCompletionOverlay()
+    {
+        _completionMinimized = false;
+        RestoreCompletionText.Text = CompletionHeading.Text;
+        RestoreCompletionBar.Visibility = Visibility.Collapsed;
+        MainOptionsPanel.Opacity = 1;
+        MainOptionsPanel.IsHitTestVisible = true;
+        RevealElement(CompletionCard, CompletionSlide);
+        Dispatcher.BeginInvoke(() => MainScrollViewer.ScrollToTop(), DispatcherPriority.Loaded);
+    }
+
+    private void MinimizeCompletion_Click(object sender, RoutedEventArgs e)
+    {
+        _completionMinimized = true;
+        CompletionCard.BeginAnimation(OpacityProperty, null);
+        CompletionCard.Visibility = Visibility.Collapsed;
+        CompletionCard.Opacity = 0;
+        MainOptionsPanel.Opacity = 1;
+        MainOptionsPanel.IsHitTestVisible = true;
+        RestoreCompletionText.Text = CompletionHeading.Text;
+        RestoreCompletionBar.Visibility = Visibility.Visible;
+    }
+
+    private void RestoreCompletion_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_completionMinimized) return;
+        var sel = GetSelectedRelease();
+        bool matchesSessionRun = _completionVersionKey != null &&
+                                 string.Equals(_completionVersionKey, CurrentVersionKey(), StringComparison.OrdinalIgnoreCase);
+        bool viewUniversal = matchesSessionRun ? _lastRunUniversal : (sel == null ? _env.IsUniversal : IsReleaseInstalled(sel));
+        PopulateCompletionCard(scanGames: viewUniversal, forceUniversal: viewUniversal);
+        ShowCompletionOverlay();
+    }
+
+    private void HideCompletionOverlay(bool clearVersion = true)
+    {
+        if (clearVersion) _completionVersionKey = null;
+        _completionMinimized = false;
+        CompletionCard.BeginAnimation(OpacityProperty, null);
+        CompletionCard.Visibility = Visibility.Collapsed;
+        CompletionCard.Opacity = 0;
+        RestoreCompletionBar.Visibility = Visibility.Collapsed;
+        MainOptionsPanel.Opacity = 1;
+        MainOptionsPanel.IsHitTestVisible = true;
+    }
+
+    private void OptiGamesScrollViewer_PreviewMouseWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
+    {
+        if (sender is not ScrollViewer inner) return;
+        if (inner.ScrollableHeight <= 0)
+        {
+            MainScrollViewer.ScrollToVerticalOffset(MainScrollViewer.VerticalOffset - e.Delta);
+            e.Handled = true;
+            return;
+        }
+        bool scrollingUp = e.Delta > 0;
+        bool atTop = inner.VerticalOffset <= 0.5;
+        bool atBottom = inner.VerticalOffset >= inner.ScrollableHeight - 0.5;
+        if ((scrollingUp && atTop) || (!scrollingUp && atBottom))
+        {
+            MainScrollViewer.ScrollToVerticalOffset(MainScrollViewer.VerticalOffset - e.Delta);
+            e.Handled = true;
+        }
+        else
+        {
+            inner.ScrollToVerticalOffset(inner.VerticalOffset - e.Delta);
+            e.Handled = true;
+        }
+    }
+
     private void OnProgressTick(object? sender, EventArgs e)
     {
         var elapsed = DateTime.UtcNow - _runStarted;
-        ElapsedText.Text = $" · {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
+        ElapsedText.Text = $"{(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
 
-        // Gentle calibrated drift inside the active stage cap (never runs ahead of real milestones)
+        // Gentle drift inside the current model's slice (never runs ahead of remaining models)
         if (_targetProgress < _stepCap)
-            _targetProgress += (_stepCap - _targetProgress) * 0.0065;
+            _targetProgress += (_stepCap - _targetProgress) * 0.0035;
 
         _displayProgress += (_targetProgress - _displayProgress) * 0.14;
         LiquidBar.Value = _displayProgress;

@@ -106,7 +106,17 @@ internal static partial class InstallPlan
     }
 
     private static bool NvidiaCacheMatches(HashSet<string> hashes, string cacheDir) =>
-        InstallEnvironment.NvidiaFiles.All(f => Matches(hashes, Path.Combine(cacheDir, "nvidia", f)));
+        NvidiaFileMatches(hashes, cacheDir, "nvngx_dlss.dll") &&
+        NvidiaFileMatches(hashes, cacheDir, "nvngx_dlssd.dll") &&
+        NvidiaFileMatches(hashes, cacheDir, "_nvngx.dll");
+
+    /// <summary>
+    /// install.ps1 keeps verified NVIDIA binaries in %LOCALAPPDATA%\d4r (and ngx\_nvngx.dll)
+    /// as well as cache\nvidia\ or nvidia\. Checking all real locations avoids false "update" warnings
+    /// when the exact pinned SHA-256 files are already installed while an older copy sits in cache\nvidia\.
+    /// </summary>
+    private static bool NvidiaFileMatches(HashSet<string> hashes, string cacheDir, string fileName) =>
+        hashes.Count > 0 && InstallEnvironment.CandidateNvidiaPaths(cacheDir, fileName).Any(p => Matches(hashes, p));
 
     private static HashSet<string> PinnedHashes(string script) =>
         Sha256Regex().Matches(script).Select(m => m.Value.ToLowerInvariant()).ToHashSet();

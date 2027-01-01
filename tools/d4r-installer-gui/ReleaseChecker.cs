@@ -71,6 +71,10 @@ internal sealed class GuiSettings
     public string? CustomSource { get; set; }
     public string? Theme { get; set; }
     public string? InstallMode { get; set; }
+    public string? AcceptedNvidiaKey { get; set; }
+    public string? AcceptedFsrRrKey { get; set; }
+    public string? AcceptedOptiPatcherKey { get; set; }
+    public string? AcceptedStreamlineKey { get; set; }
 
     private static string PathFor(string cacheDir) => Path.Combine(cacheDir, ".d4r-gui.json");
 
@@ -344,8 +348,28 @@ internal static partial class ReleaseChecker
                 var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
                 if (segments.Length >= 2 && !source.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 {
-                    string slug = $"{segments[0]}/{segments[1].Replace(".git", "")}";
-                    return await FetchGitHubReleasesAsync(ReleaseChannel.Custom, slug, userToken, ct).ConfigureAwait(false);
+                    string owner = segments[0];
+                    string repo = segments[1].Replace(".git", "");
+                    string slug = $"{owner}/{repo}";
+
+                    // Branch URL: https://github.com/owner/repo/tree/<branch>
+                    if (segments.Length >= 4 && string.Equals(segments[2], "tree", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string branch = string.Join("/", segments.Skip(3));
+                        return [BranchArchiveRelease(slug, branch)];
+                    }
+
+                    // Tag URL: https://github.com/owner/repo/releases/tag/<tag>
+                    var releases = await FetchGitHubReleasesAsync(ReleaseChannel.Custom, slug, userToken, ct).ConfigureAwait(false);
+                    if (segments.Length >= 5 &&
+                        string.Equals(segments[2], "releases", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(segments[3], "tag", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string targetTag = Uri.UnescapeDataString(segments[4]);
+                        var exact = releases.Where(r => string.Equals(r.Tag, targetTag, StringComparison.OrdinalIgnoreCase)).ToList();
+                        if (exact.Count > 0) return exact;
+                    }
+                    return releases;
                 }
             }
 
@@ -356,10 +380,71 @@ internal static partial class ReleaseChecker
                 DateTimeOffset.UtcNow, source, fileName, source, 0, null)];
         }
 
+        // Branch shorthand: owner/repo@branch
+        var branchMatch = RepoBranchRegex().Match(source);
+        if (branchMatch.Success)
+            return [BranchArchiveRelease(branchMatch.Groups[1].Value, branchMatch.Groups[2].Value)];
+
         if (RepoSlugRegex().IsMatch(source))
             return await FetchGitHubReleasesAsync(ReleaseChannel.Custom, source, userToken, ct).ConfigureAwait(false);
 
-        throw new InvalidDataException("Enter owner/repo, a direct .zip URL, or a local .zip / folder path.");
+        throw new InvalidDataException("Enter owner/repo, owner/repo@branch, a GitHub URL, a .zip URL, or a local path.");
+    }
+
+    private static ReleaseInfo BranchArchiveRelease(string repoSlug, string branch)
+    {
+        string cleanSlug = repoSlug.Trim().Trim('/');
+        if (cleanSlug.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            cleanSlug = cleanSlug[..^4];
+
+        string decoded = Uri.UnescapeDataString(branch.Trim().Trim('/'));
+        string safeBranch = decoded;
+        string encodedBranch = string.Join("/", decoded.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Select(Uri.EscapeDataString));
+
+        string zipUrl = $"https://github.com/{cleanSlug}/archive/refs/heads/{encodedBranch}.zip";
+        string repoName = cleanSlug.Split('/').Last();
+        string fileName = $"{repoName}-{safeBranch.Replace('/', '-').Replace(' ', '-')}.zip";
+        string tag = $"{cleanSlug}@{safeBranch}";
+        return new ReleaseInfo(
+            ReleaseChannel.Custom, ReleaseKind.DirectUrl, tag, $"{cleanSlug} ({safeBranch})",
+            DateTimeOffset.UtcNow, $"https://github.com/{cleanSlug}/tree/{encodedBranch}",
+            fileName, zipUrl, 0, null);
+    }
+
+    internal sealed record ForkEntry(string FullName, int Stars, string Description);
+
+    public static async Task<IReadOnlyList<ForkEntry>> FetchForksAsync(string repoSlug = StableRepo, CancellationToken ct = default)
+    {
+        string url = $"https://api.github.com/repos/{repoSlug}/forks?sort=stargazers&per_page=15";
+        string? token = ResolveToken(null, allowGhFallback: false);
+        HttpResponseMessage resp = await SendGitHubGetAsync(url, token, ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(token) && IsRefused(resp))
+        {
+            resp.Dispose();
+            resp = await SendGitHubGetAsync(url, null, ct).ConfigureAwait(false);
+        }
+
+        using (resp)
+        {
+            if (!resp.IsSuccessStatusCode)
+                throw new InvalidOperationException($"GitHub forks lookup failed ({(int)resp.StatusCode}).");
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                return [];
+
+            var list = new List<ForkEntry>();
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                string fullName = el.TryGetProperty("full_name", out var fn) ? (fn.GetString() ?? "") : "";
+                if (string.IsNullOrWhiteSpace(fullName)) continue;
+                int stars = el.TryGetProperty("stargazers_count", out var st) && st.TryGetInt32(out int sv) ? sv : 0;
+                string desc = el.TryGetProperty("description", out var ds) && ds.ValueKind == JsonValueKind.String ? (ds.GetString() ?? "") : "";
+                list.Add(new ForkEntry(fullName, stars, desc));
+            }
+            return list;
+        }
     }
 
     private static async Task<IReadOnlyList<ReleaseInfo>> FetchGitHubReleasesAsync(
@@ -649,7 +734,8 @@ internal static partial class ReleaseChecker
 
         string zipPath = Path.Combine(workDir, release.AssetName);
         string partPath = zipPath + ".part";   // allocated at its full size, so its length says nothing
-        reportProgress($"Downloading {release.ShortLabel}...", 3);
+        string downloadVerb = StageTranslator.PickPhrase(["Downloading", "Fetching"]);
+        reportProgress($"{downloadVerb} {release.ShortLabel}...", 3);
 
         string? token = release.IsPrivateAuth ? ResolveToken(userToken, allowGhFallback: true) : null;
         string requestUrl = release.IsPrivateAuth && !string.IsNullOrEmpty(release.ApiAssetUrl)
@@ -701,7 +787,7 @@ internal static partial class ReleaseChecker
                 return existingRoot;
             }
             ct.ThrowIfCancellationRequested();
-            reportProgress($"Extracting cached {release.AssetName}...", 18);
+            reportProgress(StageTranslator.PickExtractMessage(), 18);
             string cachedRoot = ExtractPackage(zipPath, workDir, archiveHash, ct);
             InstallerLogger.Write("NET", $"Extracted cached {release.AssetName} -> {extractDir}");
             return cachedRoot;
@@ -746,7 +832,7 @@ internal static partial class ReleaseChecker
 
         if (!string.IsNullOrEmpty(release.Sha256Url))
         {
-            reportProgress($"Verifying SHA-256 checksum for {release.ShortLabel}...", 16);
+            reportProgress($"Checking SHA-256 for {release.ShortLabel}...", 16);
             string expectedLine = await FetchChecksumAsync(release, token, ct).ConfigureAwait(false);
 
             var shaMatch = Sha256Regex().Match(expectedLine);
@@ -771,7 +857,7 @@ internal static partial class ReleaseChecker
         }
 
         ct.ThrowIfCancellationRequested();
-        reportProgress($"Extracting {release.AssetName}...", 18);
+        reportProgress(StageTranslator.PickExtractMessage(), 18);
         string packageRoot = ExtractPackage(zipPath, workDir, HashFile(zipPath), ct);
         InstallerLogger.Write("NET", $"Extracted {release.AssetName} -> {extractDir}");
         return packageRoot;
@@ -813,6 +899,7 @@ internal static partial class ReleaseChecker
         long chunkSize = (total + parts - 1) / parts;
         long totalRead = 0;
         int lastPct = -1;
+        string verb = StageTranslator.PickPhrase(["Downloading", "Fetching"]);
         bool sendAuthToFinal = release.IsPrivateAuth && !string.IsNullOrEmpty(token) &&
                                finalUri.Host.EndsWith("github.com", StringComparison.OrdinalIgnoreCase);
 
@@ -868,7 +955,7 @@ internal static partial class ReleaseChecker
                             {
                                 double speed = sw.Elapsed.TotalSeconds > 0.20 ? (cur / (1024.0 * 1024.0)) / sw.Elapsed.TotalSeconds : 0;
                                 double barPct = 3 + frac * 13;
-                                reportProgress($"Downloading {release.ShortLabel} ({cur / (1024.0 * 1024.0):F1} / {total / (1024.0 * 1024.0):F1} MB{(speed > 0 ? $" · {speed:F1} MB/s" : "")})...", barPct);
+                                reportProgress($"{verb} {release.ShortLabel} ({cur / (1024.0 * 1024.0):F1} / {total / (1024.0 * 1024.0):F1} MB{(speed > 0 ? $" · {speed:F1} MB/s" : "")})", barPct);
                             }
                         }
                         return;
@@ -930,6 +1017,7 @@ internal static partial class ReleaseChecker
 
         byte[] buffer = new byte[524288];
         int lastPct = -1;
+        string verb = StageTranslator.PickPhrase(["Downloading", "Fetching"]);
         int n;
         while ((n = await netStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
         {
@@ -944,7 +1032,7 @@ internal static partial class ReleaseChecker
                     lastPct = pctInt;
                     double speed = sw.Elapsed.TotalSeconds > 0.25 ? (read / (1024.0 * 1024.0)) / sw.Elapsed.TotalSeconds : 0;
                     double barPct = 3 + frac * 13;
-                    reportProgress($"Downloading {release.ShortLabel} ({read / (1024.0 * 1024.0):F1} / {total / (1024.0 * 1024.0):F1} MB{(speed > 0 ? $" · {speed:F1} MB/s" : "")})...", barPct);
+                    reportProgress($"{verb} {release.ShortLabel} ({read / (1024.0 * 1024.0):F1} / {total / (1024.0 * 1024.0):F1} MB{(speed > 0 ? $" · {speed:F1} MB/s" : "")})", barPct);
                 }
             }
         }
@@ -1077,6 +1165,9 @@ internal static partial class ReleaseChecker
 
     [GeneratedRegex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
     private static partial Regex RepoSlugRegex();
+
+    [GeneratedRegex(@"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([A-Za-z0-9_./-]+)$")]
+    private static partial Regex RepoBranchRegex();
 
     [GeneratedRegex(@"\b[0-9a-fA-F]{64}\b")]
     private static partial Regex Sha256Regex();

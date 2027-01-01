@@ -16,6 +16,7 @@
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <PathMap>$(MSBuildProjectDirectory)=/_</PathMap>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Version>1.1.0</Version>
     <Product>D4R Installer</Product>
     <Company>D4R</Company>
     <Authors>D4R</Authors>

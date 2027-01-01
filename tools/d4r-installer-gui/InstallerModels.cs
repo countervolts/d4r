@@ -341,8 +341,7 @@ internal sealed partial class InstallEnvironment
             : installerRoot;
         bool hasOptiIni = !isUniversal && File.Exists(Path.Combine(gameDir, "OptiScaler.ini"));
 
-        string nvidiaDir = ResolveSubCacheDir(cache, "nvidia");
-        bool nvidiaCached = NvidiaFiles.All(f => IsNonEmpty(Path.Combine(nvidiaDir, f)));
+        bool nvidiaCached = NvidiaFiles.All(f => FindNvidiaCachedFile(cache, f) != null);
 
         bool fsrRrCached = FindFsrRrCachedFile(cache) != null;
         bool optiPatcherCached = FindOptiPatcherCachedFile(cache) != null;
@@ -398,8 +397,38 @@ internal sealed partial class InstallEnvironment
         return Directory.Exists(nested) ? nested : direct;
     }
 
+    public static IEnumerable<string> CandidateNvidiaPaths(string cacheDir, string fileName)
+    {
+        yield return fileName.Equals("_nvngx.dll", StringComparison.OrdinalIgnoreCase)
+            ? Path.Combine(cacheDir, "ngx", fileName)
+            : Path.Combine(cacheDir, fileName);
+        yield return Path.Combine(cacheDir, "nvidia", fileName);
+        yield return Path.Combine(cacheDir, "cache", "nvidia", fileName);
+    }
+
+    public static string? FindNvidiaCachedFile(string cacheDir, string fileName) =>
+        CandidateNvidiaPaths(cacheDir, fileName).FirstOrDefault(IsNonEmpty);
+
+    public static IReadOnlyList<string> FindAllNvidiaFiles(string cacheDir)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>();
+        foreach (string fileName in NvidiaFiles)
+        {
+            foreach (string path in CandidateNvidiaPaths(cacheDir, fileName))
+            {
+                if (!IsNonEmpty(path)) continue;
+                string full = Path.GetFullPath(path);
+                if (seen.Add(full)) result.Add(full);
+            }
+        }
+        return result;
+    }
+
     public static string? FindFsrRrCachedFile(string cacheDir)
     {
+        string runtime = Path.Combine(cacheDir, "amd_fidelityfx_denoiser_dx12.dll");
+        if (IsNonEmpty(runtime)) return runtime;
         foreach (string amdDir in new[] { Path.Combine(cacheDir, "amd"), Path.Combine(cacheDir, "cache", "amd") })
         {
             try
@@ -414,6 +443,30 @@ internal sealed partial class InstallEnvironment
             catch { /* ignore */ }
         }
         return null;
+    }
+
+    public static IReadOnlyList<string> FindAllFsrRrFiles(string cacheDir)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>();
+        void AddIfPresent(string path)
+        {
+            if (!IsNonEmpty(path)) return;
+            string full = Path.GetFullPath(path);
+            if (seen.Add(full)) result.Add(full);
+        }
+        AddIfPresent(Path.Combine(cacheDir, "amd_fidelityfx_denoiser_dx12.dll"));
+        foreach (string amdDir in new[] { Path.Combine(cacheDir, "amd"), Path.Combine(cacheDir, "cache", "amd") })
+        {
+            try
+            {
+                if (!Directory.Exists(amdDir)) continue;
+                foreach (string f in Directory.GetFiles(amdDir, "amd_fidelityfx_denoiser_dx12*.dll"))
+                    AddIfPresent(f);
+            }
+            catch { /* ignore */ }
+        }
+        return result;
     }
 
     public static string? FindOptiPatcherCachedFile(string cacheDir)
@@ -765,156 +818,394 @@ internal static partial class StageTranslator
     public sealed record StageUpdate(string Message, double? ProgressFloor = null, double? ProgressCap = null, string? ActiveModel = null);
 
     private const double ModelsStart = 20.0;
-    private const double ModelsSpan = 70.0; // 20% -> 90%
+    private const double ModelsEnd = 94.0;
+    private const double ModelsSpan = ModelsEnd - ModelsStart; // 20% -> 94%
+    private const double RrModelWeight = 1.2; // RR models take ~20% longer than SR on average
+    private const double SrModelWeight = 1.0;
+
+    private static readonly string[] DlssLines =
+    [
+        "Downloading nvngx_dlss.dll...",
+        "Downloading nvngx_dlss.dll...",
+        "Grabbing DLSS from NVIDIA (to run it on Radeon)."
+    ];
+    private static readonly string[] DlssdLines =
+    [
+        "Downloading nvngx_dlssd.dll...",
+        "Downloading nvngx_dlssd.dll...",
+        "Pulling Ray Reconstruction weights for conversion..."
+    ];
+    private static readonly string[] DriverLines =
+    [
+        "Downloading NVIDIA driver archive (extract only, won't install)...",
+        "Downloading driver bundle just to borrow _nvngx.dll..."
+    ];
+    private static readonly string[] SevenZipLines =
+    [
+        "Fetching 7-Zip extractor..."
+    ];
+    private static readonly string[] FsrRrLines =
+    [
+        "Downloading AMD FSR Ray Regeneration...",
+        "Grabbing the FidelityFX denoiser DLL..."
+    ];
+    private static readonly string[] ExtractLines =
+    [
+        "Extracting package...",
+        "Unpacking files..."
+    ];
+    private static readonly string[] DoneLines =
+    [
+        "Installed and ready to play.",
+        "Installed and ready to go.",
+        "All done. DLSS now runs on your Radeon."
+    ];
+
+    internal static string PickPhrase(string[] pool, string? previous = null)
+    {
+        if (pool.Length == 0) return "";
+        if (pool.Length == 1) return pool[0];
+        for (int i = 0; i < 4; i++)
+        {
+            string candidate = pool[Random.Shared.Next(pool.Length)];
+            if (!string.Equals(candidate, previous, StringComparison.Ordinal))
+                return candidate;
+        }
+        return pool[0];
+    }
+
+    internal static string PickDoneMessage() => PickPhrase(DoneLines);
+    internal static string PickExtractMessage() => PickPhrase(ExtractLines);
+
+    /// <summary>
+    /// Tracks progress across separate Ray Reconstruction and Super Resolution build batches
+    /// so the percentage reflects all models together instead of jumping toward 90% during RR.
+    /// </summary>
+    internal sealed class CompileProgressTracker
+    {
+        private enum Batch { None, Rr, Sr }
+
+        private int _expectedRr;
+        private int _expectedSr;
+        private int _rrTotal;
+        private int _srTotal;
+        private int _rrDone;
+        private int _srDone;
+        private bool _rrBatchFinished;
+        private Batch _activeBatch = Batch.None;
+        private readonly HashSet<string> _placed = new(StringComparer.OrdinalIgnoreCase);
+        private string? _lastModelKey;
+        private double _activeSubFrac;
+        private string? _lastMessage;
+
+        public int CompletedCount => _placed.Count;
+
+        public void Reset(int expectedRr, int expectedSr)
+        {
+            _expectedRr = Math.Max(0, expectedRr);
+            _expectedSr = Math.Max(0, expectedSr);
+            _rrTotal = 0;
+            _srTotal = 0;
+            _rrDone = 0;
+            _srDone = 0;
+            _rrBatchFinished = false;
+            _activeBatch = Batch.None;
+            _placed.Clear();
+            _lastModelKey = null;
+            _activeSubFrac = 0;
+            _lastMessage = null;
+        }
+
+        public StageUpdate? Parse(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                return null;
+
+            string t = line.Trim();
+
+            // Batch headers with exact model list, e.g. "Building the Ray Reconstruction models (rr-d, rr-e, rr-f)..."
+            var batchHeader = BatchHeaderRegex().Match(t);
+            if (batchHeader.Success)
+            {
+                bool isRr = batchHeader.Groups[1].Value.Contains("Ray Reconstruction", StringComparison.OrdinalIgnoreCase);
+                int count = CountModelsInList(batchHeader.Groups[2].Value);
+                if (isRr)
+                {
+                    _activeBatch = Batch.Rr;
+                    if (count > 0) _rrTotal = count;
+                    _activeSubFrac = 0;
+                    _lastModelKey = null;
+                    var (floor, cap) = ComputeBounds();
+                    return Emit(PickPhrase(
+                    [
+                        "Building Ray Reconstruction models...",
+                        "Building Ray Reconstruction models...",
+                        "Teaching RR weights to run on Radeon..."
+                    ]), floor, cap);
+                }
+                else
+                {
+                    if (_rrTotal > 0 || _rrDone > 0) _rrBatchFinished = true;
+                    _activeBatch = Batch.Sr;
+                    if (count > 0) _srTotal = count;
+                    _activeSubFrac = 0;
+                    _lastModelKey = null;
+                    var (floor, cap) = ComputeBounds();
+                    return Emit(PickPhrase(
+                    [
+                        "Building Super Resolution models...",
+                        "Building Super Resolution models...",
+                        "Translating SR models to native AMD shaders..."
+                    ]), floor, cap);
+                }
+            }
+
+            // Completed model output line: e.g. "  C:\...\engine-models\abc\rr-f (42 files)"
+            var placed = PlacedModelRegex().Match(t);
+            if (placed.Success)
+            {
+                string model = placed.Groups[1].Value;
+                if (_placed.Add(model))
+                {
+                    if (model.StartsWith("rr-", StringComparison.OrdinalIgnoreCase))
+                        _rrDone = Math.Max(_rrDone, _placed.Count(m => m.StartsWith("rr-", StringComparison.OrdinalIgnoreCase)));
+                    else
+                        _srDone = Math.Max(_srDone, _placed.Count(m => !m.StartsWith("rr-", StringComparison.OrdinalIgnoreCase)));
+                }
+                _activeSubFrac = 0;
+                _lastModelKey = null;
+                var (floor, cap) = ComputeBounds(includeActive: false);
+                return Emit(PickPhrase(
+                [
+                    $"Finished {model}.",
+                    $"{model} is ready."
+                ]), floor, cap, model);
+            }
+
+            // Builder's explicit batch progress fraction: "[###---] 2/6  m: compiling  2m 00s"
+            var barMatch = ProgressBarRegex().Match(t);
+            if (barMatch.Success && int.TryParse(barMatch.Groups[1].Value, out int done) && int.TryParse(barMatch.Groups[2].Value, out int tot) && tot > 0)
+            {
+                string stepPart = barMatch.Groups[3].Value.Trim();
+                bool stepIsRr = stepPart.Contains("rr-", StringComparison.OrdinalIgnoreCase);
+                bool stepIsSr = ModelStepRegex().IsMatch(stepPart) && !stepIsRr;
+
+                if (_activeBatch == Batch.Rr || (stepIsRr && _activeBatch == Batch.None))
+                {
+                    _activeBatch = Batch.Rr;
+                    _rrTotal = Math.Max(_rrTotal, tot);
+                    _rrDone = Math.Max(_rrDone, Math.Min(_rrTotal, done));
+                }
+                else if (_activeBatch == Batch.Sr || stepIsSr)
+                {
+                    if (_rrTotal > 0 || _rrDone > 0) _rrBatchFinished = true;
+                    _activeBatch = Batch.Sr;
+                    _srTotal = Math.Max(_srTotal, tot);
+                    _srDone = Math.Max(_srDone, Math.Min(_srTotal, done));
+                }
+
+                var friendly = TranslateStepText(stepPart, out double subFrac, out string? modelKey);
+                if (subFrac > 0)
+                    UpdateSubFrac(modelKey, subFrac);
+
+                var (floor, cap) = ComputeBounds();
+                return Emit(friendly ?? $"Building models ({done}/{tot})...", floor, cap);
+            }
+
+            if (t.Contains("Unpacking the installer's Python", StringComparison.OrdinalIgnoreCase))
+                return Emit("Unpacking bundled Python...", 4, 8);
+
+            if (t.Contains("Downloading DLSS 310.9.16", StringComparison.OrdinalIgnoreCase) ||
+                t.Contains("DOWNLOAD nvngx_dlss.dll", StringComparison.OrdinalIgnoreCase) ||
+                t.Contains("Downloading nvngx_dlss.dll", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickPhrase(DlssLines, _lastMessage), 8, 14);
+
+            if (t.Contains("Downloading DLSS Ray Reconstruction", StringComparison.OrdinalIgnoreCase) ||
+                t.Contains("DOWNLOAD nvngx_dlssd.dll", StringComparison.OrdinalIgnoreCase) ||
+                t.Contains("Downloading nvngx_dlssd.dll", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickPhrase(DlssdLines, _lastMessage), 11, 18);
+
+            if (t.Contains("DOWNLOAD nvidia-driver", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickPhrase(DriverLines, _lastMessage), 18, 76);
+
+            if (t.Contains("DOWNLOAD 7zr", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickPhrase(SevenZipLines, _lastMessage), 76, 80);
+
+            if (t.Contains("DOWNLOAD amd_fidelityfx_denoiser", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickPhrase(FsrRrLines, _lastMessage), 84, 90);
+
+            if (t.Contains("DLL installation verified", StringComparison.OrdinalIgnoreCase))
+                return Emit("NVIDIA files look good.", 92, 95);
+
+            var legacyPct = LegacyDownloadPctRegex().Match(t);
+            if (legacyPct.Success && int.TryParse(legacyPct.Groups[2].Value, out int lp))
+            {
+                string fName = legacyPct.Groups[1].Value;
+                double bar = 20.0 + Math.Clamp(lp / 100.0, 0, 1) * 65.0;
+                return Emit($"Downloading {fName} ({lp}%)...", bar, Math.Min(88, bar + 2));
+            }
+
+            if (t.Contains("Downloading NVIDIA driver", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickPhrase(DriverLines, _lastMessage), 13, 18);
+
+            if (t.Contains("Could not extract", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            if (t.Contains("extracting NGX", StringComparison.OrdinalIgnoreCase))
+                return Emit("Pulling _nvngx.dll out of the archive...", 18, 20);
+
+            if (t.Contains("NVIDIA DLLs installed and verified", StringComparison.OrdinalIgnoreCase) ||
+                t.Contains("NVIDIA DLLs are already installed and verified", StringComparison.OrdinalIgnoreCase))
+                return Emit("NVIDIA files ready and verified.", ModelsStart, ModelsStart + 2);
+
+            if (t.Contains("Using the engine models built earlier", StringComparison.OrdinalIgnoreCase) ||
+                t.Contains("are up to date", StringComparison.OrdinalIgnoreCase))
+                return Emit("Models are already built, skipping compile.", ModelsEnd - 2, ModelsEnd);
+
+            if (t.Contains("DLSS: extracting kernels", StringComparison.OrdinalIgnoreCase))
+            {
+                UpdateSubFrac(_lastModelKey, 0.08);
+                var (floor, cap) = ComputeBounds();
+                return Emit("Unpacking DLSS kernels...", floor, cap);
+            }
+
+            if (t.Contains("emptying the network kernels", StringComparison.OrdinalIgnoreCase))
+            {
+                UpdateSubFrac(_lastModelKey, 0.14);
+                var (floor, cap) = ComputeBounds();
+                return Emit("Preparing network kernels...", floor, cap);
+            }
+
+            if (t.Contains("Installed:", StringComparison.OrdinalIgnoreCase) &&
+                t.Contains("amd_fidelityfx_denoiser_dx12.dll", StringComparison.OrdinalIgnoreCase))
+                return Emit("AMD FSR Ray Regeneration added.", 95, 96);
+
+            if (t.Contains("Universal engine models are in ", StringComparison.OrdinalIgnoreCase) ||
+                t.Contains("Engine models are in ", StringComparison.OrdinalIgnoreCase))
+                return Emit("All models verified and ready.", ModelsEnd, ModelsEnd + 1);
+
+            if (t.Contains("FSR Ray Regeneration", StringComparison.OrdinalIgnoreCase) && t.Contains("Installed", StringComparison.OrdinalIgnoreCase))
+                return Emit("AMD FSR Ray Regeneration added.", 95, 96);
+
+            if (t.Contains("FSR Ray Regeneration", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickPhrase(FsrRrLines, _lastMessage), 94, 96);
+
+            if (t.Contains("OptiPatcher", StringComparison.OrdinalIgnoreCase))
+                return Emit("Installing OptiPatcher...", 96, 97);
+
+            if (t.Contains("Streamline", StringComparison.OrdinalIgnoreCase) || t.Contains("Frame Generation", StringComparison.OrdinalIgnoreCase))
+                return Emit("Setting up DLSS Frame Generation...", 97, 99);
+
+            if (t.Equals("Done.", StringComparison.OrdinalIgnoreCase) || t.Contains("D4R Universal is ready!", StringComparison.OrdinalIgnoreCase))
+                return Emit(PickDoneMessage(), 100, 100);
+
+            var stepMsg = TranslateStepText(t, out double fracInModel, out string? stepModel);
+            if (stepMsg != null)
+            {
+                if (stepModel != null)
+                {
+                    if (stepModel.StartsWith("rr-", StringComparison.OrdinalIgnoreCase))
+                        _activeBatch = Batch.Rr;
+                    else
+                        _activeBatch = Batch.Sr;
+                }
+                UpdateSubFrac(stepModel, fracInModel);
+                var (floor, cap) = ComputeBounds();
+                return Emit(stepMsg, floor, cap);
+            }
+
+            return null;
+        }
+
+        private void UpdateSubFrac(string? modelKey, double subFrac)
+        {
+            if (modelKey != null && !string.Equals(modelKey, _lastModelKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastModelKey = modelKey;
+                _activeSubFrac = subFrac;
+            }
+            else
+            {
+                _activeSubFrac = Math.Max(_activeSubFrac, subFrac);
+            }
+        }
+
+        private (double Floor, double Cap) ComputeBounds(bool includeActive = true)
+        {
+            int effRrTotal = _rrTotal > 0 ? _rrTotal : (_rrBatchFinished ? _rrDone : _expectedRr);
+            int effSrTotal = _srTotal > 0 ? _srTotal : _expectedSr;
+            int effRrDone = _rrBatchFinished ? effRrTotal : Math.Min(effRrTotal, _rrDone);
+            int effSrDone = Math.Min(effSrTotal, _srDone);
+
+            double totalW = effRrTotal * RrModelWeight + effSrTotal * SrModelWeight;
+            if (totalW <= 0)
+                return (ModelsStart, ModelsStart + 6);
+
+            double doneW = effRrDone * RrModelWeight + effSrDone * SrModelWeight;
+            double activeW = _activeBatch == Batch.Rr ? RrModelWeight : SrModelWeight;
+
+            // Keep the bar strictly inside the current model's slice so it never jumps ahead of remaining models
+            double activeFloorW = includeActive ? Math.Min(activeW * 0.85, _activeSubFrac * activeW * 0.85) : 0;
+            double activeCapW = includeActive ? Math.Min(activeW * 0.72, Math.Max(_activeSubFrac, 0.25) * activeW * 0.90) : 0;
+
+            double floor = ModelsStart + Math.Clamp((doneW + activeFloorW) / totalW, 0, 1) * ModelsSpan;
+            double cap = ModelsStart + Math.Clamp((doneW + activeCapW) / totalW, 0, 1) * ModelsSpan;
+
+            floor = Math.Min(ModelsEnd, floor);
+            cap = Math.Clamp(Math.Max(floor, cap), ModelsStart, ModelsEnd);
+            return (floor, cap);
+        }
+
+        private StageUpdate Emit(string message, double? floor = null, double? cap = null, string? activeModel = null)
+        {
+            _lastMessage = message;
+            return new StageUpdate(message, floor, cap, activeModel);
+        }
+
+        private static int CountModelsInList(string listText)
+        {
+            if (string.IsNullOrWhiteSpace(listText)) return 0;
+            return listText.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                           .Count(s => ModelIdRegex().IsMatch(s));
+        }
+    }
 
     public static StageUpdate? Parse(string line, int completedModels, int totalModels)
     {
-        if (string.IsNullOrWhiteSpace(line))
-            return null;
-
-        string t = line.Trim();
-        int safeTotal = Math.Max(1, totalModels);
-        double slice = ModelsSpan / safeTotal;
-        double doneBase = ModelsStart + Math.Clamp((double)completedModels / safeTotal, 0, 1) * ModelsSpan;
-
-        // Completed model output line: e.g. "  C:\...\engine-models\abc\rr-f (42 files)"
-        var placed = PlacedModelRegex().Match(t);
-        if (placed.Success)
-        {
-            string model = placed.Groups[1].Value;
-            double nextBase = ModelsStart + Math.Clamp((double)(completedModels + 1) / safeTotal, 0, 1) * ModelsSpan;
-            return new StageUpdate($"Finished {model} — verified and packed.", nextBase, Math.Min(90, nextBase + slice * 0.85), model);
-        }
-
-        // Builder's explicit progress fraction: "[###---] 3/9  ..."
-        var barMatch = ProgressBarRegex().Match(t);
-        if (barMatch.Success && int.TryParse(barMatch.Groups[1].Value, out int done) && int.TryParse(barMatch.Groups[2].Value, out int tot) && tot > 0)
-        {
-            string stepPart = barMatch.Groups[3].Value.Trim();
-            double frac = Math.Clamp((double)done / tot, 0, 1);
-            double pct = ModelsStart + frac * ModelsSpan;
-            double cap = Math.Min(90, pct + (ModelsSpan / Math.Max(1, tot)) * 0.80);
-            var friendly = TranslateStepText(stepPart, out double subFrac);
-            if (subFrac > 0)
-                pct = Math.Min(cap, pct + (ModelsSpan / Math.Max(1, tot)) * subFrac * 0.75);
-            return new StageUpdate(friendly ?? $"Compiling models ({done}/{tot})...", pct, cap);
-        }
-
-        if (t.Contains("Unpacking the installer's Python", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Unpacking a pocket-sized Python...", 4, 8);
-
-        if (t.Contains("Downloading DLSS 310.9.16", StringComparison.OrdinalIgnoreCase) ||
-            t.Contains("DOWNLOAD nvngx_dlss.dll", StringComparison.OrdinalIgnoreCase) ||
-            t.Contains("Downloading nvngx_dlss.dll", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Fetching NVIDIA's DLSS files...", 8, 15);
-
-        if (t.Contains("Downloading DLSS Ray Reconstruction", StringComparison.OrdinalIgnoreCase) ||
-            t.Contains("DOWNLOAD nvngx_dlssd.dll", StringComparison.OrdinalIgnoreCase) ||
-            t.Contains("Downloading nvngx_dlssd.dll", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Grabbing Ray Reconstruction weights...", 11, 20);
-
-        if (t.Contains("DOWNLOAD nvidia-driver", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Downloading driver archive (just peeking inside, no installs)...", 18, 78);
-
-        if (t.Contains("DOWNLOAD 7zr", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Fetching 7-Zip extractor...", 78, 82);
-
-        if (t.Contains("DOWNLOAD amd_fidelityfx_denoiser", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Fetching AMD FSR Ray Regeneration denoiser...", 84, 90);
-
-        if (t.Contains("DLL installation verified", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("NVIDIA DLLs installed and verified.", 92, 95);
-
-        var legacyPct = LegacyDownloadPctRegex().Match(t);
-        if (legacyPct.Success && int.TryParse(legacyPct.Groups[2].Value, out int lp))
-        {
-            string fName = legacyPct.Groups[1].Value;
-            double bar = 20.0 + Math.Clamp(lp / 100.0, 0, 1) * 65.0;
-            return new StageUpdate($"Downloading {fName} ({lp}%)...", bar, Math.Min(88, bar + 2));
-        }
-
-        if (t.Contains("Downloading NVIDIA driver", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Downloading driver archive (just peeking inside, no installs)...", 13, 18);
-
-        if (t.Contains("Could not extract", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        if (t.Contains("extracting NGX", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Extracting _nvngx.dll without touching your drivers...", 18, 20);
-
-        if (t.Contains("NVIDIA DLLs installed and verified", StringComparison.OrdinalIgnoreCase) ||
-            t.Contains("NVIDIA DLLs are already installed and verified", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("NVIDIA files verified — SHA-256 checks out.", ModelsStart, Math.Min(90, ModelsStart + slice * 0.75));
-
-        if (t.Contains("Using the engine models built earlier", StringComparison.OrdinalIgnoreCase) ||
-            t.Contains("are up to date", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Cache hit! Reusing already-built models.", 90, 91);
-
-        if (t.Contains("Building the Ray Reconstruction models", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Turning Ray Reconstruction green → red...", ModelsStart + 1, Math.Min(90, doneBase + slice * 0.80));
-
-        if (t.Contains("Building the Super Resolution models", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Translating Super Resolution math into Radeon silicon...", doneBase, Math.Min(90, doneBase + slice * 0.80));
-
-        if (t.Contains("DLSS: extracting kernels", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Unpacking DLSS kernels for surgery...", doneBase + slice * 0.08, Math.Min(90, doneBase + slice * 0.80));
-
-        if (t.Contains("emptying the network kernels", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Trimming fat for faster test frames...", doneBase + slice * 0.12, Math.Min(90, doneBase + slice * 0.80));
-
-        if (t.Contains("Installed:", StringComparison.OrdinalIgnoreCase) &&
-            t.Contains("amd_fidelityfx_denoiser_dx12.dll", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Added AMD's FSR Ray Regeneration option.", 94, 95);
-
-        if (t.Contains("Universal engine models are in ", StringComparison.OrdinalIgnoreCase) ||
-            t.Contains("Engine models are in ", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Engine models verified and ready.", 90, 92);
-
-        if (t.Contains("FSR Ray Regeneration", StringComparison.OrdinalIgnoreCase) && t.Contains("Installed", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Added AMD's FSR Ray Regeneration option.", 94, 95);
-
-        if (t.Contains("FSR Ray Regeneration", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Adding AMD's FSR Ray Regeneration option...", 91, 94);
-
-        if (t.Contains("OptiPatcher", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Adding OptiPatcher plugin...", 94, 97);
-
-        if (t.Contains("Streamline", StringComparison.OrdinalIgnoreCase) || t.Contains("Frame Generation", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("Setting up DLSS Frame Generation...", 97, 99);
-
-        if (t.Equals("Done.", StringComparison.OrdinalIgnoreCase) || t.Contains("D4R Universal is ready!", StringComparison.OrdinalIgnoreCase))
-            return new StageUpdate("All done — green math is now speaking Radeon!", 100, 100);
-
-        var stepMsg = TranslateStepText(t, out double fracInModel);
-        if (stepMsg != null)
-        {
-            double pct = doneBase + slice * fracInModel;
-            return new StageUpdate(stepMsg, pct, Math.Min(90, doneBase + slice * 0.85));
-        }
-
-        return null;
+        var tracker = new CompileProgressTracker();
+        tracker.Reset(0, Math.Max(1, totalModels));
+        for (int i = 0; i < completedModels; i++)
+            tracker.Parse($@"\engine-models\x\m{i} (1 files)");
+        return tracker.Parse(line);
     }
 
-    private static string? TranslateStepText(string text, out double subFrac)
+    private static string? TranslateStepText(string text, out double subFrac, out string? modelKey)
     {
         var model = ModelStepRegex().Match(text);
-        string m = model.Success ? model.Groups[1].Value : "model";
+        modelKey = model.Success ? model.Groups[1].Value : null;
+        string m = modelKey ?? "model";
 
         if (text.Contains("test frame", StringComparison.OrdinalIgnoreCase))
-        { subFrac = 0.15; return $"Running a quick sanity test frame on your GPU ({m})..."; }
+        { subFrac = 0.14; return $"Running a test frame for {m}..."; }
         if (text.Contains("reading weights", StringComparison.OrdinalIgnoreCase) || text.Contains("tables", StringComparison.OrdinalIgnoreCase))
-        { subFrac = 0.28; return $"Reading neural weights & lookup tables ({m})..."; }
+        { subFrac = 0.28; return $"Reading weights for {m}..."; }
         if (text.Contains("compiling", StringComparison.OrdinalIgnoreCase))
-        { subFrac = 0.48; return $"Compiling {m} for Radeon silicon..."; }
+        { subFrac = 0.48; return PickPhrase([$"Compiling {m}...", $"Rebuilding {m} for your Radeon..."]); }
         if (text.Contains("D3D12 shaders", StringComparison.OrdinalIgnoreCase))
-        { subFrac = 0.65; return $"Forging native D3D12 shaders ({m})..."; }
+        { subFrac = 0.68; return PickPhrase([$"Building D3D12 shaders for {m}...", $"Turning {m} kernels into D3D12 shaders..."]); }
         if (text.Contains("HIP network", StringComparison.OrdinalIgnoreCase))
-        { subFrac = 0.78; return $"Tuning the HIP fast lane ({m})..."; }
+        { subFrac = 0.80; return $"Tuning HIP kernels for {m}..."; }
         if (text.Contains("checking", StringComparison.OrdinalIgnoreCase))
-        { subFrac = 0.90; return $"Double-checking every bit ({m})..."; }
+        { subFrac = 0.90; return PickPhrase([$"Checking {m} output...", $"Verifying {m} matches bit for bit..."]); }
         subFrac = 0;
         return null;
     }
+
+    [GeneratedRegex(@"Building the (Ray Reconstruction|Super Resolution) models\s*\(([^)]+)\)", RegexOptions.IgnoreCase)]
+    private static partial Regex BatchHeaderRegex();
+
+    [GeneratedRegex(@"^(rr-[a-z0-9-]+|[klmef](?:-ldr)?)$", RegexOptions.IgnoreCase)]
+    private static partial Regex ModelIdRegex();
 
     [GeneratedRegex(@"\\(rr-[a-z0-9-]+|[klmef](?:-ldr)?)\s+\(\d+\s+files\)", RegexOptions.IgnoreCase)]
     private static partial Regex PlacedModelRegex();

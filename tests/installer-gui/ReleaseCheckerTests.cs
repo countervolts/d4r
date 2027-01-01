@@ -162,4 +162,18 @@ public sealed class ReleaseCheckerTests : IDisposable
         Assert.True(Release(ReleaseChannel.Nightly, Official).IsUnverifiable);
         Assert.False((Release(ReleaseChannel.Custom, Fork) with { Kind = ReleaseKind.LocalZip }).IsUnverifiable);
     }
+
+    [Fact]
+    public async Task Custom_fork_branch_shorthand_and_tree_url_resolve_to_archive_zip()
+    {
+        var fromShorthand = Assert.Single(await ReleaseChecker.ResolveCustomReleasesAsync("LorenzoKy/d4r@feat/test", null));
+        Assert.Equal("https://github.com/LorenzoKy/d4r/archive/refs/heads/feat/test.zip", fromShorthand.DownloadUrl);
+        Assert.Equal(ReleaseKind.DirectUrl, fromShorthand.Kind);
+
+        var fromUrl = Assert.Single(await ReleaseChecker.ResolveCustomReleasesAsync("https://github.com/SousaTrashBin/d4r/tree/main", null));
+        Assert.Equal("https://github.com/SousaTrashBin/d4r/archive/refs/heads/main.zip", fromUrl.DownloadUrl);
+
+        var fromEncoded = Assert.Single(await ReleaseChecker.ResolveCustomReleasesAsync("https://github.com/owner/repo/tree/feat/my%20branch", null));
+        Assert.Equal("https://github.com/owner/repo/archive/refs/heads/feat/my%20branch.zip", fromEncoded.DownloadUrl);
+    }
 }
