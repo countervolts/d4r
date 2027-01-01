@@ -498,6 +498,15 @@ def fold_ends(index, weights, gelu=1.0):
 
 # the layers of d3d12/layer_k_stream.hlsl
 STREAM_LAYERS = ('enc1', 'enc2', 'enc3', 'dec3', 'dec2', 'dec1')
+# and those of d3d12/layer_k_deep.hlsl, in several dispatches each, with the waves of a group that share its channels out: TW in the
+# projection with the MLP (and its branches), MW in the patch merge, EW in the patch expansion
+DEEP_LAYERS = {'enc4': {'TW': 4, 'MW': 2}, 'dec5': {'TW': 10}, 'dec4': {'TW': 4, 'EW': 2}}
+
+
+def deep_parts(name, e):
+    """the dispatches of a layer of d3d12/layer_k_deep.hlsl: (PHASE, groups a window)"""
+    return (([(0, 4)] if e['kind'] == 'dec' else []) + [(1, e['H']), (2, 4)] +
+            ([(3, e['merge_n'] // 16 // DEEP_LAYERS[name]['MW'])] if e['kind'] == 'enc' else []))
 
 
 def qk16(e, source, limit=1e-3):
@@ -537,9 +546,9 @@ class WeightStream:
 
 
 def stream_weights(index, weights, names):
-    """weights_stream_d3d12.bin, and per layer of NAMES the byte offsets layer_k_stream.hlsl is compiled with. The
-    numbers are d3d12_weight_tiles', but the MLPs' second matrices are halved (the shader's activation is twice the GELU);
-    every 16x16 tile lies in one piece, and the tiles lie in the order of their use."""
+    """weights_stream_d3d12.bin, and per layer of NAMES the byte offsets layer_k_stream.hlsl or layer_k_deep.hlsl is compiled
+    with. The numbers are d3d12_weight_tiles', but the MLPs' second matrices are halved for the former (its activation is twice
+    the GELU); every 16x16 tile lies in one piece, and the tiles lie in the order of their use."""
     source, stream = np.frombuffer(weights, dtype='<u2'), WeightStream()
     add = stream.add
     def tiles(offset, k, n):        # K x N -> [K / 16][N / 16][n][k]
@@ -547,27 +556,36 @@ def stream_weights(index, weights, names):
     offsets = {}
     for name in names:
         e = index[name]
-        c, d = e['C'], {}
+        c, d, deep = e['C'], {}, DEEP_LAYERS.get(name)
         # a head: Q, K, V by channel tile (a constant attention: V), then O by output tile; an MLP branch: the same
         projected = lambda o: tiles(o, 32, c).transpose(1, 0, 2, 3).ravel()
         half = lambda w: (w.view('<f2') * np.float16(0.5)).view('<u2')
-        low = qk16(e, source) if os.environ.get('K_QK16', '0') != '0' else None
+        low = qk16(e, source) if os.environ.get('K_QK16', '0') != '0' and not deep else None
         narrow = lambda m: m.reshape(c // 16, 16, 16).transpose(0, 2, 1)       # C x 16 -> [C / 16][n][k]
         # (in 16 directions: a tile of Q and one of K by turns)
         asked = lambda h: ([np.stack([narrow(m) for m in low[h]], 1).ravel(), tiles(e['qkv'][3 * h + 2], c, 32).ravel()] if low else
                            [tiles(o, c, 32).ravel() for o in e['qkv'][3 * h + (2 if e['posattn'] else 0):3 * h + 3]])
-        d['S_MAIN'] = add(np.concatenate(
-            [np.concatenate(asked(h) + [projected(e['wo'][h])])
-             for h in range(e['H'])] + [np.concatenate([tiles(a, c, 32).ravel(), half(projected(b))]) for a, b in zip(e['w1'], e['w2'])]))
+        if deep:        # a head: Q, K and V, a channel tile of each by turns
+            main = [np.stack([tiles(o, c, 32) for o in e['qkv'][3 * h:3 * h + 3]], 1).ravel() for h in range(e['H'])]
+        else:
+            main = ([np.concatenate(asked(h) + [projected(e['wo'][h])]) for h in range(e['H'])] +
+                    [np.concatenate([tiles(a, c, 32).ravel(), half(projected(b))]) for a, b in zip(e['w1'], e['w2'])])
+        d['S_MAIN'] = add(np.concatenate(main))
         d['S_TABLE'] = add(np.concatenate([source[o:o + 4096].reshape(4, 16, 4, 16).transpose(0, 2, 1, 3).ravel() for o in e['table']]))
+        if deep:        # a run for each wave of a slice: its channels of every head's O, its MLP branches, its channels of all the branches' sums
+            part = lambda w, n: slice(w * n // deep['TW'], (w + 1) * n // deep['TW'])
+            d['S_TAIL'] = add(np.concatenate([m.ravel() for w in range(deep['TW']) for m in (
+                *(tiles(o, 32, c)[:, part(w, c // 16)] for o in e['wo']), *(tiles(o, c, 32) for o in e['w1'][part(w, c // 8)]),
+                *(tiles(o, 32, c)[:, part(w, c // 16)] for o in e['w2']))]))
         d['S_BO'], d['S_B2'] = (add(source[e[key]:e[key] + c]) for key in ('bo', 'b2'))
         d['S_B1'] = add(np.concatenate([source[o:o + 32] for o in e['b1']]))
         if e['kind'] == 'enc':
             d['S_MERGE'], d['S_MERGE_B'] = add(tiles(e['merge_w'], 4 * c, e['merge_n']).transpose(1, 0, 2, 3)), add(source[e['merge_b']:e['merge_b'] + e['merge_n']])
         if e['kind'] == 'dec':
-            d['S_EXPAND'] = add(tiles(e['expand_w'], e['X'], 4 * c).reshape(-1, 4, c // 16, 16, 16).transpose(1, 0, 2, 3, 4))
+            waves = deep['EW'] if deep else 1
+            d['S_EXPAND'] = add(tiles(e['expand_w'], e['X'], 4 * c).reshape(-1, 4, waves, c // 16 // waves, 16, 16).transpose(1, 2, 0, 3, 4, 5))
             d['S_EXPAND_B'] = add(source[e['expand_b']:e['expand_b'] + 4 * c])
-        offsets[name] = [f'-D{key}={value}u' for key, value in d.items()] + (['-DK_QK16=1'] if low else [])
+        offsets[name] = [f'-D{key}={value}u' for key, value in d.items()] + (['-DK_QK16=1'] if low else []) + [f'-D{k}={v}' for k, v in (deep or {}).items()]
     return stream.file(list(index).index(name) for name in names), offsets
 
 
@@ -772,7 +790,9 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     # weights in the order of use (layer_k_stream.hlsl). K_LEAN=0 / K_STREAM=0: layer_k_t.hlsl as it was
     lean = transposed and use_compact_head and not wvo_scaled and folds(index) and os.environ.get('K_LEAN', '1') != '0'
     stream = STREAM_LAYERS if lean and os.environ.get('K_STREAM', '1') != '0' and all(index[n].get('fold_gains', True) for n in STREAM_LAYERS) else ()
-    streamed, stream_offsets = stream_weights(index, (output / 'weights.bin').read_bytes(), stream) if stream else (b'', {})
+    # the three with the fewest windows in several dispatches too (layer_k_deep.hlsl)
+    deep = tuple(DEEP_LAYERS) if stream and use_wmma_split and all(index[n].get('fold_gains', True) for n in DEEP_LAYERS) else ()
+    streamed, stream_offsets = stream_weights(index, (output / 'weights.bin').read_bytes(), stream + deep) if stream else (b'', {})
     if transposed:
         wvo_flag = ['-DK_WVO_SCALED=1'] if wvo_scaled else []
         transposed_schedule = {
@@ -816,7 +836,8 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     layer_builds = []
     for name, e in index.items():
         layer_ov = os.environ.get('K_DEFS_' + name.upper(), '').split()
-        (output / f'{name}_split.bin').unlink(missing_ok=True)      # of an earlier build for another target
+        for old in (output / f'{name}_split.bin', *output.glob(f'{name}_s[0-5]*.dxil')):       # of an earlier build for another target
+            old.unlink(missing_ok=True)
         if name in transposed_schedule:
             pk, pn, kt_extra = transposed_schedule[name]
             source = 'layer_k_stream.hlsl' if name in stream else 'layer_k_t.hlsl'
@@ -851,7 +872,17 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
         extra += portable_extra.get(name, [])
         extra += layer_ov
         layer_builds.append((output / (name + '.dxil'), defines(e, extra)))
-        if name in wmma_split_schedule:
+        if name in deep:
+            parts = deep_parts(name, e)
+            (output / f'{name}_split.bin').write_bytes(struct.pack('<6I', *(z for _, z in parts), *[0] * (6 - len(parts))))
+            for n, (phase, _) in enumerate(parts):
+                flags = ['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}', f'-DPHASE={phase}'] + stream_offsets[name] + layer_ov
+                # (_chain: without barriers, as above)
+                for suffix, chain in (('', []), ('_chain', ['-DK_CHAIN=1']))[:1 if os.environ.get('K_CHAIN', '1') == '0' else 2]:
+                    shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                     '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, flags + chain),
+                                     str(HERE / 'd3d12' / 'layer_k_deep.hlsl'), '-Fo', str(output / f'{name}_s{n}{suffix}.dxil')])
+        elif name in wmma_split_schedule:
             chpw, npw, sp_flags = wmma_split_schedule[name]
             C, NH, kind = e['C'], e['H'], e['kind']
             z = [4, NH, (C // 16) // npw, (C // 8) // chpw, (C // 16) // npw,

@@ -1,4 +1,4 @@
-"""Preset K's exact set for a 64-lane wave (RDNA 4 on Windows): its stages, its weight file and its input stage's sizes."""
+"""Preset K's sets for RDNA 4 on Windows: the exact one's stages, weight file and input stage's sizes, and the fast one's deep layers."""
 from pathlib import Path
 import re
 import sys
@@ -100,6 +100,50 @@ class WeightTests(unittest.TestCase):
             order = list(range(16)) if name in compile_k.EXACT_NATURAL else slot
             bias = self.stream[self.at[name]['S_BO'] // 2:][:e['C']] - e['bo']
             self.assertEqual(bias.tolist(), [16 * t + s for t in range(e['C'] // 16) for s in order], name)
+
+
+class DeepLayerTests(unittest.TestCase):
+    """the fast set's layers in several dispatches (layer_k_deep.hlsl), their weights behind those of layer_k_stream.hlsl's"""
+    def setUp(self):
+        self.index, self.names = minimal_index(), compile_k.STREAM_LAYERS + tuple(compile_k.DEEP_LAYERS)
+
+    def test_the_dispatches_of_a_window_have_a_flag_each(self):
+        words = int(re.search(r'PartWords = (\d+);', RUNTIME).group(1))
+        for name in compile_k.DEEP_LAYERS:
+            self.assertLessEqual(sum(z for _, z in compile_k.deep_parts(name, self.index[name])), words, name)
+        for name in (n for n, waves in compile_k.EXACT_WAVES.items() if not waves):
+            self.assertLessEqual(sum(z for _, _, z in compile_k.exact_parts(self.index[name])), words, name)
+
+    def test_the_waves_share_the_channels_out(self):
+        for name, waves in compile_k.DEEP_LAYERS.items():
+            for count in waves.values(): self.assertEqual(self.index[name]['C'] // 16 % count, 0, name)
+
+    def test_the_weights_are_all_there(self):
+        """every value of the three layers once, and the other layers' tensors where they were without them"""
+        index, values = model()
+        with np.errstate(invalid='ignore'):     # (the numbers stand for any binary16 value, those that are none too)
+            runs = [compile_k.stream_weights(index, ((values >> s) & 0xffff).astype('<u2').tobytes(), self.names) for s in (0, 16)]
+            before = compile_k.stream_weights(index, (values & 0xffff).astype('<u2').tobytes(), compile_k.STREAM_LAYERS)
+        self.assertEqual(runs[0][1], runs[1][1])
+        layers = sum(1 << list(index).index(name) for name in self.names)
+        self.assertEqual(runs[0][0][:16], b'D4RWST01' + layers.to_bytes(4, 'little') + bytes(4))
+        self.assertEqual(runs[0][0][16:][:len(before[0]) - 16], before[0][16:])
+        low, high = (np.frombuffer(run[0], '<u2', offset=len(before[0])).astype(np.uint32) for run in runs)
+        stream = low | high << 16
+        used = np.bincount(stream[stream > 0], minlength=len(values))
+        for name in compile_k.DEEP_LAYERS:
+            e, c = index[name], index[name]['C']
+            self.assertEqual(before[1].get(name), None)
+            for o in e['qkv'] + e['wo'] + e['w1'] + e['w2']: self.assertTrue((used[o:o + 32 * c] == 1).all(), name)
+            for o in e['table']: self.assertTrue((used[o:o + 4096] == 1).all(), name)
+            for o in [e['bo'], e['b2']]: self.assertTrue((used[o:o + c] == 1).all(), name)
+            for o in e['b1']: self.assertTrue((used[o:o + 32] == 1).all(), name)
+            if 'merge_w' in e: self.assertTrue((used[e['merge_w']:][:4 * c * e['merge_n']] == 1).all() and (used[e['merge_b']:][:e['merge_n']] == 1).all())
+            if 'expand_w' in e: self.assertTrue((used[e['expand_w']:][:4 * c * e['X']] == 1).all() and (used[e['expand_b']:][:4 * c] == 1).all())
+
+    def test_a_layer_without_its_dispatches_reads_the_plain_weights(self):
+        """D4R_K_NO_SPLIT=1, or a driver that refuses one: the whole layer knows nothing of the stream"""
+        self.assertIn('if (m.streamed[i] && !m.split[i].active && fileExists(splitMeta)) m.streamed[i] = false;', RUNTIME)
 
 
 class InputStageTests(unittest.TestCase):

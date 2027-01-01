@@ -48,8 +48,8 @@ and refused 19; `Speed = fast` is 66 dB from it and refuses none.
 
 **Where the time went**
 - Weights in the order of their use, in one buffer, asked for a few tiles ahead (`layer_k_stream.hlsl` has the idea).
-- The eight outer layers wait for the blocks they read instead of for each other (`flow.hlsli`). The three deep ones have too few
-  windows to fill the GPU: they are two or three dispatches of several groups a window.
+- The layers wait for the blocks they read instead of for each other (`flow.hlsli`). The three deep ones have too few windows to fill the
+  GPU: they are two or three dispatches of several groups a window, which in the `fast` set wait for each other in the same way.
 - The input stage reads the texels under a group once, into rows only as long as the frame's ratio needs: 52 us with 20 texels a
   row, 75 with 36 (1280x720 -> 2560x1440).
 - The reconstruction adds every tap of a row it runs. Asking the wave whether any of a tap's four weights is above zero cost more
@@ -142,12 +142,18 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   wave shares; a window inside the picture takes a path without the tests for its edge; sums and products of binary16 pairs go through AGS (the
   driver takes half of the language's own apart); the middle layers' loops take two heads and four branches of the MLP a turn.
   0.772 -> 0.760, 0.796 -> 0.783, 1.617 -> 1.592.
+- **The `fast` set's deep layers** (`layer_k_deep.hlsl`) in two or three dispatches instead of five or six: the attention with a group for each head, its
+  projection with the residual stream and the MLP with a group for every 16 tokens, whose waves share the channels out, and the expansion or the
+  merge. A wave finds its weights in the order of use and asks for them some tiles ahead. Without barriers: a group sets a flag, and those that read
+  its result wait for it; a window's groups are dispatched one after the other, so the next dispatch soon has work.
+  0.764 -> 0.730, 0.789 -> 0.755, 1.585 -> 1.534 (the barriers alone are 1% of the frame, the groups' order 0.1 to 0.3%).
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
 a copy that takes 80.5 as it is); a branch around the third tap in every row; the taps chosen in binary16; the hand-over with four bits for every
 pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bookkeeping by the wave (99% of the waves need it); more heads or
-branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame).
+branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame); `enc3` and `dec3` of the `fast` set in several dispatches too
+(-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K).
 
 ## First version (2026-10-22)
 
