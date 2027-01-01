@@ -27,7 +27,7 @@ static const uint EBRANCH = W_EWD1 - W_EWD0;
 void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
     lanes(group.xy);
-    const int ex = int(PRM(0u)), ey = int(PRM(1u)), hx = ex / 2, hy = ey / 2;
+    const int ex = int(PRM(0u)), ey = int(PRM(1u)), hx = ex >> 1, hy = ey >> 1;
     const uint inOff = PRM(2u), skOff = PRM(4u), outOff = PRM(8u), shift = PRM(20u);
     const float s1 = unhalf(PRM(23u)).y;
     const float2 s23 = unhalf(PRM(24u));
@@ -68,20 +68,25 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         FOR(wv, 4) FOR(m, MT) x[wv][m] = q8(X[wv][m]);
 #ifdef RR2_KEEP_X       // (development, rr2_fold_fit.py: the tokens of the upper two thirds, in arena words nothing holds yet)
         win_find(x0, y0, ex, ey);
-        FOR(wv, 4) if (win_in[wv] && y0 + 8 < ey * 2 / 3) FOR(m, MT) arena.Store(4u * win_at[wv] + outOff + plane / 2u * 3u + cb + 16u * m, x[wv][m]);
+        FOR(wv, 4) if (win_in(wv) && y0 + 8 < ey * 2 / 3) FOR(m, MT) arena.Store(win_at(wv, outOff + plane / 2u * 3u) + 16u * m, x[wv][m]);
 #endif
         WAVE_SYNC
     }
 #elif KIND == 5
-    FOR(wv, 4) FOR(m, MT) x[wv][m] = arena.Load(4u * win_at[wv] + inOff + cb + 16u * m);
+    uint tb[4];
+    win_read(inOff, tb);
+    FOR(wv, 4) FOR(m, MT) x[wv][m] = arena.Load(tb[wv] + 16u * m);
 #else
     // ---------------------------------------------------------------- the 16 low tokens expanded to four sub-positions, x = dq(e) + dq(skip) * s3
     {
         const int X0 = x0 >> 1, Y0 = y0 >> 1;
         uint lb[CL / 16], sk[4][MT];
-        const uint lt = inOff + uint(mirror(Y0 + int(col >> 2), hy) * hx + mirror(X0 + int(col & 3u), hx)) * 32u + cb;
+        uint lt, sb[4];
+        [branch] if (win_whole) lt = mul24(col >> 2, 32u * uint(hx)) + 32u * (col & 3u) + cb + (inOff + 32u * uint(Y0 * hx + X0));
+        else lt = inOff + uint(mirror(Y0 + int(col >> 2), hy) * hx + mirror(X0 + int(col & 3u), hx)) * 32u + cb;
         FOR(kt, CL / 16) lb[kt] = arena.Load(lt + (kt >> 1) * lplane + 16u * (kt & 1u));
-        FOR(wv, 4) FOR(m, MT) sk[wv][m] = arena.Load(4u * win_at[wv] + skOff + cb + 16u * m);
+        win_read(skOff, sb);
+        FOR(wv, 4) FOR(m, MT) sk[wv][m] = arena.Load(sb[wv] + 16u * m);
         uint4 w[MT * uint(CL) / 16u];
         float4 a[4u * MT];
         FOR(n, 4u * MT) a[n] = bias(W_BE_F + 64u * n);
@@ -106,7 +111,11 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 
     // ---------------------------------------------------------------- attention
 #if KIND != 2
-    FOR(m, MT) { bo[m] = bias(W_BO_F + 64u * m); FOR(wv, 4) AT[wv][m] = mad(e4(x[wv][m]), g1, bo[m]); }
+    FOR(m, MT) bo[m] = bias(W_BO_F + 64u * m);
+#if KIND == 5    // (both are asked for before the first is needed; in encoder 0 that gains nothing)
+    HOLD(keep ^= asuint(bo[0].x) ^ asuint(bo[1].x) ^ x[3][1];)
+#endif
+    FOR(m, MT) FOR(wv, 4) AT[wv][m] = mad(e4(x[wv][m]), g1, bo[m]);
 #endif
     // (both heads without a loop: at its back edge the driver copies the running sums, twice for two turns)
     FOR(hd, NH) {
@@ -192,13 +201,13 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     win_find(x0, y0, ex, ey);           // (not needed earlier, and it keeps eight registers)
 #endif
     FOR(wv, 4) {
-        const uint o = 4u * win_at[wv] + outOff + cb;   // (a token inside the picture is not mirrored)
+        const uint o = win_at(wv, outOff);   // (a token inside the picture is not mirrored)
         uint w[MT];
         FOR(m, MT) w[m] = q8(ML[wv][m] * f2);
         [branch] if (win_whole) { FOR(m, MT) arena.Store(o + 16u * m, w[m]); }
         else {
             FOR(m, MT) w[m] = pinned(w[m]);
-            if (win_in[wv]) FOR(m, MT) arena.Store(o + 16u * m, w[m]);
+            if (win_in(wv)) FOR(m, MT) arena.Store(o + 16u * m, w[m]);
         }
 #if KIND == 4
         const float4 hv = k32(bh, wh[0], w[0], wh[1], w[1]);

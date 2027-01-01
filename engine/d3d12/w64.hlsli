@@ -71,6 +71,8 @@ uint q8sat(float4 v) { return convert(MatrixAcc32, MatrixB8, 0, m4(clamp(v, -448
 float4 e4(uint w) { return f4(convert(MatrixB8, MatrixAcc32, 0, m16(uint2(w, 0u)))); }
 // two pairs of binary16, nearest even (D3D12's own conversions truncate)
 uint2 h4(float4 v) { const Matrix16 r = convert(MatrixAcc32, MatrixAcc16, 0, m4(v)); return uint2(r.reg[0], r.reg[1]); }
+// an f32 value that binary16 holds, to it: a conversion that truncates takes two values an instruction
+uint2 pack16(float4 v) { return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16)); }
 float2 unhalf(uint w) { return float2(f16tof32(w), f16tof32(w >> 16)); }
 // The driver moves a conversion whose result is used in a divergent branch alone into that branch, where it reads lanes
 // that are not running. A reduction over the wave keeps it outside.
@@ -146,8 +148,6 @@ uint2 mulr16(uint2 a, uint2 b) { return add16(mul16(a, b), uint2(opaqueZero, opa
 // binary16 to f32 (exact): as a fused multiply-add, which issues on both vector units, where the conversion does not
 float4 f32(uint2 v) { return mad(float4(unhalf(v.x), unhalf(v.y)), opaqueOne, 0.0); }
 float4 sum32(uint2 a, uint2 b) { return mad(float4(unhalf(a.x), unhalf(a.y)), opaqueOne, float4(unhalf(b.x), unhalf(b.y))); }
-// an f32 value that binary16 holds, to it: a conversion that truncates takes two values an instruction
-uint2 pack16(float4 v) { return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16)); }
 uint exchange(uint v, uint lanes) { return WaveReadLaneAt(v, WaveGetLaneIndex() ^ lanes); }
 // The sums over a matrix column of two words of each lane, in NVIDIA's order: the lane's two, the lanes 32 and 16 further, the pair
 #define COLUMN_SUMS(N) void columnSums16(uint2 v[N], out float r[N]) \

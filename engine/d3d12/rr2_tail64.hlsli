@@ -5,20 +5,6 @@ RWTexture2D<float4> S192 : register(u5);
 RWTexture2D<float4> S200 : register(u6);
 #define TPF(o) asfloat(params.Load(o))
 #define TSIG(x) (1.0 / (exp2((x) * asfloat(0xBFB8AA3Bu)) + 1.0))
-// upsampled() for a pixel p with four texels around it, which lie in two pairs side by side; p - 1 is not negative then
-half3 upsampled4(uint low, uint2 p, uint w)
-{
-    const uint2 i0 = (p - 1u) >> 1;
-    const uint r0 = low + 8u * (uint(uint16_t(i0.y)) * uint(uint16_t(w)) + i0.x);
-    const uint4 a = arena.Load4(r0), b = arena.Load4(r0 + 8u * w);
-    // the weights of the farther texel and of the nearer one: 0.25 and 0.75 for an odd p, else the other way round
-    const uint2 fu = select((p & 1u) != 0u, 0x3A003400u, 0x34003A00u);
-    const half2 x = halves(fu.x), y = halves(fu.y);
-    half3 g = times(times(three(a.zw), (half3)x.x), (half3)y.y);
-    g = mad(times(three(a.xy), (half3)x.y), (half3)y.y, g);
-    g = mad(times(three(b.xy), (half3)x.y), (half3)y.x, g);
-    return mad(times(three(b.zw), (half3)x.x), (half3)y.x, g);
-}
 // INSIDE: the window lies in the picture, and no pixel of it at the picture's sides
 void rr2_tail(const bool INSIDE, int2 origin)
 {
