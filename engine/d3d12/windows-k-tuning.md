@@ -137,10 +137,17 @@ GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by tur
   older DLL refuses such a package, this one still runs the older ones. More gain at small ratios (2560x1440 -> 2560x1440 0.922 -> 0.904, -> 4K 1.683 -> 1.662).
 - **The output stage is at the memory's limit** now: 182 MB a frame at 1706x960 -> 2560x1440, 262 us at the bus's theoretical 696 GB/s, 272 measured.
 
+The steps since then, GPU ms in the sizes of the table, at AMD's default settings and with the game's images compressed as a game's are:
+- **The `fast` set's outer layers** in 5 to 10% fewer cycles a wave. An address is the lane's own part, one product of 24-bit factors, plus one that the
+  wave shares; a window inside the picture takes a path without the tests for its edge; sums and products of binary16 pairs go through AGS (the
+  driver takes half of the language's own apart); the middle layers' loops take two heads and four branches of the MLP a turn.
+  0.772 -> 0.760, 0.796 -> 0.783, 1.617 -> 1.592.
+
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
 a copy that takes 80.5 as it is); a branch around the third tap in every row; the taps chosen in binary16; the hand-over with four bits for every
-pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bookkeeping by the wave (99% of the waves need it).
+pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bookkeeping by the wave (99% of the waves need it); more heads or
+branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame).
 
 ## First version (2026-10-22)
 

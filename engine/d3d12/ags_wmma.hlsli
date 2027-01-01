@@ -19,6 +19,28 @@ uint amdOp(uint op, uint phase, uint data, uint a, uint b)
     return result;
 }
 uint matrixIO(uint pair, uint role) { return (pair & 1u) | ((pair >> 1) << 4) | (role << 8); }
+// An operation's registers in and out. Statements, not loops: a layer has hundreds of products, and DXC would spend most of its time on
+// unrolling their loops
+void matrixIn(uint op, uint phase, uint role, Matrix16 m)
+{
+    amdOp(op, phase, matrixIO(0, role), m.reg[0], m.reg[1]);
+    amdOp(op, phase, matrixIO(1, role), m.reg[2], m.reg[3]);
+    amdOp(op, phase, matrixIO(2, role), m.reg[4], m.reg[5]);
+    amdOp(op, phase, matrixIO(3, role), m.reg[6], m.reg[7]);
+}
+Matrix16 matrixOut(uint op, uint phase)
+{
+    Matrix16 m;
+    m.reg[0] = amdOp(op, phase, 0u, 0, 0);
+    m.reg[1] = amdOp(op, phase, 1u, 0, 0);
+    m.reg[2] = amdOp(op, phase, 2u, 0, 0);
+    m.reg[3] = amdOp(op, phase, 3u, 0, 0);
+    m.reg[4] = amdOp(op, phase, 16u, 0, 0);
+    m.reg[5] = amdOp(op, phase, 17u, 0, 0);
+    m.reg[6] = amdOp(op, phase, 18u, 0, 0);
+    m.reg[7] = amdOp(op, phase, 19u, 0, 0);
+    return m;
+}
 // D4R_AGS_SCALAR_REGISTERS (compile_m.py / compile_rr_dxil.py --d3d12-target vkd3d): M, L and RR read and write the
 // registers of AGS results as scalars (gfx12's layout, see layer_m.hlsl), which AMD's driver allows. dxil-spirv
 // translates an AGS matrix to an opaque cooperative matrix and none of that register arithmetic, so every wrapper
@@ -66,40 +88,29 @@ Matrix16 matrixScalarPack(uint type, Matrix16 scalarValue)
 Matrix16 matrixFill(uint type, uint value)
 {
     amdOp(0x33, 0, type, value, 0);
-    Matrix16 result;
-    [unroll] for (uint i = 0; i < 8; ++i)
-        result.reg[i] = amdOp(0x33, 1, (i & 3u) | ((i >> 2) << 4), 0, 0);
-    return matrixScalarUnpack(type, result);
+    return matrixScalarUnpack(type, matrixOut(0x33, 1));
 }
 Matrix16 matrixConvert(uint from, uint to, Matrix16 m)
 {
     m = matrixScalarPack(from, m);
     amdOp(0x32, 0, 0, 0, 0);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x32, 0, matrixIO(i, 0), m.reg[2*i], m.reg[2*i+1]);
+    matrixIn(0x32, 0, 0, m);
     amdOp(0x32, 1, from, to, 0);
-    Matrix16 result;
-    [unroll] for (uint i = 0; i < 8; ++i)
-        result.reg[i] = amdOp(0x32, 2, (i & 3u) | ((i >> 2) << 4), 0, 0);
-    return matrixScalarUnpack(to, result);
+    return matrixScalarUnpack(to, matrixOut(0x32, 2));
 }
 Matrix16 matrixLoad(uint type, ByteAddressBuffer source, uint byteOffset, uint byteStride)
 {
     uint address = amdOp(0x29, 0, 0, byteOffset, byteStride);
     uint hook = source.Load(address);
     amdOp(0x29, 1, type, hook, 0);
-    Matrix16 m;
-    [unroll] for (uint i = 0; i < 8; ++i)
-        m.reg[i] = amdOp(0x29, 2, (i & 3u) | ((i >> 2) << 4), 0, 0);
-    return matrixScalarUnpack(type, m);
+    return matrixScalarUnpack(type, matrixOut(0x29, 2));
 }
 void matrixStore(uint type, RWByteAddressBuffer target, uint byteOffset, uint byteStride, Matrix16 m)
 {
     m = matrixScalarPack(type, m);
     uint address = amdOp(0x2a, 0, 0, byteOffset, byteStride);
     uint hook = target.Load(address);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x2a, 1, matrixIO(i, 0), m.reg[2*i], m.reg[2*i+1]);
+    matrixIn(0x2a, 1, 0, m);
     amdOp(0x2a, 2, type, hook, 0);
 }
 #if D4R_ACCUMULATE_F16
@@ -111,36 +122,26 @@ Matrix16 matrixMultiplyAdd(Matrix16 a, Matrix16 b, Matrix16 c)
 {
     a = matrixScalarPack(MatrixA16, a); b = matrixScalarPack(MatrixB16, b);
     c = matrixScalarPack(D4R_AGS_MMA_ACC, c);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x28, 0, matrixIO(i, 1), a.reg[2*i], a.reg[2*i+1]);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x28, 0, matrixIO(i, 2), b.reg[2*i], b.reg[2*i+1]);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x28, 0, matrixIO(i, 3), c.reg[2*i], c.reg[2*i+1]);
+    matrixIn(0x28, 0, 1, a);
+    matrixIn(0x28, 0, 2, b);
+    matrixIn(0x28, 0, 3, c);
 #if D4R_ACCUMULATE_F16
     amdOp(0x28, 1, 1, 0, 0); // f16_16x16x16_f16 (explicit approximate mode)
 #else
     amdOp(0x28, 1, 5, 0, 0); // f32_16x16x16_f16
 #endif
-    Matrix16 result;
-    [unroll] for (uint i = 0; i < 8; ++i)
-        result.reg[i] = amdOp(0x28, 2, (i & 3u) | ((i >> 2) << 4), 0, 0);
-    return matrixScalarUnpack(D4R_AGS_MMA_ACC, result);
+    return matrixScalarUnpack(D4R_AGS_MMA_ACC, matrixOut(0x28, 2));
 }
-// Element-wise a + b of two matrices of one type (AGS MatrixElementWise, op 1 = add).
-Matrix16 matrixAdd(uint type, Matrix16 a, Matrix16 b)
+// Two matrices of one type element by element (AGS MatrixElementWise): op 1 = a + b, 3 = a * b.
+Matrix16 matrixElements(uint type, uint op, Matrix16 a, Matrix16 b)
 {
     a = matrixScalarPack(type, a); b = matrixScalarPack(type, b);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x35, 0, matrixIO(i, 1), a.reg[2*i], a.reg[2*i+1]);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x35, 0, matrixIO(i, 2), b.reg[2*i], b.reg[2*i+1]);
-    amdOp(0x35, 1, type, 1, 0);
-    Matrix16 result;
-    [unroll] for (uint i = 0; i < 8; ++i)
-        result.reg[i] = amdOp(0x35, 2, (i & 3u) | ((i >> 2) << 4), 0, 0);
-    return matrixScalarUnpack(type, result);
+    matrixIn(0x35, 0, 1, a);
+    matrixIn(0x35, 0, 2, b);
+    amdOp(0x35, 1, type, op, 0);
+    return matrixScalarUnpack(type, matrixOut(0x35, 2));
 }
+Matrix16 matrixAdd(uint type, Matrix16 a, Matrix16 b) { return matrixElements(type, 1, a, b); }
 #ifdef D4R_WMMA_SHARED_WORDS
 groupshared uint matrixShared[D4R_WMMA_SHARED_WORDS];
 // AGS LDS offsets and strides are DWORD counts, unlike byte buffer operations.
@@ -149,18 +150,14 @@ Matrix16 matrixSharedLoad(uint type, uint wordOffset, uint wordStride)
     uint address = amdOp(0x2d, 0, 0, wordOffset, wordStride), hook;
     InterlockedAdd(matrixShared[address], 0, hook);
     amdOp(0x2d, 1, type, hook, 0);
-    Matrix16 result;
-    [unroll] for (uint i = 0; i < 8; ++i)
-        result.reg[i] = amdOp(0x2d, 2, (i & 3u) | ((i >> 2) << 4), 0, 0);
-    return matrixScalarUnpack(type, result);
+    return matrixScalarUnpack(type, matrixOut(0x2d, 2));
 }
 void matrixSharedStore(uint type, uint wordOffset, uint wordStride, Matrix16 m)
 {
     m = matrixScalarPack(type, m);
     uint address = amdOp(0x2e, 0, 0, wordOffset, wordStride), hook;
     InterlockedAdd(matrixShared[address], 0, hook);
-    [unroll] for (uint i = 0; i < 4; ++i)
-        amdOp(0x2e, 1, matrixIO(i, 0), m.reg[2*i], m.reg[2*i+1]);
+    matrixIn(0x2e, 1, 0, m);
     amdOp(0x2e, 2, type, hook, 0);
 }
 #endif

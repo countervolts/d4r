@@ -110,6 +110,7 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u6);
 #define D4R_WMMA_SHARED_WORDS MAX2(KV_WORDS, MAX2(ALT_WORDS, HEAD_WORDS))
 static const uint UC = uint(C), NT = uint(C) / 16u, HC = uint(C) / 2u;
 #include "coopmat_ags.hlsli"
+#include "layer_k_fast.hlsli"
 
 f16vec4 unpackFloat2x16_4(uint a, uint b) { return f16vec4(unpackFloat2x16(a), unpackFloat2x16(b)); }
 typedef Matrix16 MatF;
@@ -164,14 +165,9 @@ MatH packM(f16vec4 lo, f16vec4 hi) {
     [unroll] for (uint i = 4; i < 8; ++i) m.reg[i] = 0u;
     return m;
 }
-float16_t2 halves(uint v) { return unpackFloat2x16(v); }
-uint bits(float16_t2 v) { return packFloat2x16(v); }
 MatH haccAdd(MatH a, MatH b) {
-#if K_LEAN
-    // (a sum of two binary16 rounds the same through binary32)
-    MatH r = a;
-    [unroll] for (uint i = 0; i < 4; ++i) r.reg[i] = bits(halves(a.reg[i]) + halves(b.reg[i]));
-    return r;
+#if K_LEAN      // (a sum of two binary16 rounds the same through binary32)
+    return add16(a, b);
 #elif K_NATIVE_F32_HADD && D4R_ACCUMULATE_F16 && D4R_NATIVE_HALF
     return packM(f16vec4(vec4(mLo4(a)) + vec4(mLo4(b))), f16vec4(vec4(mHi4(a)) + vec4(mHi4(b))));
 #elif D4R_AGS_ELEMENTWISE_ADD && D4R_ACCUMULATE_F16
@@ -196,7 +192,6 @@ void storeVT_LDS(MatH m, uint offH, uint strideH) {
     matrixSharedStore(MatrixAcc16, offH >> 1u, strideH >> 1u, m);
 }
 
-int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 int tdiv2(int v) { return v < 0 ? -((-v) / 2) : v / 2; }
 
 f16vec4 softmax_exp4(f16vec4 s) {
@@ -212,15 +207,6 @@ f16vec4 gelu4(f16vec4 x) {
     return x * y;
 }
 
-// twice the GELU (compile_k.py halves the matrix that takes it): x + |x| m (2 a - 2 b m), m = min(|x|, 2)
-MatH gelu2(MatH x) {
-    [unroll] for (uint i = 0; i < 4; ++i) {
-        const float16_t2 v = halves(x.reg[i]), a = abs(v), m = min(a, float16_t(2.0));
-        const float16_t2 u = mad(m, float16_t(-0.1621621549129486), float16_t(0.8243243098258972));
-        x.reg[i] = bits(mad(a, m * u, v));
-    }
-    return x;
-}
 MatH relu(MatH x) {
     [unroll] for (uint i = 0; i < 4; ++i) x.reg[i] = bits(max(halves(x.reg[i]), float16_t(0.0)));
     return x;
@@ -230,7 +216,11 @@ MatH relu(MatH x) {
 
 [WaveSize(32)] [numthreads(128 / TPW, 1, 1)]
 void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
+#if K_LEAN
+    const uint mt0 = WaveReadLaneFirst(lid.x >> 5) * uint(TPW), lane = lid.x & 31u;
+#else
     const uint mt0 = (lid.x >> 5) * uint(TPW), lane = lid.x & 31u;
+#endif
     const uint row = lane & 15u, hf = lane >> 4;
     const uint ch0 = hf * 8u;
     const int X0 = 8 * int(wgid.x) - pSx, Y0 = 8 * int(wgid.y) - pSy;
@@ -255,6 +245,23 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
 #define residual res_ TILE
 #define xn xn_ TILE
 
+#if K_LEAN
+    // at32: the place in the picture of the lane's token of each tile, mirrored into it, in units of 32 bytes. In a window that lies in the
+    // picture (whole) no token is mirrored or left out
+    const uint none = UNKNOWN_ZERO(wgid), ownHalf = hf * 16u + none;
+    const bool whole = X0 >= 0 && Y0 >= 0 && X0 + 8 <= pW && Y0 + 8 <= pH;
+    uint at32_ TILES;
+#define at32 at32_ TILE
+    [branch] if (whole) { FORW { at32 = MAD24(8u, pW, 2u, (lane & 7u) * 32u) + 32u * uint((Y0 + 2 * int(mt0 + w)) * pW + X0); } }
+    else { FORW { WINV at32 = 32u * uint(mirror(ty, pH) * pW + mirror(tx, pW)); } }
+    // the lane's place among the window's 2x2 groups of tokens in shared memory, in words
+    const uint ownGroup = ((row >> 1) & 3u) * (S4 / 2u) + ((row >> 3) * 2u + (row & 1u)) * (UC / 2u) + hf * 4u;
+#define GROUP_AT(mt) (ownGroup + 2u * S4 * (mt))
+    // and its token at half the resolution, in bytes (sizes and shifts are even)
+    const int W2 = pW >> 1, H2 = pH >> 1, X2 = X0 >> 1, Y2 = Y0 >> 1;
+#define LOW_AT (MAD24(12u, uint(W2) * (uint(XC) / 32u), 4u, (lane & 3u) * (uint(XC) * 2u)) + uint(Y2 * W2 + X2) * (uint(XC) * 2u))
+#endif
+
     // ---- 1. Input embed / patch-expand + skip / token load ----
 #if EMBED
     {
@@ -267,8 +274,12 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
         }
         FORW {
             WINV
+#if K_LEAN
+            const MatH b = loadU4Mat(inb_b.Load4(at32 + ownHalf));
+#else
             const uint src = uint(mirror(ty, pH) * pW + mirror(tx, pW)) * 16u + ch0;
             const MatH b = loadU4Mat(inb_b.Load4(src * 2u));
+#endif
             [unroll] for (uint nt = 0u; nt < NT; ++nt) {
                 const MatH rh = toHalfAcc(matrixMultiplyAdd(embA[nt], b, embB[nt]));
 #if K_LEAN
@@ -300,8 +311,23 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     }
 #elif KIND == 2
     {
-        const int W2 = pW / 2, H2 = pH / 2;
         const uint part = uint(XC) / 8u;
+#if K_LEAN      // (part is a multiple of eight)
+        uint src;
+        [branch] if (whole) src = LOW_AT;
+        else src = uint(mirror(Y2 + int(row >> 2), H2) * W2 + mirror(X2 + int(row & 3u), W2)) * (uint(XC) * 2u);
+        src += hf * (part * 2u) + none;
+        const uint lowAt = row * (SLO / 2u) + hf * (part / 2u);
+        FORW {
+            const uint mt = mt0 + w;
+            [unroll] for (uint j = 0u; j < part; j += 8u) {
+                const uint4 v = inb_b.Load4(src + mt * (part * 4u) + j * 2u);
+                const uint w_ = lowAt + mt * part + j / 2u;
+                matrixShared[w_] = v.x; matrixShared[w_+1u] = v.y; matrixShared[w_+2u] = v.z; matrixShared[w_+3u] = v.w;
+            }
+        }
+#else
+        const int W2 = pW / 2, H2 = pH / 2;
         const uint src = uint(mirror(tdiv2(Y0) + int(row >> 2), H2) * W2 + mirror(tdiv2(X0) + int(row & 3u), W2)) * uint(XC);
         FORW {
             WINV
@@ -317,6 +343,7 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
                 matrixShared[w_] = v.x; matrixShared[w_+1u] = v.y;
             }
         }
+#endif
         SYNC
         const uint eBase = 16u * SLO;
         FORW {
@@ -331,16 +358,29 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
                 }
             }
             [unroll] for (uint nt = 0u; nt < NT; ++nt)
+#if K_LEAN
+                matrixSharedStore(MatrixAcc16 | 0x80u, mt * (UC / 2u) + eBase / 2u + nt * 8u, S4 / 2u, ex[nt]);
+#else
                 storeEx_LDS(eBase + mt * UC + nt * 16u, S4, toHalfAcc(ex[nt]));
+#endif
         }
         SYNC
         FORW {
             WINV
+#if K_LEAN
+            const uint sk = at32 * (UC / 16u) + ownHalf;
+#else
             const uint ly = (tok >> 3) >> 1, lx = (tok & 7u) >> 1, q = ((tok >> 3) & 1u) * 2u + (tok & 1u);
             const uint sk = uint(mirror(ty, pH) * pW + mirror(tx, pW)) * UC;
+#endif
             [unroll] for (uint nt = 0u; nt < NT; ++nt) {
+#if K_LEAN
+                const uint4 sv = skb_b.Load4(sk + nt * 32u);
+                const uint ew = GROUP_AT(mt) + eBase / 2u + nt * 8u;
+#else
                 const uint4 sv = skb_b.Load4((sk + nt * 16u + ch0) * 2u);
                 const uint ew = (eBase + (ly * 4u + lx) * S4 + q * UC + nt * 16u + ch0) >> 1u;
+#endif
                 const f16vec4 s0 = f16vec4(unpackFloat2x16(sv.x), unpackFloat2x16(sv.y));
                 const f16vec4 s1 = f16vec4(unpackFloat2x16(sv.z), unpackFloat2x16(sv.w));
                 const f16vec4 e0 = f16vec4(unpackFloat2x16(matrixShared[ew]), unpackFloat2x16(matrixShared[ew + 1u]));
@@ -388,8 +428,15 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
 #endif
         s += subgroupShuffleXor(s, 16u);
         const float16_t r = float16_t(inversesqrt(float(float16_t(s))));
+#if K_LEAN
+        const MatH factor = filled(bits(float16_t2(r, r)));
+#endif
         [unroll] for (uint nt = 0u; nt < NT; ++nt) {
+#if K_LEAN      // (shared memory takes a token's numbers one by one: the driver would work half of a packed product out twice)
+            xn[nt] = mul16(residual[nt], factor);
+#else
             xn[nt] = packM(mLo4(residual[nt]) * r, mHi4(residual[nt]) * r);
+#endif
             acc[nt] = loadBiasT_Acc(WEIGHT_OFFSET(1) + nt * 16u);
         }
     }
@@ -404,8 +451,13 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
         SYNC
 #endif
         FORW { WINV
+#if K_LEAN
+            matrixSharedStore(MatrixAcc16, mt * 8u + VSH_OFF / 2u, SV / 2u, xn[0]);
+            matrixSharedStore(MatrixAcc16, mt * 8u + VSH_OFF / 2u + 8u * SV, SV / 2u, xn[1]);
+#else
             storeVT_LDS(xn[0], VSH_OFF + 0u * SV + mt * 16u, SV);
             storeVT_LDS(xn[1], VSH_OFF + 16u * SV + mt * 16u, SV);
+#endif
         }
         SYNC
 #if !K_LEAN
@@ -703,19 +755,19 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
 #define OUTV const bool inside = ty >= 0 && ty < pH && tx >= 0 && tx < pW; const uint dst = uint(ty * pW + tx);
 #if HEAD && K_LEAN
     FORW {
-        WINV OUTV
+        WINV
         // (c0 c1, mean c9) of two sub-blocks a half
         const MatH h = ho TILE;
-        if (inside) {
-            out0_b.Store4(dst * 32u + hf * 16u, uint4(h.reg[0], h.reg[1] >> 16u, h.reg[2], h.reg[3] >> 16u));
 #if D4R_DEC0_TOKOUT
-            const float2 own = float2(halves(h.reg[1]).x, halves(h.reg[3]).x), other = subgroupShuffleXor(own, 16u);
-            if (hf == 0u) {
-                const float4 ms = float4(own, other);
-                tokOut[ivec2(tx, ty)] = ms * inversesqrt(1.0 + dot(ms, ms));
-            }
+        const float2 mine = float2(halves(h.reg[1]).x, halves(h.reg[3]).x);
+        const float4 ms = float4(mine, subgroupShuffleXor(mine, 16u));
+#define PUT_TOKEN_FEATURE if (hf == 0u) tokOut[ivec2(tx, ty)] = ms * inversesqrt(1.0 + dot(ms, ms));
+#else
+#define PUT_TOKEN_FEATURE
 #endif
-        }
+#define PUT_HEAD { out0_b.Store4(at32 + ownHalf, uint4(h.reg[0], h.reg[1] >> 16u, h.reg[2], h.reg[3] >> 16u)); PUT_TOKEN_FEATURE }
+        [branch] if (whole) PUT_HEAD
+        else if (ty >= 0 && ty < pH && tx >= 0 && tx < pW) PUT_HEAD
     }
 #elif HEAD
     {
@@ -794,6 +846,14 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
     }
 #else
     FORW {
+#if K_LEAN
+        WINV
+        const uint dst = at32 * (UC / 16u) + ownHalf, baseW = GROUP_AT(mt);
+#define PUT_TOKEN { [unroll] for (uint nt = 0u; nt < NT; ++nt) { \
+            const MatH ah = acc[nt]; out1_b.Store4(dst + nt * 32u, uint4(ah.reg[0], ah.reg[1], ah.reg[2], ah.reg[3])); } }
+        [branch] if (whole) PUT_TOKEN
+        else if (ty >= 0 && ty < pH && tx >= 0 && tx < pW) PUT_TOKEN
+#else
         WINV OUTV
         if (inside) {
             [unroll] for (uint nt = 0u; nt < NT; ++nt) {
@@ -804,6 +864,7 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
         const uint by_ = tok >> 3, bx_ = tok & 7u;
         const uint mrow = (by_ >> 1) * 4u + (bx_ >> 1), qq = (by_ & 1u) * 2u + (bx_ & 1u);
         const uint baseW = (mrow * S4 + qq * UC + ch0) >> 1u;
+#endif
         [unroll] for (uint nt = 0u; nt < NT; ++nt) {
             const MatH ah = toHalfAcc(acc[nt]);
             const uint w_ = baseW + (nt * 8u);
@@ -828,6 +889,14 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
                 }
             }
         }
+#if K_LEAN
+        const int ym = Y2 + int(row >> 2), xm = X2 + int(row & 3u);
+        const uint ob = LOW_AT + ownHalf;
+#define PUT_MERGED FORW { const uint mt = mt0 + w; [unroll] for (uint i = 0u; i < NI; ++i) [branch] if (mt + 4u * i < MN / 16u) { \
+            const MatH mh = MG TILE[i]; out0_b.Store4(ob + 32u * mt + 128u * i, uint4(mh.reg[0], mh.reg[1], mh.reg[2], mh.reg[3])); } }
+        [branch] if (whole) { PUT_MERGED }
+        else if (ym >= 0 && ym < H2 && xm >= 0 && xm < W2) { PUT_MERGED }
+#else
         const int ym = tdiv2(Y0) + int(row >> 2), xm = tdiv2(X0) + int(row & 3u);
         if (ym >= 0 && ym < pH / 2 && xm >= 0 && xm < pW / 2) {
             const uint ob = uint(ym * (pW / 2) + xm) * uint(XC);
@@ -849,6 +918,7 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
                 }
             }
         }
+#endif
     }
 #endif
 #if K_CHAIN
