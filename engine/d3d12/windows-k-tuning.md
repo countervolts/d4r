@@ -3,7 +3,7 @@
 ## NVIDIA's own arithmetic for a 64-lane wave (RDNA 4, 2026-12-26)
 
 On RDNA 4 with AMD's driver, `Speed = exact` (the default) gives NVIDIA's picture to the last bit. The stages are
-`input_k64.hlsl`, `layer_k_x64.hlsl` (with `layer_k_x64_tail.hlsl` for the three deep layers), `output_k64.hlsl` and
+`input_k64.hlsl`, `layer_k_x64.hlsl` (with `layer_k_x64_tail.hlsl` for the five in the middle), `output_k64.hlsl` and
 `exposure_k_exact.hlsl`, built by `compile_k.py --exact` as `input_k*.dxil`, `*_x64*.dxil`, `output_k*.dxil` and
 `exposure_k2.dxil`. `Speed = fast` (`D4R_ENGINE_K_FAST=1`) has the same stages around the binary16 network from before. RDNA 3,
 vkd3d-proton, an external (HIP) network and packages without `input_k_r*.dxil` keep their shaders and the numbers these were
@@ -48,8 +48,8 @@ and refused 19; `Speed = fast` is 66 dB from it and refuses none.
 
 **Where the time went**
 - Weights in the order of their use, in one buffer, asked for a few tiles ahead (`layer_k_stream.hlsl` has the idea).
-- The layers wait for the blocks they read instead of for each other (`flow.hlsli`). The three deep ones have too few windows to fill the
-  GPU: they are two or three dispatches of several groups a window, which in the `fast` set wait for each other in the same way.
+- The layers wait for the blocks they read instead of for each other (`flow.hlsli`). The five in the middle, in the `fast` set the three deepest,
+  have too few windows to fill the GPU: they are two or three dispatches of several groups a window, which wait for each other in the same way.
 - The input stage reads the texels under a group once, into rows only as long as the frame's ratio needs: 52 us with 20 texels a
   row, 75 with 36 (1280x720 -> 2560x1440).
 - The reconstruction adds every tap of a row it runs. Asking the wave whether any of a tap's four weights is above zero cost more
@@ -147,13 +147,15 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   merge. A wave finds its weights in the order of use and asks for them some tiles ahead. Without barriers: a group sets a flag, and those that read
   its result wait for it; a window's groups are dispatched one after the other, so the next dispatch soon has work.
   0.764 -> 0.730, 0.789 -> 0.755, 1.585 -> 1.534 (the barriers alone are 1% of the frame, the groups' order 0.1 to 0.3%).
+- **The exact set's five middle layers** the same way: `enc3` and `dec3` in several dispatches too, the patch expansion in one of its own, and 4 to 10 waves
+  instead of two for the projection and the MLP of 16 tokens. 0.940 -> 0.921, 0.964 -> 0.946, 1.972 -> 1.957.
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
 a copy that takes 80.5 as it is); a branch around the third tap in every row; the taps chosen in binary16; the hand-over with four bits for every
 pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bookkeeping by the wave (99% of the waves need it); more heads or
 branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame); `enc3` and `dec3` of the `fast` set in several dispatches too
-(-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K).
+(-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K); `enc2` and `dec2` of the exact one (+1.1 to +1.6%).
 
 ## First version (2026-10-22)
 

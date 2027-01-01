@@ -40,7 +40,7 @@ class StageTests(unittest.TestCase):
         index = minimal_index()
         split = {name: len(compile_k.exact_parts(index[name])) for name, waves in compile_k.EXACT_WAVES.items() if not waves}
         expected = [f'{name}_x64{v}' for name in index if name not in split for v in ('', '_chain')] + \
-            [f'{name}_x64_s{n}' for name, parts in split.items() for n in range(parts)]
+            [f'{name}_x64_s{n}{v}' for name, parts in split.items() for n in range(parts) for v in ('', '_chain')]
         stages = compile_k.exact_layers(index, dict.fromkeys(index, []))
         self.assertEqual(sorted(stem for stem, _, _ in stages), sorted(expected))
         for stem, source, flags in stages:
@@ -93,9 +93,11 @@ class WeightTests(unittest.TestCase):
 
     def test_order_of_the_channels(self):
         """layer_k_x64.hlsli's SLOT and the file have the same: a lane's channel in a tile, and so NVIDIA's order of a sum"""
-        macro = re.search(r'#else\n#define SLOT\(i\) (.*)\n#endif', SHARED).group(1)
-        slot = [eval(re.sub(r'(?<=\d)u\b', '', re.sub(r'0x([0-9A-F]+)u', r'0x\1', macro)), {'i': i}) for i in range(16)]
+        macros = re.search(r'#else\n#define SLOT\(i\) (.*)\n#define UNSLOT\(t\) (.*)\n#endif', SHARED).groups()
+        slot, unslot = ([eval(re.sub(r'(?<=\d)u\b', '', re.sub(r'0x([0-9A-F]+)u', r'0x\1', macro)), {name: i}) for i in range(16)]
+                        for name, macro in zip('it', macros))
         self.assertEqual(sorted(slot), list(range(16)))
+        self.assertEqual([unslot[s] for s in slot], list(range(16)))
         for name, e in self.index.items():
             order = list(range(16)) if name in compile_k.EXACT_NATURAL else slot
             bias = self.stream[self.at[name]['S_BO'] // 2:][:e['C']] - e['bo']
@@ -117,6 +119,7 @@ class DeepLayerTests(unittest.TestCase):
     def test_the_waves_share_the_channels_out(self):
         for name, waves in compile_k.DEEP_LAYERS.items():
             for count in waves.values(): self.assertEqual(self.index[name]['C'] // 16 % count, 0, name)
+        for c, count in compile_k.EXACT_TAIL_WAVES.items(): self.assertEqual(c // 16 % count, 0, c)
 
     def test_the_weights_are_all_there(self):
         """every value of the three layers once, and the other layers' tensors where they were without them"""

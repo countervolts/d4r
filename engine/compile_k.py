@@ -592,7 +592,11 @@ def stream_weights(index, weights, names):
 # Preset K with every rounding that NVIDIA's kernels have (d3d12/*_x64.hlsl, RDNA 4 on AMD's D3D12 driver).
 # Waves a window of 8x8 tokens; 0: two or three dispatches of several groups a window (layer_k_x64_tail.hlsl), for the layers
 # whose few windows do not fill the GPU
-EXACT_WAVES = {'enc0': 1, 'enc1': 1, 'enc2': 2, 'enc3': 4, 'enc4': 0, 'dec5': 0, 'dec4': 0, 'dec3': 4, 'dec2': 4, 'dec1': 1, 'dec0': 1}
+EXACT_WAVES = {'enc0': 1, 'enc1': 1, 'enc2': 2, 'enc3': 0, 'enc4': 0, 'dec5': 0, 'dec4': 0, 'dec3': 0, 'dec2': 4, 'dec1': 1, 'dec0': 1}
+# and there, by the layer's channels, the waves that share the channels and the MLP's branches of a slice of the window out, and
+# those of a quarter of the patch expansion
+EXACT_TAIL_WAVES = {96: 6, 128: 4, 160: 10}
+EXACT_EXPAND_WAVES = 2
 # the layers whose channels lie in their natural order
 EXACT_NATURAL = ('enc4', 'dec5', 'dec4')
 # Of the head's ten values for each of a token's four parts, the eight that layer_k_x64.hlsl computes, in two tiles
@@ -625,16 +629,18 @@ def exact_stream(index, weights):
             after = order(e['merge_n'], names[names.index(name) + 1])
             merge = [tiles(e['merge_w'], 4 * c, e['merge_n'], after)]
             d['S_MERGE_B'] = stream.add(vector(e['merge_b'], e['merge_n'], after))
-        if 'expand_w' in e:
-            d['S_EXPAND'] = stream.add(tiles(e['expand_w'], e['X'], 4 * c).reshape(e['X'] // 16, 4, c // 16, 16, 16).transpose(1, 0, 2, 3, 4))
+        if 'expand_w' in e:             # by quarters of the merged token, and then by their waves' channels
+            parts = 1 if waves else EXACT_EXPAND_WAVES
+            d['S_EXPAND'] = stream.add(tiles(e['expand_w'], e['X'], 4 * c).reshape(e['X'] // 16, 4, parts, c // 16 // parts, 16, 16).transpose(1, 2, 0, 3, 4, 5))
             d['S_EXPAND_B'] = stream.add(vector(e['expand_b'], 4 * c))
         if waves == 0:
-            # the heads' projections; then a run for each of the second dispatch's two waves, half of the channels and of the
-            # branches each; the merge by pairs of tiles
+            # the heads' projections; then a run for each wave of a slice, with its part of the channels and of the branches; the
+            # merge by pairs of tiles
             d['S_MAIN'] = run(*map(into, e['qkv']))
-            half, branches, tail = c // 32, c // 16, []
-            for w in range(2):
-                part = slice(w * half, (w + 1) * half)
+            count = EXACT_TAIL_WAVES[c]
+            share, branches, tail = c // 16 // count, c // 8 // count, []
+            for w in range(count):
+                part = slice(w * share, (w + 1) * share)
                 tail += [tiles(o, 32, c)[:, part] for o in e['wo']] + [into(o) for o in e['w1'][w * branches:(w + 1) * branches]]
                 tail += [tiles(o, 32, c)[:, part] for o in e['w2']]
             d['S_TAIL'] = run(*tail)
@@ -669,7 +675,8 @@ def exact_stream(index, weights):
 
 def exact_parts(e):
     """a layer's dispatches where EXACT_WAVES is 0: (source, defines, groups a window)"""
-    return ([('layer_k_x64.hlsl', ['-DSPLIT=1'], e['H']), ('layer_k_x64_tail.hlsl', ['-DPART=0'], 4)] +
+    return (([('layer_k_x64_tail.hlsl', ['-DPART=2', f'-DEW={EXACT_EXPAND_WAVES}'], 4)] if 'expand_w' in e else []) +
+            [('layer_k_x64.hlsl', ['-DSPLIT=1'], e['H']), ('layer_k_x64_tail.hlsl', ['-DPART=0', f"-DTW={EXACT_TAIL_WAVES[e['C']]}"], 4)] +
             ([('layer_k_x64_tail.hlsl', ['-DPART=1'], e['merge_n'] // 32)] if 'merge_w' in e else []))
 
 
@@ -678,10 +685,10 @@ def exact_layers(index, flags):
     stages = []
     for name, e in index.items():
         layer = defines(e, flags[name])
-        if EXACT_WAVES[name]:       # (and without barriers to its neighbours, flow.hlsli)
-            stages += [(name + '_x64', 'layer_k_x64.hlsl', layer), (name + '_x64_chain', 'layer_k_x64.hlsl', layer + ['-DK_CHAIN=1'])]
-        else:
-            stages += [(f'{name}_x64_s{n}', source, layer + part) for n, (source, part, _) in enumerate(exact_parts(e))]
+        parts = [('layer_k_x64.hlsl', [], 1)] if EXACT_WAVES[name] else exact_parts(e)
+        for n, (source, part, _) in enumerate(parts):
+            stem = f'{name}_x64' + ('' if EXACT_WAVES[name] else f'_s{n}')      # (_chain: without barriers to its neighbours, flow.hlsli)
+            stages += [(stem, source, layer + part), (stem + '_chain', source, layer + part + ['-DK_CHAIN=1'])]
     return stages
 
 
