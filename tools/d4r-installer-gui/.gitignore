@@ -1,0 +1,7 @@
+bin/
+obj/
+releases/
+OptiScaler/
+*.log
+*.exe
+*.zip
