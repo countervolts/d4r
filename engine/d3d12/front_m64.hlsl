@@ -73,7 +73,7 @@ void main(uint3 group : SV_GroupID)
     const int2 block = 8 * int2(group.xy) - p.shift;
     {
         uint o[5];
-        gather64(block, o);
+        gather64(block + int2(lane & 7u, lane >> 3), gatherWithin(block), o);
         // (the 20 words of a token's four pixels lie 4 apart, those of the four tokens of a row in between)
         const uint to = (((lane >> 1) & 3u) + 20u * (lane & 1u)) + (mul24(lane & 56u, 5u) + opaqueWord);
         FOR(k, 5) SM[to + 4u * k] = o[k];

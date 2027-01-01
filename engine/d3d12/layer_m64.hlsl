@@ -37,7 +37,11 @@
 #endif
 #define MERGE (KIND == 1 || KIND == 3)
 #define EXPAND (KIND == 2 || KIND == 4)
-#if KIND == 3
+// 1: preset M's input stage in front of its first layer, in one dispatch (KIND 1, M_CHAIN)
+#ifndef FRONT
+#define FRONT 0
+#endif
+#if KIND == 3 || FRONT
 // the input stage's registers 0 - 13 and its features (gather64); its weights, tokens and main are preset M's and go unused
 #define STAGE 0
 #define w8 featureW8
@@ -55,35 +59,40 @@
 #else
 #include "w64.hlsli"
 #endif
-#if KIND == 3
+#if KIND == 3 || FRONT
 ByteAddressBuffer prm : register(t14);
 ByteAddressBuffer w8 : register(t15);
 ByteAddressBuffer w32 : register(t16);
-RWByteAddressBuffer out0 : register(u19);
-RWByteAddressBuffer out1 : register(u20);
 #else
 ByteAddressBuffer prm : register(t0);
-#ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
 ByteAddressBuffer w8 : register(t1);
 ByteAddressBuffer w32 : register(t2);
+#endif
+#ifdef M_CHAIN   // no barrier between the layers (flow.hlsli); its words follow the tensor offsets
+#if FRONT
+globallycoherent RWByteAddressBuffer out0 : register(u19);
+globallycoherent RWByteAddressBuffer out1 : register(u20);
+globallycoherent RWByteAddressBuffer flowFlags : register(u21);
+#else
 globallycoherent RWByteAddressBuffer inb : register(u3);
 globallycoherent RWByteAddressBuffer skb : register(u4);
 globallycoherent RWByteAddressBuffer out0 : register(u5);
 globallycoherent RWByteAddressBuffer out1 : register(u6);
 globallycoherent RWByteAddressBuffer flowFlags : register(u7);
+#endif
 #define FLOW_WORD(i) prm.Load(304u + 4u * (i))
 #define FLOW_W int(prm.Load(0))
 #define FLOW_H int(prm.Load(4))
 #define FLOW_FLAGS flowFlags
 #include "flow.hlsli"
+#elif KIND == 3
+RWByteAddressBuffer out0 : register(u19);
+RWByteAddressBuffer out1 : register(u20);
 #else
-ByteAddressBuffer w8 : register(t1);
-ByteAddressBuffer w32 : register(t2);
 ByteAddressBuffer inb : register(t3);
 ByteAddressBuffer skb : register(t4);
 RWByteAddressBuffer out0 : register(u5);
 RWByteAddressBuffer out1 : register(u6);
-#endif
 #endif
 #if KIND == 4
 struct HeadParams { int2 size; int tokW; uint reset; float2 rndOffs, rnd2hi, hiSize, histOffs; float sigma, rho; float2 renderInv; };
@@ -137,7 +146,7 @@ float norms(inout float4 x[4][NT], uint at, out uint y[4][NT])
 #if KIND != 0
 groupshared uint SM[16 * C];        // KIND 2: the expanded tokens; 1: the block's output as 16 merged tokens of 4C channels
 #endif
-#if KIND == 3
+#if KIND == 3 || FRONT
 groupshared uint FE[64 * 5];        // the pixels' features, without those that are always zero (gather64)
 #elif KIND == 4
 #define HO SM                       // at the end: the block's output, a row of pixels after the other, eight pairs of binary16 each
@@ -150,7 +159,7 @@ void main(uint3 group : SV_GroupID)
     // The token of a column: the order NVIDIA's keys have, which the bias tiles follow (layer_m64.comp)
     const uint tk = (col & 1u) | ((col & 0xCu) >> 1) | ((col & 2u) << 2);
     const int W = int(prm.Load(0)), H = int(prm.Load(4)), X0 = 8 * int(group.x) - int(prm.Load(8)), Y0 = 8 * int(group.y) - int(prm.Load(12));
-#ifdef M_CHAIN
+#if defined(M_CHAIN) && !FRONT     // (the input stage has a barrier in front of it)
     flowWait(lane, X0, Y0);
 #endif
     const bool whole = X0 >= 0 && Y0 >= 0 && X0 + 8 <= W && Y0 + 8 <= H;     // (the same on every lane)
@@ -162,7 +171,7 @@ void main(uint3 group : SV_GroupID)
     const uint own = mul24(ownY | opaqueZero, UC * uint(W)) + UC * ownX + cb;
 #define TOKEN_AT(w) (own + UC * uint((Y0 + 4 * int((w) >> 1)) * W + X0 + 4 * int((w) & 1u)))
 #define MIRRORED_AT(w) (uint(mirror(Y0 + int(BYR(w)), H) * W + mirror(X0 + int(BXR(w)), W)) * UC + cb)
-#if KIND != 3
+#if KIND != 3 && !FRONT
     uint at[4];
     [branch] if (whole) { FOR(w, 4) at[w] = TOKEN_AT(w); }
     else FOR(w, 4) at[w] = MIRRORED_AT(w);
@@ -184,7 +193,8 @@ void main(uint3 group : SV_GroupID)
     {
         p = params.Load<InputParams>(0u);
         uint o[5];
-        gather64(8 * int2(group.xy) - p.shift, o);
+        const int2 block = 8 * int2(group.xy) - p.shift;
+        gather64(block + int2(lane & 7u, lane >> 3), gatherWithin(block), o);
         FOR(i, 5) FE[lane * 5u + i] = o[i];
     }
     WAVE_SYNC
@@ -203,6 +213,43 @@ void main(uint3 group : SV_GroupID)
             FOR(m, 2) h[m] = q8(clamp(k32(b1[m], e1[2u * m], lo, e1[2u * m + 1u], hi), 0.0, 448.0));
             FOR(n, NT) RES[w][n] = k32(b2[n], e2[2u * n], h[0], e2[2u * n + 1u], h[1]);
         }
+    }
+#endif
+#if FRONT
+    // ------------------------------------------------------------ preset M's input stage (front_m64.hlsl): the features of a window's 8 x 8 pixels, one a
+    // lane, and their embedding, one window after the other. For all four side by side the wave would wait for the images fewer times, but
+    // the code would not fit the instruction cache beside the rest, which takes longer
+    {
+        p = params.Load<InputParams>(0u);
+        uint4 we[5];
+        float4 bias[NT];
+        FOR(g, 5) we[g] = featureW8.Load4(RW4 + 1024u * g);
+        FOR(n, NT) bias[n] = asfloat(featureW32.Load4(64u * n + 4u * cb));
+        // (the 20 words of a token's four pixels lie 4 apart, those of the four tokens of a row in between)
+        const uint to = (((lane >> 1) & 3u) + 20u * (lane & 1u)) + (mul24(lane & 56u, 5u) + opaqueWord), from = (mul24(ownY, 80u) + ownX) + cb;
+        const uint kept = 4u * lane + opaqueWord;
+        ROLLED(w, 4)
+        {
+            const int2 first = int2(X0, Y0) + 4 * int2(w & 1u, w >> 1);        // the window's first token
+            const bool within = gatherWithin(2 * first);
+            int2 pixel = 2 * first + int2(lane & 7u, lane >> 3);
+            [branch] if (!within)        // (its token may be mirrored into the picture)
+                pixel = 2 * int2(mirror(first.x + int((lane >> 1) & 3u), W), mirror(first.y + int(lane >> 4), H)) + int2(lane & 1u, (lane >> 3) & 1u);
+            uint o[5], b[5], v[NT];
+            gather64(pixel, within, o);
+            FOR(k, 5) FE[to + 4u * k] = o[k];
+            WAVE_SYNC
+            FOR(k1, 5) b[k1] = FE[from + 16u * k1];
+            FOR(n1, NT)
+            {
+                float4 y = bias[n1];
+                FOR(k2, 5) y = mma(WORD(we, n1 * 5u + k2), b[k2], y);
+                v[n1] = q8(clamp(y, -6.28125, 6.28125));
+            }
+            FOR(n2, NT) SM[kept + 256u * w + n2] = v[n2];
+            WAVE_SYNC
+        }
+        FOR(w1, 4) FOR(n3, NT) RES[w1][n3] = e4(SM[kept + (256u * w1 + n3)]);
     }
 #endif
 #if EXPAND
@@ -235,7 +282,7 @@ void main(uint3 group : SV_GroupID)
 #define INPUT(READ, at, zero) FOR(w, 4) FOR(n, NT) RES[w][n] = e4(READ(SM[GROUP_AT(w) + 4u * n + zero])) + e4(skb.Load(at + 16u * n + zero));
 #define AS_STORED(v) v
     INPUT(AS_STORED, at[w], 0u)
-#elif KIND != 3
+#elif KIND != 3 && !FRONT
     FOR(w, 4) FOR(n, NT) RES[w][n] = e4(inb.Load(at[w] + 16u * n));
 #endif
     // ------------------------------------------------------------ norm 1, and the bias of what the heads add to

@@ -60,6 +60,8 @@ const std::vector<Binding> Dec0B{R, T, TL, UT, UT, UT, UT, R, R, R};
 const std::vector<Binding> Dec0LB{R, R, R, R, R, UR, UR, R, UT, UT, UT, UT};
 // preset L's input stage in one dispatch (enc0_lx, vkd3d-proton packages): Enc0B's slots, then LayerB's
 const std::vector<Binding> Enc0LXB{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR, R, R, R, R, R, UR, UR};
+// preset M's input stage and its first layer in one (layer_m64.hlsl, layer_x64.hlsl FRONT): the same, and the flags
+const std::vector<Binding> FrontB{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR, R, R, R, R, R, UR, UR, UR};
 const std::vector<Binding> PostB{R, T, T, T, T, TL, T, T, TL, UT, UT, UT, T};
 const std::vector<Binding> Exp0B{US(sizeof(MExposureParams)), T, US(4)};
 const std::vector<Binding> Exp1B{US(sizeof(MExposureParams)), US(4), US(8), US(4), US(4), US(4)};
@@ -134,7 +136,7 @@ struct MModel::Impl {
     std::array<uint32_t, 74> lEnc0{}, lDec0{};
     uint32_t dither16 = 0;
     float consts[5] = {9.045065879821777f, 0.22356846928596497f, 8.f, 0.07863261550664902f, 2.7530112f};
-    Pipeline enc0L, enc0LX;
+    Pipeline enc0L, enc0LX, front;
     bool presetL = false, ldr = false, displayMotion = false, uploaded = false;
     // The 64-lane sets read the vectors (gains, offsets, biases) in f32: such a wave takes two cycles to convert a binary16 value, wherever
     // it uses it. Those of a layer's norms, its first, stay binary16 at the start of its copy where the shader wants them so: the exact
@@ -312,6 +314,8 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     for (unsigned l = 0; l < MLayers; ++l) m.chained = m.chained && std::filesystem::exists(path(MShader[l] + w + "_chain"));
     if (m.chained) for (unsigned l = 0; l < MLayers; ++l) m.chain[l].create(device, path(MShader[l] + w + "_chain"), ChainB);
     if (m.chained && std::filesystem::exists(path("m_tube" + w + "_half_chain"))) m.tubeHalf.create(device, path("m_tube" + w + "_half_chain"), ChainB);
+    // M's input stage inside the first layer, so that the tokens do not go through the memory (an older package has them apart)
+    if (m.chained && m.lanes64 && !m.presetL && std::filesystem::exists(path("enc0_m_enc1" + w + "_chain"))) m.front.create(device, path("enc0_m_enc1" + w + "_chain"), FrontB);
     if (!m.lanes64 && std::filesystem::exists(path("m_tube_w2"))) m.tubeW2.create(device, path("m_tube_w2"), LayerB);
     if (const char* g = std::getenv("D4R_ENGINE_M_TUBE_W2_GROUPS")) m.tubeW2Groups = uint32_t(std::strtoul(g, nullptr, 10));
     const char* turnsEnv = std::getenv("D4R_ENGINE_M_TURNS");       // 0: one after the other
@@ -414,7 +418,7 @@ struct MEngine::Impl {
     // and the downsample
     static constexpr UINT LayerBase = 0, Enc0LBase = LayerBase + MLayers * 7, Dec0Base = Enc0LBase + 7, Dec0Slots = 12;
     static constexpr UINT Exp1Base = Dec0Base + 2 * Dec0Slots, BlockBase = Exp1Base + 6;
-    static constexpr UINT Enc0Slot = 0, PostSlot = 28, PostSlots = 14, Exp0Slot = 56, DownSlot = 59, Enc0LXSlot = 64, Exp2Slot = 106, Dec0XSlot = 113, BlockSlots = 137, Blocks = 16;
+    static constexpr UINT Enc0Slot = 0, PostSlot = 28, PostSlots = 14, Exp0Slot = 56, DownSlot = 59, Enc0LXSlot = 64, FrontSlot = 64, Exp2Slot = 108, Dec0XSlot = 115, BlockSlots = 139, Blocks = 16;
     static constexpr UINT ChainBase = BlockBase + Blocks * BlockSlots;     // the chained layers' tables
     struct Bindings {
         FrameTextures textures{};
@@ -436,7 +440,8 @@ struct MEngine::Impl {
     bool external = false, frontDone = false;
     ID3D12Resource* externalTokens = nullptr;   // the caller's (an external network's), in COMMON, never transitioned
     ID3D12Resource* externalHead = nullptr;
-    Slot tokenSlot() const { return external ? Slot{externalTokens, 0, DXGI_FORMAT_UNKNOWN, true} : Slot{tokens.Get()}; }
+    bool front = false;             // the input stage runs inside the first layer: no buffer of tokens
+    Slot tokenSlot() const { return external ? Slot{externalTokens, 0, DXGI_FORMAT_UNKNOWN, true} : Slot{front ? dummyOut.Get() : tokens.Get()}; }
     Slot headSlot() const { return external ? Slot{externalHead, 0, DXGI_FORMAT_UNKNOWN, true} : Slot{dec1Out.Get()}; }
     static constexpr uint64_t UnfencedFrames = 16;
 
@@ -546,17 +551,22 @@ struct MEngine::Impl {
     uint32_t blockRows(unsigned l) const { return MScale[l] == 4 && model.tubeHalf.state ? 4 : 8; }
     uint32_t rowsOf(unsigned l) const { return (gh / 2 / MScale[l] + MShift[l] + blockRows(l) - 1) / blockRows(l); }
     // the network without barriers between its layers: all of its buffers in one state, one barrier before and one after
-    void dispatchChain(ID3D12GraphicsCommandList* list, unsigned l, UINT x) {
-        const UINT first = ChainBase + UINT(ChainB.size()) * l;
+    // (frontTable: the first layer's with the input stage inside it)
+    void dispatchChain(ID3D12GraphicsCommandList* list, unsigned l, UINT x, UINT frontTable) {
+        const auto tableOf = [&](unsigned k) { return k == 0 && front ? frontTable : ChainBase + UINT(ChainB.size()) * k; };
+        const auto stageOf = [&](unsigned k) -> const Pipeline& { return k == 0 && front ? model.front : blockRows(k) == 4 ? model.tubeHalf : model.chain[k]; };
+        const UINT first = tableOf(l);
         if (l == 0) {
             for (unsigned k = 0; k < MLayers; ++k) {
-                const auto& slots = tables[tableAt.at(ChainBase + UINT(ChainB.size()) * k)];
-                for (UINT i = 0; i < slots.size(); ++i)
-                    use(slots[i].resource, (*model.chain[k].bindings)[i].kind == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                const auto& slots = tables[tableAt.at(tableOf(k))];
+                for (UINT i = 0; i < slots.size(); ++i) {
+                    const Kind kind = (*stageOf(k).bindings)[i].kind;
+                    if (!slots[i].game) use(slots[i].resource, kind == Kind::Raw || kind == Kind::Tex ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
             }
             flush(list);
         }
-        const Pipeline& p = blockRows(l) == 4 ? model.tubeHalf : model.chain[l];
+        const Pipeline& p = stageOf(l);
         list->SetComputeRootSignature(p.root.Get());
         list->SetPipelineState(p.state.Get());
         list->SetComputeRootDescriptorTable(0, gpu(first));
@@ -719,6 +729,10 @@ void MEngine::Impl::writeBindings(Bindings& b) {
         else
             put(base + Enc0Slot + 14 * i, Enc0B, {s(enc0P), color, motion, depth, s(mvA[prev]), s(half[prev]), s(feat[prev]), s(mvA[i]),
                                                  s(mvB), s(mvC), s(m.w8, m.enc0W), s(m.w16, m.vectors(m.enc0Off[1])), s(m.w16, m.enc0Off[2]), tokenSlot()});
+        if (front)          // M's with the first layer: the input stage's slots, then that layer's
+            put(base + FrontSlot + UINT(FrontB.size()) * i, FrontB, {s(enc0P), color, motion, depth, s(mvA[prev]), s(half[prev]), s(feat[prev]),
+                                                                    s(mvA[i]), s(mvB), s(mvC), s(m.w8, m.enc0W), s(m.w16, m.vectors(m.enc0Off[1])), s(m.w16, m.enc0Off[2]), s(dummyOut),
+                                                                    s(layerP), s(m.w8, m.layers[0][0]), s(m.w16, m.vectors(m.layers[0][1])), s(dummyIn), s(dummyIn), s(skip1), s(merged1), s(flags)});
         if (m.enc0LX)       // L in one dispatch: the input stage's slots, then its layer block's (as Enc0LBase's)
             put(base + Enc0LXSlot + 21 * i, Enc0LXB, {s(enc0P), color, motion, depth, s(mvA[prev]), s(half[prev]), s(feat[prev]),
                                                      s(mvA[i]), s(mvB), s(mvC), s(m.w8), s(m.w16), s(m.w16, m.dither16), s(featsL),
@@ -775,11 +789,13 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.packed = m.lanes64 ? e.buf(UINT64(e.hw) * (rings ? std::min(e.hh, MRingRows) : powerOf2(e.hh)) * 4) : e.tex(e.hw, e.hh, DXGI_FORMAT_R32_UINT);
     if (m.texelBuffer()) e.texels = e.buf(UINT64(renderWidth) * (rings ? std::min(powerOf2(renderHeight), MRingRows) : powerOf2(renderHeight)) * 24);
     auto tok = [&](unsigned scale, unsigned channels) { return e.buf(UINT64(tw / scale) * (th / scale) * channels + 64); };
+    const bool chained = m.chained && !e.external;
+    e.front = chained && m.front;
     if (!e.external) {
-        e.tokens = tok(1, 64); e.skip1 = tok(1, 64); e.merged1 = tok(2, 96); e.skip2 = tok(2, 96); e.merged2 = tok(4, 128);
+        if (!e.front) e.tokens = tok(1, 64);
+        e.skip1 = tok(1, 64); e.merged1 = tok(2, 96); e.skip2 = tok(2, 96); e.merged2 = tok(4, 128);
         e.tubeA = tok(4, 128); e.tubeB = tok(4, 128); e.dec2Out = tok(2, 96); e.dec1Out = tok(1, 64);
     }
-    const bool chained = m.chained && !e.external;
     if (chained) {
         for (auto& b : e.tubeMore) b = tok(4, 128);
         uint32_t words = 1;     // (0: no flag)
@@ -813,7 +829,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     // the network: tokens -> enc1 -> enc2 -> six tube blocks (ping-pong) -> dec2 -> dec1 (an external network's own
     // buffers stand in for the tokens and the head, and its layers are not dispatched here)
     if (!e.external) {
-        ID3D12Resource* in[MLayers] = {e.tokens.Get(), e.merged1.Get(), e.merged2.Get(), e.tubeA.Get(), e.tubeB.Get(), e.tubeA.Get(), e.tubeB.Get(),
+        ID3D12Resource* in[MLayers] = {e.tokenSlot().resource, e.merged1.Get(), e.merged2.Get(), e.tubeA.Get(), e.tubeB.Get(), e.tubeA.Get(), e.tubeB.Get(),
                                        e.tubeA.Get(), e.tubeB.Get(), e.dec2Out.Get()};
         ID3D12Resource* skip[MLayers] = {e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(),
                                          e.dummyIn.Get(), e.dummyIn.Get(), e.skip2.Get(), e.skip1.Get()};
@@ -1039,6 +1055,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     }
     mark(2);
     if (m.enc0LX) e.dispatch(list, m.enc0LX, base + Impl::Enc0LXSlot + 21 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
+    else if (e.front) {}      // (the first layer's)
     else if (m.lanes64) e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
     else {
         e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i,
@@ -1050,7 +1067,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     for (unsigned l = 0; l < MLayers; ++l) {
         const uint32_t w = e.gw / 2 / MScale[l], h = e.gh / 2 / MScale[l];
         const uint32_t gx = (w + (MShift[l] ^ ((e.frame & 1u) * 2u)) + 7) / 8, gy = (h + MShift[l] + 7) / 8;
-        if (e.flags) { e.dispatchChain(list, l, gx); continue; }
+        if (e.flags) { e.dispatchChain(list, l, gx, base + Impl::FrontSlot + UINT(FrontB.size()) * i); continue; }
         const bool w2 = m.tubeW2.state && MScale[l] == 4 && gx * gy >= m.tubeW2Groups;
         e.dispatch(list, w2 ? m.tubeW2 : m.network[l], Impl::LayerBase + 7 * l, gx, gy);
     }

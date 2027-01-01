@@ -52,20 +52,19 @@ float3 g_hist(float3 s, float e1, float r2) { return s; }
 float3 g_hist(float3 s, float e1, float r2) { return compress(MUL(MUL(expandColour(MUL(s, 2.45)), r2), e1)); }
 #endif
 
-// the features of the lane's pixel in the block from `origin` on (mirrored into the picture), four a word, without the slots that are
-// always zero: slots 0-3, 4-7, 8 9 12 13, 16 17 20 21, 24 25 28 29
-void gather(int2 origin, out uint o[5])
+// whether no pixel of the 8 x 8 from `origin` on is mirrored into the picture, and all lie a texel inside it: so most do
+bool gatherWithin(int2 origin) { return and(all(origin >= 1), all(origin + 8 <= p.size - 1)); }
+// the features of the lane's pixel `raw` (mirrored into the picture), four a word, without the slots that are always zero: slots 0-3,
+// 4-7, 8 9 12 13, 16 17 20 21, 24 25 28 29. within: gatherWithin() of the 8 x 8 that the lanes have; upper: the pixel lies in the
+// upper half of the input stage's block, 8 rows from a multiple of 8 less the shift on
+void gather(const int2 raw, const bool within, const bool upper, out uint o[5])
 {
-    const int2 raw = origin + int2(lane & 7u, lane >> 3), last = p.size - 1;
-    // most blocks have no mirrored pixel, and lie a texel inside the picture
-    const bool within = and(all(origin >= 1), all(origin + 8 <= last));
+    const int2 last = p.size - 1;
     int2 m = raw;
     uint n = (uint(raw.y) << 4 & 0xf0u) | (uint(raw.x) & 15u);
     [branch] if (!within) { const int2 a = abs(raw); m = min(a, 2 * last - a); n = (uint(a.y) << 4 & 0xf0u) | (uint(a.x) & 15u); }
-    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, r2 = 1.0 / (p.expoPrev == 0.0 ? 1.0 : p.expoPrev);
     const float2 centre = float2(m) + 0.5, f = centre - p.jitter, size = float2(p.size), inv21 = p.renderInv * 2097152.0;
-    const uint n13 = (uint(noise.Load<uint16_t>(2u * n + (p.frame << 9))) & 0xfe00u) << 4;     // 2^13 (n - 1)
-    g_nz = n13 + 0x2fffu + ((n13 >> 13) & 1u);
+    const uint nz = uint(noise.Load<uint16_t>(2u * n + (p.frame << 9)));
 #define GMV(at) MUL(ADD(motionTex.Load(int3(at, 0)).xy, p.mvOffs), p.mvScale)
     const float2 fh = MUL(f, p.rnd2hi);
     float2 mvA, mvB, mvC, qA, qB, qC;
@@ -106,20 +105,26 @@ void gather(int2 origin, out uint o[5])
     // rounded to binary16
     const uint2 ab16 = h4(float4(mvA, mvB)), c16 = h4(float4(mvC, 0.0, 0.0));
     mvAOut[m] = half4(halves(ab16.x), 0.0h, 0.0h); mvBOut[m] = half4(halves(ab16.y), 0.0h, 0.0h); mvCOut[m] = half4(halves(c16.x), 0.0h, 0.0h);
+    // where the pixel was in the previous frame's motion, this frame's colour, the last feature image's texel, and the previous result along
+    // the candidates. NVIDIA's kernel computes the fourth position two ways, in the upper and the lower half of a block
 #define GPLACE(v) (floor(v) * (1.0 / 2097152.0))        // place21 (rtx_texture.hlsli) of a position times 2^21
-    // how much the motion changed since the previous frame (NaN: not at all)
     const float2 moved = MUL(mvA, p.hi2rnd), at = clamp(MUL(ADD(ADD(f, p.prevJitter), moved), inv21), 0.0, (size * p.renderInv) * 2097152.0);
-    const float2 dm = MUL(ADD(moved, -MUL(float2(prevMvTex.SampleLevel(prevMvSampler, GPLACE(at), 0.0).xy), p.hi2rnd)), MUL(p.changeScale * 540.0, p.rcpSize.y));
-    float mf = min(max(MUL(log2(ADD(sqrt(mad(dm.x, dm.x, dm.y * dm.y)), 1.0)), 0.6931472), 0.0) * p.changeGain, MOST);
-    // this frame's colour
-    const float3 own = MUL(colorTex.Load(int3(p.colOrigin + m, 0)).rgb, e1);
-    float3 cur = min(compress(own), LDR ? MOST : compress(COLOUR_MOST));
-    // the previous result along the candidates. NVIDIA's kernel computes the fourth position two ways, in the upper and the
-    // lower half of a block
-    const float2 qD = lane < 32u ? mad(centre, p.rnd2hi, mvC) : ADD(MUL(centre, p.rnd2hi), mvC);
+    const float2 was = float2(prevMvTex.SampleLevel(prevMvSampler, GPLACE(at), 0.0).xy);
+    const float3 colour = colorTex.Load(int3(p.colOrigin + m, 0)).rgb;
+    const float2 qD = upper ? mad(centre, p.rnd2hi, mvC) : ADD(MUL(centre, p.rnd2hi), mvC);
     float4 ft = featTex.SampleLevel(featSampler, GPLACE(MUL(MUL(mad(qA, p.rcpHi, MUL(p.prevJitter, p.rcpSize)), size), inv21)), 0.0);
-#define GHIST(q) g_hist(halfTex.SampleLevel(halfSampler, place21(q * p.halfInv), 0.0).rgb, e1, r2)
-    float3 h0 = GHIST(qA), h1 = GHIST(qC), h2 = GHIST(qB), h3 = GHIST(qD);
+#define GTEXEL(q) halfTex.SampleLevel(halfSampler, place21(q * p.halfInv), 0.0).rgb
+    const float3 t0 = GTEXEL(qA), t1 = GTEXEL(qC), t2 = GTEXEL(qB), t3 = GTEXEL(qD);
+    HOLD(keep ^= nz ^ asuint(was.x) ^ asuint(colour.x) ^ asuint(ft.x) ^ asuint(t0.x) ^ asuint(t1.x) ^ asuint(t2.x) ^ asuint(t3.x);)       // (all asked for at once)
+    const uint n13 = (nz & 0xfe00u) << 4;       // 2^13 (n - 1)
+    g_nz = n13 + 0x2fffu + ((n13 >> 13) & 1u);
+    // how much the motion changed since the previous frame (NaN: not at all)
+    const float2 dm = MUL(ADD(moved, -MUL(was, p.hi2rnd)), MUL(p.changeScale * 540.0, p.rcpSize.y));
+    float mf = min(max(MUL(log2(ADD(sqrt(mad(dm.x, dm.x, dm.y * dm.y)), 1.0)), 0.6931472), 0.0) * p.changeGain, MOST);
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, r2 = 1.0 / (p.expoPrev == 0.0 ? 1.0 : p.expoPrev);
+    const float3 own = MUL(colour, e1);
+    float3 cur = min(compress(own), LDR ? MOST : compress(COLOUR_MOST));
+    float3 h0 = g_hist(t0, e1, r2), h1 = g_hist(t1, e1, r2), h2 = g_hist(t2, e1, r2), h3 = g_hist(t3, e1, r2);
     // Usually every position lies in the previous picture and every colour is a number: one test of the wave
     const float2 least = min(min(qA, qB), min(qC, qD)), most = max(max(qA, qB), max(qC, qD)) - p.hiSize;
     const float beyond = max(max(most.x, most.y), -min(least.x, least.y));
@@ -152,7 +157,7 @@ void main(uint3 group : SV_GroupID)
     const int2 block = 8 * int2(group.xy) - p.shift;
     {
         uint o[5];
-        gather(block, o);
+        gather(block + int2(lane & 7u, lane >> 3), gatherWithin(block), lane < 32u, o);
         const uint to = mul24(lane, 20u);
         FOR(k, 5) SM[(to >> 2) + k] = o[k];
     }

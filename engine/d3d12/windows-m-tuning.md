@@ -273,6 +273,21 @@ What changed:
 - **A shorter rounding in the exact sets** (`r16`, `w64.hlsli`): a number written into an instruction makes it four bytes longer, and every rounding to
   binary16 had two of them. 8191 from a register takes a twelfth off the layers' code. A wave of the longest ones runs about 32 KB, which is what the
   instruction cache holds. M exact 1.2631 -> 1.2626, 1.9487 -> 1.9465, 2.8211 -> 2.8190; L exact 1.898 -> 1.896, 2.990 -> 2.983, 4.202 -> 4.197.
+- **M's input stage inside its first layer** (`FRONT` in `layer_m64.hlsl` and `layer_x64.hlsl`), as L has it. By itself the stage mostly waited for the
+  memory: it reads seven images and wrote 64 bytes a token that the next pass read again. Now the waves that compute fill its waits, and the buffer
+  between the two is gone (26 MB at 1706x960). A wave takes its four windows one after the other through one loop, and asks for all of a window's
+  texels before it computes with any. All four side by side took longer in the exact set (+1.0% of the frame): a wave then runs 49 instead of 30 KB of
+  code. `D4R_ENGINE_M_CHAIN=0`, an external network and a package from before keep the stage by itself.
+
+  A benchmark's frames follow each other, so the card's 64 MB cache still holds the pictures that the stage reads; in a game the game's own passes
+  have replaced them. So both ways were timed: as above, and with 192 MB copied in front of each frame:
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M `fast` | 1.013 -> 1.003 | 1.493 -> 1.473 | 2.246 -> 2.206 |
+  | after the copy | 1.004 -> 0.948 | 1.472 -> 1.389 | 2.211 -> 2.092 |
+  | M exact | 1.280 -> 1.277 | 1.962 -> 1.952 | 2.849 -> 2.820 |
+  | after the copy | 1.244 -> 1.206 | 1.911 -> 1.851 | 2.779 -> 2.690 |
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
@@ -284,7 +299,8 @@ expression as their product and its sum (`uint(uint16_t(a)) * uint(uint16_t(b)) 
 A wave of 32 lanes pays as much for a matrix product as one of 64 (FP8 8 cycles, binary16 16), so smaller waves save nothing.
 
 Tried without gain in the layers (% of the frame): the attention's scores before its values (M `fast` +1.7), the expansion's second pass as a loop
-instead of a copy of the code (M +0.1, L `fast` +0.4).
+instead of a copy of the code (M +0.1, L `fast` +0.4); the last layer (and M's expansion) by turns with the reconstruction (M +3 to +6, L +1 to +3: a
+group that finds no room holds up all behind it); in M's first layer two windows a turn (+0.3 to +0.4), or the next window's depths asked for early (0).
 
 Tried without gain (% of the pass): the layers' loops in still fewer turns (exact `enc2` and `dec2` with four chunks a turn +17 to +22, one or four
 MLP chunks a turn in the `fast` tube +1.5); L's own stages with the single tile group asked for later (+0.09 of the frame) or without holding the

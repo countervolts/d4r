@@ -283,6 +283,8 @@ def fast_dxil_stages(ldr, preset_l=False):
         C, heads, npm, cin = mm.LAYERS[name]
         flags = [f'-DC={C}', f'-DNH={heads}', f'-DKIND={1 if npm else 2 if cin else 0}', f'-DXC={npm or cin or 16}']
         stages += [(stem, 'layer_m64.hlsl', flags), (stem + '_w64_chain', 'layer_m64.hlsl', flags + ['-DM_CHAIN=1'])]
+        if stem == 'm_enc1' and not preset_l:       # M's input stage and the first layer in one
+            stages.append(('enc0_m_enc1_w64_chain', 'layer_m64.hlsl', flags + ['-DM_CHAIN=1', '-DFRONT=1'] + ldr))
     if preset_l: stages += [(stem, 'layer_m64.hlsl', flags) for stem, flags in l_dxil_blocks(ldr)]
     else: stages += [('enc0_m', 'front_m64.hlsl', ['-DSTAGE=0'] + ldr), ('dec0_m', 'front_m64.hlsl', ['-DSTAGE=1'])]
     for tier, tile in (('', 10), ('_q', 15), ('_c', 11)):       # (L's Gaussians reach a texel further)
@@ -302,6 +304,8 @@ def exact_dxil_stages(ldr, preset_l=False):
         C, heads, npm, cin = mm.LAYERS[name]
         flags = [f'-DC={C}', f'-DNH={heads}', f'-DKIND={1 if npm else 2 if cin else 0}', f'-DXC={npm or cin or 16}']
         stages += [(stem + '_x64', 'layer_x64.hlsl', flags), (stem + '_x64_chain', 'layer_x64.hlsl', flags + ['-DM_CHAIN=1'])]
+        if stem == 'm_enc1' and not preset_l:       # M's input stage and the first layer in one
+            stages.append(('enc0_m_enc1_x64_chain', 'layer_x64.hlsl', flags + ['-DM_CHAIN=1', '-DFRONT=1'] + ldr))
         if name == 'enc3_tube':     # the layers with the fewest blocks: twice as many of half the height
             stages.append((stem + '_x64_half_chain', 'layer_x64.hlsl', flags + ['-DM_CHAIN=1', '-DBLOCK_H=4']))
     if preset_l:

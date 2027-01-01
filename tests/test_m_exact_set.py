@@ -36,9 +36,9 @@ class StageTests(unittest.TestCase):
     def test_every_stage_the_runtime_asks_for(self):
         import compile_m
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
-        for preset_l, p, single, own in ((False, 'm', ['enc0_m'], ['dec0_m']), (True, 'l', ['enc0_l', 'dec0_l'], [])):
+        for preset_l, p, single, own in ((False, 'm', ['enc0_m', 'enc0_m_enc1'], ['dec0_m']), (True, 'l', ['enc0_l', 'dec0_l'], [])):
             tail = own + [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-            expected = [f'{s}_x64{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64_half_chain'] + [f'{s}_x64' for s in single] + \
+            expected = [f'{s}_x64{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64_half_chain'] + [f'{s}_x64' + ('_chain' if s == 'enc0_m_enc1' else '') for s in single] + \
                 [f'{s}_x64{v}' for s in tail for v in ('', '_turns')]
             self.check(compile_m.exact_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
 
@@ -47,7 +47,7 @@ class StageTests(unittest.TestCase):
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
         for preset_l, p in ((False, 'm'), (True, 'l')):
             tail = [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-            expected = [f'{s}{v}' for s in layers for v in ('', '_w64_chain')] + [f'enc0_{p}', f'dec0_{p}'] + \
+            expected = [f'{s}{v}' for s in layers for v in ('', '_w64_chain')] + [f'enc0_{p}', f'dec0_{p}'] + ([] if preset_l else ['enc0_m_enc1_w64_chain']) + \
                 [f'{s}{v}' for s in tail for v in ('', '_w64_turns')]
             self.check(compile_m.fast_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
 

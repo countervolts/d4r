@@ -25,19 +25,18 @@ float3 g_hist(float3 s, float r) { return log2(mad(exp2(s * (G_UP * G_TO2)), r, 
 #endif
 float g_size(float3 v) { return abs(v.x) + abs(v.y) + abs(v.z); }
 
-// the features of the lane's pixel in the block from `origin` on (mirrored into the picture), four a word, without the slots that are
-// always zero: slots 0-3, 4-7, 8 9 12 13, 16 17 20 21, 24 25 28 29
-void gather64(int2 origin, out uint o[5])
+// whether no pixel of the 8 x 8 from `origin` on is mirrored into the picture, and all lie a texel inside it: so most do
+bool gatherWithin(int2 origin) { return and(all(origin >= 1), all(origin + 8 <= p.size - 1)); }
+// the features of the lane's pixel `raw` (mirrored into the picture), four a word, without the slots that are always zero: slots 0-3,
+// 4-7, 8 9 12 13, 16 17 20 21, 24 25 28 29. within: gatherWithin() of the 8 x 8 that the lanes have
+void gather64(const int2 raw, const bool within, out uint o[5])
 {
-    const int2 raw = origin + int2(lane & 7u, lane >> 3), last = p.size - 1;
-    // most blocks have no mirrored pixel, and lie a texel inside the picture
-    const bool within = and(all(origin >= 1), all(origin + 8 <= last));
+    const int2 last = p.size - 1;
     int2 m = raw;
     uint n = (uint(raw.y) << 4 & 0xf0u) | (uint(raw.x) & 15u);
     [branch] if (!within) { const int2 a = abs(raw); m = min(a, 2 * last - a); n = (uint(a.y) << 4 & 0xf0u) | (uint(a.x) & 15u); }
-    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, e2 = p.expoPrev == 0.0 ? 1.0 : p.expoPrev;
     const float2 centre = float2(m) + 0.5, f = centre - p.jitter, size = float2(p.size), renderInv = p.renderInv;
-    g_nz = ((uint(noise.Load<uint16_t>(2u * n + (p.frame << 9))) & 0xfe00u) << 4) + 0x3000u;
+    const uint nz = uint(noise.Load<uint16_t>(2u * n + (p.frame << 9)));
     const float2 mb = p.mvScale * p.mvOffs;
 #define GMV(at) mad(motionTex.Load(int3(at, 0)).xy, p.mvScale, mb)
     float2 mvA, mvB, mvC;
@@ -71,24 +70,28 @@ void gather64(int2 origin, out uint o[5])
     // rounded to binary16, as NVIDIA's are
     const uint2 ab16 = h4(float4(mvA, mvB)), c16 = h4(float4(mvC, 0.0, 0.0));
     mvAOut[m] = half4(halves(ab16.x), 0.0h, 0.0h); mvBOut[m] = half4(halves(ab16.y), 0.0h, 0.0h); mvCOut[m] = half4(halves(c16.x), 0.0h, 0.0h);
-    // how much the motion changed since the previous frame (NaN: not at all; 447.75: the last one that the noise leaves FP8's range with)
+    // where the pixel was in the previous frame's motion, this frame's colour, the last feature image's texel, and the previous result along
+    // the candidates
     const float2 inv21 = renderInv * 2097152.0, from21 = (0.5 * renderInv) * 2097152.0, to21 = ((size - 0.5) * renderInv) * 2097152.0;
 #define GINSIDE(v) (floor(clamp((v) * inv21, from21, to21)) * (1.0 / 2097152.0))      // place21 of a position limited to the picture
     const float2 was = float2(prevMvTex.SampleLevel(prevMvSampler, GINSIDE(mad(mvA, p.hi2rnd, f + p.prevJitter)), 0.0).xy);
+    const float3 colour = colorTex.Load(int3(p.colOrigin + m, 0)).rgb;
+    const float2 base = f * p.rnd2hi, ih = 2.0 / p.hiSize, hinv = p.halfInv;
+    const float2 qA = mvA + base, qC = mvC + base, qB = mvB + base, qD = mad(centre, p.rnd2hi, mvC);
+#define GTEXEL(q) halfTex.SampleLevel(halfSampler, place21(q * hinv), 0.0).rgb
+    const float3 t0 = GTEXEL(qA), t1 = GTEXEL(qC), t2 = GTEXEL(qB), t3 = GTEXEL(qD);
+    float4 ft = featTex.SampleLevel(featSampler, GINSIDE(mad(qA, size / p.hiSize, p.prevJitter)), 0.0);
+    HOLD(keep ^= nz ^ asuint(was.x) ^ asuint(colour.x) ^ asuint(ft.x) ^ asuint(t0.x) ^ asuint(t1.x) ^ asuint(t2.x) ^ asuint(t3.x);)       // (all asked for at once)
+    g_nz = ((nz & 0xfe00u) << 4) + 0x3000u;
+    // how much the motion changed since the previous frame (NaN: not at all; 447.75: the last one that the noise leaves FP8's range with)
     // (two roundings that the driver must neither regroup nor fuse: products with a one and a zero that it does not know)
     const float2 moved = mad(was, asfloat(0xBF800000u + opaqueZero), mvA), dm = mad(moved, p.hi2rnd * (p.changeScale * 540.0 / size.y), asfloat(0x80000000u | opaqueZero));
     float mf = min(max(log2(sqrt(mad(dm.y, dm.y, dm.x * dm.x)) + 1.0) * (p.changeGain * 0.6931472), 0.0), 447.75);
-    // this frame's colour, and the previous result along the candidates
-    const float3 own = e1 * colorTex.Load(int3(p.colOrigin + m, 0)).rgb;
-    const float2 base = f * p.rnd2hi, ih = 2.0 / p.hiSize, hinv = p.halfInv;
-    const float2 qA = mvA + base, qC = mvC + base, qB = mvB + base, qD = mad(centre, p.rnd2hi, mvC);
+    const float e1 = p.expo == 0.0 ? 1.0 : p.expo, e2 = p.expoPrev == 0.0 ? 1.0 : p.expoPrev, r = e1 / e2;
+    const float3 own = e1 * colour;
 #define GFAR(q) max(abs(mad(q.x, ih.x, -1.0)), abs(mad(q.y, ih.y, -1.0)))
     const float far = max(max(GFAR(qA), GFAR(qB)), max(GFAR(qC), GFAR(qD)));
-    const float r = e1 / e2;
-#define GHIST(q) g_hist(halfTex.SampleLevel(halfSampler, place21(q * hinv), 0.0).rgb, r)
-    float3 h0 = GHIST(qA), h1 = GHIST(qC), h2 = GHIST(qB), h3 = GHIST(qD);
-    float4 ft = featTex.SampleLevel(featSampler, GINSIDE(mad(qA, size / p.hiSize, p.prevJitter)), 0.0);
-    float3 c = g_enc(own);
+    float3 h0 = g_hist(t0, r), h1 = g_hist(t1, r), h2 = g_hist(t2, r), h3 = g_hist(t3, r), c = g_enc(own);
 #define GWORDS(WILD) \
     o[0] = g_word(WILD, c.r, c.g, ft.x, ft.y); \
     o[1] = g_word(WILD, c.b, h0.r, ft.z, ft.w); \
