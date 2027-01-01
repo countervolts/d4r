@@ -4,7 +4,7 @@ want to run xess (xmx) on radeon? check out [x4r](https://github.com/countervolt
 
 nightly releases for d4r can be found [here](https://github.com/countervolts/d4r-nightly)
 
-d4r runs NVIDIA's official DLSS Super Resolution and experimental Ray Reconstruction in DirectX 12 games on AMD Radeon GPUs, on Linux (Proton) and Windows. OptiScaler hands the game's DLSS call to d4r, which runs the network on its own native engine, or through [ZLUDA](https://github.com/vosen/ZLUDA) with hand-written RDNA2/3/4 kernels where the engine doesn't cover the model.
+d4r runs NVIDIA's official DLSS Super Resolution, Ray Reconstruction and Frame Generation on AMD Radeon GPUs, on Linux (Proton) and Windows.
 
 - **Models:** DLSS 3 CNN (E), DLSS 4 transformer (K, default), DLSS 4.5 (M, L). Ray Reconstruction D/E/F is experimental. DLSS 5 is purposely not supported.
 - **Frame Generation:** NVIDIA's DLSS-G (2x-6x and FG Lite) on RDNA3 and RDNA4 ([docs](docs/frame-generation.md)).
