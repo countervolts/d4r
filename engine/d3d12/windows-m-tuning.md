@@ -4,7 +4,7 @@
 
 On RDNA 4 with AMD's driver, `Speed = exact` (the default) now gives NVIDIA's picture, in less time than the HIP layers it
 replaces. The stages are `front_x64.hlsl` (input and expansion), `layer_x64.hlsl` (network), `post_x64.hlsl` and
-`down_x64.hlsl`, built as `*_x64.dxil` (`compile_m.py exact_dxil_stages`). `Speed = fast` still takes `*_w64.dxil`, without the
+`down_x64.hlsl`, built as `*_x64v2.dxil` (`compile_m.py exact_dxil_stages`). `Speed = fast` still takes `*_w64v2.dxil`, without the
 binary16 roundings. vkd3d-proton and packages without the new files run the 32-lane stages as before. Preset L has both sets too,
 since 2026-12-28: [below](#preset-l-for-a-64-lane-wave-2026-12-28).
 
@@ -239,8 +239,8 @@ What changed:
 - **Vectors in f32** (gains, offsets, biases): the runtime widens them once (`widen`), where every wave converted them at each use. Only the
   norms of the exact set and of the `fast` tube stay binary16 (in f32 the tube takes 255 registers, two waves a SIMD, 8.5% of its time).
 - **Four weight tiles a load** (`layOut`, `RW4`): the tiles lie in the order of use, four side by side. A SIMD spends about as long on a
-  load of 4 bytes as on one of 16. `compile_m.py` leaves `d3d12_woven.bin` beside shaders that read this layout; without it, in a package
-  from before, the runtime takes the 32-lane set and the log says so.
+  load of 4 bytes as on one of 16. The `v2` in the files' names stands for this order: a DLL or a package from before it does not find
+  its 64-lane set in the other and takes the 32-lane one, which reads the weights as the package has them.
 - **Short loops in fewer turns** (`MLP_STEPS`, `HEAD_STEPS`): at a rolled loop's back edge the driver copies the running sums. Chosen by
   timing for each layer: past about 48 KB of machine code the instruction cache costs more (50 KB 3 to 6%, 67 KB 17 to 22% of the pass).
 - **The `fast` reconstruction** in 1071 instead of 1468 cycles a wave (L 1327 instead of 1702), **the downsample** with twice as many

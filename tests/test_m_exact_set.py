@@ -38,8 +38,8 @@ class StageTests(unittest.TestCase):
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
         for preset_l, p, single, own in ((False, 'm', ['enc0_m', 'enc0_m_enc1'], ['dec0_m']), (True, 'l', ['enc0_l', 'dec0_l'], [])):
             tail = own + [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-            expected = [f'{s}_x64{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64_half_chain'] + [f'{s}_x64' + ('_chain' if s == 'enc0_m_enc1' else '') for s in single] + \
-                [f'{s}_x64{v}' for s in tail for v in ('', '_turns')]
+            expected = [f'{s}_x64v2{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64v2_half_chain'] + [f'{s}_x64v2' + ('_chain' if s == 'enc0_m_enc1' else '') for s in single] + \
+                [f'{s}_x64v2{v}' for s in tail for v in ('', '_turns')]
             self.check(compile_m.exact_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
 
     def test_every_stage_of_the_fast_set(self):
@@ -47,8 +47,8 @@ class StageTests(unittest.TestCase):
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
         for preset_l, p in ((False, 'm'), (True, 'l')):
             tail = [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-            expected = [f'{s}{v}' for s in layers for v in ('', '_w64_chain')] + [f'enc0_{p}', f'dec0_{p}'] + ([] if preset_l else ['enc0_m_enc1_w64_chain']) + \
-                [f'{s}{v}' for s in tail for v in ('', '_w64_turns')]
+            expected = [f'{s}_w64v2{v}' for s in layers for v in ('', '_chain')] + [f'enc0_{p}_w64v2', f'dec0_{p}_w64v2'] + ([] if preset_l else ['enc0_m_enc1_w64v2_chain']) + \
+                [f'{s}_w64v2{v}' for s in tail for v in ('', '_turns')]
             self.check(compile_m.fast_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
 
     def check(self, stages, expected, preset_l):
@@ -77,25 +77,22 @@ class StageTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_m, 'EXACT', exact), \
                     unittest.mock.patch.dict(os.environ, variables), unittest.mock.patch.object(compile_m.shader_pool, 'run') as run:
                 for preset_l in (False, True):
-                    stale = Path(tmp) / 'down_m_x64.dxil'
-                    stale.write_bytes(b'')
+                    stale = [Path(tmp) / f'down_m{name}.dxil' for name in ('_x64', compile_m.EXACT_SET)]
+                    for file in stale: file.write_bytes(b'')
                     compile_m.compile_exact_dxil(Path(tmp), [], 'dxc', preset_l)
-                    self.assertFalse(stale.exists())
+                    self.assertFalse(any(file.exists() for file in stale))
                     run.assert_not_called()
 
-    def test_the_marker_of_the_weights_layout(self):
-        """The runtime lays the weights out anew for the sets of a 64-lane wave. An older package's read them as the package has
-        them: without the marker that compile_m.py leaves the runtime takes the 32-lane set"""
+    def test_the_names_stand_for_the_order_of_the_weights(self):
+        """The runtime gives the 64-lane sets the weights in an order of its own. Those of an older package, which an older runtime
+        takes, read them as the package has them: neither may find the other's files"""
         import compile_m
-        marker = re.search(r'const bool woven = std::filesystem::exists\(directory \+ "/([\w.]+)"\);', RUNTIME)[1]
-        self.assertIn('return woven;', between(RUNTIME, 'const auto has = ', 'm.fast = '))
-        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_m.hlsl_build, 'dxc_path', return_value='dxc'), \
-                unittest.mock.patch.object(compile_m.shader_pool, 'run'), unittest.mock.patch.object(compile_m.shader_pool, 'submit'):
-            for preset_l in (False, True):
-                output = Path(tmp) / 'ml'[preset_l]
-                output.mkdir()
-                compile_m.build_dxil(output, False, preset_l)
-                self.assertTrue((output / marker).exists())
+        sets = re.search(r'constexpr char MFastSet\[\] = "(\w+)", MExactSet\[\] = "(\w+)";', RUNTIME).groups()
+        self.assertEqual(sets, (compile_m.FAST_SET, compile_m.EXACT_SET))
+        self.assertFalse({'_w64', '_x64'} & set(sets))
+        for preset_l in (False, True):
+            for name, stages in zip(sets, (compile_m.fast_dxil_stages([], preset_l), compile_m.exact_dxil_stages([], preset_l))):
+                for stem, _, _ in stages: self.assertRegex(stem, name + '(_|$)')
 
 
 LAYERS = r"""

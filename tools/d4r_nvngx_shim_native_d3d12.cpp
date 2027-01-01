@@ -1228,7 +1228,7 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
         return refuse("input/output texture aliasing is not supported");
     if (!model->hasOrigins() &&
         (p.colorBaseX || p.colorBaseY || p.depthBaseX || p.depthBaseY || p.mvBaseX || p.mvBaseY || p.outputBaseX || p.outputBaseY))
-        return refuse("texture rectangles with nonzero origins need the model's stages for RDNA 4 (compile_m.py *_x64.dxil)");
+        return refuse("texture rectangles with nonzero origins need the model's stages for RDNA 4 (compile_m.py *_x64v2.dxil)");
     std::call_once(g_engineDx.hooksOnce, [] {
         const char* failure = "";
         g_engineDx.hooks = d4r_submit::install(g.device, &failure);

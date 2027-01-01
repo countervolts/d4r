@@ -52,6 +52,11 @@ struct MExposureParams { int32_t origin[2], size[2]; float invCount, scale, key;
 static_assert(sizeof(MEnc0Params) == 184 && sizeof(MDec0Params) == 80 && sizeof(MPostParams) == 112 && sizeof(MDownParams) == 56 &&
               sizeof(MLayerParams) == 304 && sizeof(MExposureParams) == 56, "the stages' parameter blocks");
 
+// The stage sets for a 64-lane wave (compile_m.py FAST_SET, EXACT_SET). They read the weights in the order of Impl::layOut and widen,
+// which the names stand for: with another order they need new ones. So neither a runtime nor a package from before gets a set that
+// reads the weights otherwise; it takes the 32-lane one, which reads them as the package has them.
+constexpr char MFastSet[] = "_w64v2", MExactSet[] = "_x64v2";
+
 const std::vector<Binding> LayerB{R, R, R, R, R, UR, UR};
 // the layers that wait for one another themselves (layer_m.hlsl M_CHAIN): tokens as coherent UAVs, and the flags
 const std::vector<Binding> ChainB{R, R, R, UR, UR, UR, UR, UR};
@@ -105,20 +110,19 @@ struct MModel::Impl {
     Pipeline tubeHalf;                      // the tube's with blocks of four token rows (layer_x64.hlsl BLOCK_H), optional
     bool chained = false;
     // RDNA4's stages for a 64-lane wave in f32, without NVIDIA's binary16 roundings between the products (layer_m64.hlsl,
-    // front_m64.hlsl, post_m64.hlsl, down_m64.hlsl; *_w64.dxil): on request, [DLSS] Speed = fast (D4R_ENGINE_M_FAST=1),
+    // front_m64.hlsl, post_m64.hlsl, down_m64.hlsl; *_w64v2.dxil): on request, [DLSS] Speed = fast (D4R_ENGINE_M_FAST=1),
     // where the package has them and [Kernels] PreferAccuracy is off (../runtime_m.inc). Internal network only: the HIP layers stay out of it.
     // Preset L's set is M's network layers and downsample with its own input stage and expansion (layer_m64.hlsl, layer_x64.hlsl
     // KIND 3 and 4) and reconstruction (post_m64.hlsl, post_x64.hlsl PRESET_L).
     bool fast = false;
-    // the same waves with NVIDIA's roundings (*_x64.dxil: layer_x64.hlsl, front_x64.hlsl, post_x64.hlsl, down_x64.hlsl), otherwise
+    // the same waves with NVIDIA's roundings (*_x64v2.dxil: layer_x64.hlsl, front_x64.hlsl, post_x64.hlsl, down_x64.hlsl), otherwise
     bool exact64 = false;
     bool texelBuffer() const { return exact64 && !presetL; }    // the render texels go to the reconstruction in a buffer (front_x64.hlsl), not in images
     bool halfF32 = false;       // its half-resolution history in rgba32f, as L's other stages have it; M's with D4R_ENGINE_M_HALF_F32=1, as the reference frames' (ZLUDA) backing is, to compare with them
     bool lanes64 = false;           // either
-    bool older = false;             // neither, because the package's are from before the layout that widen and layOut give the weights
+    bool older = false;             // neither, because the package's are for weights in another order (MFastSet)
     // the smallest render size: NGX takes much smaller ones than 64, and the exact set gives the same picture for them
     uint32_t leastRender() const { return texelBuffer() ? 1u : 64u; }
-    bool origins = false;           // their stages take the corners of the game's rectangles (packages with the exact set)
     Pipeline tubeW2;
     uint32_t tubeW2Groups = MTubeW2Groups;
     Pipeline enc0, dec0, post, postQ, postC, down, downRgb10, downE5, exp0, exp1, exp2;
@@ -232,21 +236,19 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
         if (!std::filesystem::exists(directory + "/" + f + ".dxil"))
             throw std::runtime_error(directory + " has no " + f + ".dxil: build the model with compile_m.py --dxil yes on Windows");
     const std::string in64 = m.presetL ? "enc0_l" : "enc0_m";
-    // (compile_m.py leaves the marker; without it the 32-lane set runs, which reads the weights as the package has them)
-    const bool woven = std::filesystem::exists(directory + "/d3d12_woven.bin");
     const auto has = [&](const std::string& suffix) {
         for (const std::string& f : {std::string("m_enc1"), std::string("m_enc2"), std::string("m_tube"), std::string("m_dec2"), std::string("m_dec1"),
                                      in64, std::string(ex), po, po + "_q", po + "_c", std::string("down_m"), std::string("down_m_rgb10"), std::string("down_m_e5")})
             if (!std::filesystem::exists(directory + "/" + f + suffix + ".dxil")) return false;
-        m.older = !woven;
-        return woven;
+        return true;
     };
-    m.fast = set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY") && has("_w64");
     const char* exactEnv = std::getenv("D4R_ENGINE_M_X64");         // 0: the 32-lane set
-    m.exact64 = !m.fast && !(exactEnv && !std::strcmp(exactEnv, "0")) && has("_x64");
+    const bool fast = set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY"), exact64 = !(exactEnv && !std::strcmp(exactEnv, "0"));
+    m.fast = fast && has(MFastSet);
+    m.exact64 = !m.fast && exact64 && has(MExactSet);
     m.halfF32 = m.exact64 && (m.presetL || set("D4R_ENGINE_M_HALF_F32"));
     m.lanes64 = m.fast || m.exact64;
-    m.origins = m.exact64 || (m.fast && has("_x64"));
+    m.older = !m.lanes64 && ((fast && has("_w64")) || (exact64 && has("_x64")));
     if (m.exact64) m.postRow = 8;
     m.pairs = m.exact64;
     // display-resolution motion: M from D4RM0005; L when compile_m.py built its reconstruction with DISPLAY_MV
@@ -306,7 +308,7 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     m.w8 = buffer(device, b8.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     m.w16 = buffer(device, m.b16.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     auto path = [&](const std::string& name) { return directory + "/" + name + ".dxil"; };
-    const std::string w = m.fast ? "_w64" : m.exact64 ? "_x64" : "";      // the stage set
+    const std::string w = m.fast ? MFastSet : m.exact64 ? MExactSet : "";      // the stage set
     for (unsigned l = 0; l < MLayers; ++l) m.network[l].create(device, path(MShader[l] + w), LayerB);
     // no barrier between the layers (flow.hlsli), RDNA 4's schedule: D4R_ENGINE_M_CHAIN=0 brings them back
     const char* chainEnv = std::getenv("D4R_ENGINE_M_CHAIN");
@@ -357,7 +359,7 @@ bool MModel::has64Lanes() const { return impl->lanes64; }
 bool MModel::isOlder() const { return impl->older; }
 uint32_t MModel::leastRender() const { return impl->leastRender(); }
 bool MModel::hasDisplayMotion() const { return impl->displayMotion; }
-bool MModel::hasOrigins() const { return impl->origins; }
+bool MModel::hasOrigins() const { return impl->lanes64; }
 bool MModel::hasRgb10Output() const { return bool(impl->downRgb10); }
 void MModel::upload() {
     auto& m = *impl;
@@ -906,7 +908,7 @@ void MEngine::setFrame(const FrameTextures& textures, const MFrameSettings& s, F
         throw std::runtime_error("render size exceeds the engine's capacity or is too small");
     if (s.displayMotion && !m.displayMotion) throw std::runtime_error(m.presetL ? "display-resolution motion needs an L model rebuilt by the current compile_m.py"
                                                                                    : "display-resolution motion needs an M model rebuilt by the current compile_m.py");
-    if (!m.origins)
+    if (!m.lanes64)
         for (const auto* at : {s.colorOrigin, s.motionOrigin, s.depthOrigin, s.outputOrigin})
             if (at[0] || at[1]) throw std::runtime_error("this set of stages reads the game's textures from their corner");
     const bool reset = s.reset || e.frame == e.firstFrame;
