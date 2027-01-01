@@ -61,7 +61,6 @@ float2 up(float2 v) { return asfloat(asuint(v) + 0x1000u); }   // half a binary1
 float3 up(float3 v) { return asfloat(asuint(v) + 0x1000u); }
 uint pack2(float2 v) { v = up(v); return f32tof16(v.x) | (f32tof16(v.y) << 16); }
 uint bits(float16_t2 v) { const uint16_t2 b = asuint16(v); return uint(b.x) | (uint(b.y) << 16); }
-uint low(uint w) { return (w & 0xffffu) | (w << 16); }          // a word's low value in both halves
 float3 curve3(float3 l) { return log2(max(1.0 + l, LOW)) * CURVE; }
 float3 uncurve3(float3 y, float n)   // y * n, limited to [LOW, HIGH] -> L
 {

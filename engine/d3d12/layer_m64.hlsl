@@ -102,22 +102,37 @@ static const uint HB16 = 34u * UC, MB16 = HB16 + 256u * uint(NH), EB16 = MB16 + 
 #define FOUR(at, base, g) w8.Load4((at) + ((base) + 1024u * (g)))
 float4 vec(uint at) { return asfloat(w32.Load4(4u * cb + 4u * at)); }                 // a vector's values cb ... cb + 3
 float4 vecAt(uint rw, uint at) { return asfloat(w32.Load4(rw + 4u * at)); }
-#if C == 128            // a norm's, in binary16: in f32 they would take registers that a SIMD's third wave needs (min: or the driver converts them again for each window)
-float4 normVec(uint at) { const uint2 v = w32.Load2(2u * cb + 2u * at); return min(float4(unhalf(v.x), unhalf(v.y)), 1e4); }
-#define HOLD_NORM
-#else                   // (held: or the wave waits for one after the other)
+// The vectors of a norm, and its two steps: a token plus the bias, the token times the gain
+#if C == 128            // in binary16: in f32 they would take registers that a SIMD's third wave needs, and a fused multiply-add takes them as they are
+typedef uint2 Vector;
+Vector normVec(uint at) { return w32.Load2(2u * cb + 2u * at); }
+float4 plus(float4 x, Vector v) { return mad(float4(unhalf(v.x), unhalf(v.y)), asfloat(0x3F800000u + opaqueZero), x); }
+float4 times(float4 x, Vector v) { return mad(float4(unhalf(v.x), unhalf(v.y)), x, asfloat(0x80000000u | opaqueZero)); }
+#else
+typedef float4 Vector;
 #define normVec vec
-#define HOLD_NORM HOLD(FOR(i, NT) keep ^= asuint(gain[i].x) ^ asuint(off[i].x);)
+float4 plus(float4 x, Vector v) { return x + v; }
+float4 times(float4 x, Vector v) { return x * v; }
 #endif
 int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
-// 1 / sqrt(the token's sum of squares), and the normalised token in FP8
-float norm(float4 x[NT])
+// A norm of the four windows' tokens x: 1 / sqrt(a token's sum of squares), the normalised tokens in FP8, and the vector at `off` added to x.
+// The sum of the factors: a NaN if x has one
+float norms(inout float4 x[4][NT], uint at, out uint y[4][NT])
 {
-    float4 s = 0.0001220703125 / 16.0;    // (four lanes of four values share the sum)
-    FOR(n, NT) s = mad(x[n], x[n], s);
-    return rsqrt(columnSum(s));
+    Vector gain[NT], off[NT];
+    FOR(n0, NT) { gain[n0] = normVec(at + 16u * n0); off[n0] = normVec(at + UC + 16u * n0); }
+    HOLD(FOR(i, NT) keep ^= asuint(gain[i].x) ^ asuint(off[i].x);)        // (or the wave waits for one after the other)
+    float all = 0.0;
+    FOR(w, 4)
+    {
+        float4 s = 0.0001220703125 / 16.0;    // (four lanes of four values share the sum)
+        FOR(n1, NT) s = mad(x[w][n1], x[w][n1], s);
+        const float r = rsqrt(columnSum(s));
+        FOR(n2, NT) { y[w][n2] = q8(times(x[w][n2], gain[n2]) * r); x[w][n2] = plus(x[w][n2], off[n2]); }
+        all += r;
+    }
+    return all;
 }
-uint normed(float4 x, float r, float4 g) { return q8(x * (r * g)); }
 #if KIND != 0
 groupshared uint SM[16 * C];        // KIND 2: the expanded tokens; 1: the block's output as 16 merged tokens of 4C channels
 #endif
@@ -128,37 +143,43 @@ groupshared uint HO[64 * C / 2];    // the block's output in binary16 pairs, a r
 #endif
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
-void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
+void main(uint3 group : SV_GroupID)
 {
     lanes(group.xy);
     // The token of a column: the order NVIDIA's keys have, which the bias tiles follow (layer_m64.comp)
     const uint tk = (col & 1u) | ((col & 0xCu) >> 1) | ((col & 2u) << 2);
     const int W = int(prm.Load(0)), H = int(prm.Load(4)), X0 = 8 * int(group.x) - int(prm.Load(8)), Y0 = 8 * int(group.y) - int(prm.Load(12));
 #ifdef M_CHAIN
-    flowWait(index, X0, Y0);
+    flowWait(lane, X0, Y0);
 #endif
     const bool whole = X0 >= 0 && Y0 >= 0 && X0 + 8 <= W && Y0 + 8 <= H;     // (the same on every lane)
-    // window w: the lane's token in the block, where its (mirrored) input is, and whether it lies in the picture
-#define BXR(w) (4u * ((w) & 1u) + (tk & 3u))
-#define BYR(w) (4u * ((w) >> 1) + (tk >> 2))
-    uint at[4]; bool inside[4];
-    [branch] if (whole)
-    {
-        const uint l = ((tk >> 2) * uint(W) + (tk & 3u)) * UC + cb, o = uint(Y0 * W + X0) * UC;
-        FOR(w, 4) { at[w] = l + o + ((w >> 1) * 4u * uint(W) + (w & 1u) * 4u) * UC; inside[w] = true; }
-    }
-    else FOR(w, 4)
-    {
-        const int tx = X0 + int(BXR(w)), ty = Y0 + int(BYR(w));
-        at[w] = uint(mirror(ty, H) * W + mirror(tx, W)) * UC + cb;
-        inside[w] = tx >= 0 && ty >= 0 && tx < W && ty < H;
-    }
+    // Window w: the lane's token in the block, its address in the picture (a part of the lane's own, worked out once, and one that all lanes
+    // share), and the address of the token that is mirrored into the picture
+    const uint ownX = (col & 1u) | ((col >> 1) & 2u), ownY = (col >> 3) | (col & 2u);      // (= tk & 3, tk >> 2)
+#define BXR(w) (4u * ((w) & 1u) + ownX)
+#define BYR(w) (4u * ((w) >> 1) + ownY)
+    const uint own = mul24(ownY | opaqueZero, UC * uint(W)) + UC * ownX + cb;
+#define TOKEN_AT(w) (own + UC * uint((Y0 + 4 * int((w) >> 1)) * W + X0 + 4 * int((w) & 1u)))
+#define MIRRORED_AT(w) (uint(mirror(Y0 + int(BYR(w)), H) * W + mirror(X0 + int(BXR(w)), W)) * UC + cb)
+#if KIND != 3
+    uint at[4];
+    [branch] if (whole) { FOR(w, 4) at[w] = TOKEN_AT(w); }
+    else FOR(w, 4) at[w] = MIRRORED_AT(w);
+#endif
+#if MERGE || EXPAND
+    // Shared memory holds the 2x2 groups of tokens one after the other, a token's channels side by side. A group's number, the matrix column that it
+    // is in the merge and in the expansion, is 4 (its place in the window) + the window: one address reaches the lane's tokens of all four windows
+    const uint groupAt = 4u * UC * ((col >> 1) & 3u) + UC / 4u * ((col & 1u) | ((col >> 3) << 1)) + cb / 4u;
+#define GROUP_AT(w) (groupAt + UC * (w))
+    // and the column's own group in the lower level
+    const uint lowX = (col >> 3) | ((col & 1u) << 1), lowY = ((col >> 2) & 1u) | (col & 2u);
+    const int W2 = W >> 1, H2 = H >> 1, X2 = X0 >> 1, Y2 = Y0 >> 1;
+#endif
     float4 RES[4][NT];                          // the residual stream: rows are channels, columns tokens
     uint H1[4][NT];                             // the normalised tokens, the K operand of every product
 #if KIND == 3
     // ------------------------------------------------------------ the features of the block's pixels, one a lane, and their
     // embedding: 32 values, 32 hidden ones that are not negative, the block's input
-    float4 X32[4][NT];
     {
         p = params.Load<InputParams>(0u);
         uint o[5];
@@ -178,66 +199,54 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             const uint f = (BYR(w) * 8u + BXR(w)) * 5u, u = FE[f + min(q, 2u)], v = FE[f + 3u + (q >> 1)];
             const uint lo = q < 2u ? u : q == 2u ? u & 0xffffu : u >> 16, hi = (q & 1u) != 0u ? v >> 16 : v & 0xffffu;
             uint h[2];
-            FOR(m, 2) h[m] = q8sat(max(k32(b1[m], e1[2u * m], lo, e1[2u * m + 1u], hi), 0.0));
-            FOR(n, NT) X32[w][n] = k32(b2[n], e2[2u * n], h[0], e2[2u * n + 1u], h[1]);
+            FOR(m, 2) h[m] = q8(clamp(k32(b1[m], e1[2u * m], lo, e1[2u * m + 1u], hi), 0.0, 448.0));
+            FOR(n, NT) RES[w][n] = k32(b2[n], e2[2u * n], h[0], e2[2u * n + 1u], h[1]);
         }
     }
-#else
-    uint X8[4][NT];                             // the block's input as it is stored, one term or two
 #endif
 #if EXPAND
-    uint S8[4][NT];
     // ------------------------------------------------------------ patch expand: x0 = q8(E) + skip
     {
-        const int W2 = W / 2, H2 = H / 2;
-        const uint lt = uint(mirror((Y0 >> 1) + int(col >> 2), H2) * W2 + mirror((X0 >> 1) + int(col & 3u), W2)) * UXC + cb;
+        uint lt;
+        [branch] if (whole) lt = mul24(lowY | opaqueZero, UXC * uint(W2)) + UXC * lowX + cb + UXC * uint(Y2 * W2 + X2);
+        else lt = uint(mirror(Y2 + int(lowY), H2) * W2 + mirror(X2 + int(lowX), W2)) * UXC + cb;
+        uint to = UC * col + cb / 4u, rw = RW4, rb = 4u * cb;
         uint low[LT];
         FOR(k, LT) low[k] = inb.Load(lt + 16u * k);
         ROLLED(s, 4)
         {
             uint4 we[NT * LT / 4u];
             float4 e[NT];
-            FOR(n, NT) e[n] = vecAt(4u * cb + 64u * NT * s, EB16 + 16u * n);
-            FOR(g, NT * LT / 4u) we[g] = FOUR(RW4 + 256u * NT * LT * s, 0u, g);
+            FOR(n, NT) e[n] = vecAt(rb, EB16 + 16u * n);
+            FOR(g, NT * LT / 4u) we[g] = FOUR(rw, 0u, g);
+            rb += 64u * NT; rw += 256u * NT * LT;
             FOR(n, NT)
             {
                 [unroll] for (uint k = 0u; k < LT; k += 2u) e[n] = k32(e[n], WORD(we, n * LT + k), low[k], WORD(we, n * LT + k + 1u), low[k + 1u]);
-                SM[col * UC + 4u * (NT * s + n) + cb / 4u] = q8sat(e[n]);
+                SM[to + 4u * n] = q8(e[n]);
             }
+            to += UC / 4u;
         }
     }
     WAVE_SYNC
-    FOR(w, 4)
-    {
-        const uint e = ((BYR(w) >> 1) * 4u + (BXR(w) >> 1)) * UC + ((BYR(w) & 1u) * 2u + (BXR(w) & 1u)) * (UC / 4u) + cb / 4u;
-        FOR(n, NT) { X8[w][n] = SM[e + 4u * n]; S8[w][n] = skb.Load(at[w] + 16u * n); }
-    }
+    // (stored without FP8's limit: a value beyond 448 has become a NaN, which no other one can, and the token's norm shows it. Such a wave takes
+    // them again; the zero keeps the driver from holding the first ones for it)
+#define INPUT(READ, at, zero) FOR(w, 4) FOR(n, NT) RES[w][n] = e4(READ(SM[GROUP_AT(w) + 4u * n + zero])) + e4(skb.Load(at + 16u * n + zero));
+#define AS_STORED(v) v
+    INPUT(AS_STORED, at[w], 0u)
 #elif KIND != 3
-    FOR(w, 4) FOR(n, NT) X8[w][n] = inb.Load(at[w] + 16u * n);
+    FOR(w, 4) FOR(n, NT) RES[w][n] = e4(inb.Load(at[w] + 16u * n));
 #endif
-    // ------------------------------------------------------------ norm 1
-    {
-        float4 gain[NT], off[NT];
-        FOR(n, NT) { gain[n] = normVec(16u * n); off[n] = normVec(UC + 16u * n); }
-        HOLD_NORM
-        FOR(w, 4)
-        {
-            float4 x[NT];
-            FOR(n, NT)
-            {
-#if KIND == 3
-                x[n] = X32[w][n];
-#else
-                x[n] = e4(X8[w][n]);
-#endif
+    // ------------------------------------------------------------ norm 1, and the bias of what the heads add to
 #if EXPAND
-                x[n] += e4(S8[w][n]);
-#endif
-            }
-            const float r = norm(x);
-            FOR(n, NT) { RES[w][n] = x[n] + off[n]; H1[w][n] = normed(x[n], r, gain[n]); }
-        }
+    [branch] if (WaveActiveAnyTrue(asuint(norms(RES, 0u, H1)) > 0x7F800000u))
+    {
+        INPUT(limited, MIRRORED_AT(w), opaqueZero)
+        norms(RES, opaqueZero, H1);
     }
+#else
+    norms(RES, 0u, H1);
+#endif
     // ------------------------------------------------------------ attention, one head at a time: the queries of the four
     // windows, the values, the products with the scores
     {
@@ -290,16 +299,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
     }
     // ------------------------------------------------------------ norm 2, and the bias of what the MLP adds to
-    {
-        float4 gain[NT], off[NT];
-        FOR(n, NT) { gain[n] = normVec(17u * UC + 16u * n); off[n] = normVec(18u * UC + 16u * n); }
-        HOLD_NORM
-        FOR(w, 4)
-        {
-            const float r = norm(RES[w]);
-            FOR(n, NT) { H1[w][n] = normed(RES[w][n], r, gain[n]); RES[w][n] += off[n]; }
-        }
-    }
+    norms(RES, 17u * UC, H1);
     // ------------------------------------------------------------ the MLP, 32 hidden channels at a time: into them for the four
     // windows, then out of them
     {
@@ -362,18 +362,26 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
 #else
     // ------------------------------------------------------------ the block output, FP8
+    // The limit at FP8's largest value, 448, takes two instructions' time a value; the sum of the squares, which shows that no value of the wave
+    // needs it, one
+    float4 squares = 0.0;
+    FOR(w0, 4) FOR(n0, NT) squares = mad(RES[w0][n0], RES[w0][n0], squares);
+    [branch] if (WaveActiveAnyTrue(asuint((squares.x + squares.y) + (squares.z + squares.w)) > asuint(448.0 * 448.0)))
+        FOR(w1, 4) FOR(n1, NT) RES[w1][n1] = clamp(RES[w1][n1], -448.0, 448.0);
     FOR(w, 4)
     {
         uint y[NT];
-        FOR(n, NT) y[n] = q8sat(RES[w][n]);
-        [branch] if (whole) { FOR(n, NT) out0.Store(at[w] + 16u * n, y[n]); }     // (a token in the picture is not mirrored)
+        FOR(n, NT) y[n] = q8(RES[w][n]);
+        const uint to = TOKEN_AT(w);
+        [branch] if (whole) { FOR(n, NT) out0.Store(to + 16u * n, y[n]); }     // (a token in the picture is not mirrored)
         else
         {
             FOR(n, NT) y[n] = pinned(y[n]);
-            if (inside[w]) FOR(n, NT) out0.Store(at[w] + 16u * n, y[n]);
+            const int tx = X0 + int(BXR(w)), ty = Y0 + int(BYR(w));
+            if (tx >= 0 && ty >= 0 && tx < W && ty < H) FOR(n, NT) out0.Store(to + 16u * n, y[n]);
         }
 #if MERGE
-        const uint g = ((BYR(w) >> 1) * 4u + (BXR(w) >> 1)) * UC + ((BYR(w) & 1u) * 2u + (BXR(w) & 1u)) * (UC / 4u) + cb / 4u;
+        const uint g = GROUP_AT(w);
         FOR(n, NT) SM[g + 4u * n] = y[n];
 #endif
     }
@@ -382,19 +390,20 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // ------------------------------------------------------------ patch merge: 2x2 tokens (4C) -> XC, half resolution
     WAVE_SYNC
     {
-        const int W2 = W / 2, H2 = H / 2, ym = (Y0 >> 1) + int(col >> 2), xm = (X0 >> 1) + int(col & 3u);
+        uint sm = UC * col + cb / 4u, rw = RW4;
         float4 y[LT];
         FOR(u, LT) y[u] = vec(EB16 + 16u * u);
         ROLLED(q, C / 16)            // four of the group's channel tiles at a time
         {
-            const uint sm = col * UC + cb / 4u + 16u * q;
             uint4 wm[LT];
             uint g[4];
             FOR(k, 4) g[k] = SM[sm + 4u * k];
-            FOR(u, LT) wm[u] = FOUR(RW4 + 1024u * LT * q, EB, u);
+            FOR(u, LT) wm[u] = FOUR(rw, EB, u);
+            sm += 16u; rw += 1024u * LT;
             FOR(u, LT) y[u] = k32(k32(y[u], wm[u][0], g[0], wm[u][1], g[1]), wm[u][2], g[2], wm[u][3], g[3]);
         }
-        const uint o = uint(ym * W2 + xm) * UXC + cb;
+        const int ym = Y2 + int(lowY), xm = X2 + int(lowX);
+        const uint o = mul24(lowY | opaqueZero, UXC * uint(W2)) + UXC * lowX + cb + UXC * uint(Y2 * W2 + X2);
         uint z[LT];
         FOR(u, LT) z[u] = q8(clamp(y[u], -6.28125, 6.28125));     // encoders clamp the merged tokens
         [branch] if (whole) { FOR(u, LT) out1.Store(o + 16u * u, z[u]); }
@@ -406,6 +415,6 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
 #endif
 #ifdef M_CHAIN
-    flowSignal(index, group.xy);
+    flowSignal(lane, group.xy);
 #endif
 }

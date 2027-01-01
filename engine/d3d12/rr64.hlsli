@@ -34,7 +34,6 @@ int mirror(int v, int n) { v = abs(v); return int(min(uint(min(v, 2 * n - 2 - v)
 #define WIN_DY(wv) (((wv) & 1u) + 4u * ((wv) >> 1))
 // An address is the lane's part, once, and the slice's, which is the same on every lane: one addition for each of the four slices.
 // In bytes, of the lane's four channels of its token in a plane of 32 channels
-uint mul24(uint a, uint b) { return (a & 0xffffffu) * (b & 0xffffffu); }        // (of 32-bit factors a product takes four times as long)
 static int4 win_box;            // the window's first token and the level's size
 static uint win_lane;
 static bool win_whole;          // all of the window's tokens lie in the picture (the same on every lane)

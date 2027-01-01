@@ -71,7 +71,6 @@ static PostParams p;
 
 static const uint TEXELS = TILE_W * TILE_H;
 groupshared uint2 TA[TEXELS], TB[TEXELS], TC[TEXELS];
-uint low(uint w) { return (w & 0xffffu) | (w << 16); }          // a word's low value in both halves
 uint bits(float16_t2 v) { const uint16_t2 b = asuint16(v); return uint(b.x) | (uint(b.y) << 16); }
 
 #if LDR

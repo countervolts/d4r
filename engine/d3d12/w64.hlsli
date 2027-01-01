@@ -77,6 +77,7 @@ float2 unhalf(uint w) { return float2(f16tof32(w), f16tof32(w >> 16)); }
 // The driver moves a conversion whose result is used in a divergent branch alone into that branch, where it reads lanes
 // that are not running. A reduction over the wave keeps it outside.
 uint pinned(uint v) { return v | (WaveActiveBitOr(v) & opaqueZero); }
+uint mul24(uint a, uint b) { return (a & 0xffffffu) * (b & 0xffffffu); }        // (of 32-bit factors a product takes four times as long)
 
 // ---------------------------------------------------------------- activation and softmax
 // The activation x (0.5 + y (0.412109375 - 0.0810546875 |y|)), y = clamp(x, -2, 2), itself: twice of it (../w64_math.glsl) and
@@ -124,6 +125,9 @@ uint2 tanh16(float4 v)
 
 half2 halves(uint w) { return asfloat16(uint16_t2(uint16_t(w & 0xffffu), uint16_t(w >> 16))); }
 
+// what a limit at FP8's largest value, 448, makes of values that were converted without it: 0x7F, a NaN, is one beyond 448
+uint limited(uint w) { return w - ((((w & 0x7F7F7F7Fu) + 0x01010101u) >> 7) & 0x01010101u); }
+
 #if ROUNDED
 // ---------------------------------------------------------------- NVIDIA's binary16 roundings (nearest even)
 // Arithmetic in binary16, four values in two words: AGS's element-wise operations are the only ones that AMD's D3D12
@@ -145,6 +149,8 @@ uint2 sub16(uint2 a, uint2 b) { return element16(2u, a, b); }
 uint2 mul16(uint2 a, uint2 b) { return element16(3u, a, b); }
 uint2 mulr16(uint2 a, uint2 b) { return add16(mul16(a, b), uint2(opaqueZero, opaqueZero)); }
 #define TWICE(half) uint2((half) * 0x10001u, (half) * 0x10001u)
+uint low(uint w) { return (w & 0xffffu) | (w << 16); }          // a word's low value in both halves (which costs nothing: element16 takes it from there)
+uint both16(float v) { return low(h4(float4(v, 0.0, 0.0, 0.0)).x); }      // a value in binary16, in both halves
 // binary16 to f32 (exact): as a fused multiply-add, which issues on both vector units, where the conversion does not
 float4 f32(uint2 v) { return mad(float4(unhalf(v.x), unhalf(v.y)), opaqueOne, 0.0); }
 float4 sum32(uint2 a, uint2 b) { return mad(float4(unhalf(a.x), unhalf(a.y)), opaqueOne, float4(unhalf(b.x), unhalf(b.y))); }
@@ -156,16 +162,15 @@ uint exchange(uint v, uint lanes) { return WaveReadLaneAt(v, WaveGetLaneIndex() 
     FOR(i0, N) s[i0] = add16(uint2(v[i0].x, 0u), uint2(v[i0].y, 0u)).x; \
     FOR(i1, N) s[i1] = add16(uint2(s[i1], 0u), uint2(exchange(s[i1], 32u), 0u)).x; \
     FOR(i2, N) s[i2] = add16(uint2(s[i2], 0u), uint2(exchange(s[i2], 16u), 0u)).x; \
-    FOR(i3, N) r[i3] = f16tof32(add16(uint2(s[i3], 0u), uint2(s[i3] >> 16, 0u)).x); \
+    FOR(i3, N) r[i3] = mad(f16tof32(add16(uint2(s[i3], 0u), uint2(s[i3] >> 16, 0u)).x), opaqueOne, 0.0); \
 }
 COLUMN_SUMS(4) COLUMN_SUMS(2)
-// The softmax's numerator: v = 1.375 + (0.92725 - t t) t, whose bits shifted are its exponential; the even value's carry
-// reaches the odd one, as in NVIDIA's
-uint2 softmax16(uint2 s)
+// The softmax's numerator: v = 1.375 + (0.92725 - t t) t, whose bits shifted are its exponential; the even value's carry reaches the odd
+// one, as in NVIDIA's. t = the score * 0.0972222164273262 / 5.656854152679443, which NVIDIA's code limits to +-0.55615234375; the score limited
+// to 32.375, in front of both roundings, gives the same number
+uint2 softmax16(float4 score)
 {
-    const uint2 u = mulr16(s, TWICE(0x2466u));      // 0.0972222164273262 / 5.656854152679443
-    const float4 c = clamp(f32(u), -0.55615234375, 0.55615234375);
-    const uint2 t = pack16(c);
+    const uint2 t = mulr16(h4(clamp(score, -32.375, 32.375)), TWICE(0x2466u));
     const uint2 v = add16(mul16(t, sub16(TWICE(0x3B6Bu), mul16(t, t))), TWICE(0x3D80u));
     return (v << 5) + 0x7FF88000u;
 }

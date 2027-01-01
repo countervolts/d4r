@@ -245,6 +245,13 @@ What changed:
   timing for each layer: past about 48 KB of machine code the instruction cache costs more (50 KB 3 to 6%, 67 KB 17 to 22% of the pass).
 - **The `fast` reconstruction** in 1071 instead of 1468 cycles a wave (L 1327 instead of 1702), **the downsample** with twice as many
   pixels a thread (847 instead of 1196 cycles for 64 x 8 pixels, exact 910 instead of 1258).
+- **The layers' addresses, norms and limits** (1 to 5% fewer cycles a wave): an address is the lane's own part, worked out once with 24-bit
+  factors, plus one that the wave shares. The expansion stores its tokens without FP8's limit of 448: what lies beyond it becomes a NaN, which the
+  next norm shows, and only such a wave takes them again with the limit (checked on the card for every f32 number). The block's output is
+  limited only where the sum of its squares shows a value beyond 448, which L's weights do reach. The exact softmax limits the score itself, in
+  front of both roundings (the same result for all 65,536 scores). GPU ms at AMD's default settings, in the sizes of the table: M `fast`
+  1.036 -> 1.028, 1.533 -> 1.521, 2.283 -> 2.266; M exact 1.309 -> 1.300, 2.008 -> 1.980, 2.902 -> 2.871; L `fast` 1.544 -> 1.527, 2.377 -> 2.344,
+  3.388 -> 3.354; L exact 1.957 -> 1.919, 3.075 -> 3.015, 4.322 -> 4.245.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
@@ -252,6 +259,11 @@ conversions between binary16 and f32, `floor`, packed 16-bit pairs and 24-bit pr
 a `/` or `%` by a constant), for `rcp`, `exp2`, `log2` and `rsqrt` (on a unit of their own) and for a product of FP8 matrices, 16 of binary16
 ones; **61 for anything in f64**, which is what a bare `(c ? 2.0 : 1.0) * x` compiles to: write `2.0f`. Two casts to 16 bits in the same
 expression as their product and its sum (`uint(uint16_t(a)) * uint(uint16_t(b)) + c`) make one instruction of 2.
+
+A wave of 32 lanes pays as much for a matrix product as one of 64 (FP8 8 cycles, binary16 16), so smaller waves save nothing.
+
+Tried without gain in the layers (% of the frame): the attention's scores before its values (M `fast` +1.7), the expansion's second pass as a loop
+instead of a copy of the code (M +0.1, L `fast` +0.4).
 
 Tried without gain (% of the pass): the layers' loops in still fewer turns (exact `enc2` and `dec2` with four chunks a turn +17 to +22, one or four
 MLP chunks a turn in the `fast` tube +1.5); L's own stages with the single tile group asked for later (+0.09 of the frame) or without holding the

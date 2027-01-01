@@ -37,11 +37,12 @@ void flowWait(uint lane, int x0, int y0)
     {
         const uint shift = FLOW_SHIFT, word = FLOW_MODE, mode = word & 0xffu;
         const int2 rx = flowRange(x0, 8, int(shift & 0xffffu), FLOW_W, mode, 3u), ry = flowRange(y0, FLOW_ROWS, int(shift >> 16), FLOW_H, mode, 3u - (word >> 8));
-        const int2 n = int2(rx.x + int(lane % 3u), ry.x + int(lane / 3u));
+        const uint row = (lane * 11u) >> 5;      // lane / 3, without a 32-bit product
+        const int2 n = int2(rx.x + int(lane - 3u * row), ry.x + int(row));
         const int gx = int(FLOW_GX);
         if (n.x <= rx.y && n.y <= ry.y && n.x < gx && n.y < int(FLOW_GY))
         {
-            const uint at = 4u * (first + uint(n.y * gx + n.x)), epoch = FLOW_EPOCH;
+            const uint at = 4u * ((uint(n.y) & 0xffffffu) * (uint(gx) & 0xffffffu) + uint(n.x) + first), epoch = FLOW_EPOCH;
             uint seen = 0u;
             [loop] for (uint spin = 0u; spin < FLOW_SPINS; ++spin)
             {
