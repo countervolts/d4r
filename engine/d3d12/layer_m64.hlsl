@@ -28,8 +28,6 @@
 #ifndef HEAD_STEPS
 #if KIND == 0
 #define HEAD_STEPS 1
-#elif C == 96 && KIND == 2
-#define HEAD_STEPS 4
 #else
 #define HEAD_STEPS 2
 #endif
