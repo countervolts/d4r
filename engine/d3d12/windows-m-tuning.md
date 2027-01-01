@@ -253,6 +253,10 @@ What changed:
   1.036 -> 1.028, 1.533 -> 1.521, 2.283 -> 2.266; M exact 1.309 -> 1.300, 2.008 -> 1.980, 2.902 -> 2.871; L `fast` 1.544 -> 1.527, 2.377 -> 2.344,
   3.388 -> 3.354; L exact 1.957 -> 1.919, 3.075 -> 3.015, 4.322 -> 4.245.
 - **The exposure** as K's (`windows-k-tuning.md`): 4 us less, 0.1 to 0.2% of the frame at 1440p.
+- **The `fast` input stage** (`gather_m64.hlsli`) in about 15% fewer cycles a wave, L's first layer with it: the place of the nearest and of the
+  farthest of 3 x 3 pixels is one number through the eight comparisons, and the features are mirrored, replaced and limited pixel by pixel only
+  where one test of the wave finds a block at the picture's edge, a position outside of the previous picture or a value beyond FP8's range. GPU ms
+  as above: M `fast` 1.018 -> 1.010, 1.503 -> 1.495, 2.252 -> 2.242; L `fast` 1.508 -> 1.507, 2.335 -> 2.328, 3.328 -> 3.318.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,

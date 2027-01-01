@@ -26,13 +26,14 @@ Texture2D<float4> featTex : register(t6);
 SamplerState prevMvSampler : register(s4);
 SamplerState halfSampler : register(s5);
 SamplerState featSampler : register(s6);
-RWTexture2D<float4> mvAOut : register(u7);
-RWTexture2D<float4> mvBOut : register(u8);
-RWTexture2D<float4> mvCOut : register(u9);
+RWTexture2D<float16_t4> mvAOut : register(u7);
+RWTexture2D<float16_t4> mvBOut : register(u8);
+RWTexture2D<float16_t4> mvCOut : register(u9);
 ByteAddressBuffer w8 : register(t10);           // [4][5] tiles, four side by side (w64.hlsli RW4)
 ByteAddressBuffer w32 : register(t11);          // the bias, 16 equal rows of 64
 ByteAddressBuffer noise : register(t12);
 RWByteAddressBuffer outTokens : register(u13);  // the tokens, 64 channels
+#define HOLD_IN outTokens
 static InputParams p;
 static const uint KT = 5u, NT = 4u;
 #include "gather_m64.hlsli"
@@ -57,6 +58,8 @@ ByteAddressBuffer w8 : register(t8);            // [5][4] tiles, four side by si
 ByteAddressBuffer w32 : register(t9);           // the bias, 16 equal rows of 80
 #include "head_m64.hlsli"
 static const uint KT = 4u, NT = 5u;
+#undef HOLD         // (the stage writes no raw buffer)
+#define HOLD(x) [branch] if (opaqueZero != 0u) { uint keep = 0u; x featOut[uint2(0u, 0u)] = asfloat(keep); }
 #endif
 groupshared uint SM[16 * 20];       // the 16 tokens' 4 x 20 features, or the expansion's values, FP8
 
@@ -64,40 +67,55 @@ groupshared uint SM[16 * 20];       // the 16 tokens' 4 x 20 features, or the ex
 void main(uint3 group : SV_GroupID)
 {
     lanes(group.xy);
-    const uint px = lane & 7u, py = lane >> 3, slot = (((py >> 1) * 4u + (px >> 1)) * 4u + (py & 1u) * 2u + (px & 1u)) * 5u;
     uint b[KT];
 #if STAGE == 0
     p = params.Load<InputParams>(0u);
     const int2 block = 8 * int2(group.xy) - p.shift;
     {
         uint o[5];
-        gather64(block + int2(px, py), o);
-        FOR(k, 5) SM[slot + k] = o[k];
+        gather64(block, o);
+        // (the 20 words of a token's four pixels lie 4 apart, those of the four tokens of a row in between)
+        const uint to = (((lane >> 1) & 3u) + 20u * (lane & 1u)) + (mul24(lane & 56u, 5u) + opaqueWord);
+        FOR(k, 5) SM[to + 4u * k] = o[k];
     }
     WAVE_SYNC
-    { FOR(k, KT) b[k] = SM[col * 20u + (4u * k + cb / 4u)]; }
-    const int2 t = (block >> 1) + int2(col & 3u, col >> 2);
-    const bool inside = t.x >= 0 && t.y >= 0 && t.x < p.tok.x && t.y < p.tok.y;
-    const uint token = uint(t.y * p.tok.x + t.x);
+    { const uint from = mul24(col & 12u, 20u) + (col & 3u) + cb; FOR(k, KT) b[k] = SM[from + 16u * k]; }
 #else
     const ExpandParams p = params.Load<ExpandParams>(0u);
     const uint2 t = 4u * group.xy + uint2(col & 3u, col >> 2);
     { const uint4 v = 0u; const uint at = (t.y * uint(p.tokW) + t.x) * 64u + cb; FOR(k, KT) b[k] = tokens.Load(at + 16u * k); }
 #endif
+    // (all asked for at once: the driver would wait for each bias where it is used)
     uint4 w[KT * NT / 4u];
+    float4 bias[NT];
     { FOR(g, KT * NT / 4u) w[g] = w8.Load4(RW4 + 1024u * g); }
+    { FOR(n, NT) bias[n] = asfloat(w32.Load4(64u * n + 4u * cb)); }
+    HOLD(FOR(g, KT * NT / 4u) keep ^= w[g].x; FOR(n, NT) keep ^= asuint(bias[n].x);)
+#if STAGE == 0
+    uint v[NT];
+#endif
     FOR(n, NT)
     {
-        float4 y = asfloat(w32.Load4(64u * n + 4u * cb));
+        float4 y = bias[n];
         FOR(k, KT) y = mma(WORD(w, n * KT + k), b[k], y);
 #if STAGE == 0
-        const uint v = pinned(q8(clamp(y, -6.28125, 6.28125)));
-        [branch] if (inside) outTokens.Store(token * 64u + cb + 16u * n, v);
+        v[n] = q8(clamp(y, -6.28125, 6.28125));
 #else
         SM[col * 20u + (4u * n + cb / 4u)] = q8sat(y);
 #endif
     }
-#if STAGE == 1
+#if STAGE == 0
+    const int2 t0 = block >> 1;                 // the block's first token
+    const uint at = (mul24(col & 12u, 16u * uint(p.tok.x)) + 64u * (col & 3u) + cb) + 64u * uint(t0.y * p.tok.x + t0.x);
+    [branch] if (and(all(t0 >= 0), all(t0 + 4 <= p.tok))) { FOR(n, NT) outTokens.Store(at + 16u * n, v[n]); }
+    else
+    {
+        const int2 t = t0 + int2(col & 3u, col >> 2);
+        FOR(n, NT) v[n] = pinned(v[n]);
+        if (t.x >= 0 && t.y >= 0 && t.x < p.tok.x && t.y < p.tok.y) FOR(n, NT) outTokens.Store(at + 16u * n, v[n]);
+    }
+#else
+    const uint px = lane & 7u, py = lane >> 3, slot = (((py >> 1) * 4u + (px >> 1)) * 4u + (py & 1u) * 2u + (px & 1u)) * 5u;
     WAVE_SYNC
     float4 v[5];
     { FOR(k, 5) v[k] = e4(SM[slot + k]); }

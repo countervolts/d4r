@@ -51,6 +51,7 @@
 #undef NT
 #undef SM
 #undef main
+#undef HOLD_IN
 #else
 #include "w64.hlsli"
 #endif
@@ -183,7 +184,7 @@ void main(uint3 group : SV_GroupID)
     {
         p = params.Load<InputParams>(0u);
         uint o[5];
-        gather64(8 * int2(group.xy) - p.shift + int2(lane & 7u, lane >> 3), o);
+        gather64(8 * int2(group.xy) - p.shift, o);
         FOR(i, 5) FE[lane * 5u + i] = o[i];
     }
     WAVE_SYNC
