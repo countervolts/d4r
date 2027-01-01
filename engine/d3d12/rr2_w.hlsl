@@ -171,14 +171,17 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 
 #if KIND == 5
     // ---------------------------------------------------------------- y for the tail: the pairs of natural channels 2k, 2k + 1
-    // for k < 9, twelve words a pixel
+    // for k < 9, sixteen words' room a pixel
+    const uint to = 16u * inter(col) + cb / 4u + opaqueWord;
     FOR(wv, 4) {
-        const uint t = 12u * inter(16u * wv + col);
+        const uint t = to + 128u * (wv & 1u) + 512u * (wv >> 1);
         const uint2 a = h4(ML[wv][0] * f2), b = h4(ML[wv][1] * f2);
-        SM[t + cb / 4u] = a.x; SM[t + 4u + cb / 4u] = b.x; SM[t + 8u + cb / 4u] = a.y;
+        SM[t] = a.x; SM[t + 4u] = b.x; SM[t + 8u] = a.y;
     }
     WAVE_SYNC
-    rr2_tail(int2(x0, y0));
+    const int2 at0 = int2(x0, y0);
+    [branch] if (and(all(at0 >= 1), all(at0 + 9 <= int2(ex, ey) >> 1 << 1))) rr2_tail(true, at0);
+    else rr2_tail(false, at0);
 #else
     // ---------------------------------------------------------------- the stage's tokens
 #if KIND == 4
