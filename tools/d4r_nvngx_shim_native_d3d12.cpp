@@ -415,7 +415,8 @@ d4r::dx::MModel* native_engine_m(bool ldr, bool presetL)
                 g_engineDx.modelM[presetL][ldr] = std::move(model);
                 const auto& loaded = *g_engineDx.modelM[presetL][ldr];
                 logf("engine backend (D3D12): preset %s model %s loaded%s", name, directory.c_str(),
-                     loaded.isFast() ? " (Speed = fast)" : loaded.has64Lanes() ? " (exact, 64-lane waves)" : "");
+                     loaded.isFast() ? " (Speed = fast)" : loaded.has64Lanes() ? " (exact, 64-lane waves)" :
+                     loaded.isOlder() ? " (slower 32-lane waves: it is older than this DLL, install d4r again)" : "");
                 return;
             }
             catch (const std::exception& error)

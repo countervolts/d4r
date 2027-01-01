@@ -83,6 +83,20 @@ class StageTests(unittest.TestCase):
                     self.assertFalse(stale.exists())
                     run.assert_not_called()
 
+    def test_the_marker_of_the_weights_layout(self):
+        """The runtime lays the weights out anew for the sets of a 64-lane wave. An older package's read them as the package has
+        them: without the marker that compile_m.py leaves the runtime takes the 32-lane set"""
+        import compile_m
+        marker = re.search(r'const bool woven = std::filesystem::exists\(directory \+ "/([\w.]+)"\);', RUNTIME)[1]
+        self.assertIn('return woven;', between(RUNTIME, 'const auto has = ', 'm.fast = '))
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_m.hlsl_build, 'dxc_path', return_value='dxc'), \
+                unittest.mock.patch.object(compile_m.shader_pool, 'run'), unittest.mock.patch.object(compile_m.shader_pool, 'submit'):
+            for preset_l in (False, True):
+                output = Path(tmp) / 'ml'[preset_l]
+                output.mkdir()
+                compile_m.build_dxil(output, False, preset_l)
+                self.assertTrue((output / marker).exists())
+
 
 LAYERS = r"""
 #include <algorithm>

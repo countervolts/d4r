@@ -239,7 +239,8 @@ What changed:
 - **Vectors in f32** (gains, offsets, biases): the runtime widens them once (`widen`), where every wave converted them at each use. Only the
   norms of the exact set and of the `fast` tube stay binary16 (in f32 the tube takes 255 registers, two waves a SIMD, 8.5% of its time).
 - **Four weight tiles a load** (`layOut`, `RW4`): the tiles lie in the order of use, four side by side. A SIMD spends about as long on a
-  load of 4 bytes as on one of 16.
+  load of 4 bytes as on one of 16. `compile_m.py` leaves `d3d12_woven.bin` beside shaders that read this layout; without it, in a package
+  from before, the runtime takes the 32-lane set and the log says so.
 - **Short loops in fewer turns** (`MLP_STEPS`, `HEAD_STEPS`): at a rolled loop's back edge the driver copies the running sums. Chosen by
   timing for each layer: past about 48 KB of machine code the instruction cache costs more (50 KB 3 to 6%, 67 KB 17 to 22% of the pass).
 - **The `fast` reconstruction** in 1071 instead of 1468 cycles a wave (L 1327 instead of 1702), **the downsample** with twice as many

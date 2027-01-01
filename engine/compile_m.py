@@ -485,6 +485,9 @@ def build_dxil(output, ldr, preset_l=False, target='windows'):
                          '-Fo', str(output / 'exposure_m2.dxil')])
         compile_exact_dxil(output, ldr_define, dxc, preset_l)
         compile_fast_dxil(output, ldr_define, dxc, preset_l)
+        # both read the weights as runtime_m_d3d12.cpp lays them out (layOut, widen), which takes them with this marker only: the
+        # shaders of an older package read them as the package has them, and would give a wrong picture
+        (output / 'd3d12_woven.bin').write_bytes(b'D4RMWV01')
 
 
 def blob_of(directory, ptr_offset=0):

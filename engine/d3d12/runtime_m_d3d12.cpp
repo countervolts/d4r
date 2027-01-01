@@ -113,6 +113,7 @@ struct MModel::Impl {
     bool texelBuffer() const { return exact64 && !presetL; }    // the render texels go to the reconstruction in a buffer (front_x64.hlsl), not in images
     bool halfF32 = false;       // its half-resolution history in rgba32f, as L's other stages have it; M's with D4R_ENGINE_M_HALF_F32=1, as the reference frames' (ZLUDA) backing is, to compare with them
     bool lanes64 = false;           // either
+    bool older = false;             // neither, because the package's are from before the layout that widen and layOut give the weights
     // the smallest render size: NGX takes much smaller ones than 64, and the exact set gives the same picture for them
     uint32_t leastRender() const { return texelBuffer() ? 1u : 64u; }
     bool origins = false;           // their stages take the corners of the game's rectangles (packages with the exact set)
@@ -229,11 +230,14 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
         if (!std::filesystem::exists(directory + "/" + f + ".dxil"))
             throw std::runtime_error(directory + " has no " + f + ".dxil: build the model with compile_m.py --dxil yes on Windows");
     const std::string in64 = m.presetL ? "enc0_l" : "enc0_m";
+    // (compile_m.py leaves the marker; without it the 32-lane set runs, which reads the weights as the package has them)
+    const bool woven = std::filesystem::exists(directory + "/d3d12_woven.bin");
     const auto has = [&](const std::string& suffix) {
         for (const std::string& f : {std::string("m_enc1"), std::string("m_enc2"), std::string("m_tube"), std::string("m_dec2"), std::string("m_dec1"),
                                      in64, std::string(ex), po, po + "_q", po + "_c", std::string("down_m"), std::string("down_m_rgb10"), std::string("down_m_e5")})
             if (!std::filesystem::exists(directory + "/" + f + suffix + ".dxil")) return false;
-        return true;
+        m.older = !woven;
+        return woven;
     };
     m.fast = set("D4R_ENGINE_M_FAST") && !set("D4R_PREFER_ACCURACY") && has("_w64");
     const char* exactEnv = std::getenv("D4R_ENGINE_M_X64");         // 0: the 32-lane set
@@ -346,6 +350,7 @@ bool MModel::isLdr() const { return impl->ldr; }
 bool MModel::isPresetL() const { return impl->presetL; }
 bool MModel::isFast() const { return impl->fast; }
 bool MModel::has64Lanes() const { return impl->lanes64; }
+bool MModel::isOlder() const { return impl->older; }
 uint32_t MModel::leastRender() const { return impl->leastRender(); }
 bool MModel::hasDisplayMotion() const { return impl->displayMotion; }
 bool MModel::hasOrigins() const { return impl->origins; }
