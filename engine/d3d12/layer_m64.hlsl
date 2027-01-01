@@ -140,7 +140,7 @@ groupshared uint SM[16 * C];        // KIND 2: the expanded tokens; 1: the block
 #if KIND == 3
 groupshared uint FE[64 * 5];        // the pixels' features, without those that are always zero (gather64)
 #elif KIND == 4
-groupshared uint HO[64 * C / 2];    // the block's output in binary16 pairs, a row of the block after the other
+#define HO SM                       // at the end: the block's output, a row of pixels after the other, eight pairs of binary16 each
 #endif
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
@@ -336,30 +336,30 @@ void main(uint3 group : SV_GroupID)
         }
     }
 #if KIND == 4
-    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane
-    FOR(w, 4) FOR(n, NT)
+    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane (../l_head.glsl:
+    // gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9: only ever the first two of four channels)
     {
-        const uint2 v = h4(RES[w][n]);
-        const uint o = (BYR(w) * 8u + BXR(w)) * (UC / 2u) + 8u * n + (cb >> 1);
-        HO[o] = v.x; HO[o + 1u] = v.y;
+        const uint to = ((ownY << 3) | ownX) * 32u + cb;
+        FOR(w, 4) FOR(n, NT) HO[(to >> 2) + (32u * (w & 1u) + 256u * (w >> 1) + 4u * n)] = h4(float4(RES[w][n].xy, 0.0, 0.0)).x;
     }
     WAVE_SYNC
     {
         const HeadParams d = headParams.Load<HeadParams>(0u);
         const int2 pix = int2(X0, Y0) + int2(lane & 7u, lane >> 3);
+        const bool inside = X0 >= 0 && Y0 >= 0 && X0 + 8 <= d.size.x && Y0 + 8 <= d.size.y;      // (the same on every lane)
+        uint pair[7];
+        FOR(k, 7) pair[k] = HO[8u * lane + k];
         const float K = 1.442695;
-#define HEAD(c) f16tof32(HO[lane * (UC / 2u) + (c) / 2u] >> (16u * ((c) & 1u)))
-        // (../l_head.glsl: gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9)
-        const float3 gates = r16(1.0 / (exp2(float4(HEAD(0u), HEAD(1u), HEAD(12u), 0.0) * -K) + 1.0)).xyz, m = float3(HEAD(13u), HEAD(16u), HEAD(17u));
-        const float3 ex = exp2((m - max(max(m.x, m.y), m.z)) * K);
+#define HEAD(c) f16tof32(pair[(c) / 4u] >> (16u * ((c) & 1u)))
+        const float3 gates = r16(1.0 / (exp2(float4(HEAD(0u), HEAD(1u), HEAD(12u), 0.0) * -K) + 1.0)).xyz;
+        const float16_t3 mh = float16_t3(asfloat16(uint16_t(pair[3] >> 16)), asfloat16(uint16_t(pair[4])), asfloat16(uint16_t(pair[4] >> 16)));
+        const float3 ex = exp2((float3(mh) - float(max(max(mh.x, mh.y), mh.z))) * K);
         const float2 mix2 = ex.xy * (1.0 / (ex.x + ex.y + ex.z)), dev = rsqrt(exp2(float2(HEAD(20u), HEAD(21u)) * -K) + 1.0);
         const float rho01 = 1.0 / (exp2(HEAD(24u) * (d.rho * -2.0 * K)) + 1.0);
         const float4 feature = mad(1.0 / (exp2(float4(HEAD(4u), HEAD(5u), HEAD(8u), HEAD(9u)) * (2.0 * K)) + 1.0), -2.0, 1.0);
-        [branch] if (pix.x >= 0 && pix.y >= 0 && pix.x < d.size.x && pix.y < d.size.y)
-        {
-            STORE_HEAD(pix, gates, mix2, dev, rho01)
-            featOut[pix] = SNORM8(feature);
-        }
+#define LEAVE { STORE_HEAD(pix, gates, mix2, dev, rho01) featOut[pix] = SNORM8(feature); }
+        [branch] if (inside) LEAVE
+        else if (all(pix >= 0) && all(pix < d.size)) LEAVE
     }
 #else
     // ------------------------------------------------------------ the block output, FP8

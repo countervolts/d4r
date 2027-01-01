@@ -267,6 +267,9 @@ What changed:
 - **The exact expansion** in a fifth fewer cycles (751 instead of 923) in the same way; its tanh is `tanhCut` too. Little of that is left in
   the frame, for the stage waits for memory: it stores 24 bytes a pixel in a buffer that the card does not compress. M exact 1.2586 -> 1.2575,
   1.9405 -> 1.9389, 2.8164 -> 2.8122.
+- **Behind L's last layer** (`dec0_l`): only the 16 channels that the reconstruction's inputs are made of are converted and stored, and the picture's edge
+  is one question a wave. 2% fewer cycles of the layer. L `fast` 1.503 -> 1.497, 2.316 -> 2.313, 3.324 -> 3.316; L exact 1.905 -> 1.898, 2.993 ->
+  2.991, 4.208 -> 4.199.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,

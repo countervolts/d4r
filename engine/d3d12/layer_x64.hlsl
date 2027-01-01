@@ -152,15 +152,17 @@ groupshared uint SM[16 * C];        // KIND 2: the expanded tokens; 1: the block
 #if KIND == 3
 groupshared uint FE[64 * 5];        // the pixels' features, without those that are always zero (gather)
 #elif KIND == 4
-groupshared uint HO[64 * C / 2];    // the block's output in binary16 pairs, a row of the block after the other
-// NVIDIA's f32 activations of the head (../l_head.glsl): a sigmoid rounded to binary16; a tanh, a polynomial below 0.6
-float4 sigmoid(float4 v) { return f32(h4(1.0 / (exp2(v * -1.442695) + 1.0))); }
-float4 tanhL(float4 t)
+#define HO SM                       // at the end: the block's output, a row of pixels after the other, eight pairs of binary16 each
+// NVIDIA's f32 activations of the head (../l_head.glsl): a sigmoid of -v, and a tanh, a polynomial below 0.6. Beyond 9.0109138 that is one: so is
+// a line which gets there and lies lower before; a number in binary16 needs none, its first one behind the limit gives one by itself
+float4 sigmoid(float4 minus) { return 1.0 / (exp2(minus) + 1.0); }
+float4 tanhL(float4 t, bool binary16)
 {
     const float4 m = abs(t), s = MUL(t, t);
-    const float4 big = select(m >= 9.0109138, 1.0, mad(1.0 / (exp2(m * 2.88539) + 1.0), -2.0, 1.0));
+    float4 far = mad(1.0 / (exp2(m * 2.88539) + 1.0), -2.0, 1.0);
+    if (!binary16) far = max(far, saturate(m - asfloat(0x41002cb4u)));
     const float4 near = mad(mad(mad(mad(mad(0.01573968306183815, s, -0.05230396240949631), s, 0.13315297663211823), s, -0.33332768082618713), s, 0.0), t, t);
-    return select(m >= 0.6, select(t < 0.0, -big, big), near);
+    return select(m >= 0.6, asfloat((asuint(far) & 0x7fffffffu) | (asuint(t) & 0x80000000u)), near);
 }
 #endif
 
@@ -386,31 +388,33 @@ void main(uint3 group : SV_GroupID)
         }
     }
 #if KIND == 4
-    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane
-    FOR(w, WN) FOR(n, NT)
+    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane (../l_head.glsl:
+    // gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9: only ever the first two of four channels)
     {
-        const uint2 v = h4(RES[w][n]);
-        const uint o = (BYR(w) * 8u + BXR(w)) * (UC / 2u) + 8u * n + (cb >> 1);
-        HO[o] = v.x; HO[o + 1u] = v.y;
+        const uint to = ((ownY << 3) | ownX) * 32u + cb;
+        FOR(w, WN) FOR(n, NT) HO[(to >> 2) + (32u * (w & 1u) + 256u * (w >> 1) + 4u * n)] = h4(float4(RES[w][n].xy, 0.0, 0.0)).x;
     }
     WAVE_SYNC
     {
         const HeadParams d = headParams.Load<HeadParams>(0u);
         const int2 pix = int2(X0, Y0) + int2(lane & 7u, lane >> 3);
-#define HEAD(c) f16tof32(HO[lane * (UC / 2u) + (c) / 2u] >> (16u * ((c) & 1u)))
-        // (../l_head.glsl: gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9)
-        const float4 s = sigmoid(float4(HEAD(0u), HEAD(1u), HEAD(12u), clamp(HEAD(20u), -20.0, 20.0)));
-        const float a = MUL(d.sigma, s.w), b = MUL(d.sigma, sigmoid(clamp(HEAD(21u), -20.0, 20.0).xxxx).x);
-        const float3 m = float3(HEAD(13u), HEAD(16u), HEAD(17u)), ex = exp2(ADD(m, -max(max(m.x, m.y), m.z)) * 1.442695);
-        const float4 feature = tanhL(float4(HEAD(4u), HEAD(5u), HEAD(8u), HEAD(9u)));
-        const float corr = tanhL(MUL(HEAD(24u), d.rho).xxxx).x;
-        [branch] if (pix.x >= 0 && pix.y >= 0 && pix.x < d.size.x && pix.y < d.size.y)
-        {
-            gateOut[pix] = float4(UNORM8(s.xyz), 0.0);
-            mixOut[pix] = float4(UNORM8(ex * (1.0 / ADD(ex.z, ADD(ex.x, ex.y)))), 0.0);
-            covOut[pix] = float4(a * a, b * b, MUL(a, b) * corr, 0.0);
-            featOut[pix] = SNORM8(feature);
-        }
+        const bool inside = X0 >= 0 && Y0 >= 0 && X0 + 8 <= d.size.x && Y0 + 8 <= d.size.y;      // (the same on every lane)
+        uint pair[7];
+        FOR(k, 7) pair[k] = HO[8u * lane + k];
+#define HEAD(c) f16tof32(pair[(c) / 4u] >> (16u * ((c) & 1u)))
+        // the sigmoids in binary16. The gates' limits come later (UNORM8); the deviations' arguments stop at -20, and at 20, where the sigmoid is
+        // one long since
+        const float3 gates = r16(sigmoid(float4(HEAD(0u), HEAD(1u), HEAD(12u), 0.0) * -1.442695)).xyz;
+        const uint dev = h4(float4(sigmoid(min(float4(HEAD(20u), HEAD(21u), 0.0, 0.0) * -1.442695, 20.0f * 1.442695f)).xy, 0.0, 0.0)).x;
+        const float a = MUL(d.sigma, f16tof32(dev)), b = MUL(d.sigma, f16tof32(dev >> 16));
+        const float16_t3 mh = float16_t3(asfloat16(uint16_t(pair[3] >> 16)), asfloat16(uint16_t(pair[4])), asfloat16(uint16_t(pair[4] >> 16)));
+        const float3 ex = exp2(ADD(float3(mh), -float(max(max(mh.x, mh.y), mh.z))) * 1.442695);
+        const float4 feature = tanhL(MUL(float4(HEAD(4u), HEAD(5u), HEAD(8u), HEAD(9u)), 1.0), true);
+        const float corr = tanhL(MUL(HEAD(24u), d.rho).xxxx, false).x;
+#define LEAVE { gateOut[pix] = float4(UNORM8(gates), 0.0); mixOut[pix] = float4(UNORM8(ex * (1.0 / ADD(ex.z, ADD(ex.x, ex.y)))), 0.0); \
+    covOut[pix] = float4(a * a, b * b, MUL(a, b) * corr, 0.0); featOut[pix] = SNORM8(feature); }
+        [branch] if (inside) LEAVE
+        else if (all(pix >= 0) && all(pix < d.size)) LEAVE
     }
 #else
     // ------------------------------------------------------------ the block output, FP8
