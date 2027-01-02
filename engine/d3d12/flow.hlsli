@@ -3,7 +3,9 @@
 // most 3 x 3 (flow64.glsl says why that is enough for the skips too). Dispatches of one queue launch in order, so a waiting
 // window's producers already run; D3D12 does not promise it, so the wait is bounded: a lost flag costs pixels, not the GPU.
 // The token buffers and the flags are `globallycoherent` UAVs. The flags are read with an atomic that changes nothing: a
-// plain load in a loop without stores may be moved out of the loop.
+// plain load in a loop without stores may be moved out of the loop. With FLOW_LOADS they are loaded, behind a barrier that
+// keeps the load where it is. That sees a flag sooner, but asks more often, which takes time from the groups that are waited
+// for: it pays where most of the GPU waits, in the small middle layers of preset K's exact set.
 // The includer defines FLOW_WORD(i), the eight words below, FLOW_W and FLOW_H, this layer's tokens, and FLOW_FLAGS, a
 // globallycoherent RWByteAddressBuffer; for a layer in several dispatches also FLOW_PARTS, the first flag of its groups.
 // With FLOW_PIECES a dispatch may have only some of the layer's windows (k_frame.h, kTwoParts): flowFrom is its first one.
@@ -23,6 +25,11 @@
 #endif
 #ifdef FLOW_PIECES
 cbuffer FlowPiece : register(b1) { uint2 flowFrom; };
+#endif
+#ifdef FLOW_LOADS
+#define FLOW_LOOK(at, seen) { DeviceMemoryBarrier(); seen = FLOW_FLAGS.Load(at); }
+#else
+#define FLOW_LOOK(at, seen) FLOW_FLAGS.InterlockedOr(at, 0u, seen);
 #endif
 int2 flowRange(int c0, int count, int shift, int size, uint mode, uint block)
 {
@@ -50,7 +57,7 @@ void flowWait(uint lane, int x0, int y0)
             uint seen = 0u;
             [loop] for (uint spin = 0u; spin < FLOW_SPINS; ++spin)
             {
-                FLOW_FLAGS.InterlockedOr(at, 0u, seen);
+                FLOW_LOOK(at, seen)
                 if (seen == epoch) break;
             }
         }
@@ -78,7 +85,7 @@ uint flowPartsSeen(uint at, uint count, uint lane, uint spins)
     if (lane < count)
         [loop] for (uint spin = 0u; spin < spins; ++spin)
         {
-            FLOW_FLAGS.InterlockedOr(at + 4u * lane, 0u, seen);
+            FLOW_LOOK(at + 4u * lane, seen)
             if (seen == epoch) break;
         }
     return seen ^ epoch;

@@ -262,6 +262,19 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   | 1706x720 -> 2560x1080 | 0.534 -> 0.531 | 0.554 -> 0.545 |
   | 2293x960 -> 3440x1440 | 0.894 -> 0.890 | 0.912 -> 0.892 |
   | 2560x720 -> 3840x1080 | 0.767 -> 0.756 | 0.787 -> 0.760 |
+- **The exact set's windows wait with loads** (`FLOW_LOADS` in `flow.hlsli`, `layer_k_x64.hlsli`). A window that waits for the ones before it looked at
+  their flags with an atomic that changes nothing. A load behind a barrier sees a flag sooner, since it is back sooner, but it also asks more often, and
+  that takes time from the groups that are waited for. Which of both counts for more was measured for each group of layers: in the exact set's layers,
+  whose middle ones leave most of the card waiting, loads save 0.5% of the frame at 1440p and 0.1% at 4K; in the `fast` set, which is divided so that
+  the card has work meanwhile, they cost 0.2 to 0.4%, in its output stage 0.2 to 0.3%, in M's and L's layers 0.3 to 1.5%, and in F's nothing changes.
+  GPU ms:
+
+  | `exact` | warm caches | after the copy |
+  |---|---:|---:|
+  | 1280x720 -> 2560x1440 | 0.872 -> 0.868 | 0.831 -> 0.826 |
+  | 1706x960 -> 2560x1440 | 0.887 -> 0.883 | 0.856 -> 0.851 |
+  | 1920x1080 -> 3840x2160 | 1.847 -> 1.845 | 1.748 -> 1.745 |
+  | 2560x1440 -> 2560x1440 | 0.943 -> 0.938 | 0.941 -> 0.938 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for

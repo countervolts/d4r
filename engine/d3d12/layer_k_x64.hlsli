@@ -59,6 +59,7 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u11);
 globallycoherent RWByteAddressBuffer flowFlags : register(u6);
 #endif
 #define FLOW_FLAGS flowFlags
+#define FLOW_LOADS
 #define FLOW_WORD(i) layerConstants.flow[(i) / 4u][(i) % 4u]
 #define FLOW_W pW
 #define FLOW_H pH
