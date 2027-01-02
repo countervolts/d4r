@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 287 128" width="287" height="128" role="img" aria-labelledby="title">
+  <title id="title">d4r (dlss for radeon)</title>
+  <g fill-rule="evenodd">
+    <path fill="#76B900" d="M 0,0 L 42,0 C 73,0 87,16 87,50 C 87,84 73,100 42,100 L 0,100 Z M 23,20 L 23,80 L 40,80 C 57,80 63,70 63,50 C 63,30 57,20 40,20 Z" />
+    <path fill="#F4F0F0" transform="translate(102, 0)" d="M 47,0 L 70,0 L 70,58 L 83,58 L 83,76 L 70,76 L 70,100 L 48,100 L 48,76 L 0,76 L 0,58 Z M 23,58 L 48,58 L 48,25 Z" />
+    <path fill="#ED1C24" transform="translate(199, 0)" d="M 0,0 L 66,0 L 84,18 L 84,48 L 69,62 L 88,100 L 62,100 L 44,63 L 23,63 L 23,100 L 0,100 Z M 23,20 L 23,44 L 54,44 L 61,37 L 61,27 L 54,20 Z" />
+  </g>
+  <text x="143.5" y="122" text-anchor="middle" font-family="Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="700" letter-spacing="6.2" fill="#9BA3AE">DLSS FOR RADEON</text>
+</svg>
