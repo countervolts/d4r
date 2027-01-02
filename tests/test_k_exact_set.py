@@ -15,7 +15,7 @@ import compile_k  # noqa: E402
 from test_model import minimal_index  # noqa: E402
 
 RUNTIME = (ENGINE / 'd3d12/runtime_d3d12.cpp').read_text(encoding='utf-8')
-INPUT, SHARED = ((ENGINE / f'd3d12/{name}').read_text(encoding='utf-8') for name in ('input_k64.hlsl', 'layer_k_x64.hlsli'))
+INPUT, SHARED, FRONT = ((ENGINE / f'd3d12/{name}').read_text(encoding='utf-8') for name in ('input_k64.hlsl', 'layer_k_x64.hlsli', 'front_k64.hlsli'))
 
 
 def model():
@@ -40,7 +40,8 @@ class StageTests(unittest.TestCase):
         index = minimal_index()
         split = {name: len(compile_k.exact_parts(index[name])) for name, waves in compile_k.EXACT_WAVES.items() if not waves}
         expected = [f'{name}_x64{v}' for name in index if name not in split for v in ('', '_chain')] + \
-            [f'{name}_x64_s{n}{v}' for name, parts in split.items() for n in range(parts) for v in ('', '_chain')]
+            [f'{name}_x64_s{n}{v}' for name, parts in split.items() for n in range(parts) for v in ('', '_chain')] + \
+            [f'input_k{v}_enc0_x64_chain' for v in ('', '_r24')]
         stages = compile_k.exact_layers(index, dict.fromkeys(index, []))
         self.assertEqual(sorted(stem for stem, _, _ in stages), sorted(expected))
         for stem, source, flags in stages:
@@ -53,7 +54,8 @@ class StageTests(unittest.TestCase):
 
     def test_other_builds_have_none(self):
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_k.shader_pool, 'run') as run:
-            stale = [Path(tmp) / name for name in ('enc0_x64.dxil', 'enc0_x64_chain.dxil', 'enc4_x64_s0.dxil', 'enc4_x64_split.bin', 'weights_x64_d3d12.bin')]
+            stale = [Path(tmp) / name for name in ('enc0_x64.dxil', 'enc0_x64_chain.dxil', 'input_k_enc0_x64_chain.dxil', 'enc4_x64_s0.dxil', 'enc4_x64_split.bin',
+                                                   'weights_x64_d3d12.bin')]
             kept = Path(tmp) / 'enc0.dxil'
             for file in [*stale, kept]: file.write_bytes(b'')
             compile_k.compile_exact_layers(Path(tmp), None, 'dxc')
@@ -149,6 +151,16 @@ class DeepLayerTests(unittest.TestCase):
         self.assertIn('if (m.streamed[i] && !m.split[i].active && fileExists(splitMeta)) m.streamed[i] = false;', RUNTIME)
 
 
+LEAST = np.float32(np.uint32(0x3EFFFFFF).view(np.float32))
+
+
+def nearest(at, scale, offset):
+    """the texel of a position in output pixels (one or two roundings: the driver may fuse)"""
+    f = np.float32
+    x = (f(at * scale) + f(-0.5)) + offset
+    return np.trunc(x + np.where(x < 0, -LEAST, LEAST))
+
+
 class InputStageTests(unittest.TestCase):
     """input_k64.hlsl reads the texels under a group's 32 x 32 pixels into shared memory with ROW texels a row"""
     def test_every_size_is_built(self):
@@ -162,10 +174,6 @@ class InputStageTests(unittest.TestCase):
         self.assertIn('const int2 size = int2(ends.zw - ends.xy) + 3;', INPUT)
         a, b = map(np.float32, re.search(r'const float texels = ([\d.]+)f \* std::max\(p.out2rnd\[0\], p.out2rnd\[1\]\) \+ ([\d.]+)f;', RUNTIME).groups())
         f = np.float32
-        least = f(np.uint32(0x3EFFFFFF).view(np.float32))
-        def nearest(at, scale, offset):         # (one or two roundings: the driver may fuse)
-            x = (f(at * scale) + f(-0.5)) + offset
-            return np.trunc(x + np.where(x < 0, -least, least))
         rows, checked = sorted(compile_k.INPUT_ROWS), 0
         for output in [*range(256, 1100, 28), 1080, 1440, 1600, 2160, 2560, 3440, 3840, 5120, 7680]:
             g0 = np.arange(0, output, 32, dtype=np.float32)[:, None]
@@ -177,6 +185,47 @@ class InputStageTests(unittest.TestCase):
                 self.assertLessEqual(needed, room, (render, output))
                 checked += 1
         self.assertGreater(checked, 1000)
+
+
+class MergedStageTests(unittest.TestCase):
+    """front_k64.hlsli, the input stage inside the first layer, holds the texels under eight rows of 32 pixels: ROWS rows of ROW"""
+    def setUp(self):
+        sizes = re.search(r'#if ROW == (\d+)\n(.*?)#else\n(.*?)#endif', FRONT, re.S)
+        small, large = ({k: int(v) for k, v in re.findall(r'#define (TURNS|BLOCK|ROWS) (\d+)', text)} for text in sizes.groups()[1:])
+        self.tiles = {int(sizes.group(1)): small, 36: large}
+
+    def test_the_runtime_asks_for_what_is_built(self):
+        self.assertEqual(sorted(self.tiles), sorted(compile_k.FRONT_ROWS))
+        self.assertIn('const std::string layer = "_" + std::string(KLayerNames[0]) + set + "_chain";', RUNTIME)
+        self.assertIn('const std::string name = (i ? "input_k" : "input_k_r24") + layer;', RUNTIME)
+
+    def test_the_lanes_fill_the_tile(self):
+        self.assertIn('const uint fill = lane < BLOCK * ROWS ? lane : lane - BLOCK * ROWS;', FRONT)
+        self.assertIn('const uint to = (fill / BLOCK) * uint(ROW) + fill % BLOCK;', FRONT)
+        self.assertIn('const uint at = to + BLOCK * t;', FRONT)
+        for row, n in self.tiles.items():
+            fill = [lane % (n['BLOCK'] * n['ROWS']) for lane in range(64)]
+            at = {(v // n['BLOCK']) * row + v % n['BLOCK'] + n['BLOCK'] * t for v in fill for t in range(n['TURNS'])}
+            self.assertEqual(at, set(range(row * n['ROWS'])), row)
+
+    def test_a_strip_s_rows_fit(self):
+        # (frontHolds: the other frames take the input stage by itself)
+        a, b, c, d = map(float, re.search(r'return ([\d.]+)f \* ratio \+ ([\d.]+)f <= ([\d.]+)f \|\| \(ratio == 1\.f && std::abs\(jitter - \.5f\) > ([\d.]+)f\);', RUNTIME).groups())
+        self.assertEqual((a, int(c)), (7.0, self.tiles[36]['ROWS']))
+        f, checked, left = np.float32, 0, 0
+        for output in [*range(256, 1100, 28), 1080, 1440, 1600, 2160, 4320]:
+            top = np.arange(0, output, 8, dtype=np.float32)[:, None]
+            jitter = np.linspace(-0.5, 0.5, 33, dtype=np.float32)[None, :]
+            for render in {*range(-(-output // 3), output + 1, max(output // 97, 1)), output // 2, output * 2 // 3, output - 1, output}:
+                scale = f(render) * f(f(1) / f(output))
+                room = self.tiles[24 if 31 * scale + 3.01 <= 24 else 36]['ROWS']
+                held = a * scale + b <= c or (scale == 1) & (np.abs(jitter - np.floor(jitter) - 0.5) > d)
+                needed = (nearest(top + f(7.5), scale, jitter) - nearest(top + f(0.5), scale, jitter)).max(0) + 3
+                self.assertFalse((np.broadcast_to(held, jitter.shape)[0] & (needed > room)).any(), (render, output))
+                checked += 1
+                left += int((needed > room).sum())
+        self.assertGreater(checked, 1000)
+        self.assertGreater(left, 0)         # (so the rule is needed)
 
 
 if __name__ == '__main__':

@@ -201,6 +201,13 @@ std::vector<Binding> inputBindings(bool srvParams = false, bool cbvParams = fals
     if (nearest) { b.resize(8); b.push_back({Bind::RwRaw}); }
     return b;
 }
+// the input stage inside the first layer (front_k64.hlsli): that stage's, then the layer's outputs, the flags and the layer's weights
+std::vector<Binding> frontBindings(bool streamed) {
+    auto b = inputBindings(true, false, true, true);
+    b.insert(b.end(), 3, {Bind::RwRaw});
+    b.push_back({streamed ? Bind::RwRaw : Bind::Raw});
+    return b;
+}
 std::vector<Binding> outputBindings(bool srvParamsHead = false, bool cbvParams = false, bool planes = false) {
     const Binding image{Bind::RwTexture};
     std::vector<Binding> b{cbvParams ? Binding{Bind::None} : (srvParamsHead ? Binding{Bind::Raw} : rw(sizeof(OutputParams))), T, TL, TL, T, T, image, image, image, image,
@@ -268,12 +275,21 @@ struct Model::Impl {
     // which a group's 32 pixels, a neighbour at either side and one of rounding need no more
     static constexpr std::array<unsigned, 2> InputRows{20, 24};
     std::array<Pipeline, InputRows.size()> inputRows;
+    // input_k*_enc0*_chain.dxil: the input stage inside the first layer (front_k64.hlsli), with 24 texels a row, and for the ratios that need more
+    std::array<Pipeline, 2> front;
     bool strict = false;        // the package has them, with output_k64.hlsl: stages with NVIDIA's roundings
     const Pipeline& inputStage(const InputParams& p) const {
         const float texels = 31.f * std::max(p.out2rnd[0], p.out2rnd[1]) + 3.01f;
         for (size_t i = 0; i < InputRows.size(); ++i)
             if (inputRows[i].state && texels <= float(InputRows[i])) return inputRows[i];
         return input;
+    }
+    const Pipeline& frontStage(const InputParams& p) const { return front[&inputStage(p) == &input]; }
+    // The second one holds ten rows of texels for eight of pixels. At (nearly) the output's size the rounding can ask for an eleventh, where a
+    // pixel lies half a texel from two of them: such a frame takes the input stage by itself
+    static bool frontHolds(const InputParams& p) {
+        const float ratio = p.out2rnd[1], jitter = p.rndOffs[1] - std::floor(p.rndOffs[1]);
+        return 7.f * ratio + 3.01f <= 10.f || (ratio == 1.f && std::abs(jitter - .5f) > .01f);
     }
     // a compact-head package's output stages for the 40 head values an external network writes (output_k*_h40)
     Pipeline outputH40, outputRgb10H40;
@@ -446,6 +462,12 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
             m.inputRows[i].create(device, shader(name), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes, m.nearestTexels), true, m.cbvParams, name.c_str());
     }
     m.strict = m.inputRows[0].state && m.inputRows[1].state;
+    if (const std::string layer = "_" + std::string(KLayerNames[0]) + set + "_chain"; m.strict && m.chains(0) && m.chain[0].state && m.srvParamsHead && !m.cbvParams && m.historyPlanes &&
+        m.nearestTexels && fileExists(directory + "/input_k" + layer + ".dxil") && fileExists(directory + "/input_k_r24" + layer + ".dxil"))
+        for (unsigned i = 0; i < 2; ++i) {
+            const std::string name = (i ? "input_k" : "input_k_r24") + layer;
+            m.front[i].create(device, shader(name), frontBindings(m.streamed[0]), true, true, name.c_str());
+        }
     unsigned linear = 0;
     if (const char* v = std::getenv("D4R_ENGINE_K_LINEAR_LIGHTING")) linear = unsigned(std::strtoul(v, nullptr, 10));
     auto isLdrDir = [](const std::string& dir) {
@@ -606,8 +628,8 @@ struct Engine::Impl {
                           BindingBase = SplitChainBase + KLayers * SplitChainSlots;
     // One block per distinct set of borrowed resources (the Vulkan runtime's cached descriptor sets): exposure
     // passes 0 and 1, then input and output for each history parity (OutputStride: bindings 0 - 15).
-    static constexpr UINT BlockSlots = 80, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, OutputSlot = 40, OutputStride = 16,
-                          ExposureOneSlot = 72, Blocks = 32;
+    static constexpr UINT BlockSlots = 82, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, InputStride = 13, OutputSlot = 42, OutputStride = 16,
+                          ExposureOneSlot = 74, Blocks = 32;
     struct Bindings {
         FrameTextures textures{};
         FrameOutput output{};
@@ -629,6 +651,7 @@ struct Engine::Impl {
     bool exposureOn = false, initialized = false, frameSet = false, reset = false, rgb10 = false, borrowedOutput = false;
     bool trim = true;
     bool external = false, frontDone = false;
+    bool front = false;                     // the input stage runs inside the first layer
     // where the input stage leaves the motion's texels (nearest_k.hlsli: 34 bytes for 4 tokens) in the head's buffer: it has room for
     // the 40 values of a whole head, of which a compact one takes 16. An external network's output stage reads the depth
     UINT64 nearestAt = 0, nearestBytes = 0;
@@ -765,7 +788,7 @@ void Engine::Impl::writeBindings(Bindings& b) {
     }
     const auto in = inputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes, model.nearestTexels), ou = outputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes);
     for (unsigned i = 0; i < 2; ++i) {
-        const UINT si = base + InputSlot + i * 12, so = base + OutputSlot + i * OutputStride;
+        const UINT si = base + InputSlot + i * InputStride, so = base + OutputSlot + i * OutputStride;
         auto& h = history[i]; auto& dest = history[1 - i];
         if (!model.cbvParams) bufferView(si + 0, params.Get(), in[0], InputOffset, sizeof(InputParams));
         textureView(si + 1, t.color.resource, color);
@@ -776,6 +799,11 @@ void Engine::Impl::writeBindings(Bindings& b) {
         bufferView(si + 6, external ? externalTokens : main[0].Get(), in[6]);
         if (model.historyPlanes) textureView(si + 7, h.cg.Get(), DXGI_FORMAT_R16_FLOAT);
         if (model.nearestTexels) bufferView(si + 8, external ? dummy.Get() : main[1].Get(), in[8], nearestAt, nearestBytes);
+        if (front) {
+            const auto fb = frontBindings(model.streamed[0]);
+            ID3D12Resource* const r[] = {activation(1), skip[0].Get(), flags.Get(), model.streamed[0] ? model.stream.Get() : model.weights.Get()};
+            for (UINT k = 9; k < fb.size(); ++k) bufferView(si + k, r[k - 9], fb[k]);
+        }
         if (!model.cbvParams) bufferView(so + 0, params.Get(), ou[0], OutputOffset, sizeof(OutputParams));
         textureView(so + 1, t.color.resource, color);
         textureView(so + 2, h.color.Get(), colorFormat());
@@ -878,6 +906,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
         if (e.model.hasExpOne)
             e.expParams = buffer(d, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
+    e.front = !e.external && e.flags && e.model.front[0].state && kRecordedLayers() > 0;
     e.heap.create(d, Impl::BindingBase + Impl::Blocks * Impl::BlockSlots);
     if (!e.external)     // an external network runs the layers itself: their tables would have no buffers
     for (unsigned i = 0; i < KLayers; ++i) {
@@ -1180,8 +1209,10 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         }
     }
     const auto lb = e.shape.layers[0];
-    e.dispatch(list, e.model.inputStage(e.input), base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
-               e.model.cbvParams ? InputOffset : UINT64_MAX);
+    const bool front = e.front && Model::Impl::frontHolds(e.input);
+    if (!front)
+        e.dispatch(list, e.model.inputStage(e.input), base + Impl::InputSlot + e.previous * Impl::InputStride, UINT(lb.w) / 8, UINT(lb.h) / 8,
+                   e.model.cbvParams ? InputOffset : UINT64_MAX);
     mark(3);
     if (e.model.layerCbv && !e.model.srvParamsHead) {
         auto readable = transition(e.params.Get(), uav, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
@@ -1225,6 +1256,12 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             }
             if (e.flags) { if (!e.model.chained(i)) uavBarrier(list); }     // (all of them: a chain reads and writes skips, too)
             else list->ResourceBarrier(i >= 6 ? 2u : 1u, ub);
+            if (i == 0 && front) {
+                e.dispatch(list, e.model.frontStage(e.input), base + Impl::InputSlot + e.previous * Impl::InputStride, groups[i][0], groups[i][1], e.model.layerParamOffset(i));
+                warm(i);
+                mark(4 + i);
+                continue;
+            }
             if (e.model.chains(i) && !e.model.split[i].active) {
                 const UINT table = Impl::ChainBase + (i == KLayers - 1 && e.model.dec0TokOut && e.previous ? KLayers : i) * Impl::ChainSlots;
                 e.dispatch(list, e.model.chain[i], table, groups[i][0], groups[i][1]);
@@ -1380,7 +1417,7 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     }
     mark(2);
     const auto lb = e.shape.layers[0];
-    e.dispatch(list, e.model.inputStage(e.input), base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
+    e.dispatch(list, e.model.inputStage(e.input), base + Impl::InputSlot + e.previous * Impl::InputStride, UINT(lb.w) / 8, UINT(lb.h) / 8,
                e.model.cbvParams ? InputOffset : UINT64_MAX);
     uavBarrier(list, e.externalTokens);
     list->ResourceBarrier(UINT(exit.size()), exit.data());

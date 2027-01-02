@@ -16,6 +16,9 @@
 #define UNSLOT(t) (((t) & 1u) | (((t) & 8u) >> 2) | (((t) & 6u) << 1))
 #endif
 
+#ifndef FRONT
+#define FRONT 0             // 1: the first layer with the input stage inside it (front_k64.hlsli), whose bindings it has, and its own behind them
+#endif
 #if K_CHAIN
 #define K_COHERENT globallycoherent
 struct LayerConstants { int4 shape; uint4 offsets[27]; uint4 flow[3]; };
@@ -28,6 +31,11 @@ ConstantBuffer<LayerConstants> layerConstants : register(b0);
 #define pH layerConstants.shape.y
 #define pSx layerConstants.shape.z
 #define pSy layerConstants.shape.w
+#if FRONT
+RWByteAddressBuffer wb : register(u12);         // (never written)
+K_COHERENT RWByteAddressBuffer out0 : register(u9);
+K_COHERENT RWByteAddressBuffer out1 : register(u10);
+#else
 RWByteAddressBuffer wb : register(u1);          // (never written)
 K_COHERENT RWByteAddressBuffer inb : register(u2);
 K_COHERENT RWByteAddressBuffer skb : register(u3);
@@ -37,6 +45,7 @@ RWTexture2D<float4> tokOut : register(u5);
 #else
 K_COHERENT RWByteAddressBuffer out1 : register(u5);
 #endif
+#endif
 #if SPLIT || defined(PART)
 K_COHERENT RWByteAddressBuffer scratch : register(u6);
 #endif
@@ -44,6 +53,8 @@ K_COHERENT RWByteAddressBuffer scratch : register(u6);
 #if SPLIT || defined(PART)      // (the groups of a window in each dispatch have flags of their own)
 globallycoherent RWByteAddressBuffer flowFlags : register(u7);
 #define FLOW_PARTS FLOW_WORD(8)
+#elif FRONT
+globallycoherent RWByteAddressBuffer flowFlags : register(u11);
 #else
 globallycoherent RWByteAddressBuffer flowFlags : register(u6);
 #endif

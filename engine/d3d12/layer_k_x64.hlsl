@@ -41,7 +41,11 @@ groupshared uint SM[2048];
 #else
 #define SM_KV_AT 0
 #define SM_KV (WAVES > 1 ? (POSATTN ? 1 : 2) * 2 * 1024 : 0)
-#if KIND != 0 || WAVES > 1
+#if FRONT
+#define SM_LEAST SM_TOKENS
+#define WIDE (ROW == 24)                // (with more texels a row the memory of a compute unit would hold fewer groups)
+#include "front_k64.hlsli"
+#elif KIND != 0 || WAVES > 1
 groupshared uint SM[SM_TOKENS > SM_KV ? SM_TOKENS : SM_KV];
 #endif
 #endif
@@ -79,6 +83,16 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 id : SV_GroupID)
     uint run = tileAt + S_EXPAND + 1024u * EP * (4u / WAVES) * wave, next;
 #else
     uint run = blocks, next;
+#endif
+#if FRONT
+    // ------------------------------------------------------------ the input stage and the embedding
+    {
+        p = p_buf.Load<Params>(0);
+        uint2 w16[NT], b16[NT], f[4];
+        front(X0, Y0, whole, f);
+        FOR(n, NT) { w16[n] = wb.Load2(tileAt + S_EMBED + 512u * n); b16[n] = VEC(S_EMBED_B + 32u * n); }       // (not before: front_k64.hlsli)
+        FOR(w5, WN) FOR(n5, NT) x0[w5][n5] = h4(max(mul(w16[n5], f[w5], half4_(b16[n5])), 0.0));
+    }
 #endif
     {
         FOR(j, QD) ASK(j, run + j * 1024u)
@@ -135,6 +149,7 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 id : SV_GroupID)
         FOR(w, WN) FOR(n, NT) x0[w][n] = add16(uint2(SM[SM_AT(w, n)], SM[SM_AT(w, n) + 1u]), skip[w][n]);
         MEET
     }
+#elif FRONT
 #elif EMBED
     {
 #if K_CHAIN

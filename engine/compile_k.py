@@ -680,7 +680,7 @@ def exact_parts(e):
             ([('layer_k_x64_tail.hlsl', ['-DPART=1'], e['merge_n'] // 32)] if 'merge_w' in e else []))
 
 
-def exact_layers(index, flags):
+def exact_layers(index, flags, ldr=False):
     """preset K's exact network (d3d12/layer_k_x64*.hlsl): (file, source, defines)"""
     stages = []
     for name, e in index.items():
@@ -689,10 +689,13 @@ def exact_layers(index, flags):
         for n, (source, part, _) in enumerate(parts):
             stem = f'{name}_x64' + ('' if EXACT_WAVES[name] else f'_s{n}')      # (_chain: without barriers to its neighbours, flow.hlsli)
             stages += [(stem, source, layer + part), (stem + '_chain', source, layer + part + ['-DK_CHAIN=1'])]
+        if name == 'enc0':
+            stages += [(f'input_k{INPUT_ROWS[rows]}_{stem}_chain', source, layer + ['-DK_CHAIN=1', '-DFRONT=1', f'-DROW={rows}'] + (['-DLDR=1'] if ldr else []))
+                       for rows in FRONT_ROWS]
     return stages
 
 
-def compile_exact_layers(output, model, dxc):
+def compile_exact_layers(output, model, dxc, ldr=False):
     """RDNA 4 on AMD's D3D12 driver: preset K's network for 64-lane waves with every rounding that NVIDIA's kernels have,
     from MODEL, (index, weights) with the gains apart. With input_k64.hlsl and output_k64.hlsl it gives the same pictures as
     theirs (d3d12/windows-k-tuning.md). It stays beside the other network: runtime_d3d12.cpp takes it wherever the fast one
@@ -708,7 +711,7 @@ def compile_exact_layers(output, model, dxc):
         if not EXACT_WAVES[name]:
             groups = [z for _, _, z in exact_parts(e)]
             (output / f'{name}_x64_split.bin').write_bytes(struct.pack('<6I', *groups, *[0] * (6 - len(groups))))
-    for stem, source, layer in exact_layers(index, flags):
+    for stem, source, layer in exact_layers(index, flags, ldr):
         shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O2',
                          '-I', str(HERE), '-I', str(HERE / 'd3d12'), *layer, str(HERE / 'd3d12' / source), '-Fo', str(output / (stem + '.dxil'))])
 
@@ -716,6 +719,9 @@ def compile_exact_layers(output, model, dxc):
 # Texels a row of input_k64.hlsl's shared memory, which limits the waves in flight (1280x720 -> 2560x1440: 52 us with 20, 75 with
 # 36): the runtime takes the least that a frame's upscaling ratio needs, input_k.dxil has them for all
 INPUT_ROWS = {36: '', 24: '_r24', 20: '_r20'}
+# and those of the input stage inside the network's first layer (d3d12/front_k64.hlsli), which takes its place wherever the layers run
+# without barriers: a strip of eight rows of pixels at a time needs little of that memory
+FRONT_ROWS = (36, 24)
 
 
 def gfx12_layout(arch):
@@ -941,9 +947,12 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     # network's compact head, and its exposure to the last bit (exposure_k_exact.hlsl). runtime_d3d12.cpp knows them by the
     # input_k_r*.dxil. K_STAGES_64=0: input_k.comp, output_k.comp and exposure_k2.hlsl, as for the other GPUs
     wide = lean and bool(hist) and use_r16g16 and os.environ.get('K_STAGES_64', '1') != '0'
-    for old in output.glob('input_k_r*.dxil'): old.unlink()
+    for old in output.glob('input_k_*.dxil'): old.unlink()
     if wide:
         stages = [(f'input_k{suffix}', 'input_k64.hlsl', [f'-DROW={rows}']) for rows, suffix in INPUT_ROWS.items()]
+        # (not beside an enc0 with defines of its own)
+        if os.environ.get('K_CHAIN', '1') != '0' and not os.environ.get('K_DEFS_ENC0'):
+            stages += [(f'input_k{INPUT_ROWS[rows]}_enc0_chain', 'layer_k_front.hlsl', [f'-DROW={rows}']) for rows in FRONT_ROWS]
         for blend, suffix in (([], ''),) + (((['-DLIN_BLEND=0.5'], '_lin50'), (['-DLIN_BLEND=1.0'], '_lin100')) if not ldr else ()):
             for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1'])):
                 stages.append((f'output_k{store}{suffix}', 'output_k64.hlsl', flags + blend))
@@ -955,7 +964,7 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
         shader_pool.submit(hlsl_build.build, HERE / 'input_k.comp', output / 'input_k.dxil',
                            hist + ldr_define + ['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else []) +
                            os.environ.get('K_DEFS_INPUT_K', '').split(), wave=64, profile='cs_6_6')
-    compile_exact_layers(output, exact if wide else None, dxc)
+    compile_exact_layers(output, exact if wide else None, dxc, ldr)
 
     def output_stages(opt, tag=''):
         # Four lanes share each token's input feature reduction. On RADV and

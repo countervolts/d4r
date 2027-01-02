@@ -163,6 +163,26 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   264 and 599 with three).
   The stage takes 248 instead of 285 us, 252 instead of 294 and 556 instead of 637. `fast` 0.730 -> 0.696, 0.753 -> 0.716, 1.546 -> 1.469;
   exact 0.922 -> 0.892, 0.946 -> 0.912, 1.957 -> 1.891.
+- **The input stage inside the first layer** (`front_k64.hlsli`, for both sets). By itself that stage waits for the memory most of its time, and writes tokens
+  that the next pass reads again. Now a wave of the first layer makes its window's tokens itself, four strips of 32 x 8 pixels one after the other; while it
+  computes one, the texels of the next are on their way to shared memory (4.6 KB a group in the `fast` set, 6 in the exact one). A strip where no pixel
+  lies behind the edge of something nearer, 40 to 50% of them, takes a way without the choice of a neighbour's motion.
+  What decides is the **priority among waves**. The driver raises it at a shader's start and lowers it behind the first load from memory that stands outside
+  of every loop and has about a hundred vector instructions in one piece behind it; where there is no such load it never raises it. So this part's
+  requests all stand inside of a loop, and the layer's weights are asked for behind it: a new wave gets its requests out while others compute. With the
+  priority falling in the middle of them the `fast` set's frame takes 0.3 to 1.6% longer, and the merge brings nothing at 1440p.
+  The stage by itself stays for an external network, for `D4R_ENGINE_K_CHAIN=0`, and for frames of a render size as large as the output's whose
+  vertical jitter is half a pixel: the rounding can then ask for one row of texels more than a strip has room for.
+
+  A benchmark's frames follow each other, so the card's 64 MB cache still holds the pictures that this part reads; in a game the game's own passes
+  have replaced them. So both ways, the second with 192 MB copied in front of each frame (GPU ms):
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K | 2560x1440 -> 1440p |
+  |---|---:|---:|---:|---:|
+  | `fast` | 0.700 -> 0.694 | 0.722 -> 0.710 | 1.483 -> 1.453 | 0.820 -> 0.789 |
+  | after the copy | 0.709 -> 0.696 | 0.744 -> 0.736 | 1.477 -> 1.428 | 0.844 -> 0.829 |
+  | exact | 0.897 -> 0.887 | 0.918 -> 0.900 | 1.897 -> 1.867 | 1.016 -> 0.965 |
+  | after the copy | 0.878 -> 0.846 | 0.917 -> 0.875 | 1.865 -> 1.766 | 1.020 -> 0.975 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
@@ -171,7 +191,7 @@ pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bo
 branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame); `enc3` and `dec3` of the `fast` set in several dispatches too
 (-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K); `enc2` and `dec2` of the exact one (+1.1 to +1.6%); in the output stage the luma history stored in whole
 blocks of 8 x 8 texels, which the card compresses by (+0.1 to +0.3%), and a way of its own for waves whose kernels take one texel alone (nothing); the last
-layer and the output stage by turns, band by band (0 to +3%).
+layer and the output stage by turns, band by band (0 to +3%); the input stage and the first layer by turns (-0.5 to -1.0% at best, less than the merge).
 
 ## First version (2026-10-22)
 

@@ -7,45 +7,18 @@
 //   - the driver fuses and reorders plain sums and products: MUL, ADD and SUB keep a rounding
 #define ROUNDED 1
 #include "w64.hlsli"
-#include "nearest_k.hlsli"
-#define MUL(a, b) mad(a, b, asfloat(opaqueZero))
-#define ADD(a, b) mad(a, opaqueOne, b)
-#define SUB(a, b) mad(b, -opaqueOne, a)
-#ifndef LDR
-#define LDR 0
-#endif
+RWStructuredBuffer<uint2> tokens : register(u6);
+#include "input_k64.hlsli"
 // texels per row of the shared memory: 32 pixels at the smallest upscaling ratio, their neighbours and a texel of rounding
 #ifndef ROW
 #define ROW 36
 #endif
-struct Params
-{
-    float2 out2rnd, rndOffs, mvScale, mvOffs, invHist, invValid, tok2uv;
-    int2 colOrigin, colSize, depOrigin, depSize, mvOrigin, mvSize;
-    int tokW;
-    uint flags;
-    float expo, expoIn, expoRatio, minW;
-};
-ByteAddressBuffer p_buf : register(t0);
-Texture2D<float4> colorTex : register(t1);
-Texture2D<float16_t4> histTex : register(t2);   SamplerState histS : register(s2);    // (filtered in binary16, as an RTX card does)
-Texture2D<float4> motionTex : register(t3);
-Texture2D<float4> depthTex : register(t4);
-Texture2D<float16_t4> featTex : register(t5);   SamplerState featS : register(s5);
-RWStructuredBuffer<uint2> tokens : register(u6);
-Texture2D<float16_t4> histCgTex : register(t7); SamplerState histCgS : register(s7);
-RWByteAddressBuffer nearest_b : register(u8);    // (nearest_k.hlsli)
-static Params p;
 
 groupshared float4 tileC[ROW * ROW];     // exposed Y, Co, Cg and the weight in the average
 groupshared float tileK[ROW * ROW];      // logK of that Y
 groupshared float tileD[ROW * ROW];      // depth, larger = nearer
 
-static const float KNEE = asfloat(0x3F7FBE88u), INF = asfloat(0x7F800000u);
-#if LDR
-float logK(float Y) { return mad(Y, 3.0, 1.0); }
-#else
-float logK(float Y) { const float m = max(Y, 0.0); return MUL(MUL(log2(mad(m, 12.0, 1.0)), asfloat(0x3F317218u)), 1.0 / ADD(m, 1e-6)); }
+#if !LDR
 // the expansion of a stored luma: 1 / (1 - v), logarithmic from the knee; a wave without any luma that high takes the first alone
 float4 expandK(float4 v)
 {
@@ -54,11 +27,6 @@ float4 expandK(float4 v)
     return select(v < KNEE, low, MUL(SUB(exp2(MUL(MUL(ADD(v, asfloat(0x3C4FAE29u)), 9.0), asfloat(0x3FB8AA3Bu))), 1.0), 1.0 / MUL(v, 9.0)));
 }
 #endif
-float2 srgb(float2 v)
-{
-    const float2 x = saturate(v);
-    return select(x > asfloat(0x3B4D2E1Cu), mad(exp2(log2(x) * asfloat(0x3ED55555u)), asfloat(0x3F870A3Du), asfloat(0xBD6147AEu)), x * asfloat(0x414EB852u));
-}
 // the render texel of a position in output pixels: to the nearest, halves away from zero (0x3EFFFFFF: the float below 0.5)
 float4 nearest(float4 at, float4 scale, float4 offset)
 {
