@@ -289,6 +289,21 @@ What changed:
   | M exact | 1.280 -> 1.277 | 1.962 -> 1.952 | 2.849 -> 2.820 |
   | after the copy | 1.244 -> 1.206 | 1.911 -> 1.851 | 2.779 -> 2.690 |
 
+- **The `fast` reconstruction in 48 registers** (`post_m64.hlsl`; M had 60, L 64 to 66), so that 16 waves share a SIMD instead of 12 (L 10). A wave waits
+  for the previous result of one pixel after the other, and only another wave's work can fill that. The arithmetic stayed the same (1078 cycles a wave, L
+  1416). The sixteen sums over the texels are words of two binary16 halves, through AGS's packed operations, which the driver leaves packed; of all places
+  only the even row's centre is kept, and the others are worked out of it again; both rows' motion and their choice of candidates come before the first
+  history; and the colour that stands in for a history from outside the picture is read behind the history, by the few waves that need it. One trap:
+  where a binary16 sum is only widened for an f32 sum or comparison, the driver takes its last multiply-add without the rounding. The packed sums keep
+  it, so `wide` adds the last texel's share once more in f32, and the bits stay as they were.
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M `fast` | 0.982 -> 0.962 | 1.453 -> 1.437 | 2.263 -> 2.217 |
+  | after the copy | 0.993 -> 0.980 | 1.418 -> 1.414 | 2.099 -> 2.070 |
+  | L `fast` | 1.500 -> 1.462 | 2.343 -> 2.324 | 3.380 -> 3.289 |
+  | after the copy | 1.428 -> 1.406 | 2.215 -> 2.183 | 3.247 -> 3.171 |
+
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
 conversions between binary16 and f32, `floor`, packed 16-bit pairs and 24-bit products; 8 for a 32-bit product (an address `y * width + x`,
@@ -301,6 +316,11 @@ A wave of 32 lanes pays as much for a matrix product as one of 64 (FP8 8 cycles,
 Tried without gain in the layers (% of the frame): the attention's scores before its values (M `fast` +1.7), the expansion's second pass as a loop
 instead of a copy of the code (M +0.1, L `fast` +0.4); the last layer (and M's expansion) by turns with the reconstruction (M +3 to +6, L +1 to +3: a
 group that finds no room holds up all behind it); in M's first layer two windows a turn (+0.3 to +0.4), or the next window's depths asked for early (0).
+
+Tried without gain in the reconstruction (% of the frame): the exact sets' in 48 registers too (M +0.5, L -0.1 to +0.7, a draw after the copy); 10, 8
+or 6 of its groups in a compute unit (+0.1 to +7.6); turns of 3 or 6 rows of blocks with the downsample two to four behind, in place of 6 and one (+0.1 to
+-0.7, mostly within 0.3, for 3 to 6 us more of the CPU's time); the packed picture in a ring of 256 to 1024 rows (0); a wave that does not go first
+until it has asked for its texels (0 to +0.4).
 
 Tried without gain (% of the pass): the layers' loops in still fewer turns (exact `enc2` and `dec2` with four chunks a turn +17 to +22, one or four
 MLP chunks a turn in the `fast` tube +1.5); L's own stages with the single tile group asked for later (+0.09 of the frame) or without holding the
