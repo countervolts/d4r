@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { CODE, chartBars, chartsPage, codeOf, generation, gpuName, isPossible, pairs, quality, rdnaName, readReport, readResult, summarize, tablePage } from '../lib.js';
 import { createSite, openDatabase } from '../server.js';
@@ -39,37 +38,6 @@ test('only exact results are accepted', () => {
     { median: '1.5' }, { median: NaN }, { median: 0 }, { worst: 1 }, { phase: 'later' }, { id: 'x' }, { id: '00000000-0000-1000-8000-000000000000' }, { v: 1 }, { ticket: undefined }, { ticket: 'short' }, { ticket: '<'.repeat(40) }, { more: 1 }])
     assert.equal(readResult({ ...result(), ...wrong }), null, JSON.stringify(wrong));
   for (const wrong of [null, [], 'x', 1, {}]) assert.equal(readResult(wrong), null);
-});
-const STAGES = { prepare: 0, input: 160, external_network_wait: 1100, reconstruction: 300 };
-test('stages: optional, known names, and they add up to the time', () => {
-  const staged = (stages, more) => readResult(result({ v: 3, stages, ...more }));
-  assert.equal(readResult(result()).stages, null);
-  assert.deepEqual(JSON.parse(staged(STAGES).stages), STAGES);
-  assert.deepEqual(Object.keys(JSON.parse(staged(STAGES).stages)), Object.keys(STAGES), 'in the order they ran');
-  for (const wrong of [null, [], {}, 'x', { input: 1560 }, { ...STAGES, other: 1 }, { ...STAGES, input: 160.5 }, { ...STAGES, input: -1 }, { ...STAGES, input: '160' }, { ...STAGES, input: 900 }, { ...STAGES, __proto__x: 1 }])
-    assert.equal(staged(wrong), null, JSON.stringify(wrong));
-  assert.equal(readResult(result({ v: 3 })), null); assert.equal(readResult(result({ stages: STAGES })), null);
-});
-test('stages are on the card page and the report, and an older database gets the column', async () => {
-  const at = '10.3.0.1', mine = result({ v: 3, stages: STAGES }), code = codeOf(mine.id);
-  assert.equal((await share(mine, at)).status, 200);
-  clock += 61_000;
-  for (const path of [`/?gpu=${encodeURIComponent(gpuName('747e:ff'))}`, `/${code}`]) {
-    const text = await (await fetch(base + path)).text();
-    assert.match(text, /<th scope="row">Network<\/th><td class="n">1100 µs<\/td><td class="n">71%<\/td>/, path);
-    assert.ok(!text.includes('Prepare</th>'), 'nothing for a stage without time');
-  }
-  await send('/api/delete', { id: mine.id }, at);
-  const folder = mkdtempSync(join(tmpdir(), 'd4r-old-')), file = join(folder, 'results.sqlite');
-  try {
-    const old = new DatabaseSync(file);
-    old.exec(`CREATE TABLE results (code TEXT NOT NULL, build TEXT NOT NULL, os TEXT NOT NULL, gpu TEXT NOT NULL, driver TEXT NOT NULL, preset TEXT NOT NULL, speed TEXT NOT NULL,
-      rw INTEGER NOT NULL, rh INTEGER NOT NULL, ow INTEGER NOT NULL, oh INTEGER NOT NULL, phase TEXT NOT NULL, frames INTEGER NOT NULL, median REAL NOT NULL, worst REAL NOT NULL, day TEXT NOT NULL,
-      PRIMARY KEY (code, build, os, gpu, preset, speed, rw, rh, ow, oh, phase)) STRICT, WITHOUT ROWID;
-      INSERT INTO results VALUES ('a', '0.2.2', 'linux', '747e:ff', 'Mesa 26', 'K', 'exact', 1706, 960, 2560, 1440, 'start', 600, 1.5, 1.6, '2026-12-28')`);
-    old.close();
-    for (let i = 0; i < 2; ++i) { const now = openDatabase(file); assert.deepEqual({ ...now.prepare('SELECT median, stages FROM results').get() }, { median: 1.5, stages: null }); now.close(); }
-  } finally { rmSync(folder, { recursive: true }); }
 });
 test('names and modes', () => {
   assert.equal(gpuName('747e:ff'), 'AMD Radeon RX 7700 XT');

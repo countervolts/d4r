@@ -43,12 +43,7 @@ class StageProfile {
             if (s.settings.totalOnly ? !read(0, 1) || !read(count - 1, 1) : !read(0, count)) continue;
             s.pending = false;
             auto ms = [&](unsigned a, unsigned b) { return double((ticks[b] - ticks[a]) & mask) * nsPerTick / 1e6; };
-            if (s.settings.total) {
-                std::array<double, Queries> each{};
-                const uint32_t stages = s.settings.totalOnly ? 0 : count - 1;
-                for (unsigned j = 0; j < stages; ++j) each[j] = ms(j, j + 1);
-                s.settings.total(s.settings.name, s.settings.fast, s.rw, s.rh, s.ow, s.oh, ms(0, count - 1), s.labels.data(), each.data(), stages);
-            }
+            if (s.settings.total) s.settings.total(s.settings.name, s.settings.fast, s.rw, s.rh, s.ow, s.oh, ms(0, count - 1));
             if (!s.settings.sampled) continue;
             char line[256];
             std::snprintf(line, sizeof(line), "D4R_ENGINE_STAGE_PROFILE preset=%s gpu_frame=%u render=%ux%u output=%ux%u gpu_eval=%.3f",
@@ -133,7 +128,7 @@ public:
         if (active < 0 || slots[active].settings.totalOnly) return {};
         return {[](VkCommandBuffer cb, uint32_t boundary, void* user) {
             static_cast<StageProfile*>(user)->mark(cb, boundary + 1);
-        }, this, slots[active].settings.overlap};
+        }, this};
     }
     void end(VkCommandBuffer cb) {
         if (active < 0) return;

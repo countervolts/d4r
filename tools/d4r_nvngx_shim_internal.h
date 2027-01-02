@@ -42,7 +42,6 @@
 #include "d4r_frame_completion.h"
 #include "d4r_render_presets.h"
 #include "d4r_win32_wait.h"
-#include "d4r_share.h"
 #include "d4r_vkd3d_interop.h"
 #include "d4r_view_cache.h"
 #include <bcrypt.h>
@@ -164,10 +163,9 @@ bool profile_log_frame(uint32_t frame);
 d4r::GameProfile engine_stage_profile(uint32_t frame, const char* name, bool fast = false);
 inline std::atomic<bool> g_srRunsFast {false}; // the same for the running Super Resolution model, for the tab
 // d4r_nvngx_shim_share.cpp: whether this frame's GPU time is wanted, and the time
-d4r_share::Want share_wants(const char* preset, bool stages = false); // stages: the caller can time them
+bool share_wants(const char* preset);
 void share_fsr_rr_frame(); // FSR Ray Regeneration ran: nothing is shared, not even the DLSS model that upscales behind it
-void share_sample(const char* preset, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms,
-                  const char* const* stages = nullptr, const double* stageMs = nullptr, uint32_t stageCount = 0);
+void share_sample(const char* preset, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms);
 double profile_ms(ProfileClock::time_point start, ProfileClock::time_point end);
 bool denoiser_has_preset_f();
 double profile_thread_cpu_ms();

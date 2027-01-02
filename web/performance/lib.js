@@ -30,33 +30,20 @@ const whole = (v, low, high) => Number.isInteger(v) && v >= low && v <= high;
 const time = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0.02 && v <= 1000;
 const size = (v) => Array.isArray(v) && v.length === 2 && whole(v[0], 64, 16384) && whole(v[1], 64, 16384);
 const FIELDS = ['v', 'ticket', 'id', 'build', 'os', 'gpu', 'driver', 'preset', 'speed', 'render', 'output', 'frames', 'median', 'worst'];
-// The engine's stages, in no order: a result has them in the order they ran. Keep in step with the labels in engine/game*.cpp.
-const layer = (name, n) => Array.from({ length: n }, (_, i) => [name.slice(0, 3).toLowerCase() + i, `${name} ${i}`]);
-const STAGES = {
-  prepare: 'Prepare', setup: 'Setup', exposure: 'Exposure', input: 'Input', input_exposure: 'Input and exposure', ...Object.fromEntries([...layer('Encoder', 6), ...layer('Decoder', 6)]),
-  network: 'Network', external_network_wait: 'Network', expansion: 'Expansion', reconstruction: 'Reconstruction', downsample: 'Downsample', sync: 'Sync', output: 'Output',
-};
-const STAGES_OFF = 0.15; // how far their sum may be from the time
-function areStages(v, median) {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
-  const each = Object.entries(v), sum = each.reduce((all, [, time]) => all + time, 0) / 1000;
-  return each.length > 1 && each.every(([name, time]) => Object.hasOwn(STAGES, name) && whole(time, 0, 1_000_000)) && Math.abs(sum - median) <= STAGES_OFF * median;
-}
-// The checked result, or null. Version 3 is version 2 with the stages in microseconds.
+// The checked result, or null.
 export function readResult(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
-  const fields = body.v === 3 ? [...FIELDS, 'stages'] : FIELDS;
-  if (Object.keys(body).length !== fields.length || !fields.every((name) => Object.hasOwn(body, name))) return null;
+  if (Object.keys(body).length !== FIELDS.length || !FIELDS.every((name) => Object.hasOwn(body, name))) return null;
   const { id, build, os, gpu, driver, preset, speed, render, output, frames, median, worst } = body;
   const text = (v, pattern) => typeof v === 'string' && pattern.test(v);
-  if (![2, 3].includes(body.v) || !text(body.ticket, /^[0-9A-Za-z._-]{20,80}$/) || !isId(id) || !text(build, /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/) || !['linux', 'windows'].includes(os) ||
+  if (body.v !== 2 || !text(body.ticket, /^[0-9A-Za-z._-]{20,80}$/) || !isId(id) || !text(build, /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/) || !['linux', 'windows'].includes(os) ||
       !text(gpu, /^[0-9a-f]{4}:[0-9a-f]{2}$/) || !text(driver, /^(Mesa|AMD) [0-9][0-9A-Za-z.+~_-]{0,31}$/) ||
       typeof preset !== 'string' || !Object.hasOwn(PRESETS, preset) || !['exact', 'fast'].includes(speed) ||
       !size(render) || !size(output) || render[0] > output[0] || render[1] > output[1] ||
-      !whole(frames, 100, 1000000) || !time(median) || !time(worst) || worst < median || (body.v === 3 && !areStages(body.stages, median))) return null;
+      !whole(frames, 100, 1000000) || !time(median) || !time(worst) || worst < median) return null;
   const round = (v) => Math.round(v * 1000) / 1000;
   return { code: codeOf(id), build, os, gpu, driver, preset, speed, rw: render[0], rh: render[1], ow: output[0], oh: output[1],
-           frames, median: round(median), worst: round(worst), stages: body.v === 3 ? JSON.stringify(body.stages) : null };
+           frames, median: round(median), worst: round(worst) };
 }
 
 // Chips missing from amdgpu.ids.
@@ -118,9 +105,7 @@ export function summarize(rows) {
   }
   for (const [key, { newest, ...group }] of groups) {
     const sorted = [...newest.values()].map((row) => row.median).sort((a, b) => a - b);
-    const typical = at(sorted, 0.5), away = (row) => Math.abs(row.median - typical);
-    const { stages = null } = [...newest.values()].filter((row) => row.stages).sort((a, b) => away(a) - away(b))[0] ?? {}; // one real result's, so they add up
-    groups.set(key, { ...group, stages, codes: [...newest.keys()], people: sorted.length, typical, low: at(sorted, 0.25), high: at(sorted, 0.75) });
+    groups.set(key, { ...group, codes: [...newest.keys()], people: sorted.length, typical: at(sorted, 0.5), low: at(sorted, 0.25), high: at(sorted, 0.75) });
   }
   return groups;
 }
@@ -340,18 +325,6 @@ function list(groups, most) {
 ${groups.map((g, i) => row(g, groups[i - 1], `<td class="mode">${modeName(g)} <small>from ${g.rw}×${g.rh}</small></td><td class="system">${osName[g.os]}</td><td class="bar"><span>${bar(g.typical, g.typical, most)}<b>${g.typical.toFixed(2)}</b>${g.people > 1 ? ` <small>${people(g)}</small>` : ''}</span></td>`)).join('\n')}
 </table>`;
 }
-// Each stage of some times, one of them open.
-const BROKEN_DOWN = 12;
-function breakdown(lines) {
-  const some = lines.filter((l) => l.stages).slice(0, BROKEN_DOWN);
-  return some.map((l, i) => {
-    const each = Object.entries(JSON.parse(l.stages)), most = Math.max(...each.map(([, us]) => us)), sum = each.reduce((all, [, us]) => all + us, 0);
-    return `<details class="stages" name="stages"${i ? '' : ' open'}><summary>${model(l.preset, l.speed)} ${l.ow}×${l.oh} ${modeName(l)}, ${osName[l.os]} <small>${sum} µs</small></summary>
-<table>
-${each.filter(([, us]) => us > 0).map(([name, us]) => `<tr><th scope="row">${STAGES[name]}</th><td class="n">${us} µs</td><td class="n">${Math.round(100 * us / sum)}%</td><td class="bar">${bar(us, us, most)}</td></tr>`).join('\n')}
-</table></details>`;
-  }).join('\n');
-}
 // The most shared sizes, the rest folded.
 const FOLD_FROM = 12, SIZES = 4;
 function times(groups, filters) {
@@ -363,10 +336,6 @@ function times(groups, filters) {
   return `${list(usualTimes, most)}
 <details class="rest"><summary>${rest.length} less common ${rest.length === 1 ? 'setting' : 'settings'}</summary>${list(rest, most)}</details>`;
 }
-function stagesOf(groups) {
-  const shown = breakdown(groups.toSorted((a, b) => b.people - a.people || inListOrder(a, b)).filter((g) => g.stages).slice(0, BROKEN_DOWN).sort(inListOrder));
-  return shown && `\n<h2>Every stage</h2>\n<p class="small">GPU time of each stage in one shared result, in µs (1000 µs are 1 ms).</p>\n${shown}`;
-}
 export function tablePage(groups, filters, versions = [], shown = groups) {
   const all = [...groups.values()], { os, rdna, gpu, model: preset, res, mode } = filters;
   const found = [...shown.values()].filter((g) => (!os || g.os === os) && (!rdna || rdnaName(g.gpu) === rdna) && (!gpu || g.name === gpu) && (!preset || g.preset === preset) &&
@@ -377,7 +346,7 @@ export function tablePage(groups, filters, versions = [], shown = groups) {
 <p class="lead">GPU time per frame in ms. Lower is better.${more}</p>
 ${all.length === 0 ? '' : `${gpu ? '' : generationPicker(all, filters)}
 <div class="menus">${cardMenu('/', rdna ? all.filter((g) => rdnaName(g.gpu) === rdna) : all, filters)}${modelMenu('/', choicesOf(all), filters)}${settingMenus('/', usual(all, choicesOf(all), filters), filters)}${systemMenu('/', all, filters)}${versionMenu('/', versions, filters)}</div>`}
-${body}${gpu ? stagesOf(found) : ''}${gpu ? `\n<p><a href="${address('/compare', {}, { a: gpu })}">Compare with another card</a></p>` : ''}
+${body}${gpu ? `\n<p><a href="${address('/compare', {}, { a: gpu })}">Compare with another card</a></p>` : ''}
 <h2>Add yours</h2>
 <p>Press “Share my DLSS times” in OptiScaler's D4R tab.</p>`);
 }
@@ -448,18 +417,17 @@ ${[...parts.values()].map((own) => `<h2>${escape(short(own[0].name))} <small>d4r
 <thead><tr><th>Model</th><th>Resolution</th><th class="n">Time</th><th class="n">Worst 1%</th><th class="n">Same card</th></tr></thead>
 <tbody>
 ${own.map((l) => `<tr><td>${model(l.preset, l.speed)}</td><td>${resolution(l)}</td><td class="n strong">${l.median.toFixed(2)}</td><td class="n">${l.worst.toFixed(2)}</td><td class="n">${l.typical?.toFixed(2) ?? '–'}</td></tr>`).join('\n')}
-</tbody></table></div>
-${breakdown(own)}`).join('\n')}
+</tbody></table></div>`).join('\n')}
 <p class="small">Same card: typical time for this card, system, model and resolution.</p>`, { hidden: true });
 }
 export const missingPage = () => page('No report', `<h1>No report here</h1>
-<p>Just shared? Reload in 20 seconds.</p>`, { hidden: true });
+<p>Just shared? Reload in 15 seconds.</p>`, { hidden: true });
 export const privacyPage = () => page('What is stored', `<h1>What is stored</h1>
 <p class="lead">Nothing is sent unless you press “Share my DLSS times”.</p>
 <ul>
 <li>d4r version, system, card and driver</li>
 <li>DLSS model, exact or fast, and resolution</li>
-<li>GPU time, in total and per stage, worst 1% and number of frames</li>
+<li>GPU time, worst 1% and number of frames</li>
 <li>date and report code</li>
 </ul>
 <p>Not the game, your name, files, serial numbers or IP address.</p>

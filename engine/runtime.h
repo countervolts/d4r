@@ -98,7 +98,6 @@ private:
 struct FrameProfiler {
     void (*mark)(VkCommandBuffer, uint32_t boundary, void* user) = nullptr;
     void* user = nullptr;
-    bool overlap = false; // chained layers still overlap: a layer's interval starts where the one before ends
 };
 
 class Engine {

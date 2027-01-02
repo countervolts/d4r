@@ -755,7 +755,7 @@ static int engine_dx_timing(EngineDxFeature& state, uint32_t frame, const char* 
 {
     if (std::strncmp(preset, "RR_", 3) != 0) g_srRunsFast.store(fast, std::memory_order_relaxed);
     if (!g_engineDx.hooks || stages >= EngineDxFeature::TimingQueries) return -1;
-    const bool share = share_wants(preset) != d4r_share::Want::Nothing;
+    const bool share = share_wants(preset);
     if (!profile_enabled() && !share) return -1;
     constexpr uint32_t Q = EngineDxFeature::TimingQueries;
     if (!state.queries)

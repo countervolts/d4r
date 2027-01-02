@@ -1,5 +1,4 @@
-// "Share my DLSS times", a button in d4r's tab: each press measures the running model for ten seconds, then its stages for
-// three (only where the model runs on Vulkan for now: the D3D12 engine gives the total), and sends the result
+// "Share my DLSS times", a button in d4r's tab: each press measures the running model for ten seconds and sends the result
 // to d4r.ayois.gay (web/performance). Nothing is timed or sent without a press. The first one makes a random ID, which
 // leads to the player's own report and lets them delete it; it is kept outside the game, so all games share one report.
 #define D4R_D3D12_SPLIT_DECL 1
@@ -295,7 +294,7 @@ void start()
 
 void send(d4r_share::Result result, std::string ticket)
 {
-    std::thread([result = std::move(result), ticket = std::move(ticket)]() mutable {
+    std::thread([result = std::move(result), ticket = std::move(ticket)] {
         const std::string line = line_of(result);
         std::string status;
         d4r_share::System system;
@@ -323,12 +322,7 @@ void send(d4r_share::Result result, std::string ticket)
         }
         if (status.empty())
         {
-            unsigned answer = post(site() + "/api/results", d4r_share::json_of(system, result, ticket));
-            if (answer == 400 && !result.stages.empty()) // a site from before the stages
-            {
-                result.stages.clear();
-                answer = post(site() + "/api/results", d4r_share::json_of(system, result, ticket));
-            }
+            const unsigned answer = post(site() + "/api/results", d4r_share::json_of(system, result, ticket));
             status = answer == 200 ? "Sent: " + line
                    : answer == 0   ? "Not sent: the site did not answer. Please try again."
                    : answer == 409 ? "Not sent: the site's ticket ran out. Please press the button again."
@@ -384,22 +378,13 @@ bool copy_text(const std::string& text)
     CloseClipboard();
     return ok;
 }
-// Sends what was measured when its stages never came. The mutex is held.
-void send_late(double now)
-{
-    while (auto result = g_share.sampler.late(now))
-    {
-        g_share.status = "Sending...";
-        send(std::move(*result), g_share.ticket);
-    }
-}
 } // namespace
 
 void share_fsr_rr_frame() { g_fsrRrSeen.store(now_seconds(), std::memory_order_relaxed); }
 
-d4r_share::Want share_wants(const char* preset, bool stages)
+bool share_wants(const char* preset)
 {
-    if (preset == nullptr) return d4r_share::Want::Nothing;
+    if (preset == nullptr) return false;
     const double now = now_seconds();
     std::lock_guard<std::mutex> lock(g_share.mutex);
     development().frame(now);
@@ -411,22 +396,18 @@ d4r_share::Want share_wants(const char* preset, bool stages)
             g_share.status = kFsrRr;
             logf("share: %s", kFsrRr);
         }
-        return d4r_share::Want::Nothing;
+        return false;
     }
-    send_late(now);
-    return g_share.sampler.wants(preset, now, stages);
+    return g_share.sampler.wants(preset, now);
 }
 
-void share_sample(const char* preset, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms,
-                  const char* const* stages, const double* stageMs, uint32_t stageCount)
+void share_sample(const char* preset, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms)
 {
-    d4r_share::Stages parts;
-    for (uint32_t i = 0; i < stageCount; ++i) parts.push_back({stages[i], stageMs[i]});
     std::optional<d4r_share::Result> result;
     std::string ticket;
     {
         std::lock_guard<std::mutex> lock(g_share.mutex);
-        result = g_share.sampler.add({preset, fast, rw, rh, ow, oh}, ms, now_seconds(), parts);
+        result = g_share.sampler.add({preset, fast, rw, rh, ow, oh}, ms, now_seconds());
         if (result) g_share.status = "Sending...";
         ticket = g_share.ticket;
     }
@@ -443,11 +424,10 @@ void share_draw_tab(const OptiPluginApi* api)
         std::lock_guard<std::mutex> lock(g_share.mutex);
         load(g_share);
         development();
-        send_late(now);
         if (g_share.sampler.gave_up(now)) g_share.status = "Nothing to send: no DLSS model was running.";
         measuring = g_share.sampler.measuring(now);
         id = g_share.id; code = g_share.code;
-        status = measuring ? "Measuring for about 15 seconds. You can close the menu and keep playing." : g_share.status;
+        status = measuring ? "Measuring for 10 seconds. You can close the menu and keep playing." : g_share.status;
     }
     if (OPTI_API_HAS(api, Section)) api->Section("Share Performance");
     if (api->Button("Share my DLSS times"))
@@ -456,10 +436,10 @@ void share_draw_tab(const OptiPluginApi* api)
         start();
     }
     if (OPTI_API_HAS(api, ItemTooltip))
-        api->ItemTooltip("Measures the DLSS model that is running now for about 15 seconds and sends the result once to "
+        api->ItemTooltip("Measures the DLSS model that is running now for 10 seconds and sends the result once to "
                          "d4r.ayois.gay, for a public table per card.\n\n"
-                         "Sent: D4R's version, Windows or Linux, your card and driver, the model, the resolutions, the GPU time "
-                         "in total and per stage, and a random ID made the first time you press this.\n"
+                         "Sent: D4R's version, Windows or Linux, your card and driver, the model, the resolutions, the GPU time, "
+                         "and a random ID made the first time you press this.\n"
                          "Not sent: the game, your name, files or serial numbers.\n\n"
                          "Pressing it again replaces your earlier result for the same model and resolution.");
     if (OPTI_API_HAS(api, SameLine)) api->SameLine();

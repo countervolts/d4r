@@ -146,17 +146,6 @@ td small { display: block; }
   .versus th span { display: inline; margin-left: 8px; }
   .versus tr > .bar { padding-right: 210px; }
 }
-.stages { margin: 0 0 8px; padding: 9px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; max-width: 760px; }
-.stages summary { cursor: pointer; font-size: 15px; font-weight: 550; }
-.stages small { display: inline; font-weight: 400; }
-.stages table { table-layout: fixed; margin: 8px 0 2px; }
-.stages :is(th, td) { padding: 2px 12px 2px 0; border: 0; font-size: 14px; line-height: 20px; }
-.stages th { width: 150px; color: var(--fg); font-weight: 400; }
-.stages .n { width: 76px; }
-.stages .n + .n { width: 54px; color: var(--dim); }
-.stages .bar { padding-right: 0; }
-.wide + .stages { margin-top: 16px; }
-@media (max-width: 560px) { .stages th { width: 116px; } .stages .n { width: 66px; } .stages :is(th, td) { padding-right: 8px; } }
 .rest { margin-top: 22px; }
 .rest summary { width: max-content; margin-bottom: 8px; cursor: pointer; color: var(--accent); }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

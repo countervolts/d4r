@@ -22,10 +22,8 @@ export function openDatabase(file) {
       preset TEXT NOT NULL, speed TEXT NOT NULL, rw INTEGER NOT NULL, rh INTEGER NOT NULL, ow INTEGER NOT NULL, oh INTEGER NOT NULL,
       phase TEXT NOT NULL, -- unused, always 'start'
       frames INTEGER NOT NULL, median REAL NOT NULL, worst REAL NOT NULL, day TEXT NOT NULL,
-      stages TEXT, -- JSON, name: microseconds
       PRIMARY KEY (code, build, os, gpu, preset, speed, rw, rh, ow, oh, phase)) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS hidden (code TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;`);
-  if (!db.prepare('PRAGMA table_info(results)').all().some((column) => column.name === 'stages')) db.exec('ALTER TABLE results ADD COLUMN stages TEXT');
   return db;
 }
 
@@ -78,8 +76,8 @@ class Tickets {
 export function createSite(db, { now = Date.now } = {}) {
   const limits = new Limits(now), tickets = new Tickets(now);
   const known = db.prepare('SELECT COUNT(*) AS rows FROM results WHERE code = ?');
-  const save = db.prepare(`INSERT OR REPLACE INTO results (code, build, os, gpu, driver, preset, speed, rw, rh, ow, oh, phase, frames, median, worst, day, stages)
-    VALUES (:code, :build, :os, :gpu, :driver, :preset, :speed, :rw, :rh, :ow, :oh, 'start', :frames, :median, :worst, :day, :stages)`);
+  const save = db.prepare(`INSERT OR REPLACE INTO results (code, build, os, gpu, driver, preset, speed, rw, rh, ow, oh, phase, frames, median, worst, day)
+    VALUES (:code, :build, :os, :gpu, :driver, :preset, :speed, :rw, :rh, :ow, :oh, 'start', :frames, :median, :worst, :day)`);
   const own = db.prepare('SELECT * FROM results WHERE code = ?');
   const remove = db.prepare('DELETE FROM results WHERE code = ?');
   const all = db.prepare('SELECT * FROM results WHERE code NOT IN (SELECT code FROM hidden)');
