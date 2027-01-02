@@ -320,6 +320,13 @@ What changed:
   | M `fast` | 0.963 -> 0.953 | 1.442 -> 1.422 | 2.238 -> 2.188 |
   | after the copy | 0.969 -> 0.954 | 1.416 -> 1.381 | 2.075 -> 2.026 |
 
+- **Blocks that nobody reads** (`blocksOf` in `runtime_m_d3d12.cpp`). The grid of tokens is padded to a multiple of 32 render pixels, and every layer
+  ran over all of it. Nothing reads the last two layers' blocks that lie wholly in the padding, so they are not launched any more, as in the Vulkan path
+  (`../vkhip/vkhip_net.cpp` `trimmedGroupsM`); each block of the layers before them has a token that one of the picture's blocks reads. A block
+  must not wait for one that never runs: `tests/test_m_exact_set.py` tries that, with the runtime's own text, for every kind of size. L's first
+  layer also left out the column that it ran in vain in every second frame. What it saves depends on the size: 0.3 to 0.4% of M's frame and 0.1 to
+  0.5% of L's at 1280x720, 1485x835 and 1706x960, nothing at 1920x1080, whose last row of blocks is needed.
+
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
 conversions between binary16 and f32, `floor`, packed 16-bit pairs and 24-bit products; 8 for a 32-bit product (an address `y * width + x`,

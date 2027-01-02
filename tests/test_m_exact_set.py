@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / 'engine'
 sys.path[:0] = [str(ENGINE)]
 RUNTIME = (ENGINE / 'd3d12/runtime_m_d3d12.cpp').read_text(encoding='utf-8')
+HELPERS = (ENGINE / 'd3d12/runtime_helpers.h').read_text(encoding='utf-8')
 FRONT, POST, DOWN = ((ENGINE / f'd3d12/{name}_x64.hlsl').read_text(encoding='utf-8') for name in ('front', 'post', 'down'))
 
 
@@ -102,6 +103,7 @@ class StageTests(unittest.TestCase):
 
 LAYERS = r"""
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -110,11 +112,13 @@ struct int2 { int x, y; int2(int a, int b) : x(a), y(b) {} };
 int2 operator+(int2 v, int s) { return {v.x + s, v.y + s}; }
 int2 operator>>(int2 v, uint s) { return {v.x >> s, v.y >> s}; }
 @FLOW_RANGE@
+@TOKENS_READ@
 constexpr unsigned MLayers = 10;
 @SHIFTS@
 struct Engine {
-    struct { struct { bool state; } tubeHalf; } model;
-    uint32_t gw, gh, frame, epoch = 0, flagsAt[MLayers]{};
+    struct { struct { bool state; } tubeHalf; bool lanes64 = true, presetL; } model;
+    uint32_t gw, gh, gridW, gridH, frame, epoch = 0, flagsAt[MLayers]{};
+    bool flags = true;
 @BLOCKS@
 } e;
 int mirrored(int v, int n) { v = std::abs(v); return min(v, 2 * n - 2 - v); }
@@ -139,19 +143,29 @@ bool axis(unsigned l, int blocks, int shift, int count, int size, int before, ui
 }
 int main() {
     for (e.gw = 64; e.gw <= 8192; e.gw += 32)
-        for (e.frame = 0; e.frame < 2; ++e.frame)
-            for (bool half : {false, true}) {
-                e.gh = e.gw; e.model.tubeHalf.state = half;
+        for (uint32_t padding : {0, 1, 2, 7, 14, 15, 16, 17, 22, 23, 30, 31})       // between the frame and the grid
+            for (unsigned kind = 0; kind < 8; ++kind) {
+                e.gh = e.gw; e.gridW = e.gridH = e.gw - padding; e.frame = kind & 1; e.model.tubeHalf.state = kind & 2; e.model.presetL = kind & 4;
                 uint32_t columns = 0, rows = 0;
+                std::array<uint32_t, 2> run{};
                 for (unsigned l = 0; l < MLayers; ++l) {
                     const int32_t grid[4] = {int32_t(e.gw / 2 / MScale[l]), int32_t(e.gh / 2 / MScale[l]), MShift[l] ^ int32_t((e.frame & 1u) * 2u), MShift[l]};
 @WORDS@
                     if (l && (flow[2] != columns || flow[3] != rows)) { std::printf("layer %u waits for another grid\n", l); return 1; }
                     columns = flow[6]; rows = e.rowsOf(l);
                     const uint mode = flow[5] & 0xffu;
-                    if (l && !(axis(l, columns, grid[2], 8, grid[0], int(flow[4] & 0xffffu), mode, 3u, flow[2]) &&
-                               axis(l, rows, grid[3], e.blockRows(l), grid[1], int(flow[4] >> 16), mode, 3u - (flow[5] >> 8), flow[3]))) return 1;
+                    const auto before = run;
+                    run = e.blocksOf(l);
+                    if (run[0] > columns || run[1] > rows || (l < 8 && (run[0] != columns || run[1] != rows))) { std::printf("layer %u runs %u x %u blocks\n", l, run[0], run[1]); return 1; }
+                    if (l && !(axis(l, run[0], grid[2], 8, grid[0], int(flow[4] & 0xffffu), mode, 3u, before[0]) &&
+                               axis(l, run[1], grid[3], e.blockRows(l), grid[1], int(flow[4] >> 16), mode, 3u - (flow[5] >> 8), before[1]))) return 1;
                 }
+                // what the last stage reads of the last layer: preset M's the tokens of the frame, 2 x 2 pixels each, L's those of its own blocks of pixels
+                const int phase = int(e.frame & 1u) * 2;
+                const auto last = [](uint32_t render, int shift, int size, int before, int others) {
+                    return e.model.presetL ? axis(MLayers, (render + shift + 7) / 8, shift, 8, size, before, 2, 3u, others) : axis(MLayers, (render + 1) / 2, 0, 1, size / 2, before, 0, 3u, others);
+                };
+                if (!last(e.gridW, phase, e.gw, MShift[9] ^ phase, run[0]) || !last(e.gridH, 0, e.gh, MShift[9], run[1])) return 1;
             }
     std::printf("%ld\n", checked);
 }
@@ -275,6 +289,7 @@ class WaitTests(unittest.TestCase):
         flow = (ENGINE / 'd3d12/flow.hlsli').read_text(encoding='utf-8')
         words = between(RUNTIME, '            uint32_t flow[8] = {', '            put(e.layerP.Get(), 512 * l + sizeof(MLayerParams)')
         self.check(LAYERS.replace('@FLOW_RANGE@', between(flow, 'int2 flowRange(', 'void flowWait('))
+                   .replace('@TOKENS_READ@', between(HELPERS, 'uint32_t tokensRead(', '\n}') + '\n}')
                    .replace('@SHIFTS@', '\n'.join(l for l in RUNTIME.splitlines() if re.match(r'constexpr \w+ (MShift|MScale)\[', l)))
                    .replace('@BLOCKS@', between(RUNTIME, '    uint32_t blockRows(unsigned l) const {', '    // the network without barriers'))
                    .replace('@WORDS@', words), 1000000)

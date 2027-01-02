@@ -592,9 +592,23 @@ struct MEngine::Impl {
     // first layer's, too few of the long waves to keep the GPU busy to a block's end (layer_x64.hlsl BLOCK_H)
     uint32_t blockRows(unsigned l) const { return MScale[l] == 4 && model.tubeHalf.state ? 4 : 8; }
     uint32_t rowsOf(unsigned l) const { return (gh / 2 / MScale[l] + MShift[l] + blockRows(l) - 1) / blockRows(l); }
+    // The columns and rows of a layer's blocks that the picture depends on. Nothing reads the last two layers' blocks that lie wholly in the
+    // grid's padding behind it; each of the others has a token of the picture, or one that such a block reads. (The 32-lane sets' expansion
+    // takes the whole grid)
+    std::array<uint32_t, 2> blocksOf(unsigned l) const {
+        const auto along = [&](uint32_t size, uint32_t render, uint32_t phase, uint32_t high) {
+            const auto shift = [&](unsigned k) { return uint32_t(MShift[k]) ^ phase; };
+            const auto blocks = [&](unsigned k, uint32_t tokens) { return (std::min(tokens, size / MScale[k]) + shift(k) + high - 1) / high; };
+            if (!model.lanes64 || l + 2 < MLayers) return blocks(l, size);
+            // (2 x 2 pixels a token; L's last stage reads them for its own blocks of 8 x 8 pixels)
+            const uint32_t last = blocks(MLayers - 1, model.presetL ? (tokensRead((render + phase + 7) / 8, phase) + 1) / 2 : (render + 1) / 2);
+            return l + 1 == MLayers ? last : blocks(l, (tokensRead(last, shift(MLayers - 1)) + 1) / 2);
+        };
+        return {along(gw / 2, gridW, (frame & 1u) * 2u, 8), along(gh / 2, gridH, 0, flags ? blockRows(l) : 8)};
+    }
     // the network without barriers between its layers: all of its buffers in one state, one barrier before and one after
     // (frontTable: the first layer's with the input stage inside it, backTable: the last one's with the expansion)
-    void dispatchChain(ID3D12GraphicsCommandList* list, unsigned l, UINT x, UINT frontTable, UINT backTable) {
+    void dispatchChain(ID3D12GraphicsCommandList* list, unsigned l, UINT x, UINT y, UINT frontTable, UINT backTable) {
         const auto tableOf = [&](unsigned k) { return k == 0 && front ? frontTable : k + 1 == MLayers && back ? backTable : ChainBase + UINT(ChainB.size()) * k; };
         const auto stageOf = [&](unsigned k) -> const Pipeline& { return k == 0 && front ? model.front : k + 1 == MLayers && back ? model.back : blockRows(k) == 4 ? model.tubeHalf : model.chain[k]; };
         const UINT first = tableOf(l);
@@ -613,7 +627,7 @@ struct MEngine::Impl {
         list->SetPipelineState(p.state.Get());
         list->SetComputeRootDescriptorTable(0, gpu(first));
         list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
-        list->Dispatch(x, rowsOf(l), 1);
+        list->Dispatch(x, y, 1);
         if (l + 1 == MLayers) {
             D3D12_RESOURCE_BARRIER uav{}; uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             barriers.push_back(uav);
@@ -1103,7 +1117,7 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
         }
     }
     mark(2);
-    if (m.enc0LX) e.dispatch(list, m.enc0LX, base + Impl::Enc0LXSlot + 21 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
+    if (m.enc0LX) e.dispatch(list, m.enc0LX, base + Impl::Enc0LXSlot + 21 * i, (e.gw + e.enc0.shift[0] + 7) / 8, (e.gh + e.enc0.shift[1] + 7) / 8);
     else if (e.front) {}      // (the first layer's)
     else if (m.lanes64) e.dispatch(list, m.enc0, base + Impl::Enc0Slot + 14 * i, (e.gw + 9) / 8, (e.gh + 9) / 8);
     else {
@@ -1114,9 +1128,8 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     }
     mark(3);
     for (unsigned l = 0; l < MLayers; ++l) {
-        const uint32_t w = e.gw / 2 / MScale[l], h = e.gh / 2 / MScale[l];
-        const uint32_t gx = (w + (MShift[l] ^ ((e.frame & 1u) * 2u)) + 7) / 8, gy = (h + MShift[l] + 7) / 8;
-        if (e.flags) { e.dispatchChain(list, l, gx, base + Impl::FrontSlot + UINT(FrontB.size()) * i, Impl::BackBase + UINT(BackB.size()) * i); continue; }
+        const auto [gx, gy] = e.blocksOf(l);
+        if (e.flags) { e.dispatchChain(list, l, gx, gy, base + Impl::FrontSlot + UINT(FrontB.size()) * i, Impl::BackBase + UINT(BackB.size()) * i); continue; }
         const bool w2 = m.tubeW2.state && MScale[l] == 4 && gx * gy >= m.tubeW2Groups;
         e.dispatch(list, w2 ? m.tubeW2 : m.network[l], Impl::LayerBase + 7 * l, gx, gy);
     }

@@ -168,6 +168,11 @@ builds by turns in one process, and the mean of the differences between neighbou
 - **Four weight tiles a load** in the 64-lane stages with 32, 64 and 96 channels (`rr2_x.hlsl`, `rr2_w.hlsl`): `compile_rr_dxil.py` weaves the tiles
   (`woven`), as M's runtime does ([windows-m-tuning.md](windows-m-tuning.md)).
 - **Short loops in fewer turns:** both heads of the 32-channel stages without a loop, two heads and two branches a turn in the decoders.
+- **Windows that nobody reads** (`windowsOf` in `runtime_rr2_d3d12.inc`): the grid is padded to a multiple of 32 render pixels, and the decoders'
+  windows that lie wholly in the padding are not launched any more, as for M. Every window of the encoders has a token that one of the picture's
+  windows reads. `tests/test_rr_windows.py` tries for every kind of size that what runs waits for and reads only what runs. 1485x835 ->
+  2560x1440: 2.913 -> 2.884 ms (-1.4%); counted in windows, 0.3% of the time at 1706x960, 0.6% at 1280x720, 0.1% at 1920x1080 and nothing where
+  both sides are a multiple of 32.
 
 Tried without gain (% of the pass): the same in encoder 1 (+0.9) and encoder 2 (+0.2 to +2.1); encoder 0's branches without a loop (+1.6); fewer
 registers for more waves (encoder 0 with six +3.4, decoder 0 with seven +2.0); decoder 0's output matrix asked for earlier (+0.4 to +1.2).

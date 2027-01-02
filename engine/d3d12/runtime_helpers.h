@@ -148,6 +148,12 @@ enum class Kind
     RwStruct,
     RwRaw
 };
+// How many of a layer's tokens, from the first one on, its first [blocks] blocks of eight read along an axis. The blocks begin [shift] tokens
+// before the first one, and what lies there is the mirror image of the tokens behind it. (It may be more than there are)
+uint32_t tokensRead(uint32_t blocks, uint32_t shift)
+{
+    return std::max(8 * blocks - shift, shift + 1);
+}
 // one that only reads: an SRV, and its state
 bool reads(Kind k)
 {
