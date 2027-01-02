@@ -61,6 +61,7 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u6);
 #define FLOW_WORD(i) layerConstants.flow[(i) / 4u][(i) % 4u]
 #define FLOW_W pW
 #define FLOW_H pH
+#define FLOW_PIECES
 #include "flow.hlsli"
 #endif
 
@@ -117,6 +118,9 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID)
 #endif
     const uint mt = WaveReadLaneFirst(lid.x >> 5), lane = lid.x & 31u, row = lane & 15u, hf = lane >> 4, tok = 16u * mt + row;
     const uint laneBias = hf * 16u + UNKNOWN_ZERO(wgid), laneTile = row * 32u + laneBias;
+#if K_CHAIN
+    wgid.xy += flowFrom;
+#endif
     const int X0 = 8 * int(wgid.x) - pSx, Y0 = 8 * int(wgid.y) - pSy, ty = Y0 + int(tok >> 3), tx = X0 + int(tok & 7u);
     // the window lies in the picture: no token is mirrored or left out
     const bool whole = X0 >= 0 && Y0 >= 0 && X0 + 8 <= pW && Y0 + 8 <= pH;

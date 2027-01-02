@@ -22,6 +22,7 @@ ConstantBuffer<LayerConstants> layerConstants : register(b0);
 #define FLOW_WORD(i) layerConstants.flow[(i) / 4u][(i) % 4u]
 #define FLOW_W pW
 #define FLOW_H pH
+#define FLOW_PIECES
 // (layer_k_fast.hlsli has the reasons for these forms)
 #define UNKNOWN_ZERO(group) uint(int((group).x) >> 16)
 #define MAD24(mask, factor, shift, c) ((lane & (mask)) * ((uint(factor) << (shift)) & 0xffffffu) + (c))

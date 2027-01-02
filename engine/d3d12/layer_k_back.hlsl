@@ -35,6 +35,9 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
     const uint lowX = col & 3u, lowY = col >> 2;        // the lane's token below
     own16 = 32u * col + 2u * cb; own32 = 64u * col + 2u * cb; own128 = 256u * col + 2u * cb; ownRow = 2u * cb;
     ownToken = 2048u * lowY + 256u * lowX + 2u * cb;
+#if K_CHAIN
+    group.xy += flowFrom;
+#endif
     const int X0 = 8 * int(group.x) - pSx, Y0 = 8 * int(group.y) - pSy;
     const bool whole = X0 >= 0 && Y0 >= 0 && X0 + 8 <= pW && Y0 + 8 <= pH;      // the window lies in the picture (the same on every lane)
 #define TX(q) (X0 + int(2u * lowX + ((q) & 1u)))

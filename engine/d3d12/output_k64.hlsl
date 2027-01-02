@@ -490,7 +490,8 @@ void blend(float4 Hq, float3 hc, float4 lum, float3 now, float4 bl, float alphaC
 // The motion's table stays an SRV as well. Its bits for eight blocks side by side share a line of that cache, but when a window of the last layer has
 // ended, so have all of the first layer's, which write the table, within 62 blocks to either side (test_k_exact_set.py)
 #define FLOW_SPINS (1u << 18)
-cbuffer Flow : register(b0) { uint lastFlags, lastColumns, frame; };     // the last layer's first flag (0: no waiting), its window columns; the frame, never 0
+// the last layer's first flag (0: no waiting), its window columns; the frame, never 0; the dispatch's first group, x | y << 16 (k_frame.h, kTwoParts)
+cbuffer Flow : register(b0) { uint lastFlags, lastColumns, frame, firstGroup; };
 uint flagAt(uint2 group) { return 4u * (lastFlags + ((group.y + 1u) >> 1) * lastColumns + ((group.x + 1u) >> 1)); }
 void waitForTokens(uint2 group, uint seen)
 {
@@ -514,6 +515,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
     lanes(group.xy);
 #if K_CHAIN
+    group.xy += uint2(firstGroup & 0xffffu, firstGroup >> 16);
     const uint seen = seen_b.Load(flagAt(group.xy));
 #endif
     p = p_buf.Load<Params>(0);

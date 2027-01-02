@@ -117,6 +117,15 @@ struct ExposureParams { int32_t origin[2], size[2]; float invCount, scale, key; 
                         float gameScale = 1, invPre = 1; }; // the last two: preset K, shader revision 2
 // The windows of each layer (x, y group counts) that the frame's results depend on (trim), or all of them.
 std::array<std::array<uint32_t, 2>, KLayers> kLayerGroups(const Shape& shape, bool trim);
+// A frame of a network without barriers (d3d12/flow.hlsli) in two parts. The middle layers have so few windows that a large GPU is mostly idle
+// while the whole picture goes through them. So some columns of the deepest layer's windows, with all that they depend on, go ahead of the
+// rest, and the outer layers of one part run beside the middle layers of the other. A piece is a rectangle of a layer's windows (KLayers: of the
+// output stage's groups of 16 x 16 pixels) for one of the layer's dispatches, its phase. The pieces come in the order of their launch, which is
+// part of their correctness: a window waits for others, and those must run already, so each piece follows all that its windows wait for.
+struct KPiece { uint32_t layer, phase, x, y, width, height; };
+std::vector<KPiece> kTwoParts(const Shape& shape, const std::array<std::array<uint32_t, 2>, KLayers>& groups);
+// The output sizes at which this takes less time than the whole picture at once, on a GPU with this many lanes
+bool kTwoPartsPay(const Shape& shape, uint32_t lanes);
 // Diagnostics: D4R_ENGINE_K_LAYERS=n records only the first n layers (default: all), so a backend's activations
 // after layer n - 1 can be read back (the head buffer for odd n, the token buffer for even n; 0: the input tokens).
 unsigned kRecordedLayers();

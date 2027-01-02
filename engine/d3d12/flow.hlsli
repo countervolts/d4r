@@ -6,6 +6,7 @@
 // plain load in a loop without stores may be moved out of the loop.
 // The includer defines FLOW_WORD(i), the eight words below, FLOW_W and FLOW_H, this layer's tokens, and FLOW_FLAGS, a
 // globallycoherent RWByteAddressBuffer; for a layer in several dispatches also FLOW_PARTS, the first flag of its groups.
+// With FLOW_PIECES a dispatch may have only some of the layer's windows (k_frame.h, kTwoParts): flowFrom is its first one.
 #define FLOW_IN FLOW_WORD(0)          // the first flag of the layer waited for, 0: none
 #define FLOW_OUT FLOW_WORD(1)         // the first flag of this layer, 0: none
 #define FLOW_GX FLOW_WORD(2)          // the window columns and rows of the layer waited for
@@ -19,6 +20,9 @@
 #endif
 #ifndef FLOW_SPINS
 #define FLOW_SPINS (1u << 18)
+#endif
+#ifdef FLOW_PIECES
+cbuffer FlowPiece : register(b1) { uint2 flowFrom; };
 #endif
 int2 flowRange(int c0, int count, int shift, int size, uint mode, uint block)
 {

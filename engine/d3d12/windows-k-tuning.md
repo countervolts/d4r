@@ -133,7 +133,7 @@ GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by tur
 - **A pixel's motion chosen once:** both stages looked for the nearest diagonal depth neighbour of every pixel. The input stage now leaves its choice for
   the output stage, which reads no depth any more: a bit for every 2 x 2 pixels, and 2 bytes where one of them takes a neighbour's motion
   (`nearest_k.hlsli`). Where the two stages' roundings could lead to another texel, the input stage chooses again from the output stage's. This rare
-  path stands at the shader's end: in the middle its mere code (2 KB) cost 3 to 6 us, although it hardly ever runs. The package's marker is D4RCBV10: an
+  path stands at the shader's end: in the middle its mere code (2 KB) cost 3 to 6 us, although it hardly ever runs. The package's marker is D4RCBV11: an
   older DLL refuses such a package, this one still runs the older ones. More gain at small ratios (2560x1440 -> 2560x1440 0.922 -> 0.904, -> 4K 1.683 -> 1.662).
 - **The output stage moves much memory:** 182 MB a frame at 1706x960 -> 2560x1440 before the card's own compression, 262 us at the bus's theoretical 696
   GB/s, 272 measured.
@@ -238,6 +238,30 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   | after the copy | 0.653 -> 0.650 | 0.697 -> 0.688 | 1.337 -> 1.333 | 0.792 -> 0.781 |
   | exact | 0.874 -> 0.871 | 0.888 -> 0.884 | 1.837 -> 1.836 | 0.951 -> 0.946 |
   | after the copy | 0.841 -> 0.832 | 0.860 -> 0.848 | 1.743 -> 1.741 | 0.955 -> 0.941 |
+- **The picture in two parts** (`kTwoParts` in `k_frame.cpp`, for the `fast` set at outputs of about 1440p). The middle layers, `enc2` to `dec2`, have few
+  windows. With the whole picture at once they run one after the other on a card that is mostly idle, for some 65 us of each frame. Now one side of
+  the picture goes through the network ahead of the other: the columns of `dec5`'s windows that come nearest to two fifths of it, with all that they
+  depend on. While the middle layers of one part run, the outer layers of the other fill the card. A dispatch gets its first window in two root
+  constants (`FLOW_PIECES` in `flow.hlsli`), and the windows wait for one another as before. So an order of the dispatches is right when each comes
+  behind all that its windows wait for (`test_k_two_parts.py` tries every size that is divided, and every shift), and which of the right orders is the
+  best is only a matter of time. It was searched for on the card itself, by playing frames with changed orders, 1400 a second, at two render sizes, with
+  warm caches and behind a copy: 47 dispatches, in which a middle layer starts just before the card would run out of work. Too early, its waiting
+  groups hold the registers and the shared memory that the outer layers need: with each part's middle right behind its first layers the frame is 2.6 to
+  7.9% longer. Orders of 36 to 44 dispatches made by hand with the same idea reach half to three quarters of the gain. Whether it pays depends on the
+  output alone: a smaller one has too few columns to divide and too little work to fill the card twice (1920x1080 +5.7%, 2048x1152 +3.9%, 2240x1260
+  +0.5%), a larger one hardly any idle time (3840x1600 +0.2%, 3840x2160 +0.1 to +0.5%), and in 5120x1440 two fifths are too much at once (+1.5%).
+  `kTwoPartsPay` has the sizes, and the lanes of the one card on which this was measured. `D4R_ENGINE_K_PARTS=0` launches the whole picture at once.
+  GPU ms:
+
+  | `fast` | warm caches | after the copy |
+  |---|---:|---:|
+  | 1280x720 -> 2560x1440 | 0.663 -> 0.658 | 0.665 -> 0.657 |
+  | 1706x960 -> 2560x1440 | 0.676 -> 0.667 | 0.696 -> 0.678 |
+  | 2560x1440 -> 2560x1440 | 0.754 -> 0.737 | 0.785 -> 0.767 |
+  | 1706x1067 -> 2560x1600 | 0.740 -> 0.732 | 0.762 -> 0.743 |
+  | 1706x720 -> 2560x1080 | 0.534 -> 0.531 | 0.554 -> 0.545 |
+  | 2293x960 -> 3440x1440 | 0.894 -> 0.890 | 0.912 -> 0.892 |
+  | 2560x720 -> 3840x1080 | 0.767 -> 0.756 | 0.787 -> 0.760 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
@@ -253,7 +277,8 @@ the output stage's priority given up earlier, behind the first requests or behin
 1440p, -0.3 to -0.7% at 4K) or in two (0 to +0.4%), `enc3` and `dec3` in two (+0.2 to +1.7%), because a compute unit has only one or two of their windows;
 the last layer and the output stage in two to four parts with D3D12's split barriers, which this driver treats as whole ones (+0.4 to +1.7%); no barrier
 between the exposure and the first layer (0 to -0.3%, with the wrong exposure); the middle layers' shader code fetched ahead by groups that run through
-it without work (-0.5 to -0.8% at 1440p, 0 at 4K).
+it without work (-0.5 to -0.8% at 1440p, 0 at 4K); a raised priority for the whole life of the middle layers' waves (-0.2 to +0.8%);
+the exact set's picture in two parts (+1.0 to +1.5% in the `fast` set's order, +0.1 to +0.2% after a short search for one of its own).
 
 ## Two faults of the compilers (2027-01-02)
 
@@ -430,14 +455,16 @@ preserving its logical matrix. Biases, gains, attention tables, embedding,
 patch merge/expand and head matrices retain their layout. Tensor offsets and
 payload size are unchanged.
 
-`d3d12_layer_cbv.bin` contains `D4RCBV` and the revision of the shaders' bindings:
-02 selects root CBVs and the tiled weight file, and 10 is RDNA 4's, whose input
-stage tells the output stage the texels of the motion (`nearest_k.hlsli`). The
-runtime validates the weight header and exact size. Old runtimes reject a newer
-revision rather than combining the new shaders with canonical weights or other
-bindings. The current runtime still reads legacy `D4RCBV01` packages
-(CBVs/canonical weights) and packages without a marker (structured parameters).
-Those compatibility contracts do not expose compiler profiles.
+`d3d12_layer_cbv.bin` contains `D4RCBV` and the revision of the shaders'
+bindings: 02 selects root CBVs and the tiled weight file, and 11 is RDNA 4's,
+whose input stage tells the output stage the texels of the motion
+(`nearest_k.hlsli`), and whose fast layers can begin a dispatch at any window
+(`flow.hlsli`). The runtime validates the weight header and exact size. Old
+runtimes reject a newer revision rather than combining the new shaders with
+canonical weights or other bindings. The current runtime still reads legacy
+`D4RCBV01` packages (CBVs/canonical weights) and packages without a marker
+(structured parameters). Those compatibility contracts do not expose compiler
+profiles.
 
 The manifest records `d3d12_reconstruction` and `d3d12_weight_layout`, with
 hashes for every packaged shader and weight file.

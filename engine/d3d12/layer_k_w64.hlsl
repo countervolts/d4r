@@ -36,6 +36,9 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     lanes(group.xy);
     const uint tileAt = 32u * col + 2u * cb, vecAt = 2u * cb, none = UNKNOWN_ZERO(group);
+#if K_CHAIN
+    group.xy += flowFrom;
+#endif
     const int X0 = 8 * int(group.x) - pSx, Y0 = 8 * int(group.y) - pSy;
     const bool whole = X0 >= 0 && Y0 >= 0 && X0 + 8 <= pW && Y0 + 8 <= pH;      // the window lies in the picture (the same on every lane)
     // the lane's token of the window's slice s, sixteen tokens each

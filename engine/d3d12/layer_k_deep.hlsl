@@ -74,7 +74,10 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u7);
 #define FLOW_W pW
 #define FLOW_H pH
 #define FLOW_PARTS FLOW_WORD(8)
+#define FLOW_PIECES
 #include "flow.hlsli"
+#else
+#define flowFrom uint2(0u, 0u)
 #endif
 #if PHASE == 1
 #define SQ 36           // rows of the keys' and of the values' matrices in shared memory
@@ -183,7 +186,7 @@ groupshared uint SM[(C / 16 + C / 4) * 128];        // the tokens' tiles, then t
 void d4r_entry(uint index : SV_GroupIndex, uint3 id : SV_GroupID)
 {
 #if K_CHAIN     // (a window's groups follow one another, so that the next dispatch's first windows soon have what they wait for)
-    const uint3 group = uint3(id.x / PARTS, id.y, id.x % PARTS);
+    const uint3 group = uint3(uint2(id.x / PARTS, id.y) + flowFrom, id.x % PARTS);
 #else
     const uint3 group = id;
 #endif

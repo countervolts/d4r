@@ -122,7 +122,7 @@ struct Pipeline {
     std::vector<Binding> bindings;
     bool ags = false;     // root parameter 1: the AGS intrinsic UAV
     bool layerCbv = false;
-    UINT constants = 0;    // the last root parameter: 32-bit constants, b0 (warm_k.hlsl, output_k64.hlsl)
+    UINT constants = 0;    // the last root parameter: 32-bit constants, b0 (warm_k.hlsl, output_k64.hlsl); b1 beside a layer's buffer (flow.hlsli)
     void create(ID3D12Device* device, const std::vector<char>& dxil, std::vector<Binding> table, bool wmma, bool cbv = false, const char* name = nullptr, UINT words = 0) {
         bindings = std::move(table); ags = wmma; layerCbv = cbv; constants = words;
         std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
@@ -141,23 +141,25 @@ struct Pipeline {
                 samplers.push_back(s);
             }
         }
-        D3D12_ROOT_PARAMETER parameters[3]{};
+        D3D12_ROOT_PARAMETER parameters[4]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameters[0].DescriptorTable = {UINT(ranges.size()), ranges.data()};
         parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         parameters[1].Descriptor = {0, AgsSpace};
         parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        if (constants) {
-            auto& root32 = parameters[ags ? 2 : 1];
-            root32.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            root32.Constants = {0, 0, constants}; root32.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        } else if (layerCbv) {
-            auto& cb = parameters[ags ? 2 : 1];
+        UINT count = ags ? 2 : 1;
+        if (layerCbv) {
+            auto& cb = parameters[count++];
             cb.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             cb.Descriptor = {0, 0}; cb.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
-        D3D12_ROOT_SIGNATURE_DESC desc{(ags ? 2u : 1u) + (layerCbv || constants ? 1u : 0u), parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        if (constants) {
+            auto& root32 = parameters[count++];
+            root32.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            root32.Constants = {layerCbv ? 1u : 0u, 0, constants}; root32.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        }
+        D3D12_ROOT_SIGNATURE_DESC desc{count, parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
             throw std::runtime_error(std::string("root signature: ") + (error ? static_cast<const char*>(error->GetBufferPointer()) : "?"));
@@ -268,6 +270,8 @@ struct Model::Impl {
     // <layer>_chain.dxil: the layer without a barrier to its neighbours that have one too (layer_k_t.hlsl K_CHAIN)
     std::array<Pipeline, KLayers> chain;
     bool outputWaits = false;       // the same for the output stage (output_k*_chain.dxil), layer KLayers here
+    bool pieces = false;            // a dispatch of any layer can have some of its windows (kTwoParts)
+    uint32_t lanes = 0;             // the GPU's
     bool links(unsigned i) const { return i == KLayers ? outputWaits : chain[i].state || split[i].chains; }
     bool chained(unsigned i) const { return i > 0 && i <= KLayers && links(i) && links(i - 1); }  // no barrier before layer i
     bool chains(unsigned i) const { return split[i].chains || chained(i) || chained(i + 1); }     // runs its chain shaders
@@ -324,6 +328,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) ||
         !options1.WaveOps || options1.WaveLaneCountMin > 32 || options1.WaveLaneCountMax < 64)
         throw std::runtime_error("the device does not run both wave32 and wave64 compute shaders");
+    m.lanes = options1.TotalLaneCount;
     if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &options4, sizeof(options4))) || !options4.Native16BitShaderOpsSupported)
         throw std::runtime_error("the device has no native 16-bit shader operations");
     if (auto missing = missingShaders(directory); !missing.empty())
@@ -334,7 +339,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     if (m.layerCbv) {
         const auto marker = readFile(directory + "/d3d12_layer_cbv.bin");
         const unsigned revision = marker.size() == 8 && !std::memcmp(marker.data(), "D4RCBV", 6) ? unsigned(marker[6] - '0') * 10 + unsigned(marker[7] - '0') : 0;
-        if (revision < 1 || revision > 10)
+        if (revision < 1 || revision > 11)
             throw std::runtime_error("incompatible D3D12 layer constant-buffer marker");
         tiledWeights = revision >= 2;
         m.srvParamsHead = revision >= 3;
@@ -345,6 +350,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         m.hiresR16G16 = revision >= 8;
         m.compactHead = revision >= 9;
         m.nearestTexels = revision >= 10;
+        m.pieces = revision >= 11;
     }
     if (fileExists(directory + "/d3d12_history_planes.bin")) {
         const auto marker = readFile(directory + "/d3d12_history_planes.bin");
@@ -408,6 +414,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     }
     const char* chainEnv = std::getenv("D4R_ENGINE_K_CHAIN");      // 0: a barrier before every layer
     const bool mayChain = !(chainEnv && !std::strcmp(chainEnv, "0")) && m.layerCbv && m.rawLayerTokens && !m.srvLayerInputs;
+    const UINT firstWindow = m.exact ? 0 : 2;       // words of root constants: the fast set's layers (flow.hlsli FLOW_PIECES)
     // an unusable network's pipelines are not even created (only an external network runs with this model)
     for (unsigned i = 0; m.dxilNetwork && i < KLayers; ++i) {
         const std::string layer = KLayerNames[i] + set;
@@ -435,7 +442,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
                 for (unsigned p = 0; all && p < 6; ++p) {
                     if (m.split[i].z[p] == 0) continue;
                     const std::string sname = layer + "_s" + std::to_string(p) + "_chain";
-                    m.split[i].chain[p].create(device, shader(sname), table, true, true, sname.c_str());
+                    m.split[i].chain[p].create(device, shader(sname), table, true, true, sname.c_str(), firstWindow);
                 }
                 m.split[i].chains = all;
             }
@@ -454,7 +461,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
             auto table = layerBindings(true, false, i == KLayers - 1 && m.dec0TokOut, true);
             if (m.streamed[i]) table[1] = {Bind::RwRaw};
             table.push_back({Bind::RwRaw});
-            m.chain[i].create(device, shader(layer + "_chain"), std::move(table), true, true, (layer + "_chain").c_str());
+            m.chain[i].create(device, shader(layer + "_chain"), std::move(table), true, true, (layer + "_chain").c_str(), firstWindow);
         }
     }
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes, m.nearestTexels), true, m.cbvParams, "input_k");
@@ -468,7 +475,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         m.nearestTexels && fileExists(directory + "/input_k" + layer + ".dxil") && fileExists(directory + "/input_k_r24" + layer + ".dxil"))
         for (unsigned i = 0; i < 2; ++i) {
             const std::string name = (i ? "input_k" : "input_k_r24") + layer;
-            m.front[i].create(device, shader(name), frontBindings(m.streamed[0]), true, true, name.c_str());
+            m.front[i].create(device, shader(name), frontBindings(m.streamed[0]), true, true, name.c_str(), firstWindow);
         }
     unsigned linear = 0;
     if (const char* v = std::getenv("D4R_ENGINE_K_LINEAR_LIGHTING")) linear = unsigned(std::strtoul(v, nullptr, 10));
@@ -489,10 +496,12 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     m.outputWaits = m.links(KLayers - 1) && kRecordedLayers() == KLayers && m.srvParamsHead && !m.cbvParams && m.historyPlanes && m.nearestTexels &&
                     fileExists(directory + "/" + outName + "_chain.dxil") && (!hasRgb10 || fileExists(directory + "/" + outRgb10Name + "_chain.dxil"));
     for (unsigned i = 0; i < KLayers; ++i) m.hasChain = m.hasChain || m.chains(i);
+    m.pieces = m.pieces && !m.exact && m.front[0].state;
+    for (unsigned i = 1; i <= KLayers; ++i) m.pieces = m.pieces && m.chained(i);
     auto createOutput = [&](Pipeline& pipeline, std::string name) {
         if (m.outputWaits) name += "_chain";
         pipeline.create(device, shader(name), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes, m.outputWaits), true, m.cbvParams, name.c_str(),
-                        m.outputWaits ? 3 : 0);
+                        m.outputWaits ? 4 : 0);
     };
     createOutput(m.output, outName);
     if (hasRgb10) createOutput(m.outputRgb10, outRgb10Name);
@@ -662,6 +671,7 @@ struct Engine::Impl {
     bool trim = true;
     bool external = false, frontDone = false;
     bool front = false;                     // the input stage runs inside the first layer
+    bool parts = false;                     // the picture goes through the network in two parts (kTwoParts)
     // where the input stage leaves the motion's texels (nearest_k.hlsli: 34 bytes for 4 tokens) in the head's buffer: it has room for
     // the 40 values of a whole head, of which a compact one takes 16. An external network's output stage reads the depth
     UINT64 nearestAt = 0, nearestBytes = 0;
@@ -722,12 +732,12 @@ struct Engine::Impl {
         }
     }
     void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX, UINT z = 1,
-                  const std::array<UINT, 3>& words = {}) {
+                  const std::array<UINT, 4>& words = {}) {
         list->SetComputeRootSignature(p.root.Get());
         list->SetPipelineState(p.state.Get());
         list->SetComputeRootDescriptorTable(0, heap.gpuHandle(table));
         if (p.ags) list->SetComputeRootUnorderedAccessView(1, dummy->GetGPUVirtualAddress());
-        if (p.constants) list->SetComputeRoot32BitConstants(p.ags ? 2 : 1, p.constants, words.data(), 0);
+        if (p.constants) list->SetComputeRoot32BitConstants((p.ags ? 2 : 1) + (p.layerCbv ? 1 : 0), p.constants, words.data(), 0);
         if (p.layerCbv) {
             UINT64 off = cbvOffset;
             if (off == UINT64_MAX) {
@@ -920,6 +930,8 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetworkDx* extern
             e.expParams = buffer(d, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     e.front = !e.external && e.flags && e.model.front[0].state && kRecordedLayers() > 0;
+    const char* partsEnv = std::getenv("D4R_ENGINE_K_PARTS");       // 0: the whole picture at once
+    e.parts = e.front && e.model.pieces && kTwoPartsPay(shape, e.model.lanes) && !(partsEnv && !std::strcmp(partsEnv, "0"));
     e.heap.create(d, Impl::BindingBase + Impl::Blocks * Impl::BlockSlots);
     if (!e.external)     // an external network runs the layers itself: their tables would have no buffers
     for (unsigned i = 0; i < KLayers; ++i) {
@@ -1233,6 +1245,27 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     }
     const auto groups = kLayerGroups(e.shape, e.trim);
     const unsigned layers = kRecordedLayers();
+    // one of the dispatches of a layer without barriers, with a rectangle of its windows
+    auto launch = [&](unsigned i, unsigned phase, UINT x, UINT y, UINT width, UINT height) {
+        const auto& split = e.model.split[i];
+        const UINT64 params = e.model.layerParamOffset(i);
+        if (i == 0 && front)
+            e.dispatch(list, e.model.frontStage(e.input), base + Impl::InputSlot + e.previous * Impl::InputStride, width, height, params, 1, {x, y});
+        else if (split.chains)
+            e.dispatch(list, split.chain[phase], Impl::SplitChainBase + i * Impl::SplitChainSlots, width * split.z[phase], height, params, 1, {x, y});
+        else
+            e.dispatch(list, e.model.chain[i], Impl::ChainBase + (i == KLayers - 1 && e.model.dec0TokOut && e.previous ? KLayers : i) * Impl::ChainSlots,
+                       width, height, params, 1, {x, y});
+    };
+    // An output stage that waits for the last layer's windows itself needs no barrier, and the head stays writable. (A group's 4 x 4 tokens lie in
+    // one window with that layer's shift in every frame of makeKWindows; with another one a barrier comes in front, and no flag to wait for)
+    const auto& last = e.shape.layers[KLayers - 1];
+    const bool noBarrier = e.model.chained(KLayers), waits = noBarrier && last.sx == 4 && last.sy == 4;
+    auto output = [&](UINT x, UINT y, UINT width, UINT height) {
+        e.dispatch(list, e.outputStage(e.rgb10), base + Impl::OutputSlot + e.previous * Impl::OutputStride, width, height,
+                   e.model.cbvParams ? OutputOffset : UINT64_MAX, 1,
+                   {waits ? e.flagsAt[KLayers - 1] : 0, UINT(last.w + last.sx + 7) / 8, e.epoch, x | y << 16});
+    };
     // The weights of the middle layers (3 MB) are read once a frame and by few waves, which each wait for theirs: a small
     // dispatch beside enc2 fetches them into the L2 cache first
     auto warm = [&](unsigned layer) {
@@ -1246,7 +1279,16 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         if (to > from && !e.model.streamed[4]) e.dispatch(list, e.model.warm, 4 * Impl::LayerSlots, (to - from + 63) / 64, 1, UINT64_MAX, 1, {from});
         e.dispatch(list, e.model.warmStream, 3 * Impl::LayerSlots, (stream + 63) / 64, 1);
     };
-    if (e.model.srvLayerInputs) {
+    const bool parts = e.parts && front && waits;
+    if (parts) {
+        uavBarrier(list);
+        bool warmed = false;
+        for (const KPiece& p : kTwoParts(e.shape, groups)) {
+            if (p.layer == KLayers) output(p.x, p.y, p.width, p.height);
+            else launch(p.layer, p.phase, p.x, p.y, p.width, p.height);
+            if (p.layer == 2 && !warmed) { warm(2); warmed = true; }
+        }
+    } else if (e.model.srvLayerInputs) {
         for (unsigned i = 0; i < layers; ++i) {
             std::vector<D3D12_RESOURCE_BARRIER> lb;
             lb.push_back(transition(e.main[i % 2].Get(), uav, srv));
@@ -1269,24 +1311,11 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             }
             if (e.flags) { if (!e.model.chained(i)) uavBarrier(list); }     // (all of them: a chain reads and writes skips, too)
             else list->ResourceBarrier(i >= 6 ? 2u : 1u, ub);
-            if (i == 0 && front) {
-                e.dispatch(list, e.model.frontStage(e.input), base + Impl::InputSlot + e.previous * Impl::InputStride, groups[i][0], groups[i][1], e.model.layerParamOffset(i));
-                warm(i);
-                mark(4 + i);
-                continue;
-            }
-            if (e.model.chains(i) && !e.model.split[i].active) {
-                const UINT table = Impl::ChainBase + (i == KLayers - 1 && e.model.dec0TokOut && e.previous ? KLayers : i) * Impl::ChainSlots;
-                e.dispatch(list, e.model.chain[i], table, groups[i][0], groups[i][1]);
-                warm(i);
-                mark(4 + i);
-                continue;
-            }
-            if (e.model.split[i].chains) {
+            if ((i == 0 && front) || (e.model.chains(i) && !e.model.split[i].active)) {
+                launch(i, 0, 0, 0, groups[i][0], groups[i][1]);
+            } else if (e.model.split[i].chains) {
                 for (unsigned p = 0; p < 6; ++p)
-                    if (const UINT gz = e.model.split[i].z[p])
-                        e.dispatch(list, e.model.split[i].chain[p], Impl::SplitChainBase + i * Impl::SplitChainSlots, groups[i][0] * gz, groups[i][1],
-                                   e.model.layerParamOffset(i));
+                    if (e.model.split[i].z[p]) launch(i, p, 0, 0, groups[i][0], groups[i][1]);
             } else if (e.model.split[i].active) {
                 if (scratchUsed) uavBarrier(list, e.splitScratch.Get());
                 scratchUsed = true;
@@ -1311,10 +1340,6 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         auto writable = transition(e.params.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, uav);
         list->ResourceBarrier(1, &writable);
     }
-    // An output stage that waits for the last layer's windows itself needs no barrier, and the head stays writable. (A group's 4 x 4 tokens lie in
-    // one window with that layer's shift in every frame of makeKWindows; with another one a barrier comes in front, and no flag to wait for)
-    const auto& last = e.shape.layers[KLayers - 1];
-    const bool noBarrier = e.model.chained(KLayers), waits = noBarrier && last.sx == 4 && last.sy == 4;
     if (noBarrier) {
         if (!waits) uavBarrier(list);
     } else if (e.model.srvParamsHead) {
@@ -1333,9 +1358,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * Impl::OutputStride, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
                    e.model.cbvParams ? OutputOffset : UINT64_MAX);
     }
-    e.dispatch(list, e.outputStage(e.rgb10), base + Impl::OutputSlot + e.previous * Impl::OutputStride,
-               (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
-               e.model.cbvParams ? OutputOffset : UINT64_MAX, 1, {waits ? e.flagsAt[KLayers - 1] : 0, UINT(last.w + last.sx + 7) / 8, e.epoch});
+    if (!parts) output(0, 0, (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16);
     mark(4 + KLayers);
     if (!e.recordingCapture) {
         if (e.borrowedOutput) uavBarrier(list, b.output.resource);

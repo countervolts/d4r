@@ -46,7 +46,7 @@ struct ExternalNetworkDx { ID3D12Resource* tokens = nullptr; ID3D12Resource* hea
 
 // Optional timestamps around the frame's stages, as the Vulkan FrameProfiler: boundary 0 at entry, 1 after setup,
 // 2 after exposure, 3 after the input stage, 4 + i after layer i, 4 + KLayers after the output stage and
-// KTimingStages at the end.
+// KTimingStages at the end. A frame in two parts (k_frame.h, kTwoParts) has no boundaries between its layers.
 struct FrameProfiler {
     void (*mark)(ID3D12GraphicsCommandList* list, uint32_t boundary, void* user) = nullptr;
     void* user = nullptr;

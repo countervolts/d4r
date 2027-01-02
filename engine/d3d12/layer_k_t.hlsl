@@ -54,6 +54,7 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u6);
 #define FLOW_WORD(i) layerConstants.flow[(i) / 4u][(i) % 4u]
 #define FLOW_W pW
 #define FLOW_H pH
+#define FLOW_PIECES
 #include "flow.hlsli"
 #endif
 
@@ -223,6 +224,9 @@ void d4r_entry(uint3 lid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
 #endif
     const uint row = lane & 15u, hf = lane >> 4;
     const uint ch0 = hf * 8u;
+#if K_CHAIN
+    wgid.xy += flowFrom;
+#endif
     const int X0 = 8 * int(wgid.x) - pSx, Y0 = 8 * int(wgid.y) - pSy;
 #if K_CHAIN
     flowWait(lid.x, X0, Y0);

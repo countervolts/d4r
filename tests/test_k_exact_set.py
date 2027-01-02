@@ -378,7 +378,7 @@ class WaitingOutputTests(unittest.TestCase):
 
     def test_the_window_columns_are_the_layer_s_own(self):
         self.assertIn('f[6] = uint32_t(to.w + to.sx + 7) / 8;', RUNTIME)
-        self.assertIn('{waits ? e.flagsAt[KLayers - 1] : 0, UINT(last.w + last.sx + 7) / 8, e.epoch}', RUNTIME)
+        self.assertIn('{waits ? e.flagsAt[KLayers - 1] : 0, UINT(last.w + last.sx + 7) / 8, e.epoch, x | y << 16}', RUNTIME)
         self.assertIn('waits = noBarrier && last.sx == 4 && last.sy == 4;', RUNTIME)
 
     def test_what_the_network_still_writes_is_coherent(self):
