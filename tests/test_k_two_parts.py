@@ -112,7 +112,8 @@ class TwoPartTests(unittest.TestCase):
             self.assertEqual(len(re.findall(r'\+=? flowFrom', text)), 1, name)
         # the package says so, and the runtime asks
         marker = re.search(r"b'D4RCBV(\d+)' if wide", (ENGINE / 'compile_k.py').read_text(encoding='utf-8')).group(1)
-        self.assertIn(f'm.pieces = revision >= {marker};', RUNTIME)
+        self.assertIn('m.pieces = revision >= 11;', RUNTIME)
+        self.assertGreaterEqual(int(marker), 11)
         self.assertIn('m.pieces = m.pieces && !m.exact && m.front[0].state;', RUNTIME)
 
     def test_the_first_window_is_a_root_constant_beside_the_layer_s_buffer(self):

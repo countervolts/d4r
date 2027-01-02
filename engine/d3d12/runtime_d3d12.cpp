@@ -250,6 +250,7 @@ struct Heap {
 struct Model::Impl {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Resource> weights, lut, upload;
+    UINT64 tablesAt = 0;        // where the tables that output_k reads begin in lut: behind the model's own, which output_k*_h40 reads, those of kPreparedTables
     // the network with every rounding of NVIDIA's kernels (<layer>_x64*.dxil, compile_k.py exact_layers) instead of the fast one
     bool exact = false;
     bool fast = false; // [DLSS] Speed = fast, where the package has both sets
@@ -339,7 +340,7 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     if (m.layerCbv) {
         const auto marker = readFile(directory + "/d3d12_layer_cbv.bin");
         const unsigned revision = marker.size() == 8 && !std::memcmp(marker.data(), "D4RCBV", 6) ? unsigned(marker[6] - '0') * 10 + unsigned(marker[7] - '0') : 0;
-        if (revision < 1 || revision > 11)
+        if (revision < 1 || revision > 12)
             throw std::runtime_error("incompatible D3D12 layer constant-buffer marker");
         tiledWeights = revision >= 2;
         m.srvParamsHead = revision >= 3;
@@ -351,6 +352,11 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         m.compactHead = revision >= 9;
         m.nearestTexels = revision >= 10;
         m.pieces = revision >= 11;
+        if (revision >= 12) {
+            const auto prepared = kPreparedTables(m.data.lut);
+            m.tablesAt = m.data.lut.size();
+            m.data.lut.insert(m.data.lut.end(), prepared.begin(), prepared.end());
+        }
     }
     if (fileExists(directory + "/d3d12_history_planes.bin")) {
         const auto marker = readFile(directory + "/d3d12_history_planes.bin");
@@ -837,7 +843,7 @@ void Engine::Impl::writeBindings(Bindings& b) {
         imageView(heap.cpuHandle(so + 8), dest.feature.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         imageView(heap.cpuHandle(so + 9), out, outFormat);
         bufferView(so + 10, external ? externalHead : main[1].Get(), ou[10]);
-        bufferView(so + 11, model.lut.Get(), ou[11]);
+        bufferView(so + 11, model.lut.Get(), ou[11], external ? 0 : model.tablesAt);
         if (model.historyPlanes) {
             textureView(so + 12, h.cg.Get(), DXGI_FORMAT_R16_FLOAT);
             textureView(so + 13, h.alpha.Get(), DXGI_FORMAT_R16_FLOAT);

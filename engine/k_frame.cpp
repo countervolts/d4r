@@ -323,6 +323,34 @@ uint32_t kReconstructionTable(uint32_t outputWidth, uint32_t outputHeight, uint3
     const double even = 2.0 * std::floor(position * 0.5 + 0.5);         // nearest even table; a tie takes the upper
     return uint32_t(std::clamp(even, 0.0, 14.0));
 }
+std::vector<char> kPreparedTables(const std::vector<char>& tables) {
+    const auto value = [](uint16_t h) {
+        const double v = h & 0x7C00 ? std::ldexp(1024.0 + (h & 1023), (h >> 10 & 31) - 25) : std::ldexp(double(h & 1023), -24);
+        return h & 0x8000 ? -v : v;
+    };
+    const auto nearest = [](double v) {             // (below 65504)
+        const int e = v == 0 ? -14 : std::max(std::ilogb(v), -14);
+        return uint16_t((std::signbit(v) ? 0x8000 : 0) | (((e + 14) << 10) + int(std::nearbyint(std::ldexp(std::abs(v), 10 - e)))));
+    };
+    std::vector<char> out(tables.size());
+    for (size_t at = 0; at + 16 <= tables.size(); at += 16) {
+        uint16_t h[8]; std::memcpy(h, tables.data() + at, 16);
+        const double e0 = value(h[0]), e1 = value(h[1]), e2 = value(h[2]), lean = -0.5 * e2 / e1;
+        bool usual = e0 < 0 && e1 < 0 && e2 * e2 < 4 * e0 * e1 && std::abs(lean) < 1024 && h[4] < 2 && !(h[5] & 0x8000);
+        for (uint16_t v : h) usual = usual && (v & 0x7C00) != 0x7C00;
+        if (!usual) throw std::runtime_error("unexpected values in the K reconstruction tables");
+        // A tap further than `clear` from its row's peak has an exponent below -24.25, which is below -24 after all of the shader's
+        // roundings: the weight, cut to binary16, is 0. The row's third tap is a texel or more from the peak at the pixel's centre, and a
+        // sub-pixel lies up to a quarter of an output pixel away from that on either axis (0.02: the roundings of the positions). -80: a
+        // reach of up to 0.45, so that the third tap is never a sub-pixel's strongest one either
+        const double ratio = std::max(0.5 + (double(at / KTableBytes) - 1) * 3 / 28, 1.0);      // the table's least (kReconstructionTable)
+        const double reach = 0.25 / ratio + 0.02, clear = 1 - reach * (1 + std::abs(lean));
+        const bool two = clear > 0 && std::min(-e1, 80.0) * clear * clear > 24.25;
+        const uint16_t to[8] = {h[1], h[0], h[2], h[3], uint16_t(16 * h[4]), uint16_t(h[5] | (two ? 0 : 0x8000)), h[6], nearest(lean)};
+        std::memcpy(out.data() + at, to, 16);
+    }
+    return out;
+}
 FrameParams makeKFrameParams(const Shape& shape, const FrameSettings& settings) {
     if (!settings.renderWidth || !settings.renderHeight || settings.renderWidth > shape.outputWidth || settings.renderHeight > shape.outputHeight)
         throw std::runtime_error("render dimensions must be positive and no larger than the output");

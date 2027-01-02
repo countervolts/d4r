@@ -129,11 +129,12 @@ GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by tur
 | exact | 0.905 -> 0.903 | 0.939 -> 0.937 | 1.896 -> 1.889 |
 
 - **Two taps a row:** the filter of the current picture has rows of three. Where in a whole wave no kernel gives a row's farthest tap a weight
-  above zero (binary16, cut), a path of its own takes only the two on either side of the row's peak.
+  above zero (binary16, cut), a path of its own takes only the two on either side of the row's peak. Since then the runtime works out beforehand for
+  which kernels that holds (`kPreparedTables`, see below).
 - **A pixel's motion chosen once:** both stages looked for the nearest diagonal depth neighbour of every pixel. The input stage now leaves its choice for
   the output stage, which reads no depth any more: a bit for every 2 x 2 pixels, and 2 bytes where one of them takes a neighbour's motion
   (`nearest_k.hlsli`). Where the two stages' roundings could lead to another texel, the input stage chooses again from the output stage's. This rare
-  path stands at the shader's end: in the middle its mere code (2 KB) cost 3 to 6 us, although it hardly ever runs. The package's marker is D4RCBV11: an
+  path stands at the shader's end: in the middle its mere code (2 KB) cost 3 to 6 us, although it hardly ever runs. The package's marker is D4RCBV12: an
   older DLL refuses such a package, this one still runs the older ones. More gain at small ratios (2560x1440 -> 2560x1440 0.922 -> 0.904, -> 4K 1.683 -> 1.662).
 - **The output stage moves much memory:** 182 MB a frame at 1706x960 -> 2560x1440 before the card's own compression, 262 us at the bus's theoretical 696
   GB/s, 272 measured.
@@ -275,6 +276,22 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   | 1706x960 -> 2560x1440 | 0.887 -> 0.883 | 0.856 -> 0.851 |
   | 1920x1080 -> 3840x2160 | 1.847 -> 1.845 | 1.748 -> 1.745 |
   | 2560x1440 -> 2560x1440 | 0.943 -> 0.938 | 0.941 -> 0.938 |
+- **A ninth fewer instructions in the output stage.** Most of its waves now need 927 cycles instead of 1047, in 54 registers. The runtime prepares the
+  reconstruction tables (`kPreparedTables` in `k_frame.cpp`), and what every pixel worked out of its entry comes with it: how far a row's peak moves from
+  the row before, by how many bits the words turn, and, as a sign, whether a row needs its third tap at any of the ratios that the table is for. That bit
+  takes two taps from no more than 0.8% of the waves which had them (`test_k_tables.py` tries kernels of every shape at the worst places). A place in the
+  tile is worked out in the last places of 2^23, where the sum is an address in bytes without a conversion. Texels are held to the picture only in
+  groups at its edge. And the end of the stage stands there twice, for the usual wave and for the others, so that no value is copied where ways join.
+  The other ways (a bright history, the picture's edge, a texel beyond binary16) follow NVIDIA's steps one by one. This corrects two of the steps above,
+  the two taps a row and the earlier requests. Since those a 32-bit float colour texture with more in it than binary16 holds (in LDR a luma of 65520 or
+  more, in HDR one of about 4e37) gave another picture than before. GPU ms:
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K | 2560x1440 -> 1440p |
+  |---|---:|---:|---:|---:|
+  | `fast` | 0.653 -> 0.642 | 0.666 -> 0.656 | 1.381 -> 1.353 | 0.737 -> 0.728 |
+  | after the copy | 0.650 -> 0.644 | 0.681 -> 0.673 | 1.336 -> 1.324 | 0.766 -> 0.762 |
+  | exact | 0.870 -> 0.859 | 0.883 -> 0.871 | 1.845 -> 1.819 | 0.937 -> 0.927 |
+  | after the copy | 0.827 -> 0.826 | 0.848 -> 0.847 | 1.746 -> 1.727 | 0.937 -> 0.936 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
@@ -282,7 +299,9 @@ a copy that takes 80.5 as it is); a branch around the third tap in every row; th
 pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bookkeeping by the wave (99% of the waves need it); more heads or
 branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame); `enc3` and `dec3` of the `fast` set in several dispatches too
 (-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K); `enc2` and `dec2` of the exact one (+1.1 to +1.6%); in the output stage the luma history stored in whole
-blocks of 8 x 8 texels, which the card compresses by (+0.1 to +0.3%), and a way of its own for waves whose kernels take one texel alone (nothing); the last
+blocks of 8 x 8 texels, which the card compresses by (+0.1 to +0.3%), a way of its own for waves whose kernels take one texel alone (nothing), another for
+waves whose history lies right on its texels (ten recorded clips have no such wave), and the two taps next to a row's own centre instead of its peak (they
+would do in 26 to 54% of the waves, those next to the peak in 64 to 98%); the last
 layer and the output stage by turns, band by band (0 to +3%); the input stage and the first layer by turns (-0.5 to -1.0% at best, less than the merge);
 the output stage's priority given up earlier, behind the first requests or behind the histories' (0 to +0.4%), and six groups a compute unit with it (-0.4 to
 +0.7%); the same priority in the `fast` set's middle layers, held to four different places (0 to +0.5%); their queues of weights twice as deep (+0.1 to
@@ -469,10 +488,12 @@ patch merge/expand and head matrices retain their layout. Tensor offsets and
 payload size are unchanged.
 
 `d3d12_layer_cbv.bin` contains `D4RCBV` and the revision of the shaders'
-bindings: 02 selects root CBVs and the tiled weight file, and 11 is RDNA 4's,
+bindings: 02 selects root CBVs and the tiled weight file, and 12 is RDNA 4's,
 whose input stage tells the output stage the texels of the motion
-(`nearest_k.hlsli`), and whose fast layers can begin a dispatch at any window
-(`flow.hlsli`). The runtime validates the weight header and exact size. Old
+(`nearest_k.hlsli`), whose fast layers can begin a dispatch at any window
+(`flow.hlsli`), and whose output stage reads the reconstruction tables in the
+form that the runtime gives them (`kPreparedTables` in `k_frame.h`; `lut.bin`
+stays canonical). The runtime validates the weight header and exact size. Old
 runtimes reject a newer revision rather than combining the new shaders with
 canonical weights or other bindings. The current runtime still reads legacy
 `D4RCBV01` packages (CBVs/canonical weights) and packages without a marker

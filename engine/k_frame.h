@@ -126,6 +126,12 @@ struct KPiece { uint32_t layer, phase, x, y, width, height; };
 std::vector<KPiece> kTwoParts(const Shape& shape, const std::array<std::array<uint32_t, 2>, KLayers>& groups);
 // The output sizes at which this takes less time than the whole picture at once, on a GPU with this many lanes
 bool kTwoPartsPay(const Shape& shape, uint32_t lanes);
+// The model's tables as d3d12/output_k64.hlsl reads them: with what it would otherwise work out of an entry for each pixel. A table holds 2048
+// entries of eight halves. The model's are {e0, e1, e2, slope, across, e5, e6, 0}: a tap's exponent e0 A^2 + e1 B^2 + e2 A B at the distances A
+// across the rows of taps and B along them, a row's shift against the one before it, whether the rows lie along y, and the confidence's slope and
+// offset. Here they are {e1, e0, e2, slope, 16 across, e5, e6, lean}: a row's exponents peak at lean A, and e5 is negative where a row of taps
+// needs all three of them at some upscaling ratio of the table (kReconstructionTable). Throws for tables with which that stage cannot work.
+std::vector<char> kPreparedTables(const std::vector<char>& tables);
 // Diagnostics: D4R_ENGINE_K_LAYERS=n records only the first n layers (default: all), so a backend's activations
 // after layer n - 1 can be read back (the head buffer for odd n, the token buffer for even n; 0: the input tokens).
 unsigned kRecordedLayers();

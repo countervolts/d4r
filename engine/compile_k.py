@@ -1027,8 +1027,9 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     source = (output / 'weights.bin').read_bytes()
     packed_weights.write_bytes(b'D4RWTB01' + (fold_ends(index, source, gelu=0.5) if lean else
                                               d3d12_weight_tiles(index, source, llpc=not vkd3d, wvo_scaled=wvo_scaled and transposed)))
-    # (11: input_k64.hlsl tells output_k64.hlsl the texels of the motion, and a dispatch of a fast layer can begin at any window)
-    marker.write_bytes(b'D4RCBV02' if vkd3d else b'D4RCBV11' if wide else b'D4RCBV09' if use_compact_head else b'D4RCBV08' if use_r16g16 else b'D4RCBV07')
+    # (12: input_k64.hlsl tells output_k64.hlsl the texels of the motion, a dispatch of a fast layer can begin at any window, and output_k64.hlsl
+    # reads the reconstruction tables as k_frame.h's kPreparedTables makes them)
+    marker.write_bytes(b'D4RCBV02' if vkd3d else b'D4RCBV12' if wide else b'D4RCBV09' if use_compact_head else b'D4RCBV08' if use_r16g16 else b'D4RCBV07')
 # layer_dot2_split.comp: the deep layers as up to seven dispatches over many small workgroups (the runtime takes
 # <layer>_dot2_s<k>.spv and <layer>_dot2_split.bin, each phase's z group count, 0 for none). For the same build
 # defines it follows layer_dot2.comp's arithmetic and sum order; the RDNA2 K dot2 package as a whole is not
