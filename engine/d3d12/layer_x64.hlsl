@@ -30,6 +30,23 @@
 #define HEAD_STEPS 1
 #endif
 #endif
+// The heads, by turns. All of them in one turn are no loop: at a loop's ends the driver copies the running sums, and its last turn asks for the
+// weights of a next one. ONE_MORE: another head follows this one, as far as the code shows
+#if NH == HEAD_STEPS
+#define HEADS FOR(headStep, HEAD_STEPS)
+#define ONE_MORE (headStep + 1u < HEAD_STEPS)
+#else
+#define HEADS ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS)
+#define ONE_MORE true
+#endif
+// The same for the MLP's chunks
+#if C / 8 == MLP_STEPS
+#define CHUNKS FOR(step, MLP_STEPS)
+#define ONE_MORE_CHUNK (step + 1u < MLP_STEPS)
+#else
+#define CHUNKS ROLLED(c, C / 8 / MLP_STEPS) FOR(step, MLP_STEPS)
+#define ONE_MORE_CHUNK true
+#endif
 #ifndef BLOCK_H
 #define BLOCK_H 8            // rows of tokens in a wave's block: 8 (four windows), or 4 (two) for twice as many waves of half the length
 #endif
@@ -334,7 +351,7 @@ void main(uint3 group : SV_GroupID)
         float4 pos;
         uint rw = RW4, rb = 64u * tk + 4u * cb;
         FOR(g0, NT / 2u) wq[g0] = FOUR(rw, HB, g0);
-        ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS)
+        HEADS
         {
             uint Q[WN][2], o[WN][2];
             uint2 V[WN][2];
@@ -390,7 +407,7 @@ void main(uint3 group : SV_GroupID)
             {
                 FOR(w6, WN) RES[w6][n] = mma(WORD(wo, 2u * n), o[w6][0], r16(RES[w6][n]));
                 FOR(w7, WN) RES[w7][n] = mma(WORD(wo, 2u * n + 1u), o[w7][1], RES[w7][n]);
-                if ((n & 1u) != 0u) { wq[n >> 1] = FOUR(rw, HB, n >> 1); HOLD(keep ^= wq[n >> 1].x;) }
+                if (ONE_MORE && (n & 1u) != 0u) { wq[n >> 1] = FOUR(rw, HB, n >> 1); HOLD(keep ^= wq[n >> 1].x;) }
             }
         }
     }
@@ -406,7 +423,7 @@ void main(uint3 group : SV_GroupID)
 #define ASK_B(at) FOR(i, 2) b32[i] = vecAt(at, MB16 + 16u * i);
         ASK_B(rb)
         FOR(g0, NT / 2u) w1[g0] = FOUR(rw, MB, g0);
-        ROLLED(c, C / 8 / MLP_STEPS) FOR(step, MLP_STEPS)
+        CHUNKS
         {
             uint g[WN][2];
             FOR(m, 2)
@@ -427,13 +444,12 @@ void main(uint3 group : SV_GroupID)
                 HOLD(FOR(i, NT / 2u) if (HALF(i) == m) keep ^= w2[i].x;)
             }
             rw += CS; rb += 2048u;
-            ASK_B(rb)
-            HOLD(FOR(i, 2) keep ^= asuint(b32[i].x);)
+            if (ONE_MORE_CHUNK) { ASK_B(rb) HOLD(FOR(i, 2) keep ^= asuint(b32[i].x);) }
             FOR(n, NT)
             {
                 FOR(w5, WN) RES[w5][n] = mma(WORD(w2, 2u * n), g[w5][0], r16(RES[w5][n]));
                 FOR(w6, WN) RES[w6][n] = mma(WORD(w2, 2u * n + 1u), g[w6][1], RES[w6][n]);
-                if ((n & 1u) != 0u) { w1[n >> 1] = FOUR(rw, MB, n >> 1); HOLD(keep ^= w1[n >> 1].x;) }
+                if (ONE_MORE_CHUNK && (n & 1u) != 0u) { w1[n >> 1] = FOUR(rw, MB, n >> 1); HOLD(keep ^= w1[n >> 1].x;) }
             }
         }
     }

@@ -326,6 +326,10 @@ What changed:
   must not wait for one that never runs: `tests/test_m_exact_set.py` tries that, with the runtime's own text, for every kind of size. L's first
   layer also left out the column that it ran in vain in every second frame. What it saves depends on the size: 0.3 to 0.4% of M's frame and 0.1 to
   0.5% of L's at 1280x720, 1485x835 and 1706x960, nothing at 1920x1080, whose last row of blocks is needed.
+- **A loop of one turn** is straight code now (`HEADS`, `CHUNKS`). The two heads of the layers with 64 and 32 channels, and the MLP of L's own ones, went
+  through in a single turn already, but the driver did not know it: it copied the running sums at the loop's entry and asked for the weights of a turn
+  that never came. L's first layer has 50 copies between registers instead of 117. GPU ms in the sizes of the table: L `fast` 1.469 -> 1.464, 2.289 ->
+  2.282, 3.253 -> 3.243; L exact 1.899 -> 1.895, 2.993 -> 2.986, 4.227 -> 4.225; M `fast` 0 to 0.1% less.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,

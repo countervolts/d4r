@@ -32,6 +32,23 @@
 #define HEAD_STEPS 2
 #endif
 #endif
+// The heads, by turns. All of them in one turn are no loop: at a loop's ends the driver copies the running sums, and its last turn asks for the
+// weights of a next one. ONE_MORE: another head follows this one, as far as the code shows
+#if NH == HEAD_STEPS
+#define HEADS FOR(headStep, HEAD_STEPS)
+#define ONE_MORE (headStep + 1u < HEAD_STEPS)
+#else
+#define HEADS ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS)
+#define ONE_MORE true
+#endif
+// The same for the MLP's chunks
+#if C / 8 == MLP_STEPS
+#define CHUNKS FOR(step, MLP_STEPS)
+#define ONE_MORE_CHUNK (step + 1u < MLP_STEPS)
+#else
+#define CHUNKS ROLLED(c, C / 8 / MLP_STEPS) FOR(step, MLP_STEPS)
+#define ONE_MORE_CHUNK true
+#endif
 #if KIND > 4
 #error layer_m64.hlsl: KIND 0 - 4
 #endif
@@ -328,7 +345,7 @@ void main(uint3 group : SV_GroupID)
         float4 pos;
         uint rw = RW4, rb = 64u * tk + 4u * cb;
         FOR(g0, NT / 2u) wq[g0] = FOUR(rw, HB, g0);
-        ROLLED(hd, NH / HEAD_STEPS) FOR(headStep, HEAD_STEPS)
+        HEADS
         {
             uint Q[4][2], o[4][2];
             uint2 V[4][2];
@@ -368,7 +385,7 @@ void main(uint3 group : SV_GroupID)
             FOR(n, NT)
             {
                 FOR(w, 4) RES[w][n] = k32(RES[w][n], WORD(wo, 2u * n), o[w][0], WORD(wo, 2u * n + 1u), o[w][1]);
-                if ((n & 1u) != 0u) { wq[n >> 1] = FOUR(rw, HB, n >> 1); HOLD(keep ^= wq[n >> 1].x;) }
+                if (ONE_MORE && (n & 1u) != 0u) { wq[n >> 1] = FOUR(rw, HB, n >> 1); HOLD(keep ^= wq[n >> 1].x;) }
             }
         }
     }
@@ -383,7 +400,7 @@ void main(uint3 group : SV_GroupID)
 #define ASK_B(at) FOR(i, 2) b32[i] = vecAt(at, MB16 + 16u * i);
         ASK_B(rb)
         FOR(g0, NT / 2u) w1[g0] = FOUR(rw, MB, g0);
-        ROLLED(c, C / 8 / MLP_STEPS) FOR(step, MLP_STEPS)
+        CHUNKS
         {
             uint g[4][2];
             FOR(m, 2)
@@ -399,12 +416,11 @@ void main(uint3 group : SV_GroupID)
                 HOLD(FOR(i, NT / 2u) if (HALF(i) == m) keep ^= w2[i].x;)
             }
             rw += CS; rb += 2048u;
-            ASK_B(rb)
-            HOLD(FOR(i, 2) keep ^= asuint(b32[i].x);)
+            if (ONE_MORE_CHUNK) { ASK_B(rb) HOLD(FOR(i, 2) keep ^= asuint(b32[i].x);) }
             FOR(n, NT)
             {
                 FOR(w, 4) RES[w][n] = k32(RES[w][n], WORD(w2, 2u * n), g[w][0], WORD(w2, 2u * n + 1u), g[w][1]);
-                if ((n & 1u) != 0u) { w1[n >> 1] = FOUR(rw, MB, n >> 1); HOLD(keep ^= w1[n >> 1].x;) }
+                if (ONE_MORE_CHUNK && (n & 1u) != 0u) { w1[n >> 1] = FOUR(rw, MB, n >> 1); HOLD(keep ^= w1[n >> 1].x;) }
             }
         }
     }
