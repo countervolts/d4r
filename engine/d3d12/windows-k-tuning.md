@@ -210,6 +210,18 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   |---|---:|---:|---:|---:|
   | `fast` | 0.682 -> 0.662 | 0.698 -> 0.679 | 1.416 -> 1.377 | 0.776 -> 0.758 |
   | after the copy | 0.666 -> 0.645 | 0.707 -> 0.687 | 1.378 -> 1.334 | 0.803 -> 0.787 |
+- **Cheaper windows at the picture's edge** (`pinned` in `w64.hlsli`, for M, L and F too). Where a window lies partly outside of the picture some lanes
+  store nothing, and the driver would move the conversions that only the others need into their branch, where AGS's conversions read lanes that are
+  not running. A reduction over the wave in front of the branch kept them out, at some 20 instructions for each word, one waiting for the other. One
+  lane's value, read there, does the same in two. It needs fewer registers as well: 143 instead of 161 in the `fast` set's `enc1`, 192 instead of
+  215 in the exact `dec1`, which has four waves a SIMD now and not three.
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | `fast` | 0.661 -> 0.658 | 0.677 -> 0.674 | 1.371 -> 1.370 |
+  | after the copy | 0.646 -> 0.644 | 0.686 -> 0.685 | 1.332 -> 1.331 |
+  | exact | 0.870 -> 0.869 | 0.885 -> 0.883 | 1.828 -> 1.832 |
+  | after the copy | 0.830 -> 0.827 | 0.852 -> 0.849 | 1.733 -> 1.734 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for

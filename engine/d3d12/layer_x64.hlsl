@@ -60,6 +60,9 @@
 #ifndef FRONT
 #define FRONT 0
 #endif
+#if C == 96 || (C == 64 && KIND == 2)
+#define PINNED_BY_ALL 1      // (w64.hlsli: without it these layers hold fewer registers, and copy more than that is worth)
+#endif
 #if KIND == 3 || FRONT
 // the input stage's registers 0 - 13 and its gather(); its weights, tokens and main are preset M's and go unused
 #define STAGE 0

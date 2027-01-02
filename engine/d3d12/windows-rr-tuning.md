@@ -173,6 +173,9 @@ builds by turns in one process, and the mean of the differences between neighbou
   windows reads. `tests/test_rr_windows.py` tries for every kind of size that what runs waits for and reads only what runs. 1485x835 ->
   2560x1440: 2.913 -> 2.884 ms (-1.4%); counted in windows, 0.3% of the time at 1706x960, 0.6% at 1280x720, 0.1% at 1920x1080 and nothing where
   both sides are a multiple of 32.
+- **Cheaper windows at the picture's edge** (`pinned` in `w64.hlsli`; what it is for: [windows-k-tuning.md](windows-k-tuning.md)). At AMD's default
+  settings, 1485x835 -> 2560x1440, 1706x960 -> 2560x1440 and 1920x1080 -> 3840x2160: 2.807 -> 2.815, 3.497 -> 3.497 and 4.918 -> 4.904 ms, and behind a
+  copy of 192 MB, which comes closer to a game, 2.767 -> 2.755, 3.439 -> 3.429 and 4.801 -> 4.788 ms.
 
 Tried without gain (% of the pass): the same in encoder 1 (+0.9) and encoder 2 (+0.2 to +2.1); encoder 0's branches without a loop (+1.6); fewer
 registers for more waves (encoder 0 with six +3.4, decoder 0 with seven +2.0); decoder 0's output matrix asked for earlier (+0.4 to +1.2).

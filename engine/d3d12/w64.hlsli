@@ -77,8 +77,13 @@ uint2 h4(float4 v) { const Matrix16 r = convert(MatrixAcc32, MatrixAcc16, 0, m4(
 uint2 pack16(float4 v) { return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16)); }
 float2 unhalf(uint w) { return float2(f16tof32(w), f16tof32(w >> 16)); }
 // The driver moves a conversion whose result is used in a divergent branch alone into that branch, where it reads lanes
-// that are not running. A reduction over the wave keeps it outside.
+// that are not running. One lane's value read outside of the branch keeps it there.
+// PINNED_BY_ALL: with a reduction over the wave in its place, some 20 instructions more, but in a few layers the driver then copies less
+#ifndef PINNED_BY_ALL
+uint pinned(uint v) { return v | (WaveReadLaneFirst(v) & opaqueZero); }
+#else
 uint pinned(uint v) { return v | (WaveActiveBitOr(v) & opaqueZero); }
+#endif
 uint mul24(uint a, uint b) { return (a & 0xffffffu) * (b & 0xffffffu); }        // (of 32-bit factors a product takes four times as long)
 
 // ---------------------------------------------------------------- activation and softmax

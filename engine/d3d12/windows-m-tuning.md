@@ -333,6 +333,21 @@ What changed:
 - **L's last layer** computes behind its MLP only what its head reads. That is never more than the first two of four channels, so the rows that
   count fit one tile of sixteen where the 32 channels take two (`layOut`, `head`), and half of the MLP's output products are left out. L `fast`
   1.466 -> 1.453, 2.290 -> 2.266, 3.248 -> 3.219; L exact 1.895 -> 1.878, 2.988 -> 2.955, 4.225 -> 4.188.
+- **Cheaper blocks at the picture's edge** (`pinned` in `w64.hlsli`; what it is for: [windows-k-tuning.md](windows-k-tuning.md)): one lane's value
+  instead of a reduction over the wave. Three of the exact layers keep the reduction (`PINNED_BY_ALL` in `layer_x64.hlsl`: `enc2`, `dec2`, `dec1`):
+  without it the driver gives them a fifth fewer registers and copies more between them, in the larger two 740 to 770 times instead of 416 to 482,
+  and the exact sets take 0.1 to 0.3% longer. GPU ms, and after a copy of 192 MB:
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M, `fast` | 0.949 -> 0.945 | 1.416 -> 1.410 | 2.096 -> 2.092 |
+  | after the copy | 0.942 -> 0.938 | 1.352 -> 1.346 | 1.993 -> 1.988 |
+  | L, `fast` | 1.447 -> 1.443 | 2.261 -> 2.254 | 3.188 -> 3.183 |
+  | after the copy | 1.368 -> 1.364 | 2.137 -> 2.131 | 3.067 -> 3.063 |
+  | M, exact | 1.257 -> 1.255 | 1.936 -> 1.935 | 2.808 -> 2.807 |
+  | after the copy | 1.198 -> 1.194 | 1.840 -> 1.840 | 2.688 -> 2.684 |
+  | L, exact | 1.872 -> 1.870 | 2.949 -> 2.946 | 4.148 -> 4.148 |
+  | after the copy | 1.773 -> 1.771 | 2.814 -> 2.813 | 4.026 -> 4.025 |
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
