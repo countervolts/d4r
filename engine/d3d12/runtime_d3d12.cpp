@@ -122,9 +122,9 @@ struct Pipeline {
     std::vector<Binding> bindings;
     bool ags = false;     // root parameter 1: the AGS intrinsic UAV
     bool layerCbv = false;
-    bool constant = false; // the last root parameter: one 32-bit constant, b0 (warm_k.hlsl)
-    void create(ID3D12Device* device, const std::vector<char>& dxil, std::vector<Binding> table, bool wmma, bool cbv = false, const char* name = nullptr, bool word = false) {
-        bindings = std::move(table); ags = wmma; layerCbv = cbv; constant = word;
+    UINT constants = 0;    // the last root parameter: 32-bit constants, b0 (warm_k.hlsl, output_k64.hlsl)
+    void create(ID3D12Device* device, const std::vector<char>& dxil, std::vector<Binding> table, bool wmma, bool cbv = false, const char* name = nullptr, UINT words = 0) {
+        bindings = std::move(table); ags = wmma; layerCbv = cbv; constants = words;
         std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
         for (UINT i = 0; i < bindings.size(); ++i) {
@@ -148,16 +148,16 @@ struct Pipeline {
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         parameters[1].Descriptor = {0, AgsSpace};
         parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        if (constant) {
+        if (constants) {
             auto& root32 = parameters[ags ? 2 : 1];
             root32.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            root32.Constants = {0, 0, 1}; root32.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            root32.Constants = {0, 0, constants}; root32.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         } else if (layerCbv) {
             auto& cb = parameters[ags ? 2 : 1];
             cb.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             cb.Descriptor = {0, 0}; cb.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
-        D3D12_ROOT_SIGNATURE_DESC desc{(ags ? 2u : 1u) + (layerCbv || constant ? 1u : 0u), parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12_ROOT_SIGNATURE_DESC desc{(ags ? 2u : 1u) + (layerCbv || constants ? 1u : 0u), parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
             throw std::runtime_error(std::string("root signature: ") + (error ? static_cast<const char*>(error->GetBufferPointer()) : "?"));
@@ -195,6 +195,7 @@ std::vector<Binding> layerSplitBindings(bool cbv = false) {
 }
 // planes: the colour history as three images (d3d12_history_planes.bin): input binding 7 and output bindings 12 - 15
 // nearest: the input stage (binding 8) tells the output stage (binding 5, else the depth texture) which texel has a pixel's motion
+// waits: an output stage without a barrier in front of it (output_k64.hlsl K_CHAIN), with the layers' flags (16, 17) and a coherent head (18)
 std::vector<Binding> inputBindings(bool srvParams = false, bool cbvParams = false, bool planes = false, bool nearest = false) {
     std::vector<Binding> b{cbvParams ? Binding{Bind::None} : (srvParams ? Binding{Bind::Raw} : rw(sizeof(InputParams))), T, TL, T, T, TL, rw(8)};
     if (planes) b.push_back(TL);
@@ -208,11 +209,12 @@ std::vector<Binding> frontBindings(bool streamed) {
     b.push_back({streamed ? Bind::RwRaw : Bind::Raw});
     return b;
 }
-std::vector<Binding> outputBindings(bool srvParamsHead = false, bool cbvParams = false, bool planes = false) {
+std::vector<Binding> outputBindings(bool srvParamsHead = false, bool cbvParams = false, bool planes = false, bool waits = false) {
     const Binding image{Bind::RwTexture};
     std::vector<Binding> b{cbvParams ? Binding{Bind::None} : (srvParamsHead ? Binding{Bind::Raw} : rw(sizeof(OutputParams))), T, TL, TL, T, T, image, image, image, image,
                            srvParamsHead ? Binding{Bind::Raw} : Binding{Bind::RwRaw}, {Bind::Structured, 16}};
     if (planes) b.insert(b.end(), {TL, TL, image, image});
+    if (waits) { b.resize(16); b.insert(b.end(), {{Bind::RwRaw}, {Bind::Raw}, {Bind::RwRaw}}); }
     return b;
 }
 std::vector<Binding> exposure0Bindings() { return {rw(sizeof(ExposureParams)), T, rw(4)}; }
@@ -265,8 +267,9 @@ struct Model::Impl {
     std::array<SplitLayer, KLayers> split;
     // <layer>_chain.dxil: the layer without a barrier to its neighbours that have one too (layer_k_t.hlsl K_CHAIN)
     std::array<Pipeline, KLayers> chain;
-    bool links(unsigned i) const { return chain[i].state || split[i].chains; }
-    bool chained(unsigned i) const { return i > 0 && i < KLayers && links(i) && links(i - 1); }   // no barrier before layer i
+    bool outputWaits = false;       // the same for the output stage (output_k*_chain.dxil), layer KLayers here
+    bool links(unsigned i) const { return i == KLayers ? outputWaits : chain[i].state || split[i].chains; }
+    bool chained(unsigned i) const { return i > 0 && i <= KLayers && links(i) && links(i - 1); }  // no barrier before layer i
     bool chains(unsigned i) const { return split[i].chains || chained(i) || chained(i + 1); }     // runs its chain shaders
     bool hasChain = false;
     bool hasSplit = false;
@@ -399,8 +402,8 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
         m.streamData.erase(m.streamData.begin(), m.streamData.begin() + 16);
         m.stream = buffer(device, m.streamData.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (fileExists(directory + "/warm_k.dxil") && fileExists(directory + "/warm_k_stream.dxil")) {
-            m.warm.create(device, shader("warm_k"), {N, {Bind::Raw}, {Bind::RwRaw}}, false, false, "warm_k", true);
-            m.warmStream.create(device, shader("warm_k_stream"), {N, {Bind::RwRaw}, {Bind::RwRaw}}, false, false, "warm_k_stream", true);
+            m.warm.create(device, shader("warm_k"), {N, {Bind::Raw}, {Bind::RwRaw}}, false, false, "warm_k", 1);
+            m.warmStream.create(device, shader("warm_k_stream"), {N, {Bind::RwRaw}, {Bind::RwRaw}}, false, false, "warm_k_stream", 1);
         }
     }
     const char* chainEnv = std::getenv("D4R_ENGINE_K_CHAIN");      // 0: a barrier before every layer
@@ -454,7 +457,6 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
             m.chain[i].create(device, shader(layer + "_chain"), std::move(table), true, true, (layer + "_chain").c_str());
         }
     }
-    for (unsigned i = 0; i < KLayers; ++i) m.hasChain = m.hasChain || m.chains(i);
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes, m.nearestTexels), true, m.cbvParams, "input_k");
     for (size_t i = 0; i < m.InputRows.size(); ++i) {
         const std::string name = "input_k_r" + std::to_string(m.InputRows[i]);
@@ -483,9 +485,17 @@ Model::Model(ID3D12Device* device, const std::string& directory, bool gfx12Wmma)
     const std::string outName = m.linearLighting ? ("output_k" + linSuffix) : "output_k";
     const std::string outRgb10Name = (m.linearLighting && fileExists(directory + "/output_k_rgb10" + linSuffix + ".dxil"))
                                          ? ("output_k_rgb10" + linSuffix) : "output_k_rgb10";
-    m.output.create(device, shader(outName), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, outName.c_str());
-    if (fileExists(directory + "/" + outRgb10Name + ".dxil"))
-        m.outputRgb10.create(device, shader(outRgb10Name), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, outRgb10Name.c_str());
+    const bool hasRgb10 = fileExists(directory + "/" + outRgb10Name + ".dxil");
+    m.outputWaits = m.links(KLayers - 1) && kRecordedLayers() == KLayers && m.srvParamsHead && !m.cbvParams && m.historyPlanes && m.nearestTexels &&
+                    fileExists(directory + "/" + outName + "_chain.dxil") && (!hasRgb10 || fileExists(directory + "/" + outRgb10Name + "_chain.dxil"));
+    for (unsigned i = 0; i < KLayers; ++i) m.hasChain = m.hasChain || m.chains(i);
+    auto createOutput = [&](Pipeline& pipeline, std::string name) {
+        if (m.outputWaits) name += "_chain";
+        pipeline.create(device, shader(name), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes, m.outputWaits), true, m.cbvParams, name.c_str(),
+                        m.outputWaits ? 3 : 0);
+    };
+    createOutput(m.output, outName);
+    if (hasRgb10) createOutput(m.outputRgb10, outRgb10Name);
     if ((m.compactHead || m.dec0TokOut) && fileExists(directory + "/" + outName + "_h40.dxil")) {
         m.outputH40.create(device, shader(outName + "_h40"), outputBindings(m.srvParamsHead, m.cbvParams, m.historyPlanes), true, m.cbvParams, (outName + "_h40").c_str());
         if (fileExists(directory + "/" + outRgb10Name + "_h40.dxil"))
@@ -627,9 +637,9 @@ struct Engine::Impl {
                           ChainSlots = 7, ChainBase = ClearBase + ClearCount, SplitChainSlots = 8, SplitChainBase = ChainBase + (KLayers + 1) * ChainSlots,
                           BindingBase = SplitChainBase + KLayers * SplitChainSlots;
     // One block per distinct set of borrowed resources (the Vulkan runtime's cached descriptor sets): exposure
-    // passes 0 and 1, then input and output for each history parity (OutputStride: bindings 0 - 15).
-    static constexpr UINT BlockSlots = 82, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, InputStride = 13, OutputSlot = 42, OutputStride = 16,
-                          ExposureOneSlot = 74, Blocks = 32;
+    // passes 0 and 1, then input and output for each history parity (OutputStride: bindings 0 - 18).
+    static constexpr UINT BlockSlots = 88, ExposureSlot0 = 0, ExposureSlot1 = 8, InputSlot = 16, InputStride = 13, OutputSlot = 42, OutputStride = 19,
+                          ExposureOneSlot = 80, Blocks = 32;
     struct Bindings {
         FrameTextures textures{};
         FrameOutput output{};
@@ -711,12 +721,13 @@ struct Engine::Impl {
             list->ClearUnorderedAccessViewFloat(heap.gpuHandle(c), heap.cpuOnly(c), (i % 2 ? h.alpha : h.cg).Get(), zero, 0, nullptr);
         }
     }
-    void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX, UINT z = 1, UINT word = 0) {
+    void dispatch(ID3D12GraphicsCommandList* list, const Pipeline& p, UINT table, UINT x, UINT y, UINT64 cbvOffset = UINT64_MAX, UINT z = 1,
+                  const std::array<UINT, 3>& words = {}) {
         list->SetComputeRootSignature(p.root.Get());
         list->SetPipelineState(p.state.Get());
         list->SetComputeRootDescriptorTable(0, heap.gpuHandle(table));
         if (p.ags) list->SetComputeRootUnorderedAccessView(1, dummy->GetGPUVirtualAddress());
-        if (p.constant) list->SetComputeRoot32BitConstant(p.ags ? 2 : 1, word, 0);
+        if (p.constants) list->SetComputeRoot32BitConstants(p.ags ? 2 : 1, p.constants, words.data(), 0);
         if (p.layerCbv) {
             UINT64 off = cbvOffset;
             if (off == UINT64_MAX) {
@@ -786,7 +797,7 @@ void Engine::Impl::writeBindings(Bindings& b) {
         bufferView(base + ExposureOneSlot + 5, params.Get(), e2[5], OutputOffset, sizeof(OutputParams));
         exposureView(base + ExposureOneSlot + 6);
     }
-    const auto in = inputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes, model.nearestTexels), ou = outputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes);
+    const auto in = inputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes, model.nearestTexels), ou = outputBindings(model.srvParamsHead, model.cbvParams, model.historyPlanes, model.outputWaits);
     for (unsigned i = 0; i < 2; ++i) {
         const UINT si = base + InputSlot + i * InputStride, so = base + OutputSlot + i * OutputStride;
         auto& h = history[i]; auto& dest = history[1 - i];
@@ -823,6 +834,8 @@ void Engine::Impl::writeBindings(Bindings& b) {
             imageView(heap.cpuHandle(so + 14), dest.cg.Get(), DXGI_FORMAT_R16_FLOAT);
             imageView(heap.cpuHandle(so + 15), dest.alpha.Get(), DXGI_FORMAT_R16_FLOAT);
         }
+        if (model.outputWaits && !external)
+            for (UINT k = 16; k < ou.size(); ++k) bufferView(so + k, k == 18 ? main[1].Get() : flags.Get(), ou[k]);
     }
 }
 
@@ -1230,7 +1243,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             return at * 2 / 256;        // binary16 values -> blocks of 256 bytes
         };
         const UINT from = first(4), to = first(7), stream = UINT(e.model.stream->GetDesc().Width / 256);        // enc4, dec5, dec4
-        if (to > from && !e.model.streamed[4]) e.dispatch(list, e.model.warm, 4 * Impl::LayerSlots, (to - from + 63) / 64, 1, UINT64_MAX, 1, from);
+        if (to > from && !e.model.streamed[4]) e.dispatch(list, e.model.warm, 4 * Impl::LayerSlots, (to - from + 63) / 64, 1, UINT64_MAX, 1, {from});
         e.dispatch(list, e.model.warmStream, 3 * Impl::LayerSlots, (stream + 63) / 64, 1);
     };
     if (e.model.srvLayerInputs) {
@@ -1298,7 +1311,13 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         auto writable = transition(e.params.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, uav);
         list->ResourceBarrier(1, &writable);
     }
-    if (e.model.srvParamsHead) {
+    // An output stage that waits for the last layer's windows itself needs no barrier, and the head stays writable. (A group's 4 x 4 tokens lie in
+    // one window with that layer's shift in every frame of makeKWindows; with another one a barrier comes in front, and no flag to wait for)
+    const auto& last = e.shape.layers[KLayers - 1];
+    const bool noBarrier = e.model.chained(KLayers), waits = noBarrier && last.sx == 4 && last.sy == 4;
+    if (noBarrier) {
+        if (!waits) uavBarrier(list);
+    } else if (e.model.srvParamsHead) {
         const D3D12_RESOURCE_BARRIER hb = transition(e.main[1].Get(), uav, srv);
         list->ResourceBarrier(1, &hb);
         exit.push_back(transition(e.main[1].Get(), srv, uav));
@@ -1316,7 +1335,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     }
     e.dispatch(list, e.outputStage(e.rgb10), base + Impl::OutputSlot + e.previous * Impl::OutputStride,
                (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
-               e.model.cbvParams ? OutputOffset : UINT64_MAX);
+               e.model.cbvParams ? OutputOffset : UINT64_MAX, 1, {waits ? e.flagsAt[KLayers - 1] : 0, UINT(last.w + last.sx + 7) / 8, e.epoch});
     mark(4 + KLayers);
     if (!e.recordingCapture) {
         if (e.borrowedOutput) uavBarrier(list, b.output.resource);
@@ -1325,7 +1344,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
                            dest.color.Get(), dest.luma.Get(), dest.feature.Get()});
     }
     if (e.recordingCapture) {
-        e.recordingCapture->add(e.device, list, e.main[1].Get(), e.model.srvParamsHead ? srv : uav, capturePath + "/head.bin");
+        e.recordingCapture->add(e.device, list, e.main[1].Get(), e.model.srvParamsHead && !noBarrier ? srv : uav, capturePath + "/head.bin");
         e.recordingCapture->add(e.device, list, b.output.resource ? b.output.resource : e.final.Get(), uav, capturePath + "/output.bin");
         e.recordingCapture->add(e.device, list, dest.color.Get(), uav, capturePath + "/next-color.bin");
         e.recordingCapture->add(e.device, list, dest.luma.Get(), uav, capturePath + "/next-luma.bin");

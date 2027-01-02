@@ -22,6 +22,9 @@ Texture2D<float4> motionTex : register(t3);
 Texture2D<float4> depthTex : register(t4);
 Texture2D<float16_t4> featTex : register(t5);   SamplerState featS : register(s5);
 Texture2D<float16_t4> histCgTex : register(t7); SamplerState histCgS : register(s7);
+#if K_CHAIN
+globallycoherent                                  // (the output stage does not wait for a barrier then)
+#endif
 RWByteAddressBuffer nearest_b : register(u8);    // (nearest_k.hlsli)
 static Params p;
 

@@ -960,7 +960,7 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     # network's compact head, and its exposure to the last bit (exposure_k_exact.hlsl). runtime_d3d12.cpp knows them by the
     # input_k_r*.dxil. K_STAGES_64=0: input_k.comp, output_k.comp and exposure_k2.hlsl, as for the other GPUs
     wide = lean and bool(hist) and use_r16g16 and os.environ.get('K_STAGES_64', '1') != '0'
-    for old in output.glob('input_k_*.dxil'): old.unlink()
+    for old in (*output.glob('input_k_*.dxil'), *output.glob('output_k*_chain.dxil')): old.unlink()
     if wide:
         stages = [(f'input_k{suffix}', 'input_k64.hlsl', [f'-DROW={rows}']) for rows, suffix in INPUT_ROWS.items()]
         # (not beside an enc0 with defines of its own)
@@ -969,6 +969,9 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
         for blend, suffix in (([], ''),) + (((['-DLIN_BLEND=0.5'], '_lin50'), (['-DLIN_BLEND=1.0'], '_lin100')) if not ldr else ()):
             for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1'])):
                 stages.append((f'output_k{store}{suffix}', 'output_k64.hlsl', flags + blend))
+                # (_chain: without a barrier behind the network, as its layers)
+                if os.environ.get('K_CHAIN', '1') != '0':
+                    stages.append((f'output_k{store}{suffix}_chain', 'output_k64.hlsl', flags + blend + ['-DK_CHAIN=1']))
         for stem, source, flags in stages:
             shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
                              '-O2' if source == 'layer_k_front.hlsl' else '-O3',        # (as for WIDE_LAYERS)

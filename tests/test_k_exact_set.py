@@ -1,6 +1,8 @@
 """Preset K's sets for RDNA 4 on Windows: the exact one's stages, weight file and input stage's sizes, and the fast one's outer and deep layers."""
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -289,6 +291,100 @@ class MergedStageTests(unittest.TestCase):
                 left += int((needed > room).sum())
         self.assertGreater(checked, 1000)
         self.assertGreater(left, 0)         # (so the rule is needed)
+
+
+# For every output size, frame and axis: the windows of the last layer that the output stage's groups wait for, and through flow.hlsli's ranges
+# the windows of every layer before it that have ended then. Prints how many groups it looked at and how far the first layer's windows reach.
+OUTPUT_CHECK = r"""
+#include "k_frame.h"
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+using std::max; using std::min;
+typedef unsigned uint;
+struct int2 { int x, y; int2(int a = 0, int b = 0) : x(a), y(b) {} };
+int2 operator+(int2 v, int s) { return {v.x + s, v.y + s}; }
+int2 operator>>(int2 v, uint s) { return {v.x >> s, v.y >> s}; }
+@RANGE@
+int main() {
+    long checked = 0; int least = 1 << 20;
+    for (uint size = 256; size <= 8192; size += size < 1024 ? 4 : 20)
+        for (uint frame = 0; frame < 8; ++frame) {
+            d4r::Shape shape = d4r::makeKShape(size, size);
+            shape.layers = d4r::makeKWindows(shape, frame);
+            const auto run = d4r::kLayerGroups(shape, true);
+            for (uint axis = 0; axis < 2; ++axis) {
+                auto tokens = [&](uint i) { return int(axis ? shape.layers[i].h : shape.layers[i].w); };
+                auto shift = [&](uint i) { return int(axis ? shape.layers[i].sy : shape.layers[i].sx); };
+                auto failed = [&](const char* why, int a, int b) { std::printf("%s: size %u frame %u axis %u: %d %d\n", why, size, frame, axis, a, b); return 1; };
+                // the first layer's windows that have ended once window n of layer i has
+                std::vector<int2> ended(run[0][axis]), next;
+                for (uint n = 0; n < run[0][axis]; ++n) ended[n] = {int(n), int(n)};
+                for (uint i = 1; i < d4r::KLayers; ++i, ended.swap(next)) {
+                    next.assign(run[i][axis], {});
+                    for (int n = 0; n < int(run[i][axis]); ++n) {
+                        const int2 from = flowRange(8 * n - shift(i), 8, shift(i - 1), tokens(i), i <= 5 ? 1 : 2, 3u);
+                        next[n] = ended[from.x];
+                        for (int k = from.x + 1; k <= from.y; ++k) {
+                            if (ended[k].x > next[n].y + 1 || ended[k].x < next[n].x) return failed("a gap", i, n);
+                            next[n].y = max(next[n].y, ended[k].y);
+                        }
+                    }
+                }
+                const int blocks = tokens(0) / 4;
+                auto writer = [&](int block) { return (4 * block + shift(0)) >> 3; };
+                for (uint g = 0; g < (size + 15) / 16; ++g, ++checked) {
+                    const uint w = @WINDOW@;
+                    if (w >= run[d4r::KLayers - 1][axis]) return failed("waits for a window that does not run", g, w);
+                    for (uint t = 4 * g; t < 4 * g + 4; ++t) if ((t + shift(d4r::KLayers - 1)) >> 3 != w) return failed("another window's token", g, t);
+                    for (int block = int(g) / 8 * 8; block < min(int(g) / 8 * 8 + 8, blocks); ++block)
+                        if (writer(block) < ended[w].x || (writer(block) > ended[w].y && writer(block) < int(run[0][axis]))) return failed("the table's line", g, block);
+                    // (beyond the picture there is nothing to reach)
+                    if (ended[w].x > 0) least = min(least, int(g) - (8 * ended[w].x - shift(0) + 3) / 4);
+                    if (ended[w].y + 1 < int(run[0][axis])) least = min(least, (8 * ended[w].y + 7 - shift(0)) / 4 - int(g));
+                }
+            }
+        }
+    std::printf("%ld %d\n", checked, least);
+}
+"""
+
+
+class WaitingOutputTests(unittest.TestCase):
+    """output_k64.hlsl K_CHAIN: no barrier behind the network, a group waits for its window of the last layer"""
+    def setUp(self):
+        self.shader = (ENGINE / 'd3d12/output_k64.hlsl').read_text(encoding='utf-8')
+
+    @unittest.skipUnless(shutil.which('g++'), 'needs g++')
+    def test_what_has_ended_when_a_group_reads(self):
+        x, y = re.search(r'return 4u \* \(lastFlags \+ \((.*?)\) \* lastColumns \+ \((.*?)\)\);', self.shader).group(2, 1)
+        self.assertEqual(x.replace('.x', '.y'), y)
+        flow_range = re.search(r'^int2 flowRange\(.*?^\}', (ENGINE / 'd3d12/flow.hlsli').read_text(encoding='utf-8'), re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'output.cpp'
+            source.write_text(OUTPUT_CHECK.replace('@RANGE@', flow_range).replace('@WINDOW@', x.replace('group.x', 'g')))
+            subprocess.run(['g++', '-std=c++20', '-O2', '-I', str(ENGINE), str(source), str(ENGINE / 'k_frame.cpp'), '-o', f'{tmp}/output'], check=True)
+            run = subprocess.run([f'{tmp}/output'], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        checked, least = map(int, run.stdout.split())
+        self.assertGreater(checked, 100000)
+        self.assertEqual(least, int(re.search(r'within (\d+) blocks to either side', self.shader).group(1)))
+
+    def test_a_line_of_the_table_has_eight_blocks(self):
+        bits = re.search(r'uint nearestBits\(uint2 block, uint tokW\) \{ return block\.y \* tokW \* (\d+)u \+ block\.x \* (\d+)u; \}', (ENGINE / 'd3d12/nearest_k.hlsli').read_text(encoding='utf-8'))
+        row, block = map(int, bits.groups())
+        self.assertEqual((row * 32 % 64, 64 // block), (0, 8))      # (the grid's width is a multiple of 32, and the table starts at one of 256 bytes)
+        self.assertIn('e.nearestAt = (capacity[1] - e.nearestBytes) / 256 * 256;', RUNTIME)
+
+    def test_the_window_columns_are_the_layer_s_own(self):
+        self.assertIn('f[6] = uint32_t(to.w + to.sx + 7) / 8;', RUNTIME)
+        self.assertIn('{waits ? e.flagsAt[KLayers - 1] : 0, UINT(last.w + last.sx + 7) / 8, e.epoch}', RUNTIME)
+        self.assertIn('waits = noBarrier && last.sx == 4 && last.sy == 4;', RUNTIME)
+
+    def test_what_the_network_still_writes_is_coherent(self):
+        self.assertRegex(self.shader, r'globallycoherent RWByteAddressBuffer flags_b : register\(u16\), head_b : register\(u18\);')
+        shared = (ENGINE / 'd3d12/input_k64.hlsli').read_text(encoding='utf-8')
+        self.assertRegex(shared, r'#if K_CHAIN\ngloballycoherent .*\n#endif\nRWByteAddressBuffer nearest_b : register\(u8\);')
 
 
 if __name__ == '__main__':

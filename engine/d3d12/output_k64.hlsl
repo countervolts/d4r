@@ -17,6 +17,9 @@
 #ifndef LDR
 #define LDR 0
 #endif
+#ifndef K_CHAIN
+#define K_CHAIN 0           // 1 (output_k*_chain.dxil): no barrier behind the network
+#endif
 #ifndef LIN_BLEND
 #define LIN_BLEND 0.0
 #endif
@@ -43,7 +46,12 @@ RWTexture2D<unorm float4> finalOut : register(u9);
 RWTexture2D<float4> finalOut : register(u9);
 #define LAST_CODE ((p.flags & 0x2000u) != 0u ? 255.0 : 0.0)        // (FrameFlagOutput8)
 #endif
+#if K_CHAIN
+globallycoherent RWByteAddressBuffer flags_b : register(u16), head_b : register(u18);
+ByteAddressBuffer seen_b : register(t17);       // (the flags once more: see waitForTokens())
+#else
 ByteAddressBuffer head_b : register(t10);
+#endif
 StructuredBuffer<uint4> lut_e : register(t11);
 Texture2D<float16_t4> histCgTex : register(t12); SamplerState histCgS : register(s12);
 Texture2D<float16_t4> histATex : register(t13);  SamplerState histAS : register(s13);
@@ -474,11 +482,45 @@ void blend(float4 Hq, float3 hc, float4 lum, float3 now, float4 bl, float alphaC
     C = mad(hc, 1.0 - alphaC, MUL(now, alphaC));
 }
 
+#if K_CHAIN
+// Without a barrier a group waits for the last layer's window that has its 4 x 4 tokens (that layer's shift is half a window), as the layers wait
+// for theirs: flow.hlsli has the flags, and why the wait is bounded. That window has nearly always ended long before, and one look at its flag tells.
+// The driver takes the look over the scalar unit, beside the stage's parameters, since the address is the whole group's and the view an SRV. What the
+// scalar cache holds may be old, which is only too careful: a flag changes once a frame, to the frame's number.
+// The motion's table stays an SRV as well. Its bits for eight blocks side by side share a line of that cache, but when a window of the last layer has
+// ended, so have all of the first layer's, which write the table, within 62 blocks to either side (test_k_exact_set.py)
+#define FLOW_SPINS (1u << 18)
+cbuffer Flow : register(b0) { uint lastFlags, lastColumns, frame; };     // the last layer's first flag (0: no waiting), its window columns; the frame, never 0
+uint flagAt(uint2 group) { return 4u * (lastFlags + ((group.y + 1u) >> 1) * lastColumns + ((group.x + 1u) >> 1)); }
+void waitForTokens(uint2 group, uint seen)
+{
+    [branch] if (seen != frame)
+    {
+        [branch] if (lane == 0u && lastFlags != 0u)
+        {
+            const uint at = flagAt(group);
+            [loop] for (uint spin = 0u; spin < FLOW_SPINS; ++spin)
+            {
+                flags_b.InterlockedOr(at, 0u, seen);
+                if (seen == frame) break;
+            }
+        }
+    }
+    DeviceMemoryBarrier();
+}
+#endif
 [WaveSize(64)] [numthreads(256, 1, 1)]
 void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
     lanes(group.xy);
+#if K_CHAIN
+    const uint seen = seen_b.Load(flagAt(group.xy));
+#endif
     p = p_buf.Load<Params>(0);
+#if K_CHAIN
+    // (all of the scalar unit's loads side by side)
+    HOLD(keep ^= seen ^ asuint(p.out2rnd.x) ^ asuint(p.rndOffs.y) ^ asuint(p.near2rnd.x) ^ asuint(p.near2rnd.y) ^ uint(p.colOrigin.x) ^ uint(p.colMax.y) ^ uint(p.mvOrigin.x) ^ uint(p.mvMax.y) ^ uint(p.tokW) ^ p.flags;)
+#endif
     const float2 block = float2(group.xy * 16u);
     // the group's four waves are its quadrants of 8 x 8 pixels; four neighbouring lanes are 2 x 2 pixels
     const uint quadrant = WaveReadLaneFirst(index) >> 6;
@@ -493,6 +535,9 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     const int2 g0 = int2(ceil((block + 0.5) * p.out2rnd + p.rndOffs - 2.5625)) - 1, g1 = int2(floor((block + 15.5) * p.out2rnd + p.rndOffs + 2.5625)) + 1;
     const Footprint g = footprint(g0, g1, t0);
     const float2 at0 = cell(g, float(index)); float2 at1;
+#if K_CHAIN
+    waitForTokens(group.xy, seen);
+#endif
     const float4 c0 = texelOf(g, at0); float4 c1;
     // ... the network's outputs for this pixel's 2x2 sub-block
     const uint2 hw = head_b.Load2(headAt(corner, index));

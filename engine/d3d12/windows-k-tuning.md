@@ -222,6 +222,22 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   | after the copy | 0.646 -> 0.644 | 0.686 -> 0.685 | 1.332 -> 1.331 |
   | exact | 0.870 -> 0.869 | 0.885 -> 0.883 | 1.828 -> 1.832 |
   | after the copy | 0.830 -> 0.827 | 0.852 -> 0.849 | 1.733 -> 1.734 |
+- **No barrier behind the network** (`output_k*_chain.dxil`, `K_CHAIN` in `output_k64.hlsl`). A group of the output stage reads the tokens of one window
+  of the last layer, and waits for that window's flag as the layers wait for theirs. Nearly every group finds it set, but asking costs: an atomic in
+  front of the group's reads made the frame 0.2 to 0.9% longer than the barrier does, since a wave lives for 12500 cycles, 1210 of them its own, and
+  each trip to the memory more in front of its reads lengthens that. So the first look goes over the scalar unit, beside the stage's parameters,
+  which costs the wave nothing. AMD's driver does so for a load at a uniform address, but only through an SRV (that the buffer is in the state for
+  unordered access is nothing to the hardware, a buffer has no layout). What the scalar unit's cache holds may be older than the flag; then the group
+  asks with the atomic. The input stage's table, which the same unit reads, leaves no such way out, and needs none: when a window of the last layer
+  has ended, all of the first layer's windows within 62 blocks to either side have, and a line of the cache has eight blocks (`test_k_exact_set.py`
+  works that out from the runtime's own text, for every size and shift). GPU ms:
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K | 2560x1440 -> 1440p |
+  |---|---:|---:|---:|---:|
+  | `fast` | 0.661 -> 0.658 | 0.678 -> 0.674 | 1.378 -> 1.376 | 0.759 -> 0.753 |
+  | after the copy | 0.653 -> 0.650 | 0.697 -> 0.688 | 1.337 -> 1.333 | 0.792 -> 0.781 |
+  | exact | 0.874 -> 0.871 | 0.888 -> 0.884 | 1.837 -> 1.836 | 0.951 -> 0.946 |
+  | after the copy | 0.841 -> 0.832 | 0.860 -> 0.848 | 1.743 -> 1.741 | 0.955 -> 0.941 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
@@ -234,7 +250,10 @@ layer and the output stage by turns, band by band (0 to +3%); the input stage an
 the output stage's priority given up earlier, behind the first requests or behind the histories' (0 to +0.4%), and six groups a compute unit with it (-0.4 to
 +0.7%); the same priority in the `fast` set's middle layers, held to four different places (0 to +0.5%); their queues of weights twice as deep (+0.1 to
 +0.4%) or half as deep (0, -0.2% after the copy); the `fast` set's inner layers in 64-lane waves too: `enc2` and `dec2` in one a window (+1.1 to +1.5% at
-1440p, -0.3 to -0.7% at 4K) or in two (0 to +0.4%), `enc3` and `dec3` in two (+0.2 to +1.7%), because a compute unit has only one or two of their windows.
+1440p, -0.3 to -0.7% at 4K) or in two (0 to +0.4%), `enc3` and `dec3` in two (+0.2 to +1.7%), because a compute unit has only one or two of their windows;
+the last layer and the output stage in two to four parts with D3D12's split barriers, which this driver treats as whole ones (+0.4 to +1.7%); no barrier
+between the exposure and the first layer (0 to -0.3%, with the wrong exposure); the middle layers' shader code fetched ahead by groups that run through
+it without work (-0.5 to -0.8% at 1440p, 0 at 4K).
 
 ## First version (2026-10-22)
 
