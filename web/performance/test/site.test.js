@@ -201,8 +201,8 @@ test('the chart: one bar per card next to NVIDIA', async () => {
   assert.equal(bars({ model: 'M' }).bars.find((b) => b.name === 'RTX 4090').time, 0.64);
   const inQuality = bars({ mode: 'Quality' });
   assert.deepEqual([own(inQuality).filter((b) => b[1] === 'Linux'), inQuality.nvidia], [[['RX 7700 XT', 'Linux', 1.8, 2]], 0], '1705 and 1706 wide are one mode, and NVIDIA has none of it');
-  assert.deepEqual(inQuality.bars.map((b) => b.mode), ['Performance', 'Performance', '', 'Performance'], 'K in another mode says so');
-  assert.equal(own(bars({ mode: 'Quality', model: 'M' })).length, 0, 'M and L only in the same mode');
+  assert.deepEqual(own(inQuality).length, 1, 'nothing from another mode');
+  assert.equal(own(bars({ mode: 'Quality', model: 'M' })).length, 0);
   assert.equal(own(bars({ gpu: 'AMD Radeon RX 9070 XT' })).length, 2); assert.equal(own(bars({ rdna: 'RDNA 3', os: 'linux' })).length, 1);
   db.exec('DELETE FROM results'); clock += 86_400_000;
   await share(result({ render: [1280, 720], median: 1.25 }), '10.4.0.1'); clock += 61_000;
@@ -250,29 +250,39 @@ test('however much is shared, the pages stay short', () => {
   assert.ok((all.match(/res=\d+x\d+/g)).length < 15, 'the menu has the sizes people use'); assert.ok(!all.includes('mode=1.32x'));
   assert.match(show(rows, { res: '1307x804' }), /res=1307x804" aria-current="true">1307×804</, 'and the one that is picked');
 });
-test('the chart has K, M and L side by side on one scale', () => {
+test('the chart has K, M and L side by side, each on its own scale', () => {
   const { row } = pages(), perf = { render: [1280, 720] }, none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' }, rdna4 = { ...perf, gpu: '7550:c0' };
   const text = chartsPage(summarize([row('a', 1.306, perf), row('a', 3.265, { ...perf, preset: 'M' }), row('b', 1.5, { ...perf, os: 'windows', driver: 'AMD 32.0.32031.1' }),
     row('c', 1.2, { ...rdna4, preset: 'L' }), row('d', 1, { ...rdna4, preset: 'L', speed: 'fast' }), row('e', 1.1, { ...rdna4, preset: 'L', speed: 'fast' })]), none);
-  const wide = (title) => text.match(new RegExp(`title="${title}[^"]*"><svg width="([\\d.]+)%"`))[1]; // the slowest of all is the RTX 3060 with L, 6.53 ms
-  assert.deepEqual([wide('RTX 3060, L'), wide('RX 7700 XT, K: 1.31'), wide('RX 7700 XT, M')], ['100.00', '20.00', '50.00']);
-  const card = (name) => text.match(new RegExp(`<tbody class="amd"><tr><th[^>]*>${name}<.*?</tbody>`, 's'))[0];
-  assert.equal(card('RX 7700 XT').match(/<tr>/g).length, 2, 'a row per system'); assert.equal(card('RX 7700 XT').match(/<i>–</g).length, 3);
-  assert.match(card('RX 9070 XT'), /<b>1\.05<\/b> <small>fast</, 'exact or fast, what more people shared'); assert.ok(!card('RX 9070 XT').includes('1.20'));
+  const wide = (title) => text.match(new RegExp(`title="${title}[^"]*"><svg width="([\\d.]+)%"`))[1]; // the RTX 3060 is the slowest: 2.39, 5.05 and 6.53 ms
+  assert.deepEqual(['RTX 3060, K', 'RTX 3060, M', 'RTX 3060, L', 'RX 7700 XT, K: 1.31', 'RX 7700 XT, M'].map(wide), ['100.00', '100.00', '100.00', '54.64', '64.65']);
+  const radeon = [...text.matchAll(/<tr class="amd"><th[^>]*>([^<]+)<.*?<b>([^<]+)<\/b> <small>([^<]+)</g)].map((m) => m.slice(1).join(' '));
+  assert.deepEqual(radeon, ['RX 7700 XT 1.31 Linux', 'RX 7700 XT 1.50 Windows', 'RX 7700 XT 3.27 Linux', 'RX 9070 XT 1.05 Linux, fast'], 'a row per system; exact or fast, what more people shared'); assert.ok(!text.includes('–'));
 });
 test('a chart has the most shared cards until someone asks for all', () => {
   const cards = Object.keys(JSON.parse(readFileSync(new URL('../gpus.json', import.meta.url)))).filter((pci) => generation(pci) === 2).slice(0, 60), windows = { os: 'windows', driver: 'AMD 32.0.32031.1' };
   const rows = cards.flatMap((gpu) => [{}, windows].map((more) => ({ ...readResult(result({ gpu, render: [1280, 720], ...more })), code: 'a', day: '2026-12-28' }))), groups = summarize(rows);
-  const none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' }, bars = (text) => text.match(/<tbody class="amd"/g).length, some = chartsPage(groups, none), radeon = groups.size / 2;
+  const none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' }, bars = (text) => text.match(/<tr class="amd"/g).length / 2, some = chartsPage(groups, none), radeon = groups.size / 2;
   assert.ok(radeon > 20); assert.equal(bars(some), 20); assert.ok(some.includes(`<a href="/charts?all=1">Show all ${radeon} Radeon cards</a>`));
   assert.equal(some.match(/, 1 person\)"/g).length, 40, 'both systems in one place');
-  assert.equal(bars(chartsPage(groups, { ...none, all: '1' })), radeon); assert.equal(some.match(/<tbody class="nvidia"/g).length, 10);
+  assert.equal(bars(chartsPage(groups, { ...none, all: '1' })), radeon); assert.equal(some.match(/<tr class="nvidia"/g).length, 30);
 });
-test('K in the nearest mode, if a card has no other', () => {
-  const { row } = pages(), none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' };
-  const text = chartsPage(summarize([row('a', 1.5, { render: [1920, 1080] }), row('a', 1.6, { render: [2560, 1440] }), row('a', 5, { preset: 'M' })]), none);
-  assert.match(text, /RX 7700 XT, K: 1\.50 ms \(Linux, 75% scale, 1 person\)/); assert.match(text, /<b>1\.50<\/b> <small>75% scale</); assert.match(text, /K takes about as long in every mode/);
-  assert.ok(!text.includes('RX 7700 XT, M')); assert.ok(!text.includes('1.60'));
+test('the chart is 1440p Performance until someone picks another', () => {
+  const { row } = pages(), none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' }, uhd = { output: [3840, 2160], render: [1920, 1080] };
+  const groups = summarize([row('a', 1.5), row('a', 1.6, { render: [2560, 1440] }), row('a', 5, { preset: 'M' }), ...['a', 'b', 'c'].map((who) => row(who, 2.9, uhd))]), show = (more) => chartsPage(groups, { ...none, ...more });
+  assert.match(show({}), /<h2>2560×1440, Performance<[^]*No Radeon times for this yet/); assert.ok(!show({}).includes('class="amd"'), 'not the size most people shared, nor another mode');
+  assert.match(show({ mode: 'Quality' }), /RX 7700 XT, K: 1\.50 ms[^]*RX 7700 XT, M: 5\.00 ms/); assert.ok(!show({ mode: 'Quality' }).includes('1.60'));
+  assert.match(show({ res: '3840x2160' }), /<h2>3840×2160, Performance<[^]*RX 7700 XT, K: 2\.90 ms \(Linux, 3 people\)/);
+});
+test('each model has its own list, fastest first', () => {
+  const { row } = pages(), perf = { render: [1280, 720] }, none = { os: '', rdna: '', gpu: '', model: '', res: '', mode: '', d4r: '', all: '' };
+  const groups = summarize([row('a', 1.39, perf), row('a', 5.42, { ...perf, preset: 'L' }), row('b', 3.51, { ...perf, gpu: '747e:c8', preset: 'M' }), row('c', 1.58, { ...perf, gpu: '7550:c0', preset: 'L' })]);
+  const lists = [...chartsPage(groups, none).matchAll(/<section class="([KML])">(.*?)<\/section>/gs)].map(([, p, text]) => [p, [...text.matchAll(/<th scope="row">([^<]+)<.*?<b>([\d.]+)</g)].map((m) => [m[1], Number(m[2])])]);
+  assert.deepEqual(lists.map(([p, rows]) => [p, rows.length]), [['K', 11], ['M', 11], ['L', 12]], 'only cards with a time');
+  for (const [p, rows] of lists) assert.deepEqual(rows.map((r) => r[1]), rows.map((r) => r[1]).sort((x, y) => x - y), p);
+  const after = (p, name) => { const rows = Object.fromEntries(lists)[p].map((r) => r[0]); return rows[rows.indexOf(name) + 1]; };
+  assert.deepEqual([after('K', 'RTX 3080 Ti'), after('M', 'RTX 4070 Ti'), after('L', 'RTX 4070 Ti')], ['RTX 5070', 'RTX 5070', 'RX 9070 XT']);
+  assert.match(chartsPage(summarize([row('a', 1.4)]), { ...none, mode: 'Quality' }), /<section class="M">[^]*?No times for this yet/);
 });
 test('how many people shared', () => {
   const { row, show } = pages(), rows = [row('a', 1.4), row('a', 5, { preset: 'M' }), row('b', 1.6), row('c', 1, { gpu: '7550:c0' })], text = show(rows), part = (name) => text.split('<section').slice(1).find((s) => s.includes(`>${name}</a>`));

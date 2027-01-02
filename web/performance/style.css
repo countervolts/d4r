@@ -48,21 +48,16 @@ code { font: .85em ui-monospace, monospace; white-space: nowrap; }
 .legend i:not(:first-child) { margin-left: 10px; }
 .legend .amd { background: var(--amd); }
 .legend .nvidia { background: var(--nvidia); }
-.compare { table-layout: fixed; margin: 0 0 14px; line-height: 20px; }
-.compare :is(th, td) { padding: 0; border: 0; vertical-align: top; }
-.compare thead th { position: sticky; top: 0; padding: 6px 0 8px; font-size: 15px; font-weight: 650; color: var(--fg); background: var(--panel); }
-.compare thead small { font-weight: 400; }
-.compare thead th:nth-child(1) { width: 128px; }
-.compare thead th:nth-child(2) { width: 72px; }
-.compare tbody th { padding: 3px 10px 3px 0; font-size: 15px; font-weight: 400; color: var(--fg); white-space: normal; }
-.compare .amd th[rowspan] { font-weight: 650; }
-.compare tbody th[scope=row] { font-size: 13px; color: var(--dim); }
-.compare td { padding: 3px 74px 3px 0; border-left: 1px solid var(--axis); } /* room for the label */
-.compare tbody tr:first-child > * { padding-top: 5px; }
-.compare tbody tr:last-child > *, .compare th[rowspan] { padding-bottom: 5px; }
-.compare tbody:hover { background: var(--hover); }
+.lists { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 28px; margin: 0 0 14px; }
+.lists h3 { margin: 6px 0 8px; font-size: 15px; font-weight: 650; }
+.lists h3 small { font-weight: 400; }
+.compare { table-layout: fixed; line-height: 20px; }
+.compare :is(th, td) { padding: 5px 0; border: 0; }
+.compare th { width: 96px; font-size: 15px; font-weight: 400; color: var(--fg); white-space: normal; }
+.compare .amd th { font-weight: 650; }
+.compare td { padding-right: 38px; border-left: 1px solid var(--axis); } /* room for the time */
+.compare tr:hover { background: var(--hover); }
 .compare td span { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
-.compare td i { padding-left: 8px; font-style: normal; color: var(--axis); }
 .compare svg { flex: none; height: 12px; border-radius: 0 4px 4px 0; }
 .compare .amd svg { background: var(--amd); }
 .compare .nvidia svg { background: var(--nvidia); }
@@ -71,16 +66,14 @@ code { font: .85em ui-monospace, monospace; white-space: nowrap; }
 .compare td small { display: inline; font-size: 13px; }
 .models { display: none; }
 h1 + .menus { margin-top: 20px; }
-@media (max-width: 760px) { /* one model at a time */
+@media (max-width: 1020px) { /* one model at a time */
   .models { display: flex; margin-top: 0; }
-  .pick-K :is(.M, .L), .pick-M :is(.K, .L), .pick-L :is(.K, .M),
-  .pick-K tbody:not(:has(.K span)), .pick-M tbody:not(:has(.M span)), .pick-L tbody:not(:has(.L span)) { display: none; }
+  .lists { display: block; }
+  .pick-K :is(.M, .L), .pick-M :is(.K, .L), .pick-L :is(.K, .M) { display: none; }
 }
 @media (max-width: 560px) {
   .chart { margin: 0 -8px; padding: 16px 14px 8px; }
-  .compare thead th:nth-child(1) { width: 90px; }
-  .compare thead th:nth-child(2) { width: 60px; }
-  .compare tbody th { padding-right: 6px; font-size: 14px; }
+  .compare th { font-size: 14px; }
 }
 .wide { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 15px; }
@@ -148,7 +141,6 @@ td small { display: block; }
 }
 .rest { margin-top: 22px; }
 .rest summary { width: max-content; margin-bottom: 8px; cursor: pointer; color: var(--accent); }
-.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 @media (max-width: 1000px) { /* each row: what it is, the bar, the times */
   .list, .list tbody { display: block; }
   .list tr { display: grid; grid-template-columns: 1fr auto; padding: 5px 0; border-top: 1px solid var(--line); }
