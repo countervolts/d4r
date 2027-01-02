@@ -391,6 +391,13 @@ void main(uint3 group : SV_GroupID)
     }
     // ------------------------------------------------------------ norm 2, and the bias of what the MLP adds to
     norms(RES, 17u * UC, H1);
+#if KIND == 4
+    // Behind the MLP only the head reads the tokens (../l_head.glsl: gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9), and
+    // only ever the first two of four channels. So half of the 32 rows are left out: a lane has channels cb, cb + 1, cb + 16 and cb + 17, and the
+    // weights' rows are in that order, in one row of tiles instead of two (runtime_m_d3d12.cpp layOut)
+    float4 HD[4];
+    FOR(wh, 4) HD[wh] = float4(RES[wh][0].xy, RES[wh][1].xy);
+#endif
     // ------------------------------------------------------------ the MLP, 32 hidden channels at a time: into them for the four
     // windows, then out of them
     {
@@ -412,24 +419,32 @@ void main(uint3 group : SV_GroupID)
                     [unroll] for (uint k = 0u; k < NT; k += 2u) h = k32(h, WORD(w1, m * NT + k), H1[w][k], WORD(w1, m * NT + k + 1u), H1[w][k + 1u]);
                     g[w][m] = q8(act2(h));
                 }
+#if KIND == 4
+                if (m == 0u) w2[0] = uint4(w8.Load2(rw + (MB + 512u * NT)), 0u, 0u);        // (the tiles beside them are left out)
+#else
                 FOR(j, NT / 2u) if (HALF(j) == m) w2[j] = FOUR(rw, MB + 512u * NT, j);
+#endif
                 HOLD(FOR(i, NT / 2u) if (HALF(i) == m) keep ^= w2[i].x;)
             }
             rw += CS; rb += 2048u;
             if (ONE_MORE_CHUNK) { ASK_B(rb) HOLD(FOR(i, 2) keep ^= asuint(b32[i].x);) }
+#if KIND == 4
+            FOR(w3, 4) HD[w3] = k32(HD[w3], w2[0].x, g[w3][0], w2[0].y, g[w3][1]);
+#endif
             FOR(n, NT)
             {
+#if KIND != 4
                 FOR(w, 4) RES[w][n] = k32(RES[w][n], WORD(w2, 2u * n), g[w][0], WORD(w2, 2u * n + 1u), g[w][1]);
+#endif
                 if (ONE_MORE_CHUNK && (n & 1u) != 0u) { w1[n >> 1] = FOUR(rw, MB, n >> 1); HOLD(keep ^= w1[n >> 1].x;) }
             }
         }
     }
 #if KIND == 4
-    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane (../l_head.glsl:
-    // gates 0, 1, 12, mix 13, 16, 17, covariance 20, 21, 24, feature 4, 5, 8, 9: only ever the first two of four channels)
+    // ------------------------------------------------------------ the reconstruction's inputs, a pixel a lane
     {
         const uint to = ((ownY << 3) | ownX) * 32u + cb;
-        FOR(w, 4) FOR(n, NT) HO[(to >> 2) + (32u * (w & 1u) + 256u * (w >> 1) + 4u * n)] = h4(float4(RES[w][n].xy, 0.0, 0.0)).x;
+        FOR(w, 4) { const uint2 h = h4(HD[w]); FOR(n, 2) HO[(to >> 2) + (32u * (w & 1u) + 256u * (w >> 1) + 4u * n)] = h[n]; }
     }
     WAVE_SYNC
     {

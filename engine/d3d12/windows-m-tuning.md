@@ -330,6 +330,9 @@ What changed:
   through in a single turn already, but the driver did not know it: it copied the running sums at the loop's entry and asked for the weights of a turn
   that never came. L's first layer has 50 copies between registers instead of 117. GPU ms in the sizes of the table: L `fast` 1.469 -> 1.464, 2.289 ->
   2.282, 3.253 -> 3.243; L exact 1.899 -> 1.895, 2.993 -> 2.986, 4.227 -> 4.225; M `fast` 0 to 0.1% less.
+- **L's last layer** computes behind its MLP only what its head reads. That is never more than the first two of four channels, so the rows that
+  count fit one tile of sixteen where the 32 channels take two (`layOut`, `head`), and half of the MLP's output products are left out. L `fast`
+  1.466 -> 1.453, 2.290 -> 2.266, 3.248 -> 3.219; L exact 1.895 -> 1.878, 2.988 -> 2.955, 4.225 -> 4.188.
 
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
