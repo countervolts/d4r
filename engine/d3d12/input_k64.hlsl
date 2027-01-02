@@ -36,15 +36,15 @@ float4 nearest(float4 at, float4 scale, float4 offset)
 int2 texel(float2 v, int2 origin, int2 size) { return int2(min(max(v, 0.0) + float2(origin), float2(origin + size))); }
 float depthAt(float2 v) { return ((p.flags & 2u) != 0u ? -1.0 : 1.0) * depthTex.Load(int3(texel(v, p.depOrigin, p.depSize), 0)).r; }    // larger = nearer
 // the nearest of the diagonal neighbours, the first of equal ones, where the surface bends towards them. (One of the two factors is 0:
-// the reference fuses the product with regular depth, and rounds it with inverted depth)
-float2 neighbour(float d0, float dmm, float dpm, float dmp, float dpp, inout bool moved)
+// the reference fuses the product with regular depth, and rounds it with inverted depth. minus: -1, in a register: `choose` in front_k64.hlsli)
+float2 neighbour(float d0, float dmm, float dpm, float dmp, float dpp, float minus, inout bool moved)
 {
     const bool regular = (p.flags & 2u) != 0u;
     const float edge = mad(d0, regular ? 0.001 : 0.0, mad(max(dmm + dpp, dpm + dmp), 0.5, -MUL(d0, regular ? 0.0 : 0.001)));
     const float most = max(max(dmm, dpm), max(dmp, dpp));
     const bool mm = dmm == most, up = mm || dpm == most, left = up ? mm : dmp == most, away = d0 < edge + min(most - edge, 0.0);
     moved = moved || away;
-    return float2(away ? (left ? -1.0 : 1.0) : 0.0, away ? (up ? -1.0 : 1.0) : 0.0);
+    return float2(away ? (left ? minus : 1.0) : 0.0, away ? (up ? minus : 1.0) : 0.0);
 }
 // leaves the four pixels' choice to the output stage (a wave has 4 x 4 tokens)
 void tell(uint index, uint2 tok, float2 d[4], bool moved)
@@ -83,6 +83,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     lanes(group.xy);
     p = p_buf.Load<Params>(0);
     const bool displayMv = (p.flags & 4u) != 0u;
+    const float minus = asfloat(0xBF800000u | (index & opaqueZero));
     // Morton order: the lane's lowest bits are the sub-block, then the token
     const uint2 sub = uint2(index & 1u, (index >> 1) & 1u);
     const uint2 tok = group.xy * 8u + uint2(((index >> 2) & 1u) | ((index >> 3) & 2u) | ((index >> 4) & 4u), ((index >> 3) & 1u) | ((index >> 4) & 2u) | ((index >> 5) & 4u));
@@ -124,7 +125,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             at4[j] = float2(n[j & 1], n[2 + (j >> 1)]);
             const float2 r = at4[j] - t0 - 1.0;
             const uint di = uint(r.y * float(ROW) + r.x);
-            d[j] = neighbour(tileD[di + ROW + 1], tileD[di], tileD[di + 2], tileD[di + 2 * ROW], tileD[di + 2 * ROW + 2], moved);
+            d[j] = neighbour(tileD[di + ROW + 1], tileD[di], tileD[di + 2], tileD[di + 2 * ROW], tileD[di + 2 * ROW + 2], minus, moved);
             at4[j] += d[j];
         } }
         // The output stage rounds once on the way to a pixel's texel, this one twice: a wave where that may give another texel chooses
@@ -221,7 +222,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         [unroll] for (uint j = 0; j < 4; ++j)
         {
             const float2 t = float2(m[j & 1], m[2 + (j >> 1)]);
-            d[j] = neighbour(depthAt(t), depthAt(t - 1.0), depthAt(t + float2(1.0, -1.0)), depthAt(t + float2(-1.0, 1.0)), depthAt(t + 1.0), moved);
+            d[j] = neighbour(depthAt(t), depthAt(t - 1.0), depthAt(t + float2(1.0, -1.0)), depthAt(t + float2(-1.0, 1.0)), depthAt(t + 1.0), minus, moved);
         }
         tell(index, tok, d, moved);
     }

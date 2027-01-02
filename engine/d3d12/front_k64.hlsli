@@ -59,13 +59,14 @@ float bend(float d0, float dmm, float dpm, float dmp, float dpp)
     const bool regular = (p.flags & 2u) != 0u;
     return mad(d0, regular ? 0.001 : 0.0, mad(max(dmm + dpp, dpm + dmp), 0.5, -MUL(d0, regular ? 0.0 : 0.001)));
 }
-// The step to it, in texels; none where the pixel keeps its own
-int2 choose(float edge, float d0, float dmm, float dpm, float dmp, float dpp, inout bool moved)
+// The step to it, in texels; none where the pixel keeps its own. minus: -1, in a register of the lane's. (A choice between two constants takes an
+// instruction that names the comparison's mask as an operand, and there AMD's compiler can leave out the wait for the comparison: windows-k-tuning.md)
+int2 choose(float edge, float d0, float dmm, float dpm, float dmp, float dpp, int minus, inout bool moved)
 {
     const float above = max(dmm, dpm), most = max(above, max(dmp, dpp));
     const bool up = above == most, left = (up ? dmm : dmp) == most, away = d0 < edge + min(most - edge, 0.0);
     moved = or(moved, away);
-    return int2(away ? (left ? -1 : 1) : 0, away ? (up ? -1 : 1) : 0);
+    return int2(away ? (left ? minus : 1) : 0, away ? (up ? minus : 1) : 0);
 }
 // Leaves the four pixels' choice to the output stage: of each of the strip's four groups of 2 x 2 tokens, which lie within a block, sixteen
 // bits, and the codes of those that are set, four bits a pixel: x + 1 + 4 (y + 1). The pixels are in the lane's own order: pixel k is the
@@ -187,11 +188,12 @@ void front(const int X0, const int Y0, const bool whole, out uint2 f[4])
         const float Y = mad(rgb.b, 0.25, mad(rgb.r, 0.25, 0.5 * rgb.g)); \
         const float2 chroma = float2(mad(rgb.b, -0.5, 0.5 * rgb.r), mad(rgb.b, -0.25, mad(rgb.r, -0.25, 0.5 * rgb.g))); \
         KEEP_DEPTH \
-        SM[TILE_C + 4u * at] = asuint(Y); SM[TILE_C + 4u * at + 1u] = asuint(chroma.x); SM[TILE_C + 4u * at + 2u] = asuint(chroma.y); \
         SM[TILE_C + 4u * at + 3u] = asuint(max(1.0 / ADD(Y, 1.0), p.minW)); \
+        SM[TILE_C + 4u * at] = asuint(Y); SM[TILE_C + 4u * at + 1u] = asuint(chroma.x); SM[TILE_C + 4u * at + 2u] = asuint(chroma.y); \
     }
 
     const uint turn = (lane << 4) + opaqueWord;          // (by half a word on the sub-block's right)
+    const int minus = ~int(lane & opaqueZero);
     const float ownY = float(own.y * 4u + sub.y * 2u), ownMiddleY = float(own.y * 4u + 2u);
     uint2 v[4];
     FOR(w0, 4) v[w0] = uint2(0u, 0u);
@@ -243,7 +245,7 @@ void front(const int X0, const int Y0, const bool whole, out uint2 f[4])
                 int2 step[4]; bool moved = false;
                 FOR(k2, 4)
                 {
-                    step[k2] = choose(edge[k2], d0[k2], dmm[k2], dpm[k2], dmp[k2], dpp[k2], moved);
+                    step[k2] = choose(edge[k2], d0[k2], dmm[k2], dpm[k2], dmp[k2], dpp[k2], minus, moved);
                     at4[k2] = min(max(int2(mx[k2 & 1u].x, row[k2 >> 1]) + step[k2], p.mvOrigin), p.mvOrigin + p.mvSize);
                 }
                 [branch] if (!odd) tell(X0 + int(own.x), top, moved, step, order);
@@ -369,7 +371,7 @@ void front(const int X0, const int Y0, const bool whole, out uint2 f[4])
             {
                 const float a = mX[k & 1u], b = mY[k >> 1];
                 const float d0 = DEPTH_AT(a, b), dmm = DEPTH_AT(a - 1.0, b - 1.0), dpm = DEPTH_AT(a + 1.0, b - 1.0), dmp = DEPTH_AT(a - 1.0, b + 1.0), dpp = DEPTH_AT(a + 1.0, b + 1.0);
-                step[k] = choose(bend(d0, dmm, dpm, dmp, dpp), d0, dmm, dpm, dmp, dpp, moved);
+                step[k] = choose(bend(d0, dmm, dpm, dmp, dpp), d0, dmm, dpm, dmp, dpp, minus, moved);
             }
             tell(X0 + int(own.x), top, moved, step, order);
         }

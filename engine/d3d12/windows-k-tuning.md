@@ -255,6 +255,24 @@ the last layer and the output stage in two to four parts with D3D12's split barr
 between the exposure and the first layer (0 to -0.3%, with the wrong exposure); the middle layers' shader code fetched ahead by groups that run through
 it without work (-0.5 to -0.8% at 1440p, 0 at 4K).
 
+## Two faults of the compilers (2027-01-02)
+
+Both change values without a word, and the first one only now and then: a few recorded frames do not show it.
+
+- **AMD's compiler can leave out the wait for a comparison** (driver 32.0.32031). On RDNA 4 a vector instruction that reads a scalar register needs a
+  wait behind the one that wrote it, if the register was read before that: `s_wait_alu depctr_va_vcc(0)` for VCC, `depctr_va_sdst(0)` for the others. Of
+  two comparisons side by side, one into VCC and one into another register, the driver sometimes waits for the second kind alone. An instruction that
+  then names VCC as an operand (the long form, `v_cndmask_b32_e64 v1, 1, -1, vcc_lo`) now and then gets the mask of the comparison before. In a trial
+  version of the `fast` set's merged first layer that happened 95 times in 12000 frames (LDR, 1706x960 -> 1440p, six programs at once): two pixels of a
+  wave had taken each other's neighbour. Of 25 variants of that shader the nine with such an instruction failed, and no other, those with the short form
+  included (`v_cndmask_b32_e32`, which takes VCC by itself: 216000 frames). The long form comes from a choice between two constants. With the value for
+  "true" in a vector register it is the short one, so `choose()` and `neighbour()` (`front_k64.hlsli`, `input_k64.hlsl`) take their -1 from there. Short
+  forms behind the wrong wait have always been in some of the files. Another driver may order its instructions in another way; to check one, look in its
+  listing for an `_e64` instruction that reads `vcc_lo` with nothing but `s_wait_alu depctr_va_sdst(0)` between it and the comparison, and compare many
+  thousand frames, in LDR as well.
+- **DXC can take a condition out of a wave operation.** `WaveActiveAnyTrue(a && b)`, the same with `||` or `?:`, may become two calls, one on either
+  side of a branch on `a`, and each then asks only the lanes on its side. Where the answer changes a value, write `and(a, b)`, `or(a, b)` or `select()`.
+
 ## First version (2026-10-22)
 
 2026-10-22, RX 9070 XT. D3D12 is a native alternative to K's Vulkan kernels.
