@@ -158,7 +158,7 @@ class PluginTabTests(unittest.TestCase):
         self.assertEqual(self.draw(saved={'RoundHistory': 'false'})['start']['D4R_ENGINE_ROUND_HISTORY'], '0')     # unless the menu has one
 
     def test_sharing_needs_a_press(self):
-        share_id, link = self.tmp / 'd4r' / 'share-id', 'Your report: http://127.0.0.1:1/'
+        share_id, link = self.tmp / 'd4r' / 'share-id-local', 'Your report: http://127.0.0.1:1/'
         frame = self.draw()['frames'][0]
         self.assertIn(['button', 'Share my DLSS times'], frame)
         self.assertIn(['button', 'Privacy'], frame)

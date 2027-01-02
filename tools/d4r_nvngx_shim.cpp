@@ -218,11 +218,12 @@ d4r::GameProfile engine_stage_profile(uint32_t frame, const char* name, bool fas
 {
     if (std::strncmp(name, "RR_", 3) != 0) g_srRunsFast.store(fast, std::memory_order_relaxed);
     const bool profile = profile_enabled() && env_uint("D4R_PROFILE_GPU_TIMESTAMPS", 1) != 0;
-    const bool share = share_wants(name);
+    const auto want = share_wants(name, true);
+    const bool share = want != d4r_share::Want::Nothing;
     if (!profile && !share)
         return {};
     return {[](const char* line) { logf("%s", line); }, name, frame, profile && profile_log_frame(frame),
-            share ? &share_sample : nullptr, !profile, fast};
+            share ? &share_sample : nullptr, !profile && want != d4r_share::Want::Stages, share, fast};
 }
 
 double profile_ms(ProfileClock::time_point start, ProfileClock::time_point end)

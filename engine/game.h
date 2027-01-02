@@ -22,9 +22,11 @@ struct GameProfile {
     const char* name = "K";
     uint32_t frame = 0;
     bool sampled = false;
-    // Gets the frame's whole GPU time in ms. totalOnly: just the timestamps around the frame, none at the stages.
-    void (*total)(const char* name, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms) = nullptr;
+    // Gets the frame's whole GPU time in ms and that of its stages. totalOnly: just the timestamps around the frame, no stages.
+    void (*total)(const char* name, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms,
+                  const char* const* stages, const double* stageMs, uint32_t stageCount) = nullptr;
     bool totalOnly = false;
+    bool overlap = false; // the stages keep overlapping: each is timed from the end of the one before, without more barriers
     bool fast = false; // the model's faster, approximate version runs
 };
 struct GameFrame {

@@ -1425,8 +1425,8 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     const auto groups = kLayerGroups(e.shape, e.trim);
     const unsigned layers = kRecordedLayers();
     for (unsigned i = 0; i < layers; ++i) {
-        // chained layers overlap on their windows' flags: only timing them needs the barriers
-        if (!e.chained(i) || profiler.mark) layerBarrier(readWrite, readWrite);
+        // chained layers overlap on their windows' flags: only timing each by itself needs the barriers
+        if (!e.chained(i) || (profiler.mark && !profiler.overlap)) layerBarrier(readWrite, readWrite);
         const double token = 1u << (i <= 5 ? i : 10 - i);   // image rows per token
         const Overlap::Rows rows{8 * token, e.shape.layers[i].sy * token};
         if (e.runSplit[i] && e.scratch.handle) {

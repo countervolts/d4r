@@ -1,4 +1,5 @@
-// "Share my DLSS times", a button in d4r's tab: each press measures the running model for ten seconds and sends the result
+// "Share my DLSS times", a button in d4r's tab: each press measures the running model for ten seconds, then its stages for
+// three (only where the model runs on Vulkan for now: the D3D12 engine gives the total), and sends the result
 // to d4r.ayois.gay (web/performance). Nothing is timed or sent without a press. The first one makes a random ID, which
 // leads to the player's own report and lets them delete it; it is kept outside the game, so all games share one report.
 #define D4R_D3D12_SPLIT_DECL 1
@@ -56,11 +57,24 @@ std::wstring share_folder()
     return folder + L"\\.config\\d4r";
 }
 
+// D4R_SHARE_URL=http://127.0.0.1:8083 sends to a site on this PC instead (localhost works too). Nothing then goes to the real one.
+std::string site()
+{
+    static const std::string address = [] {
+        std::string other = env_string("D4R_SHARE_URL");
+        while (!other.empty() && other.back() == '/') other.pop_back();
+        return other.empty() ? std::string(kSite) : other;
+    }();
+    return address;
+}
+
+// Another site has an ID of its own, so deleting there never loses the one that can delete the real results.
+std::wstring id_file() { return share_folder() + (site() == kSite ? L"\\share-id" : L"\\share-id-local"); }
+
 std::string read_id()
 {
-    const std::wstring folder = share_folder();
     std::string text;
-    if (folder.empty() || !read_whole_file(folder + L"\\share-id", text)) return {};
+    if (share_folder().empty() || !read_whole_file(id_file(), text)) return {};
     const size_t at = text.find("id=");
     const std::string id = at == std::string::npos ? std::string() : text.substr(at + 3, 36);
     return d4r_share::is_id(id) ? id : std::string();
@@ -73,7 +87,7 @@ bool write_id(const std::string& id)
     CreateDirectoryW(folder.substr(0, folder.rfind(L'\\')).c_str(), nullptr);
     CreateDirectoryW(folder.c_str(), nullptr);
     const std::string text = "# The ID of the DLSS times you shared from the D4R tab. Keep it to yourself: it can delete them.\nid=" + id + "\n";
-    HANDLE file = CreateFileW((folder + L"\\share-id").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(id_file().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     const bool ok = WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) && written == text.size();
@@ -96,12 +110,6 @@ std::string code_of(const std::string& id)
     return ok ? d4r_share::code_of(digest) : std::string();
 }
 
-std::string site()
-{
-    const std::string other = env_string("D4R_SHARE_URL"); // development: a site on this PC
-    return other.empty() ? kSite : other;
-}
-
 // The mutex is held.
 void load(Share& share)
 {
@@ -121,7 +129,7 @@ struct Development
     double started = -1;
     Development()
     {
-        if (site().rfind("http://127.0.0.1", 0) != 0) return;
+        if (site().rfind("http://", 0) != 0) return;
         auto& sampler = g_share.sampler;
         std::sscanf(env_string("D4R_SHARE_TIMES").c_str(), "%lf,%lf", &sampler.window, &sampler.patience);
         std::sscanf(env_string("D4R_SHARE_PRESS").c_str(), "%lf,%lf", &press[0], &press[1]);
@@ -166,7 +174,7 @@ unsigned post(const std::string& address, const std::string& body, std::string* 
     parts.lpszUrlPath = path; parts.dwUrlPathLength = DWORD(std::size(path));
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts)) return 0;
     const bool secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
-    if (!secure && std::wcscmp(host, L"127.0.0.1") != 0) return 0; // the ID travels encrypted
+    if (!secure && std::wcscmp(host, L"127.0.0.1") != 0 && std::wcscmp(host, L"localhost") != 0) return 0; // the ID travels encrypted
     DWORD status = 0;
     if (const HINTERNET session = WinHttpOpen(L"d4r", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0))
     {
@@ -287,7 +295,7 @@ void start()
 
 void send(d4r_share::Result result, std::string ticket)
 {
-    std::thread([result = std::move(result), ticket = std::move(ticket)] {
+    std::thread([result = std::move(result), ticket = std::move(ticket)]() mutable {
         const std::string line = line_of(result);
         std::string status;
         d4r_share::System system;
@@ -315,7 +323,12 @@ void send(d4r_share::Result result, std::string ticket)
         }
         if (status.empty())
         {
-            const unsigned answer = post(site() + "/api/results", d4r_share::json_of(system, result, ticket));
+            unsigned answer = post(site() + "/api/results", d4r_share::json_of(system, result, ticket));
+            if (answer == 400 && !result.stages.empty()) // a site from before the stages
+            {
+                result.stages.clear();
+                answer = post(site() + "/api/results", d4r_share::json_of(system, result, ticket));
+            }
             status = answer == 200 ? "Sent: " + line
                    : answer == 0   ? "Not sent: the site did not answer. Please try again."
                    : answer == 409 ? "Not sent: the site's ticket ran out. Please press the button again."
@@ -344,7 +357,7 @@ void remove_results(const std::string& id)
         std::lock_guard<std::mutex> lock(g_share.mutex);
         g_share.status = answer == 200 ? "Deleted everything you sent." : "Not deleted: the site did not answer. Please try again.";
         if (answer != 200 || g_share.id != id) return;
-        DeleteFileW((share_folder() + L"\\share-id").c_str());
+        DeleteFileW(id_file().c_str());
         g_share.id.clear();
         g_share.code.clear();
     }).detach();
@@ -371,13 +384,22 @@ bool copy_text(const std::string& text)
     CloseClipboard();
     return ok;
 }
+// Sends what was measured when its stages never came. The mutex is held.
+void send_late(double now)
+{
+    while (auto result = g_share.sampler.late(now))
+    {
+        g_share.status = "Sending...";
+        send(std::move(*result), g_share.ticket);
+    }
+}
 } // namespace
 
 void share_fsr_rr_frame() { g_fsrRrSeen.store(now_seconds(), std::memory_order_relaxed); }
 
-bool share_wants(const char* preset)
+d4r_share::Want share_wants(const char* preset, bool stages)
 {
-    if (preset == nullptr) return false;
+    if (preset == nullptr) return d4r_share::Want::Nothing;
     const double now = now_seconds();
     std::lock_guard<std::mutex> lock(g_share.mutex);
     development().frame(now);
@@ -389,18 +411,22 @@ bool share_wants(const char* preset)
             g_share.status = kFsrRr;
             logf("share: %s", kFsrRr);
         }
-        return false;
+        return d4r_share::Want::Nothing;
     }
-    return g_share.sampler.wants(preset, now);
+    send_late(now);
+    return g_share.sampler.wants(preset, now, stages);
 }
 
-void share_sample(const char* preset, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms)
+void share_sample(const char* preset, bool fast, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, double ms,
+                  const char* const* stages, const double* stageMs, uint32_t stageCount)
 {
+    d4r_share::Stages parts;
+    for (uint32_t i = 0; i < stageCount; ++i) parts.push_back({stages[i], stageMs[i]});
     std::optional<d4r_share::Result> result;
     std::string ticket;
     {
         std::lock_guard<std::mutex> lock(g_share.mutex);
-        result = g_share.sampler.add({preset, fast, rw, rh, ow, oh}, ms, now_seconds());
+        result = g_share.sampler.add({preset, fast, rw, rh, ow, oh}, ms, now_seconds(), parts);
         if (result) g_share.status = "Sending...";
         ticket = g_share.ticket;
     }
@@ -417,10 +443,11 @@ void share_draw_tab(const OptiPluginApi* api)
         std::lock_guard<std::mutex> lock(g_share.mutex);
         load(g_share);
         development();
+        send_late(now);
         if (g_share.sampler.gave_up(now)) g_share.status = "Nothing to send: no DLSS model was running.";
         measuring = g_share.sampler.measuring(now);
         id = g_share.id; code = g_share.code;
-        status = measuring ? "Measuring for 10 seconds. You can close the menu and keep playing." : g_share.status;
+        status = measuring ? "Measuring for about 15 seconds. You can close the menu and keep playing." : g_share.status;
     }
     if (OPTI_API_HAS(api, Section)) api->Section("Share Performance");
     if (api->Button("Share my DLSS times"))
@@ -429,10 +456,10 @@ void share_draw_tab(const OptiPluginApi* api)
         start();
     }
     if (OPTI_API_HAS(api, ItemTooltip))
-        api->ItemTooltip("Measures the DLSS model that is running now for 10 seconds and sends the result once to "
+        api->ItemTooltip("Measures the DLSS model that is running now for about 15 seconds and sends the result once to "
                          "d4r.ayois.gay, for a public table per card.\n\n"
-                         "Sent: D4R's version, Windows or Linux, your card and driver, the model, the resolutions, the GPU time, "
-                         "and a random ID made the first time you press this.\n"
+                         "Sent: D4R's version, Windows or Linux, your card and driver, the model, the resolutions, the GPU time "
+                         "in total and per stage, and a random ID made the first time you press this.\n"
                          "Not sent: the game, your name, files or serial numbers.\n\n"
                          "Pressing it again replaces your earlier result for the same model and resolution.");
     if (OPTI_API_HAS(api, SameLine)) api->SameLine();
