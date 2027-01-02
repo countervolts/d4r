@@ -41,6 +41,10 @@
 #ifndef FRONT
 #define FRONT 0
 #endif
+// 1: preset M's expansion behind its last layer, in one dispatch (KIND 2, M_CHAIN)
+#ifndef BACK
+#define BACK 0
+#endif
 #if KIND == 3 || FRONT
 // the input stage's registers 0 - 13 and its features (gather64); its weights, tokens and main are preset M's and go unused
 #define STAGE 0
@@ -102,6 +106,20 @@ RWTexture2D<float4> gateOut : register(u9);
 RWTexture2D<float4> mixOut : register(u10);
 #include "head_m64.hlsli"
 #endif
+#if BACK
+// the expansion's registers; the motion is what the first layer's dispatch left, and no barrier stands behind that one either
+ByteAddressBuffer expandParams : register(t8);
+globallycoherent RWTexture2D<float16_t2> motionImg : register(u9);
+Texture2D<float4> featTex : register(t10);
+SamplerState featSampler : register(s10);
+RWTexture2D<float4> featOut : register(u11);
+RWTexture2D<float4> gateOut : register(u12);
+RWTexture2D<float4> mixOut : register(u13);
+ByteAddressBuffer expandW8 : register(t14);                 // (as in front_m64.hlsl)
+ByteAddressBuffer expandW32 : register(t15);
+#include "expand_m64.hlsli"
+StructuredBuffer<HeadValue> headTable : register(t16);      // head_table_m64.hlsl
+#endif
 #define HOLD_IN out0
 static const uint UC = uint(C), NT = uint(C) / 16u, UXC = uint(XC), LT = uint(XC) / 16u;
 // Where a weight sits (runtime_m_d3d12.cpp layOut). FP8: the tiles in the order of use, 1024 bytes for four side by side (w64.hlsli RW4); the
@@ -143,7 +161,9 @@ float norms(inout float4 x[4][NT], uint at, out uint y[4][NT])
     }
     return all;
 }
-#if KIND != 0
+#if BACK
+groupshared uint SM[4 * 320];        // the expanded tokens; then the 64 pixels of a window after the other, five words of values each
+#elif KIND != 0
 groupshared uint SM[16 * C];        // KIND 2: the expanded tokens; 1: the block's output as 16 merged tokens of 4C channels
 #endif
 #if KIND == 3 || FRONT
@@ -184,6 +204,12 @@ void main(uint3 group : SV_GroupID)
     // and the column's own group in the lower level
     const uint lowX = (col >> 3) | ((col & 1u) << 1), lowY = ((col >> 2) & 1u) | (col & 2u);
     const int W2 = W >> 1, H2 = H >> 1, X2 = X0 >> 1, Y2 = Y0 >> 1;
+#endif
+#if BACK
+    // (the motion of the windows' pixels, a pixel a lane: asked for with the tokens)
+#define PIXEL_AT(w) (2 * int2(X0 + 4 * int((w) & 1u), Y0 + 4 * int((w) >> 1)) + int2(lane & 7u, lane >> 3))
+    uint motion[4];
+    FOR(wm, 4) { const uint16_t2 v = asuint16(motionImg[PIXEL_AT(wm)]); motion[wm] = uint(v.x) | (uint(v.y) << 16); }
 #endif
     float4 RES[4][NT];                          // the residual stream: rows are channels, columns tokens
     uint H1[4][NT];                             // the normalised tokens, the K operand of every product
@@ -414,8 +440,63 @@ void main(uint3 group : SV_GroupID)
     // needs it, one
     float4 squares = 0.0;
     FOR(w0, 4) FOR(n0, NT) squares = mad(RES[w0][n0], RES[w0][n0], squares);
-    [branch] if (WaveActiveAnyTrue(asuint((squares.x + squares.y) + (squares.z + squares.w)) > asuint(448.0 * 448.0)))
-        FOR(w1, 4) FOR(n1, NT) RES[w1][n1] = clamp(RES[w1][n1], -448.0, 448.0);
+#define BEYOND WaveActiveAnyTrue(asuint((squares.x + squares.y) + (squares.z + squares.w)) > asuint(448.0 * 448.0))
+#if BACK
+    // ------------------------------------------------------------ preset M's expansion (front_m64.hlsl STAGE 1): the tokens' 2 x 2 pixels, a pixel a lane
+    {
+        uint y[4][NT];
+        FOR(w1, 4) FOR(n1, NT) y[w1][n1] = q8(RES[w1][n1]);
+        [branch] if (BEYOND) FOR(w2, 4) FOR(n2, NT) y[w2][n2] = limited(y[w2][n2]);
+        const ExpandParams d = expandParams.Load<ExpandParams>(0u);
+        float4 before[4], bias[5];
+        bool lost[4];
+        uint4 we[5];
+        FOR(w3, 4) before[w3] = featureBefore(d, PIXEL_AT(w3), unhalf(motion[w3]), lost[w3]);
+        FOR(g, 5) we[g] = expandW8.Load4(RW4 + 1024u * g);
+        FOR(n3, 5) bias[n3] = asfloat(expandW32.Load4(64u * n3 + 4u * cb));
+        HOLD(FOR(i, 4) keep ^= asuint(before[i].x); FOR(j, 5) keep ^= we[j].x ^ asuint(bias[j].x);)
+        uint v[4][5];
+        FOR(w4, 4) FOR(n4, 5)
+        {
+            float4 e = bias[n4];
+            FOR(k, NT) e = mma(WORD(we, n4 * NT + k), y[w4][k], e);
+            v[w4][n4] = q8(e);          // (without FP8's limit: the table has it)
+        }
+        // (where a pixel's five words lie: see there)
+        const uint high = (lane & 16u) >> 1, to = ownY * 320u + (ownX * 40u + cb), mid = high * 15u + to, from = mul24(lane, 20u);
+        FOR(w5, 4)
+        {
+            const uint a = 320u * w5;
+            SM[(to >> 2) + a] = v[w5][0]; SM[(to >> 2) + (a + 4u)] = v[w5][1]; SM[(mid >> 2) + (a + 8u)] = v[w5][2];
+            SM[(to >> 2) + (a + 42u)] = v[w5][3]; SM[(to >> 2) + (a + 46u)] = v[w5][4];
+        }
+        WAVE_SYNC
+        [branch] if (WaveActiveAnyTrue(or(or(lost[0], lost[1]), or(lost[2], lost[3])))) FOR(w6, 4) before[w6] = select(lost[w6], 0.0, before[w6]);
+        float of[4][17];                // what the table has for the pixels' values
+        FOR(w7, 4)
+        {
+            uint x[5];
+            FOR(k, 5) x[k] = SM[(from >> 2) + (320u * w7 + k)];
+#define LOOK_UP(i, what) of[w7][i] = headTable[(x[(i) / 4u] >> (8u * ((i) & 3u))) & 255u].what;
+            LOOK_UP(0u, gate) LOOK_UP(1u, gate) LOOK_UP(2u, feature) LOOK_UP(3u, feature) LOOK_UP(4u, feature) LOOK_UP(5u, feature)
+            LOOK_UP(6u, blend) LOOK_UP(7u, blend) LOOK_UP(8u, blend) LOOK_UP(9u, blend) LOOK_UP(10u, gate)
+            LOOK_UP(11u, value) LOOK_UP(12u, value) LOOK_UP(13u, value) LOOK_UP(14u, rootDev) LOOK_UP(15u, rootDev) LOOK_UP(16u, rho01)
+        }
+        HOLD(FOR(i, 4) FOR(j, 17) keep ^= asuint(of[i][j]);)
+        const bool inside = and(and(X0 >= 0, Y0 >= 0), and(2 * X0 + 16 <= d.size.x, 2 * Y0 + 16 <= d.size.y));      // (the same on every lane)
+        FOR(w8, 4)
+        {
+            const float2 mix2 = UNORM8(mixOf(float3(of[w8][11], of[w8][12], of[w8][13])));
+            const float4 now = float4(of[w8][2], of[w8][3], of[w8][4], of[w8][5]), blend = float4(of[w8][6], of[w8][7], of[w8][8], of[w8][9]);
+            const float4 feature = SNORM8(mad(now - before[w8], blend, before[w8]));
+            const int2 pix = PIXEL_AT(w8);
+#define LEAVE { gateOut[pix] = float4(of[w8][0], of[w8][1], of[w8][10], mix2.x); mixOut[pix] = float4(mix2.y, of[w8][14], of[w8][15], of[w8][16]); featOut[pix] = feature; }
+            [branch] if (inside) LEAVE
+            else if (all(pix >= 0) && all(pix < d.size)) LEAVE
+        }
+    }
+#else
+    [branch] if (BEYOND) FOR(w1, 4) FOR(n1, NT) RES[w1][n1] = clamp(RES[w1][n1], -448.0, 448.0);
     FOR(w, 4)
     {
         uint y[NT];
@@ -433,6 +514,7 @@ void main(uint3 group : SV_GroupID)
         FOR(n, NT) SM[g + 4u * n] = y[n];
 #endif
     }
+#endif
 #endif
 #if MERGE
     // ------------------------------------------------------------ patch merge: 2x2 tokens (4C) -> XC, half resolution
@@ -462,7 +544,7 @@ void main(uint3 group : SV_GroupID)
         }
     }
 #endif
-#ifdef M_CHAIN
+#if defined(M_CHAIN) && !BACK       // (a barrier stands behind the last layer)
     flowSignal(lane, group.xy);
 #endif
 }

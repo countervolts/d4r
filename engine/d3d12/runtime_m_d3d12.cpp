@@ -67,6 +67,11 @@ const std::vector<Binding> Dec0LB{R, R, R, R, R, UR, UR, R, UT, UT, UT, UT};
 const std::vector<Binding> Enc0LXB{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR, R, R, R, R, R, UR, UR};
 // preset M's input stage and its first layer in one (layer_m64.hlsl, layer_x64.hlsl FRONT): the same, and the flags
 const std::vector<Binding> FrontB{R, T, T, T, TL, TL, TL, UT, UT, UT, R, R, R, UR, R, R, R, R, R, UR, UR, UR};
+// its last layer and its expansion in one (layer_m64.hlsl BACK): ChainB's slots, then the expansion's, and what it makes of each of FP8's
+// codes, which head_table_m64.hlsl fills
+constexpr UINT HeadValue = 32;
+const std::vector<Binding> BackB{R, R, R, UR, UR, UR, UR, UR, R, UT, TL, UT, UT, UT, R, R, {Kind::Struct, false, HeadValue}};
+const std::vector<Binding> HeadTableB{US(HeadValue)};
 const std::vector<Binding> PostB{R, T, T, T, T, TL, T, T, TL, UT, UT, UT, T};
 const std::vector<Binding> Exp0B{US(sizeof(MExposureParams)), T, US(4)};
 const std::vector<Binding> Exp1B{US(sizeof(MExposureParams)), US(4), US(8), US(4), US(4), US(4)};
@@ -140,7 +145,8 @@ struct MModel::Impl {
     std::array<uint32_t, 74> lEnc0{}, lDec0{};
     uint32_t dither16 = 0;
     float consts[5] = {9.045065879821777f, 0.22356846928596497f, 8.f, 0.07863261550664902f, 2.7530112f};
-    Pipeline enc0L, enc0LX, front;
+    Pipeline enc0L, enc0LX, front, back, headTable;
+    ComPtr<ID3D12Resource> heads;       // the table: 256 codes
     bool presetL = false, ldr = false, displayMotion = false, uploaded = false;
     // The 64-lane sets read the vectors (gains, offsets, biases) in f32: such a wave takes two cycles to convert a binary16 value, wherever
     // it uses it. Those of a layer's norms, its first, stay binary16 at the start of its copy where the shader wants them so: the exact
@@ -185,6 +191,7 @@ struct MModel::Impl {
         for (size_t i = 0; i < 256 * heads; ++i) std::memcpy(bias + 4 * i, keys.data() + 4 * (i / 16 * 16 + i % 16 / 4 * 2 + (i & 1) + (i & 2) * 4), 4);
     }
     UINT64 vectors(uint32_t at) const { return lanes64 ? wide + 2 * UINT64(at) : at; }      // a stage's, by their place in the package
+    void fillHeads();
     std::mutex setup;
     void execute(const std::function<void(ID3D12GraphicsCommandList*)>& commands) {
         std::lock_guard<std::mutex> lock(setup);
@@ -318,6 +325,12 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     if (m.chained && std::filesystem::exists(path("m_tube" + w + "_half_chain"))) m.tubeHalf.create(device, path("m_tube" + w + "_half_chain"), ChainB);
     // M's input stage inside the first layer, so that the tokens do not go through the memory (an older package has them apart)
     if (m.chained && m.lanes64 && !m.presetL && std::filesystem::exists(path("enc0_m_enc1" + w + "_chain"))) m.front.create(device, path("enc0_m_enc1" + w + "_chain"), FrontB);
+    // and the fast set's expansion inside the last one (the exact set's takes turns with the reconstruction instead)
+    if (m.chained && m.fast && !m.presetL && std::filesystem::exists(path("dec1_dec0_m" + w + "_chain")) && std::filesystem::exists(path("head_table_m" + w))) {
+        m.back.create(device, path("dec1_dec0_m" + w + "_chain"), BackB);
+        m.headTable.create(device, path("head_table_m" + w), HeadTableB, 1);
+        m.heads = buffer(device, 256 * HeadValue, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
     if (!m.lanes64 && std::filesystem::exists(path("m_tube_w2"))) m.tubeW2.create(device, path("m_tube_w2"), LayerB);
     if (const char* g = std::getenv("D4R_ENGINE_M_TUBE_W2_GROUPS")) m.tubeW2Groups = uint32_t(std::strtoul(g, nullptr, 10));
     const char* turnsEnv = std::getenv("D4R_ENGINE_M_TURNS");       // 0: one after the other
@@ -361,6 +374,27 @@ uint32_t MModel::leastRender() const { return impl->leastRender(); }
 bool MModel::hasDisplayMotion() const { return impl->displayMotion; }
 bool MModel::hasOrigins() const { return impl->lanes64; }
 bool MModel::hasRgb10Output() const { return bool(impl->downRgb10); }
+void MModel::Impl::fillHeads() {
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    ComPtr<ID3D12DescriptorHeap> heap;
+    DXCHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC v{}; v.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    v.Buffer = {0, 256, HeadValue, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+    device->CreateUnorderedAccessView(heads.Get(), nullptr, &v, heap->GetCPUDescriptorHandleForHeapStart());
+    const auto ags = buffer(device.Get(), 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    execute([&](ID3D12GraphicsCommandList* list) {
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(headTable.root.Get());
+        list->SetPipelineState(headTable.state.Get());
+        list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
+        list->SetComputeRootUnorderedAccessView(1, ags->GetGPUVirtualAddress());
+        list->SetComputeRoot32BitConstants(2, 1, &consts[3], 0);
+        list->Dispatch(4, 1, 1);
+        const auto read = transition(heads.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &read);
+    });
+}
 void MModel::upload() {
     auto& m = *impl;
     if (m.uploaded) return;
@@ -378,6 +412,7 @@ void MModel::upload() {
                                             transition(m.w16.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
         list->ResourceBarrier(2, b);
     });
+    if (m.heads) m.fillHeads();
     m.uploaded = true;
     std::vector<char>().swap(m.b8); std::vector<char>().swap(m.b16);
 }
@@ -422,6 +457,7 @@ struct MEngine::Impl {
     static constexpr UINT Exp1Base = Dec0Base + 2 * Dec0Slots, BlockBase = Exp1Base + 6;
     static constexpr UINT Enc0Slot = 0, PostSlot = 28, PostSlots = 14, Exp0Slot = 56, DownSlot = 59, Enc0LXSlot = 64, FrontSlot = 64, Exp2Slot = 108, Dec0XSlot = 115, BlockSlots = 139, Blocks = 16;
     static constexpr UINT ChainBase = BlockBase + Blocks * BlockSlots;     // the chained layers' tables
+    static constexpr UINT BackBase = ChainBase + 8 * MLayers;              // the last one's with the expansion inside it, per parity
     struct Bindings {
         FrameTextures textures{};
         FrameOutput output{};
@@ -442,9 +478,9 @@ struct MEngine::Impl {
     bool external = false, frontDone = false;
     ID3D12Resource* externalTokens = nullptr;   // the caller's (an external network's), in COMMON, never transitioned
     ID3D12Resource* externalHead = nullptr;
-    bool front = false;             // the input stage runs inside the first layer: no buffer of tokens
+    bool front = false, back = false;   // the input stage runs inside the first layer, the expansion inside the last: no buffer of that end's tokens
     Slot tokenSlot() const { return external ? Slot{externalTokens, 0, DXGI_FORMAT_UNKNOWN, true} : Slot{front ? dummyOut.Get() : tokens.Get()}; }
-    Slot headSlot() const { return external ? Slot{externalHead, 0, DXGI_FORMAT_UNKNOWN, true} : Slot{dec1Out.Get()}; }
+    Slot headSlot() const { return external ? Slot{externalHead, 0, DXGI_FORMAT_UNKNOWN, true} : Slot{back ? dummyOut.Get() : dec1Out.Get()}; }
     static constexpr uint64_t UnfencedFrames = 16;
 
     Impl(MModel::Impl& m) : model(m), device(m.device.Get()) {}
@@ -474,6 +510,11 @@ struct MEngine::Impl {
                 D3D12_SHADER_RESOURCE_VIEW_DESC v{}; v.Format = DXGI_FORMAT_R32_TYPELESS; v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                 v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 v.Buffer = {s.offset / 4, UINT((s.resource->GetDesc().Width - s.offset) / 4), 0, D3D12_BUFFER_SRV_FLAG_RAW};
+                device->CreateShaderResourceView(s.resource, &v, h);
+            } else if (b.kind == Kind::Struct) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{}; v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                v.Buffer = {0, UINT(s.resource->GetDesc().Width / b.stride), b.stride, D3D12_BUFFER_SRV_FLAG_NONE};
                 device->CreateShaderResourceView(s.resource, &v, h);
             } else if (b.kind == Kind::RwTex) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
@@ -522,8 +563,7 @@ struct MEngine::Impl {
         for (UINT i = 0; i < slots.size(); ++i) {
             if (slots[i].game || !slots[i].resource) continue;
             const Kind k = kinds[i].kind;
-            use(slots[i].resource, k == Kind::Tex || k == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                                                     : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            use(slots[i].resource, reads(k) ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         flush(list);
         list->SetComputeRootSignature(p.root.Get());
@@ -534,10 +574,10 @@ struct MEngine::Impl {
         for (UINT i = 0; i < slots.size(); ++i) {
             if (!slots[i].resource) continue;
             const Kind k = kinds[i].kind;
-            if (k == Kind::Tex || k == Kind::Raw) continue;
+            if (reads(k)) continue;
             bool seen = false;
             for (UINT j = 0; j < i; ++j)
-                if (slots[j].resource == slots[i].resource && kinds[j].kind != Kind::Tex && kinds[j].kind != Kind::Raw) {
+                if (slots[j].resource == slots[i].resource && !reads(kinds[j].kind)) {
                     seen = true;
                     break;
                 }
@@ -553,17 +593,17 @@ struct MEngine::Impl {
     uint32_t blockRows(unsigned l) const { return MScale[l] == 4 && model.tubeHalf.state ? 4 : 8; }
     uint32_t rowsOf(unsigned l) const { return (gh / 2 / MScale[l] + MShift[l] + blockRows(l) - 1) / blockRows(l); }
     // the network without barriers between its layers: all of its buffers in one state, one barrier before and one after
-    // (frontTable: the first layer's with the input stage inside it)
-    void dispatchChain(ID3D12GraphicsCommandList* list, unsigned l, UINT x, UINT frontTable) {
-        const auto tableOf = [&](unsigned k) { return k == 0 && front ? frontTable : ChainBase + UINT(ChainB.size()) * k; };
-        const auto stageOf = [&](unsigned k) -> const Pipeline& { return k == 0 && front ? model.front : blockRows(k) == 4 ? model.tubeHalf : model.chain[k]; };
+    // (frontTable: the first layer's with the input stage inside it, backTable: the last one's with the expansion)
+    void dispatchChain(ID3D12GraphicsCommandList* list, unsigned l, UINT x, UINT frontTable, UINT backTable) {
+        const auto tableOf = [&](unsigned k) { return k == 0 && front ? frontTable : k + 1 == MLayers && back ? backTable : ChainBase + UINT(ChainB.size()) * k; };
+        const auto stageOf = [&](unsigned k) -> const Pipeline& { return k == 0 && front ? model.front : k + 1 == MLayers && back ? model.back : blockRows(k) == 4 ? model.tubeHalf : model.chain[k]; };
         const UINT first = tableOf(l);
         if (l == 0) {
             for (unsigned k = 0; k < MLayers; ++k) {
                 const auto& slots = tables[tableAt.at(tableOf(k))];
                 for (UINT i = 0; i < slots.size(); ++i) {
                     const Kind kind = (*stageOf(k).bindings)[i].kind;
-                    if (!slots[i].game) use(slots[i].resource, kind == Kind::Raw || kind == Kind::Tex ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    if (!slots[i].game) use(slots[i].resource, reads(kind) ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
             }
             flush(list);
@@ -608,7 +648,7 @@ struct MEngine::Impl {
             for (UINT i = 0; i < slots.size(); ++i) {
                 const Kind k = (*p->bindings)[i].kind;
                 if (!slots[i].game && slots[i].resource)
-                    use(slots[i].resource, k == Kind::Tex || k == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    use(slots[i].resource, reads(k) ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
         }
         flush(list);
@@ -658,7 +698,7 @@ struct MEngine::Impl {
             for (UINT i = 0; i < slots.size(); ++i) {
                 const Kind k = (*p->bindings)[i].kind;
                 if (!slots[i].game && slots[i].resource)
-                    use(slots[i].resource, k == Kind::Tex || k == Kind::Raw ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    use(slots[i].resource, reads(k) ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
         }
         flush(list);
@@ -792,11 +832,12 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     if (m.texelBuffer()) e.texels = e.buf(UINT64(renderWidth) * (rings ? std::min(powerOf2(renderHeight), MRingRows) : powerOf2(renderHeight)) * 24);
     auto tok = [&](unsigned scale, unsigned channels) { return e.buf(UINT64(tw / scale) * (th / scale) * channels + 64); };
     const bool chained = m.chained && !e.external;
-    e.front = chained && m.front;
+    e.front = chained && m.front; e.back = chained && m.back;
     if (!e.external) {
         if (!e.front) e.tokens = tok(1, 64);
         e.skip1 = tok(1, 64); e.merged1 = tok(2, 96); e.skip2 = tok(2, 96); e.merged2 = tok(4, 128);
-        e.tubeA = tok(4, 128); e.tubeB = tok(4, 128); e.dec2Out = tok(2, 96); e.dec1Out = tok(1, 64);
+        e.tubeA = tok(4, 128); e.tubeB = tok(4, 128); e.dec2Out = tok(2, 96);
+        if (!e.back) e.dec1Out = tok(1, 64);
     }
     if (chained) {
         for (auto& b : e.tubeMore) b = tok(4, 128);
@@ -822,8 +863,9 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     e.gates = e.tex(gw8, gh8, DXGI_FORMAT_R8G8B8A8_UNORM); e.mix = e.tex(gw8, gh8, DXGI_FORMAT_R8G8B8A8_UNORM);
     e.cov = e.tex(m.fast ? 8 : gw8, m.fast ? 8 : gh8, DXGI_FORMAT_R16G16B16A16_FLOAT);
     e.rest[m.w8.Get()] = e.rest[m.w16.Get()] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (m.heads) e.rest[m.heads.Get()] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Impl::ChainBase + UINT(ChainB.size()) * MLayers,
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Impl::BackBase + 2 * UINT(BackB.size()),
                                   D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     DXCHECK(e.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&e.heap)));
     e.increment = e.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -836,7 +878,7 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
         ID3D12Resource* skip[MLayers] = {e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(), e.dummyIn.Get(),
                                          e.dummyIn.Get(), e.dummyIn.Get(), e.skip2.Get(), e.skip1.Get()};
         ID3D12Resource* out[MLayers] = {e.skip1.Get(), e.skip2.Get(), e.tubeA.Get(), e.tubeB.Get(), e.tubeA.Get(), e.tubeB.Get(), e.tubeA.Get(),
-                                        e.tubeB.Get(), e.dec2Out.Get(), e.dec1Out.Get()};
+                                        e.tubeB.Get(), e.dec2Out.Get(), e.headSlot().resource};
         ID3D12Resource* merged[MLayers] = {e.merged1.Get(), e.merged2.Get(), e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get(),
                                            e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get(), e.dummyOut.Get()};
         for (unsigned l = 0; l < MLayers; ++l)
@@ -848,6 +890,11 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
             for (unsigned l = 0; l < MLayers; ++l)
                 e.table(Impl::ChainBase + UINT(ChainB.size()) * l, *m.chain[l].bindings, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.vectors(m.layers[l][1])),
                         Slot{in[l]}, Slot{skip[l] == e.dummyIn.Get() ? e.dummyOut.Get() : skip[l]}, Slot{out[l]}, Slot{merged[l]}, s(e.flags)});
+            constexpr unsigned l = MLayers - 1;
+            if (e.back) for (unsigned i = 0; i < 2; ++i)
+                e.table(Impl::BackBase + UINT(BackB.size()) * i, BackB, {s(e.layerP, 512 * l), s(m.w8, m.layers[l][0]), s(m.w16, m.vectors(m.layers[l][1])), Slot{in[l]}, Slot{skip[l]},
+                        s(e.dummyOut), s(e.dummyOut), s(e.flags), s(e.dec0P), s(e.mvA[i]), s(e.feat[1 - i]), s(e.feat[i]), s(e.gates), s(e.mix),
+                        s(m.w8, m.dec0W), s(m.w16, m.vectors(m.dec0Off[1])), s(m.heads)});
         }
     }
     // (with an external network, the tokens and the head are its buffers: L's plane-layout block and expansion take these)
@@ -1069,13 +1116,14 @@ void MEngine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& 
     for (unsigned l = 0; l < MLayers; ++l) {
         const uint32_t w = e.gw / 2 / MScale[l], h = e.gh / 2 / MScale[l];
         const uint32_t gx = (w + (MShift[l] ^ ((e.frame & 1u) * 2u)) + 7) / 8, gy = (h + MShift[l] + 7) / 8;
-        if (e.flags) { e.dispatchChain(list, l, gx, base + Impl::FrontSlot + UINT(FrontB.size()) * i); continue; }
+        if (e.flags) { e.dispatchChain(list, l, gx, base + Impl::FrontSlot + UINT(FrontB.size()) * i, Impl::BackBase + UINT(BackB.size()) * i); continue; }
         const bool w2 = m.tubeW2.state && MScale[l] == 4 && gx * gy >= m.tubeW2Groups;
         e.dispatch(list, w2 ? m.tubeW2 : m.network[l], Impl::LayerBase + 7 * l, gx, gy);
     }
     mark(4);
     // L: the blocks with a pixel of the render size, one more in x on frames whose expansion shift is 2
     if (m.presetL) e.dispatch(list, m.dec0, Impl::Dec0Base + Impl::Dec0Slots * i, (e.rw + (e.frame & 1u) * 2u + 7) / 8, (e.rh + 7) / 8);
+    else if (e.back) {}       // (the last layer's)
     else if (m.lanes64) { if (!(m.exact64 && m.turns)) e.dispatch(list, m.dec0, (m.exact64 ? base + Impl::Dec0XSlot : Impl::Dec0Base) + Impl::Dec0Slots * i, (e.gridW + 7) / 8, (e.gridH + 7) / 8); }
     else e.dispatch(list, m.dec0, Impl::Dec0Base + Impl::Dec0Slots * i, e.gw / 8, e.gh / 8);
     mark(5);

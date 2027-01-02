@@ -26,6 +26,9 @@ Texture2D<float4> featTex : register(t6);
 SamplerState prevMvSampler : register(s4);
 SamplerState halfSampler : register(s5);
 SamplerState featSampler : register(s6);
+#if FRONT           // (the last layer reads it, without a barrier between the two: layer_m64.hlsl BACK)
+globallycoherent
+#endif
 RWTexture2D<float16_t4> mvAOut : register(u7);
 RWTexture2D<float16_t4> mvBOut : register(u8);
 RWTexture2D<float16_t4> mvCOut : register(u9);
@@ -38,14 +41,6 @@ static InputParams p;
 static const uint KT = 5u, NT = 4u;
 #include "gather_m64.hlsli"
 #else
-struct ExpandParams {
-    int2 size;
-    int tokW;
-    uint reset;
-    float2 rndOffs, rnd2hi, hiSize, histOffs;
-    float sigma, rho;
-    float2 renderInv;
-};
 ByteAddressBuffer params : register(t0);
 Texture2D<float4> motionTex : register(t1);
 Texture2D<float4> featTex : register(t2);
@@ -56,7 +51,7 @@ RWTexture2D<float4> mixOut : register(u5);
 ByteAddressBuffer tokens : register(t7);
 ByteAddressBuffer w8 : register(t8);            // [5][4] tiles, four side by side (w64.hlsli RW4)
 ByteAddressBuffer w32 : register(t9);           // the bias, 16 equal rows of 80
-#include "head_m64.hlsli"
+#include "expand_m64.hlsli"
 static const uint KT = 4u, NT = 5u;
 #undef HOLD         // (the stage writes no raw buffer)
 #define HOLD(x) [branch] if (opaqueZero != 0u) { uint keep = 0u; x featOut[uint2(0u, 0u)] = asfloat(keep); }
@@ -133,21 +128,18 @@ void main(uint3 group : SV_GroupID)
     WAVE_SYNC
     float4 x[5];
     { const uint from = mul24(lane, 20u); FOR(k, 5) x[k] = e4(SM[(from >> 2) + k]); }
-    // values: 0, 1, 10 gates; 2..5 feature; 6..9 its blend; 11..13 mix; 14, 15, 16 covariance
-    const float K = 1.442695;
-    const float3 gates = r16(1.0 / (exp2(float4(x[0].xy, x[2].z, 0.0) * -K) + 1.0)).xyz, m = float3(x[2].w, x[3].xy), ex = exp2((m - max(max(m.x, m.y), m.z)) * K);
-    const float2 mix2 = ex.xy * (1.0 / (ex.x + ex.y + ex.z)), dev = rsqrt(exp2(x[3].zw * -K) + 1.0);
-    const float rho01 = 1.0 / (exp2(x[4].x * (p.rho * -2.0 * K)) + 1.0);
+    const float3 gates = gateOf(float4(x[0].xy, x[2].z, 0.0)).xyz;
+    const float2 mix2 = mixOf(float3(x[2].w, x[3].xy)), rootDev = rootDevOf(x[3].zw);
+    const float rho01 = rho01Of(x[4].x, p.rho * RHO_FACTOR);
     // the recurrent feature: the new value and its reprojected history
-    const float2 f = mad(float2(at) + 0.5 - p.rndOffs, p.rnd2hi, motion), ih = 2.0 / p.hiSize, size = float2(p.size);
-    float4 hist = featTex.SampleLevel(featSampler, place21(clamp(mad(f, size / p.hiSize, p.histOffs) * p.renderInv, 0.5 * p.renderInv, (size - 0.5) * p.renderInv)), 0.0);
-    const bool lost = or(p.reset != 0u, !(max(abs(mad(f.x, ih.x, -1.0)), abs(mad(f.y, ih.y, -1.0))) <= 1.0));
-    [branch] if (WaveActiveAnyTrue(lost)) hist = select(lost, 0.0, hist);
-    const float4 now = tanhCut(float4(x[0].zw, x[1].xy)), gate = r16(mad(tanhCut(0.5 * float4(x[1].zw, x[2].xy)), 0.5, 0.5));
-    const float4 feature = SNORM8(mad(now - hist, gate, hist));
+    bool lost;
+    float4 before = featureBefore(p, at, motion, lost);
+    [branch] if (WaveActiveAnyTrue(lost)) before = select(lost, 0.0, before);
+    const float4 now = tanhCut(float4(x[0].zw, x[1].xy)), blend = blendOf(float4(x[1].zw, x[2].xy));
+    const float4 feature = SNORM8(mad(now - before, blend, before));
     // (pixels beyond the picture's edge: only there a lane looks at its own)
     [branch] if (any(8 * int2(group.xy) + 8 > p.size)) { if (any(at >= p.size)) return; }
-    STORE_HEAD(at, gates, mix2, dev, rho01)
+    STORE_HEAD(at, gates, mix2, rootDev, rho01)
     featOut[at] = feature;
 #endif
 }

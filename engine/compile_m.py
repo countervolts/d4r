@@ -291,6 +291,8 @@ def fast_dxil_stages(ldr, preset_l=False):
         stages += [(stem + FAST_SET, 'layer_m64.hlsl', flags), (stem + FAST_SET + '_chain', 'layer_m64.hlsl', flags + ['-DM_CHAIN=1'])]
         if stem == 'm_enc1' and not preset_l:       # M's input stage and the first layer in one
             stages.append((f'enc0_m_enc1{FAST_SET}_chain', 'layer_m64.hlsl', flags + ['-DM_CHAIN=1', '-DFRONT=1'] + ldr))
+        if stem == 'm_dec1' and not preset_l:       # the last layer and M's expansion in one, and the table that it reads
+            stages += [(f'dec1_dec0_m{FAST_SET}_chain', 'layer_m64.hlsl', flags + ['-DM_CHAIN=1', '-DBACK=1']), ('head_table_m' + FAST_SET, 'head_table_m64.hlsl', [])]
     if preset_l: stages += [(stem + FAST_SET, 'layer_m64.hlsl', flags) for stem, flags in l_dxil_blocks(ldr)]
     else: stages += [('enc0_m' + FAST_SET, 'front_m64.hlsl', ['-DSTAGE=0'] + ldr), ('dec0_m' + FAST_SET, 'front_m64.hlsl', ['-DSTAGE=1'])]
     for tier, tile in (('', 10), ('_q', 15), ('_c', 11)):       # (L's Gaussians reach a texel further)

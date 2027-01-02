@@ -47,15 +47,20 @@ class StageTests(unittest.TestCase):
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
         for preset_l, p in ((False, 'm'), (True, 'l')):
             tail = [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-            expected = [f'{s}_w64v2{v}' for s in layers for v in ('', '_chain')] + [f'enc0_{p}_w64v2', f'dec0_{p}_w64v2'] + ([] if preset_l else ['enc0_m_enc1_w64v2_chain']) + \
+            expected = [f'{s}_w64v2{v}' for s in layers for v in ('', '_chain')] + [f'enc0_{p}_w64v2', f'dec0_{p}_w64v2'] + ([] if preset_l else ['enc0_m_enc1_w64v2_chain', 'dec1_dec0_m_w64v2_chain', 'head_table_m_w64v2']) + \
                 [f'{s}_w64v2{v}' for s in tail for v in ('', '_turns')]
             self.check(compile_m.fast_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
+
+    def test_the_expansion_s_table(self):
+        """The runtime gives the buffer of what the expansion makes of a value (head_table_m64.hlsl) the stride of the shaders' struct"""
+        values = re.search(r'struct HeadValue \{ float ([\w, ]+); \};', (ENGINE / 'd3d12/expand_m64.hlsli').read_text(encoding='utf-8')).group(1).split(', ')
+        self.assertEqual(int(re.search(r'constexpr UINT HeadValue = (\d+);', RUNTIME).group(1)), 4 * len(values))
 
     def check(self, stages, expected, preset_l):
         self.assertEqual(sorted(stem for stem, _, _ in stages), sorted(expected))
         for stem, source, flags in stages:
             self.assertTrue((ENGINE / 'd3d12' / source).exists(), source)
-            if not stem.startswith('dec0_'): self.assertEqual('-DLDR=1' in flags, not stem.startswith('m_'), stem)
+            if not stem.startswith('dec0_'): self.assertEqual('-DLDR=1' in flags, not stem.startswith(('m_', 'dec1_dec0_', 'head_table_')), stem)
             self.assertEqual('-DM_CHAIN=1' in flags, stem.endswith('_chain'), stem)
             self.assertEqual('-DROWS_FLOW=1' in flags, stem.endswith('_turns'), stem)
             self.assertEqual('-DPRESET_L=1' in flags, preset_l and stem.startswith('post_'), stem)

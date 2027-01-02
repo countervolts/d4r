@@ -304,6 +304,22 @@ What changed:
   | L `fast` | 1.500 -> 1.462 | 2.343 -> 2.324 | 3.380 -> 3.289 |
   | after the copy | 1.428 -> 1.406 | 2.215 -> 2.183 | 3.247 -> 3.171 |
 
+- **M's `fast` expansion inside its last layer** (`BACK` in `layer_m64.hlsl`), **with a table in place of its exponentials** (`expand_m64.hlsli`,
+  `head_table_m64.hlsl`). By itself the stage read again what the last layer had just stored, 26 MB each way at 1706x960. Now the tokens stay in
+  the wave's registers, and that buffer is gone. And 14 of a render pixel's 17 values each follow from a single FP8 code (a sigmoid, a tanh or the
+  reciprocal root of an exponential), so there are only 256 results of each kind. The card itself works them out once, when the model is loaded, because
+  the last places of its exponential are its own, and a wave looks them up: 11,456 instead of 12,200 cycles for the layer and its four expansion waves.
+  The motion that the expansion needs is what the first layer wrote for the very tokens that this one reads, so the layers' flags cover it.
+  `D4R_ENGINE_M_CHAIN=0`, an external network and a package from before keep the stage by itself, and so does the exact set: there it takes turns with
+  the reconstruction. One trap: a formula that moves into another shader can change its bits. The driver orders the factors of `value * (a * b)` by where
+  they come from, and in the table's shader 34 of the 256 arguments of the covariance's exponential came out one place apart (none of its results in the
+  image). That product is closed there.
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M `fast` | 0.963 -> 0.953 | 1.442 -> 1.422 | 2.238 -> 2.188 |
+  | after the copy | 0.969 -> 0.954 | 1.416 -> 1.381 | 2.075 -> 2.026 |
+
 What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
 fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
 conversions between binary16 and f32, `floor`, packed 16-bit pairs and 24-bit products; 8 for a 32-bit product (an address `y * width + x`,
@@ -316,6 +332,9 @@ A wave of 32 lanes pays as much for a matrix product as one of 64 (FP8 8 cycles,
 Tried without gain in the layers (% of the frame): the attention's scores before its values (M `fast` +1.7), the expansion's second pass as a loop
 instead of a copy of the code (M +0.1, L `fast` +0.4); the last layer (and M's expansion) by turns with the reconstruction (M +3 to +6, L +1 to +3: a
 group that finds no room holds up all behind it); in M's first layer two windows a turn (+0.3 to +0.4), or the next window's depths asked for early (0).
+In cycles of the layer: eleven other orders of the running sums in M's middle blocks (-0.05 to +0.7%: 569 to 801 copies between registers instead of
+587), and the block's output limited as FP8 codes instead of f32 values in the layers that store it (`dec2` +26, the tube +53; the merged last layer
+does it). There is nothing to skip in the weights: no 16 x 16 tile of M or L is all zero, and no hidden channel of theirs is dead.
 
 Tried without gain in the reconstruction (% of the frame): the exact sets' in 48 registers too (M +0.5, L -0.1 to +0.7, a draw after the copy); 10, 8
 or 6 of its groups in a compute unit (+0.1 to +7.6); turns of 3 or 6 rows of blocks with the downsample two to four behind, in place of 6 and one (+0.1 to

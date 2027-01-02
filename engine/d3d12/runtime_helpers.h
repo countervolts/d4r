@@ -143,10 +143,16 @@ enum class Kind
     None,
     Tex,
     Raw,
+    Struct,
     RwTex,
     RwStruct,
     RwRaw
 };
+// one that only reads: an SRV, and its state
+bool reads(Kind k)
+{
+    return k == Kind::Tex || k == Kind::Raw || k == Kind::Struct;
+}
 struct Binding
 {
     Kind kind = Kind::None;
@@ -175,7 +181,7 @@ struct Pipeline
             const Kind k = table[i].kind;
             if (k == Kind::None)
                 continue;
-            const bool srv = k == Kind::Tex || k == Kind::Raw;
+            const bool srv = reads(k);
             ranges.push_back({srv ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, i, 0, i});
             if (k == Kind::Tex)
             {
