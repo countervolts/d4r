@@ -21,7 +21,10 @@ float3 expandColour(float3 v) { return v; }
 #else
 float3 compress(float3 v) { return MUL(MUL(log2(max(mad(v, 100.0, 1.0), 1e-4)), 0.30103), 0.36); }
 float compress(float v) { return MUL(MUL(log2(max(mad(v, 100.0, 1.0), 1e-4)), 0.30103), 0.36); }
-float3 expand(float3 v) { return MUL(ADD(exp2(MUL(clamp(v, 1e-4, 3.0), 1.0 / 0.36) * 3.3219281), -1.0), 0.01); }
+// (v between 1e-4 and 3. Behind the first product the bounds are products too, rounded like it: the same bits, and a value in binary16
+// needs no conversion)
+static const float LOG_LOW = asfloat(0x3991a2b3u), LOG_HIGH = asfloat(0x41055555u);
+float3 expand(float3 v) { return MUL(ADD(exp2(clamp(MUL(v, 1.0 / 0.36), LOG_LOW, LOG_HIGH) * 3.3219281), -1.0), 0.01); }
 // the same of a mean of colours, which are at most compress(COLOUR_MOST) = 2.345
-float3 expandColour(float3 v) { return MUL(ADD(exp2(MUL(max(v, 1e-4), 1.0 / 0.36) * 3.3219281), -1.0), 0.01); }
+float3 expandColour(float3 v) { return MUL(ADD(exp2(max(MUL(v, 1.0 / 0.36), LOG_LOW) * 3.3219281), -1.0), 0.01); }
 #endif

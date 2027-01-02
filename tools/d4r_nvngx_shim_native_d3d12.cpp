@@ -415,7 +415,8 @@ d4r::dx::MModel* native_engine_m(bool ldr, bool presetL)
                 g_engineDx.modelM[presetL][ldr] = std::move(model);
                 const auto& loaded = *g_engineDx.modelM[presetL][ldr];
                 logf("engine backend (D3D12): preset %s model %s loaded%s", name, directory.c_str(),
-                     loaded.isFast() ? " (Speed = fast)" : loaded.has64Lanes() ? " (exact, 64-lane waves)" : "");
+                     loaded.isFast() ? " (Speed = fast)" : loaded.has64Lanes() ? " (exact, 64-lane waves)" :
+                     loaded.isOlder() ? " (slower 32-lane waves: it is older than this DLL, install d4r again)" : "");
                 return;
             }
             catch (const std::exception& error)
@@ -1227,7 +1228,7 @@ static bool engine_evaluate_d3d12_m(Feature& feature, ID3D12GraphicsCommandList*
         return refuse("input/output texture aliasing is not supported");
     if (!model->hasOrigins() &&
         (p.colorBaseX || p.colorBaseY || p.depthBaseX || p.depthBaseY || p.mvBaseX || p.mvBaseY || p.outputBaseX || p.outputBaseY))
-        return refuse("texture rectangles with nonzero origins need the model's stages for RDNA 4 (compile_m.py *_x64.dxil)");
+        return refuse("texture rectangles with nonzero origins need the model's stages for RDNA 4 (compile_m.py *_x64v2.dxil)");
     std::call_once(g_engineDx.hooksOnce, [] {
         const char* failure = "";
         g_engineDx.hooks = d4r_submit::install(g.device, &failure);

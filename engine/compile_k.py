@@ -498,6 +498,25 @@ def fold_ends(index, weights, gelu=1.0):
 
 # the layers of d3d12/layer_k_stream.hlsl
 STREAM_LAYERS = ('enc1', 'enc2', 'enc3', 'dec3', 'dec2', 'dec1')
+# Those with so many windows that one 64-lane wave for each pays (d3d12/layer_k_w64.hlsli), with the same weights and bindings.
+# K_LAYERS_64=0: four waves of 32 lanes a window, as in the others. (enc0: d3d12/layer_k_front.hlsl)
+WIDE_LAYERS = {'enc1': 'layer_k_w64.hlsl', 'dec1': 'layer_k_w64.hlsl', 'dec0': 'layer_k_back.hlsl'}
+
+
+def wide_layer(name, flags=()):
+    """the source of a layer of the fast set in 64-lane waves, or None. FLAGS: stream_weights' for it (K_QK16=1 has another order)"""
+    return WIDE_LAYERS.get(name) if os.environ.get('K_LAYERS_64', '1') != '0' and '-DK_QK16=1' not in flags else None
+
+
+# and those of d3d12/layer_k_deep.hlsl, in several dispatches each, with the waves of a group that share its channels out: TW in the
+# projection with the MLP (and its branches), MW in the patch merge, EW in the patch expansion
+DEEP_LAYERS = {'enc4': {'TW': 4, 'MW': 2}, 'dec5': {'TW': 10}, 'dec4': {'TW': 4, 'EW': 2}}
+
+
+def deep_parts(name, e):
+    """the dispatches of a layer of d3d12/layer_k_deep.hlsl: (PHASE, groups a window)"""
+    return (([(0, 4)] if e['kind'] == 'dec' else []) + [(1, e['H']), (2, 4)] +
+            ([(3, e['merge_n'] // 16 // DEEP_LAYERS[name]['MW'])] if e['kind'] == 'enc' else []))
 
 
 def qk16(e, source, limit=1e-3):
@@ -537,9 +556,9 @@ class WeightStream:
 
 
 def stream_weights(index, weights, names):
-    """weights_stream_d3d12.bin, and per layer of NAMES the byte offsets layer_k_stream.hlsl is compiled with. The
-    numbers are d3d12_weight_tiles', but the MLPs' second matrices are halved (the shader's activation is twice the GELU);
-    every 16x16 tile lies in one piece, and the tiles lie in the order of their use."""
+    """weights_stream_d3d12.bin, and per layer of NAMES the byte offsets layer_k_stream.hlsl or layer_k_deep.hlsl is compiled
+    with. The numbers are d3d12_weight_tiles', but the MLPs' second matrices are halved for the former (its activation is twice
+    the GELU); every 16x16 tile lies in one piece, and the tiles lie in the order of their use."""
     source, stream = np.frombuffer(weights, dtype='<u2'), WeightStream()
     add = stream.add
     def tiles(offset, k, n):        # K x N -> [K / 16][N / 16][n][k]
@@ -547,34 +566,47 @@ def stream_weights(index, weights, names):
     offsets = {}
     for name in names:
         e = index[name]
-        c, d = e['C'], {}
+        c, d, deep = e['C'], {}, DEEP_LAYERS.get(name)
         # a head: Q, K, V by channel tile (a constant attention: V), then O by output tile; an MLP branch: the same
         projected = lambda o: tiles(o, 32, c).transpose(1, 0, 2, 3).ravel()
         half = lambda w: (w.view('<f2') * np.float16(0.5)).view('<u2')
-        low = qk16(e, source) if os.environ.get('K_QK16', '0') != '0' else None
+        low = qk16(e, source) if os.environ.get('K_QK16', '0') != '0' and not deep else None
         narrow = lambda m: m.reshape(c // 16, 16, 16).transpose(0, 2, 1)       # C x 16 -> [C / 16][n][k]
         # (in 16 directions: a tile of Q and one of K by turns)
         asked = lambda h: ([np.stack([narrow(m) for m in low[h]], 1).ravel(), tiles(e['qkv'][3 * h + 2], c, 32).ravel()] if low else
                            [tiles(o, c, 32).ravel() for o in e['qkv'][3 * h + (2 if e['posattn'] else 0):3 * h + 3]])
-        d['S_MAIN'] = add(np.concatenate(
-            [np.concatenate(asked(h) + [projected(e['wo'][h])])
-             for h in range(e['H'])] + [np.concatenate([tiles(a, c, 32).ravel(), half(projected(b))]) for a, b in zip(e['w1'], e['w2'])]))
+        if deep:        # a head: Q, K and V, a channel tile of each by turns
+            main = [np.stack([tiles(o, c, 32) for o in e['qkv'][3 * h:3 * h + 3]], 1).ravel() for h in range(e['H'])]
+        else:
+            main = ([np.concatenate(asked(h) + [projected(e['wo'][h])]) for h in range(e['H'])] +
+                    [np.concatenate([tiles(a, c, 32).ravel(), half(projected(b))]) for a, b in zip(e['w1'], e['w2'])])
+        d['S_MAIN'] = add(np.concatenate(main))
         d['S_TABLE'] = add(np.concatenate([source[o:o + 4096].reshape(4, 16, 4, 16).transpose(0, 2, 1, 3).ravel() for o in e['table']]))
+        if deep:        # a run for each wave of a slice: its channels of every head's O, its MLP branches, its channels of all the branches' sums
+            part = lambda w, n: slice(w * n // deep['TW'], (w + 1) * n // deep['TW'])
+            d['S_TAIL'] = add(np.concatenate([m.ravel() for w in range(deep['TW']) for m in (
+                *(tiles(o, 32, c)[:, part(w, c // 16)] for o in e['wo']), *(tiles(o, c, 32) for o in e['w1'][part(w, c // 8)]),
+                *(tiles(o, 32, c)[:, part(w, c // 16)] for o in e['w2']))]))
         d['S_BO'], d['S_B2'] = (add(source[e[key]:e[key] + c]) for key in ('bo', 'b2'))
         d['S_B1'] = add(np.concatenate([source[o:o + 32] for o in e['b1']]))
         if e['kind'] == 'enc':
             d['S_MERGE'], d['S_MERGE_B'] = add(tiles(e['merge_w'], 4 * c, e['merge_n']).transpose(1, 0, 2, 3)), add(source[e['merge_b']:e['merge_b'] + e['merge_n']])
         if e['kind'] == 'dec':
-            d['S_EXPAND'] = add(tiles(e['expand_w'], e['X'], 4 * c).reshape(-1, 4, c // 16, 16, 16).transpose(1, 0, 2, 3, 4))
+            waves = deep['EW'] if deep else 1
+            d['S_EXPAND'] = add(tiles(e['expand_w'], e['X'], 4 * c).reshape(-1, 4, waves, c // 16 // waves, 16, 16).transpose(1, 2, 0, 3, 4, 5))
             d['S_EXPAND_B'] = add(source[e['expand_b']:e['expand_b'] + 4 * c])
-        offsets[name] = [f'-D{key}={value}u' for key, value in d.items()] + (['-DK_QK16=1'] if low else [])
+        offsets[name] = [f'-D{key}={value}u' for key, value in d.items()] + (['-DK_QK16=1'] if low else []) + [f'-D{k}={v}' for k, v in (deep or {}).items()]
     return stream.file(list(index).index(name) for name in names), offsets
 
 
 # Preset K with every rounding that NVIDIA's kernels have (d3d12/*_x64.hlsl, RDNA 4 on AMD's D3D12 driver).
 # Waves a window of 8x8 tokens; 0: two or three dispatches of several groups a window (layer_k_x64_tail.hlsl), for the layers
 # whose few windows do not fill the GPU
-EXACT_WAVES = {'enc0': 1, 'enc1': 1, 'enc2': 2, 'enc3': 4, 'enc4': 0, 'dec5': 0, 'dec4': 0, 'dec3': 4, 'dec2': 4, 'dec1': 1, 'dec0': 1}
+EXACT_WAVES = {'enc0': 1, 'enc1': 1, 'enc2': 2, 'enc3': 0, 'enc4': 0, 'dec5': 0, 'dec4': 0, 'dec3': 0, 'dec2': 4, 'dec1': 1, 'dec0': 1}
+# and there, by the layer's channels, the waves that share the channels and the MLP's branches of a slice of the window out, and
+# those of a quarter of the patch expansion
+EXACT_TAIL_WAVES = {96: 6, 128: 4, 160: 10}
+EXACT_EXPAND_WAVES = 2
 # the layers whose channels lie in their natural order
 EXACT_NATURAL = ('enc4', 'dec5', 'dec4')
 # Of the head's ten values for each of a token's four parts, the eight that layer_k_x64.hlsl computes, in two tiles
@@ -607,16 +639,18 @@ def exact_stream(index, weights):
             after = order(e['merge_n'], names[names.index(name) + 1])
             merge = [tiles(e['merge_w'], 4 * c, e['merge_n'], after)]
             d['S_MERGE_B'] = stream.add(vector(e['merge_b'], e['merge_n'], after))
-        if 'expand_w' in e:
-            d['S_EXPAND'] = stream.add(tiles(e['expand_w'], e['X'], 4 * c).reshape(e['X'] // 16, 4, c // 16, 16, 16).transpose(1, 0, 2, 3, 4))
+        if 'expand_w' in e:             # by quarters of the merged token, and then by their waves' channels
+            parts = 1 if waves else EXACT_EXPAND_WAVES
+            d['S_EXPAND'] = stream.add(tiles(e['expand_w'], e['X'], 4 * c).reshape(e['X'] // 16, 4, parts, c // 16 // parts, 16, 16).transpose(1, 2, 0, 3, 4, 5))
             d['S_EXPAND_B'] = stream.add(vector(e['expand_b'], 4 * c))
         if waves == 0:
-            # the heads' projections; then a run for each of the second dispatch's two waves, half of the channels and of the
-            # branches each; the merge by pairs of tiles
+            # the heads' projections; then a run for each wave of a slice, with its part of the channels and of the branches; the
+            # merge by pairs of tiles
             d['S_MAIN'] = run(*map(into, e['qkv']))
-            half, branches, tail = c // 32, c // 16, []
-            for w in range(2):
-                part = slice(w * half, (w + 1) * half)
+            count = EXACT_TAIL_WAVES[c]
+            share, branches, tail = c // 16 // count, c // 8 // count, []
+            for w in range(count):
+                part = slice(w * share, (w + 1) * share)
                 tail += [tiles(o, 32, c)[:, part] for o in e['wo']] + [into(o) for o in e['w1'][w * branches:(w + 1) * branches]]
                 tail += [tiles(o, 32, c)[:, part] for o in e['w2']]
             d['S_TAIL'] = run(*tail)
@@ -651,23 +685,27 @@ def exact_stream(index, weights):
 
 def exact_parts(e):
     """a layer's dispatches where EXACT_WAVES is 0: (source, defines, groups a window)"""
-    return ([('layer_k_x64.hlsl', ['-DSPLIT=1'], e['H']), ('layer_k_x64_tail.hlsl', ['-DPART=0'], 4)] +
+    return (([('layer_k_x64_tail.hlsl', ['-DPART=2', f'-DEW={EXACT_EXPAND_WAVES}'], 4)] if 'expand_w' in e else []) +
+            [('layer_k_x64.hlsl', ['-DSPLIT=1'], e['H']), ('layer_k_x64_tail.hlsl', ['-DPART=0', f"-DTW={EXACT_TAIL_WAVES[e['C']]}"], 4)] +
             ([('layer_k_x64_tail.hlsl', ['-DPART=1'], e['merge_n'] // 32)] if 'merge_w' in e else []))
 
 
-def exact_layers(index, flags):
+def exact_layers(index, flags, ldr=False):
     """preset K's exact network (d3d12/layer_k_x64*.hlsl): (file, source, defines)"""
     stages = []
     for name, e in index.items():
         layer = defines(e, flags[name])
-        if EXACT_WAVES[name]:       # (and without barriers to its neighbours, flow.hlsli)
-            stages += [(name + '_x64', 'layer_k_x64.hlsl', layer), (name + '_x64_chain', 'layer_k_x64.hlsl', layer + ['-DK_CHAIN=1'])]
-        else:
-            stages += [(f'{name}_x64_s{n}', source, layer + part) for n, (source, part, _) in enumerate(exact_parts(e))]
+        parts = [('layer_k_x64.hlsl', [], 1)] if EXACT_WAVES[name] else exact_parts(e)
+        for n, (source, part, _) in enumerate(parts):
+            stem = f'{name}_x64' + ('' if EXACT_WAVES[name] else f'_s{n}')      # (_chain: without barriers to its neighbours, flow.hlsli)
+            stages += [(stem, source, layer + part), (stem + '_chain', source, layer + part + ['-DK_CHAIN=1'])]
+        if name == 'enc0':
+            stages += [(f'input_k{INPUT_ROWS[rows]}_{stem}_chain', source, layer + ['-DK_CHAIN=1', '-DFRONT=1', f'-DROW={rows}'] + (['-DLDR=1'] if ldr else []))
+                       for rows in FRONT_ROWS]
     return stages
 
 
-def compile_exact_layers(output, model, dxc):
+def compile_exact_layers(output, model, dxc, ldr=False):
     """RDNA 4 on AMD's D3D12 driver: preset K's network for 64-lane waves with every rounding that NVIDIA's kernels have,
     from MODEL, (index, weights) with the gains apart. With input_k64.hlsl and output_k64.hlsl it gives the same pictures as
     theirs (d3d12/windows-k-tuning.md). It stays beside the other network: runtime_d3d12.cpp takes it wherever the fast one
@@ -683,7 +721,7 @@ def compile_exact_layers(output, model, dxc):
         if not EXACT_WAVES[name]:
             groups = [z for _, _, z in exact_parts(e)]
             (output / f'{name}_x64_split.bin').write_bytes(struct.pack('<6I', *groups, *[0] * (6 - len(groups))))
-    for stem, source, layer in exact_layers(index, flags):
+    for stem, source, layer in exact_layers(index, flags, ldr):
         shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O2',
                          '-I', str(HERE), '-I', str(HERE / 'd3d12'), *layer, str(HERE / 'd3d12' / source), '-Fo', str(output / (stem + '.dxil'))])
 
@@ -691,6 +729,9 @@ def compile_exact_layers(output, model, dxc):
 # Texels a row of input_k64.hlsl's shared memory, which limits the waves in flight (1280x720 -> 2560x1440: 52 us with 20, 75 with
 # 36): the runtime takes the least that a frame's upscaling ratio needs, input_k.dxil has them for all
 INPUT_ROWS = {36: '', 24: '_r24', 20: '_r20'}
+# and those of the input stage inside the network's first layer (d3d12/front_k64.hlsli), which takes its place wherever the layers run
+# without barriers: a strip of eight rows of pixels at a time needs little of that memory
+FRONT_ROWS = (36, 24)
 
 
 def gfx12_layout(arch):
@@ -772,7 +813,9 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     # weights in the order of use (layer_k_stream.hlsl). K_LEAN=0 / K_STREAM=0: layer_k_t.hlsl as it was
     lean = transposed and use_compact_head and not wvo_scaled and folds(index) and os.environ.get('K_LEAN', '1') != '0'
     stream = STREAM_LAYERS if lean and os.environ.get('K_STREAM', '1') != '0' and all(index[n].get('fold_gains', True) for n in STREAM_LAYERS) else ()
-    streamed, stream_offsets = stream_weights(index, (output / 'weights.bin').read_bytes(), stream) if stream else (b'', {})
+    # the three with the fewest windows in several dispatches too (layer_k_deep.hlsl)
+    deep = tuple(DEEP_LAYERS) if stream and use_wmma_split and all(index[n].get('fold_gains', True) for n in DEEP_LAYERS) else ()
+    streamed, stream_offsets = stream_weights(index, (output / 'weights.bin').read_bytes(), stream + deep) if stream else (b'', {})
     if transposed:
         wvo_flag = ['-DK_WVO_SCALED=1'] if wvo_scaled else []
         transposed_schedule = {
@@ -816,20 +859,24 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     layer_builds = []
     for name, e in index.items():
         layer_ov = os.environ.get('K_DEFS_' + name.upper(), '').split()
-        (output / f'{name}_split.bin').unlink(missing_ok=True)      # of an earlier build for another target
+        for old in (output / f'{name}_split.bin', *output.glob(f'{name}_s[0-5]*.dxil')):       # of an earlier build for another target
+            old.unlink(missing_ok=True)
         if name in transposed_schedule:
             pk, pn, kt_extra = transposed_schedule[name]
-            source = 'layer_k_stream.hlsl' if name in stream else 'layer_k_t.hlsl'
+            source, level = 'layer_k_stream.hlsl' if name in stream else 'layer_k_t.hlsl', '-O3'
             extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
                      f'-DPREFETCH_K={pk}', f'-DPREFETCH_N={pn}'] + kt_extra +
                      (['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' else []) + stream_offsets.get(name, []) + layer_ov)
-            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+            wide64 = wide_layer(name, stream_offsets.get(name, [])) if lean and (name in stream or name == 'dec0') else None
+            if wide64:      # (-O2: DXC's unrolling takes up to half a minute at -O3, and the driver makes the same code of both)
+                source, level, extra = wide64, '-O2', stream_offsets.get(name, []) + layer_ov
+            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', level,
                              '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra),
                              str(HERE / 'd3d12' / source), '-Fo', str(output / (name + '.dxil'))])
             # the same layer without barriers to its neighbours (d3d12/flow.hlsli); K_CHAIN=0: none
             (output / (name + '_chain.dxil')).unlink(missing_ok=True)
             if os.environ.get('K_CHAIN', '1') != '0':
-                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', level,
                                  '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra + ['-DK_CHAIN=1']),
                                  str(HERE / 'd3d12' / source), '-Fo', str(output / (name + '_chain.dxil'))])
             continue
@@ -851,7 +898,17 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
         extra += portable_extra.get(name, [])
         extra += layer_ov
         layer_builds.append((output / (name + '.dxil'), defines(e, extra)))
-        if name in wmma_split_schedule:
+        if name in deep:
+            parts = deep_parts(name, e)
+            (output / f'{name}_split.bin').write_bytes(struct.pack('<6I', *(z for _, z in parts), *[0] * (6 - len(parts))))
+            for n, (phase, _) in enumerate(parts):
+                flags = ['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}', f'-DPHASE={phase}'] + stream_offsets[name] + layer_ov
+                # (_chain: without barriers, as above)
+                for suffix, chain in (('', []), ('_chain', ['-DK_CHAIN=1']))[:1 if os.environ.get('K_CHAIN', '1') == '0' else 2]:
+                    shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                                     '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, flags + chain),
+                                     str(HERE / 'd3d12' / 'layer_k_deep.hlsl'), '-Fo', str(output / f'{name}_s{n}{suffix}.dxil')])
+        elif name in wmma_split_schedule:
             chpw, npw, sp_flags = wmma_split_schedule[name]
             C, NH, kind = e['C'], e['H'], e['kind']
             z = [4, NH, (C // 16) // npw, (C // 8) // chpw, (C // 16) // npw,
@@ -903,21 +960,28 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     # network's compact head, and its exposure to the last bit (exposure_k_exact.hlsl). runtime_d3d12.cpp knows them by the
     # input_k_r*.dxil. K_STAGES_64=0: input_k.comp, output_k.comp and exposure_k2.hlsl, as for the other GPUs
     wide = lean and bool(hist) and use_r16g16 and os.environ.get('K_STAGES_64', '1') != '0'
-    for old in output.glob('input_k_r*.dxil'): old.unlink()
+    for old in (*output.glob('input_k_*.dxil'), *output.glob('output_k*_chain.dxil')): old.unlink()
     if wide:
         stages = [(f'input_k{suffix}', 'input_k64.hlsl', [f'-DROW={rows}']) for rows, suffix in INPUT_ROWS.items()]
+        # (not beside an enc0 with defines of its own)
+        if os.environ.get('K_CHAIN', '1') != '0' and not os.environ.get('K_DEFS_ENC0'):
+            stages += [(f'input_k{INPUT_ROWS[rows]}_enc0_chain', 'layer_k_front.hlsl', [f'-DROW={rows}']) for rows in FRONT_ROWS]
         for blend, suffix in (([], ''),) + (((['-DLIN_BLEND=0.5'], '_lin50'), (['-DLIN_BLEND=1.0'], '_lin100')) if not ldr else ()):
             for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1'])):
                 stages.append((f'output_k{store}{suffix}', 'output_k64.hlsl', flags + blend))
+                # (_chain: without a barrier behind the network, as its layers)
+                if os.environ.get('K_CHAIN', '1') != '0':
+                    stages.append((f'output_k{store}{suffix}_chain', 'output_k64.hlsl', flags + blend + ['-DK_CHAIN=1']))
         for stem, source, flags in stages:
-            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
+                             '-O2' if source == 'layer_k_front.hlsl' else '-O3',        # (as for WIDE_LAYERS)
                              '-I', str(HERE), '-I', str(HERE / 'd3d12'), *flags, *(['-DLDR=1'] if ldr else []),
                              str(HERE / 'd3d12' / source), '-Fo', str(output / (stem + '.dxil'))])
     else:
         shader_pool.submit(hlsl_build.build, HERE / 'input_k.comp', output / 'input_k.dxil',
                            hist + ldr_define + ['-DD4R_INPUT_SUBBLOCK=1'] + (['-DK_IN_ROLL_3X3=1'] if not vkd3d else []) +
                            os.environ.get('K_DEFS_INPUT_K', '').split(), wave=64, profile='cs_6_6')
-    compile_exact_layers(output, exact if wide else None, dxc)
+    compile_exact_layers(output, exact if wide else None, dxc, ldr)
 
     def output_stages(opt, tag=''):
         # Four lanes share each token's input feature reduction. On RADV and
@@ -963,7 +1027,9 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
     source = (output / 'weights.bin').read_bytes()
     packed_weights.write_bytes(b'D4RWTB01' + (fold_ends(index, source, gelu=0.5) if lean else
                                               d3d12_weight_tiles(index, source, llpc=not vkd3d, wvo_scaled=wvo_scaled and transposed)))
-    marker.write_bytes(b'D4RCBV02' if vkd3d else (b'D4RCBV09' if use_compact_head else (b'D4RCBV08' if use_r16g16 else b'D4RCBV07')))
+    # (12: input_k64.hlsl tells output_k64.hlsl the texels of the motion, a dispatch of a fast layer can begin at any window, and output_k64.hlsl
+    # reads the reconstruction tables as k_frame.h's kPreparedTables makes them)
+    marker.write_bytes(b'D4RCBV02' if vkd3d else b'D4RCBV12' if wide else b'D4RCBV09' if use_compact_head else b'D4RCBV08' if use_r16g16 else b'D4RCBV07')
 # layer_dot2_split.comp: the deep layers as up to seven dispatches over many small workgroups (the runtime takes
 # <layer>_dot2_s<k>.spv and <layer>_dot2_split.bin, each phase's z group count, 0 for none). For the same build
 # defines it follows layer_dot2.comp's arithmetic and sum order; the RDNA2 K dot2 package as a whole is not

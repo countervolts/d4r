@@ -23,8 +23,9 @@ public:
     void upload();
     bool isLdr() const;              // NGX's LDR stages: no exposure measurement
     bool isPresetL() const;          // a preset L package (offsets.bin D4RL0002): its own input, expansion and reconstruction
-    bool isFast() const;             // the fast set, [DLSS] Speed = fast (*_w64.dxil)
-    bool has64Lanes() const;         // that or the exact set for a 64-lane wave (*_x64.dxil): RDNA 4
+    bool isFast() const;             // the fast set, [DLSS] Speed = fast (*_w64v2.dxil)
+    bool has64Lanes() const;         // that or the exact set for a 64-lane wave (*_x64v2.dxil): RDNA 4
+    bool isOlder() const;            // neither: the package's sets for such a wave are older than this runtime
     uint32_t leastRender() const;    // the smallest render width and height its engines take
     bool hasDisplayMotion() const;
     bool hasOrigins() const;         // MFrameSettings' origins: the sets for a 64-lane wave

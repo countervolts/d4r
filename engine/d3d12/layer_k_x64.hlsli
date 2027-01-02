@@ -10,13 +10,18 @@
 #endif
 #if NATURAL
 #define SLOT(i) (i)
+#define UNSLOT(t) (t)
 #else
 #define SLOT(i) (((i) & 1u) | (((i) & 0xCu) >> 1) | (((i) & 2u) << 2))
+#define UNSLOT(t) (((t) & 1u) | (((t) & 8u) >> 2) | (((t) & 6u) << 1))
 #endif
 
+#ifndef FRONT
+#define FRONT 0             // 1: the first layer with the input stage inside it (front_k64.hlsli), whose bindings it has, and its own behind them
+#endif
 #if K_CHAIN
 #define K_COHERENT globallycoherent
-struct LayerConstants { int4 shape; uint4 offsets[27]; uint4 flow[2]; };
+struct LayerConstants { int4 shape; uint4 offsets[27]; uint4 flow[3]; };
 #else
 #define K_COHERENT
 struct LayerConstants { int4 shape; uint4 offsets[27]; };
@@ -26,6 +31,11 @@ ConstantBuffer<LayerConstants> layerConstants : register(b0);
 #define pH layerConstants.shape.y
 #define pSx layerConstants.shape.z
 #define pSy layerConstants.shape.w
+#if FRONT
+RWByteAddressBuffer wb : register(u12);         // (never written)
+K_COHERENT RWByteAddressBuffer out0 : register(u9);
+K_COHERENT RWByteAddressBuffer out1 : register(u10);
+#else
 RWByteAddressBuffer wb : register(u1);          // (never written)
 K_COHERENT RWByteAddressBuffer inb : register(u2);
 K_COHERENT RWByteAddressBuffer skb : register(u3);
@@ -35,9 +45,21 @@ RWTexture2D<float4> tokOut : register(u5);
 #else
 K_COHERENT RWByteAddressBuffer out1 : register(u5);
 #endif
+#endif
+#if SPLIT || defined(PART)
+K_COHERENT RWByteAddressBuffer scratch : register(u6);
+#endif
 #if K_CHAIN
+#if SPLIT || defined(PART)      // (the groups of a window in each dispatch have flags of their own)
+globallycoherent RWByteAddressBuffer flowFlags : register(u7);
+#define FLOW_PARTS FLOW_WORD(8)
+#elif FRONT
+globallycoherent RWByteAddressBuffer flowFlags : register(u11);
+#else
 globallycoherent RWByteAddressBuffer flowFlags : register(u6);
+#endif
 #define FLOW_FLAGS flowFlags
+#define FLOW_LOADS
 #define FLOW_WORD(i) layerConstants.flow[(i) / 4u][(i) % 4u]
 #define FLOW_W pW
 #define FLOW_H pH
@@ -48,6 +70,22 @@ globallycoherent RWByteAddressBuffer flowFlags : register(u6);
 #define HERE [branch] if (pW == 0) { DeviceMemoryBarrier(); }
 
 static const uint UC = uint(C), NT = uint(C) / 16u, UXC = uint(XC);
+#if SPLIT || defined(PART)      // (a layer in several dispatches)
+#define WINDOW (group.y * (uint(pW + pSx + 7) / 8u) + group.x)
+// without barriers a window's groups follow one another: the next dispatch's first windows soon have what they wait for.
+// (lanes() gets the dispatch's own number all the same: the compiler knows the upper bits of a quotient, and the zero made of them)
+#if K_CHAIN
+#define GROUP(id, parts) uint3((id).x / (parts), (id).y, (id).x % (parts))
+#else
+#define GROUP(id, parts) (id)
+#endif
+// a window's groups in each dispatch (the decoder's first is its patch expansion), and where their flags begin
+#define GROUPS_E (KIND == 2 ? 4u : 0u)
+#define GROUPS_T 4u
+#define FLAGS_A GROUPS_E
+#define FLAGS_T (FLAGS_A + uint(NH))
+#define FLAGS_M (FLAGS_T + GROUPS_T)
+#endif
 // A split layer's scratch memory, bytes of a window: the attention's result [head][slice][2 tiles][lane], the decoder's input
 // [slice][tile][lane], 8 bytes a lane
 #define SCRATCH_X0 (4096u * NH)

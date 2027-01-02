@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / 'engine'
 sys.path[:0] = [str(ENGINE)]
 RUNTIME = (ENGINE / 'd3d12/runtime_m_d3d12.cpp').read_text(encoding='utf-8')
+HELPERS = (ENGINE / 'd3d12/runtime_helpers.h').read_text(encoding='utf-8')
 FRONT, POST, DOWN = ((ENGINE / f'd3d12/{name}_x64.hlsl').read_text(encoding='utf-8') for name in ('front', 'post', 'down'))
 
 
@@ -36,10 +37,10 @@ class StageTests(unittest.TestCase):
     def test_every_stage_the_runtime_asks_for(self):
         import compile_m
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
-        for preset_l, p, single, own in ((False, 'm', ['enc0_m'], ['dec0_m']), (True, 'l', ['enc0_l', 'dec0_l'], [])):
+        for preset_l, p, single, own in ((False, 'm', ['enc0_m', 'enc0_m_enc1'], ['dec0_m']), (True, 'l', ['enc0_l', 'dec0_l'], [])):
             tail = own + [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-            expected = [f'{s}_x64{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64_half_chain'] + [f'{s}_x64' for s in single] + \
-                [f'{s}_x64{v}' for s in tail for v in ('', '_turns')]
+            expected = [f'{s}_x64v2{v}' for s in layers for v in ('', '_chain')] + ['m_tube_x64v2_half_chain'] + [f'{s}_x64v2' + ('_chain' if s == 'enc0_m_enc1' else '') for s in single] + \
+                [f'{s}_x64v2{v}' for s in tail for v in ('', '_turns')]
             self.check(compile_m.exact_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
 
     def test_every_stage_of_the_fast_set(self):
@@ -47,15 +48,20 @@ class StageTests(unittest.TestCase):
         layers = ['m_enc1', 'm_enc2', 'm_tube', 'm_dec2', 'm_dec1']
         for preset_l, p in ((False, 'm'), (True, 'l')):
             tail = [f'post_{p}', f'post_{p}_q', f'post_{p}_c', 'down_m', 'down_m_rgb10', 'down_m_e5']
-            expected = [f'{s}{v}' for s in layers for v in ('', '_w64_chain')] + [f'enc0_{p}', f'dec0_{p}'] + \
-                [f'{s}{v}' for s in tail for v in ('', '_w64_turns')]
+            expected = [f'{s}_w64v2{v}' for s in layers for v in ('', '_chain')] + [f'enc0_{p}_w64v2', f'dec0_{p}_w64v2'] + ([] if preset_l else ['enc0_m_enc1_w64v2_chain', 'dec1_dec0_m_w64v2_chain', 'head_table_m_w64v2']) + \
+                [f'{s}_w64v2{v}' for s in tail for v in ('', '_turns')]
             self.check(compile_m.fast_dxil_stages(['-DLDR=1'], preset_l), expected, preset_l)
+
+    def test_the_expansion_s_table(self):
+        """The runtime gives the buffer of what the expansion makes of a value (head_table_m64.hlsl) the stride of the shaders' struct"""
+        values = re.search(r'struct HeadValue \{ float ([\w, ]+); \};', (ENGINE / 'd3d12/expand_m64.hlsli').read_text(encoding='utf-8')).group(1).split(', ')
+        self.assertEqual(int(re.search(r'constexpr UINT HeadValue = (\d+);', RUNTIME).group(1)), 4 * len(values))
 
     def check(self, stages, expected, preset_l):
         self.assertEqual(sorted(stem for stem, _, _ in stages), sorted(expected))
         for stem, source, flags in stages:
             self.assertTrue((ENGINE / 'd3d12' / source).exists(), source)
-            if not stem.startswith('dec0_'): self.assertEqual('-DLDR=1' in flags, not stem.startswith('m_'), stem)
+            if not stem.startswith('dec0_'): self.assertEqual('-DLDR=1' in flags, not stem.startswith(('m_', 'dec1_dec0_', 'head_table_')), stem)
             self.assertEqual('-DM_CHAIN=1' in flags, stem.endswith('_chain'), stem)
             self.assertEqual('-DROWS_FLOW=1' in flags, stem.endswith('_turns'), stem)
             self.assertEqual('-DPRESET_L=1' in flags, preset_l and stem.startswith('post_'), stem)
@@ -77,15 +83,27 @@ class StageTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(compile_m, 'EXACT', exact), \
                     unittest.mock.patch.dict(os.environ, variables), unittest.mock.patch.object(compile_m.shader_pool, 'run') as run:
                 for preset_l in (False, True):
-                    stale = Path(tmp) / 'down_m_x64.dxil'
-                    stale.write_bytes(b'')
+                    stale = [Path(tmp) / f'down_m{name}.dxil' for name in ('_x64', compile_m.EXACT_SET)]
+                    for file in stale: file.write_bytes(b'')
                     compile_m.compile_exact_dxil(Path(tmp), [], 'dxc', preset_l)
-                    self.assertFalse(stale.exists())
+                    self.assertFalse(any(file.exists() for file in stale))
                     run.assert_not_called()
+
+    def test_the_names_stand_for_the_order_of_the_weights(self):
+        """The runtime gives the 64-lane sets the weights in an order of its own. Those of an older package, which an older runtime
+        takes, read them as the package has them: neither may find the other's files"""
+        import compile_m
+        sets = re.search(r'constexpr char MFastSet\[\] = "(\w+)", MExactSet\[\] = "(\w+)";', RUNTIME).groups()
+        self.assertEqual(sets, (compile_m.FAST_SET, compile_m.EXACT_SET))
+        self.assertFalse({'_w64', '_x64'} & set(sets))
+        for preset_l in (False, True):
+            for name, stages in zip(sets, (compile_m.fast_dxil_stages([], preset_l), compile_m.exact_dxil_stages([], preset_l))):
+                for stem, _, _ in stages: self.assertRegex(stem, name + '(_|$)')
 
 
 LAYERS = r"""
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -94,11 +112,13 @@ struct int2 { int x, y; int2(int a, int b) : x(a), y(b) {} };
 int2 operator+(int2 v, int s) { return {v.x + s, v.y + s}; }
 int2 operator>>(int2 v, uint s) { return {v.x >> s, v.y >> s}; }
 @FLOW_RANGE@
+@TOKENS_READ@
 constexpr unsigned MLayers = 10;
 @SHIFTS@
 struct Engine {
-    struct { struct { bool state; } tubeHalf; } model;
-    uint32_t gw, gh, frame, epoch = 0, flagsAt[MLayers]{};
+    struct { struct { bool state; } tubeHalf; bool lanes64 = true, presetL; } model;
+    uint32_t gw, gh, gridW, gridH, frame, epoch = 0, flagsAt[MLayers]{};
+    bool flags = true;
 @BLOCKS@
 } e;
 int mirrored(int v, int n) { v = std::abs(v); return min(v, 2 * n - 2 - v); }
@@ -123,19 +143,29 @@ bool axis(unsigned l, int blocks, int shift, int count, int size, int before, ui
 }
 int main() {
     for (e.gw = 64; e.gw <= 8192; e.gw += 32)
-        for (e.frame = 0; e.frame < 2; ++e.frame)
-            for (bool half : {false, true}) {
-                e.gh = e.gw; e.model.tubeHalf.state = half;
+        for (uint32_t padding : {0, 1, 2, 7, 14, 15, 16, 17, 22, 23, 30, 31})       // between the frame and the grid
+            for (unsigned kind = 0; kind < 8; ++kind) {
+                e.gh = e.gw; e.gridW = e.gridH = e.gw - padding; e.frame = kind & 1; e.model.tubeHalf.state = kind & 2; e.model.presetL = kind & 4;
                 uint32_t columns = 0, rows = 0;
+                std::array<uint32_t, 2> run{};
                 for (unsigned l = 0; l < MLayers; ++l) {
                     const int32_t grid[4] = {int32_t(e.gw / 2 / MScale[l]), int32_t(e.gh / 2 / MScale[l]), MShift[l] ^ int32_t((e.frame & 1u) * 2u), MShift[l]};
 @WORDS@
                     if (l && (flow[2] != columns || flow[3] != rows)) { std::printf("layer %u waits for another grid\n", l); return 1; }
                     columns = flow[6]; rows = e.rowsOf(l);
                     const uint mode = flow[5] & 0xffu;
-                    if (l && !(axis(l, columns, grid[2], 8, grid[0], int(flow[4] & 0xffffu), mode, 3u, flow[2]) &&
-                               axis(l, rows, grid[3], e.blockRows(l), grid[1], int(flow[4] >> 16), mode, 3u - (flow[5] >> 8), flow[3]))) return 1;
+                    const auto before = run;
+                    run = e.blocksOf(l);
+                    if (run[0] > columns || run[1] > rows || (l < 8 && (run[0] != columns || run[1] != rows))) { std::printf("layer %u runs %u x %u blocks\n", l, run[0], run[1]); return 1; }
+                    if (l && !(axis(l, run[0], grid[2], 8, grid[0], int(flow[4] & 0xffffu), mode, 3u, before[0]) &&
+                               axis(l, run[1], grid[3], e.blockRows(l), grid[1], int(flow[4] >> 16), mode, 3u - (flow[5] >> 8), before[1]))) return 1;
                 }
+                // what the last stage reads of the last layer: preset M's the tokens of the frame, 2 x 2 pixels each, L's those of its own blocks of pixels
+                const int phase = int(e.frame & 1u) * 2;
+                const auto last = [](uint32_t render, int shift, int size, int before, int others) {
+                    return e.model.presetL ? axis(MLayers, (render + shift + 7) / 8, shift, 8, size, before, 2, 3u, others) : axis(MLayers, (render + 1) / 2, 0, 1, size / 2, before, 0, 3u, others);
+                };
+                if (!last(e.gridW, phase, e.gw, MShift[9] ^ phase, run[0]) || !last(e.gridH, 0, e.gh, MShift[9], run[1])) return 1;
             }
     std::printf("%ld\n", checked);
 }
@@ -259,6 +289,7 @@ class WaitTests(unittest.TestCase):
         flow = (ENGINE / 'd3d12/flow.hlsli').read_text(encoding='utf-8')
         words = between(RUNTIME, '            uint32_t flow[8] = {', '            put(e.layerP.Get(), 512 * l + sizeof(MLayerParams)')
         self.check(LAYERS.replace('@FLOW_RANGE@', between(flow, 'int2 flowRange(', 'void flowWait('))
+                   .replace('@TOKENS_READ@', between(HELPERS, 'uint32_t tokensRead(', '\n}') + '\n}')
                    .replace('@SHIFTS@', '\n'.join(l for l in RUNTIME.splitlines() if re.match(r'constexpr \w+ (MShift|MScale)\[', l)))
                    .replace('@BLOCKS@', between(RUNTIME, '    uint32_t blockRows(unsigned l) const {', '    // the network without barriers'))
                    .replace('@WORDS@', words), 1000000)

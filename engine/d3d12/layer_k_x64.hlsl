@@ -11,7 +11,6 @@
 #endif
 #if SPLIT
 #define WAVES 4
-RWByteAddressBuffer scratch : register(u6);
 #endif
 #ifndef WAVES
 #define WAVES 1             // waves a window: 1, 2 or 4, of 4, 2 or 1 slices each
@@ -35,22 +34,31 @@ RWByteAddressBuffer scratch : register(u6);
 
 #define RESIDUAL_FIRST (C == 32)    // the output projection adds to the residual stream itself; elsewhere the stream is added to its sum
 // Shared memory: 16 tokens of 4 C channels; with several waves also the keys and values of two heads by turns
-#define SM_TOKENS (KIND != 0 ? 16 * 2 * C : 0)
-#if SPLIT                   // (of the one head, behind the tokens)
-#define SM_KV_AT (KIND == 2 ? SM_TOKENS : 0)
-groupshared uint SM[SM_KV_AT + 2048];
+#define SM_TOKENS (KIND != 0 && !SPLIT ? 16 * 2 * C : 0)
+#if SPLIT                   // (of the one head)
+#define SM_KV_AT 0
+groupshared uint SM[2048];
 #else
 #define SM_KV_AT 0
 #define SM_KV (WAVES > 1 ? (POSATTN ? 1 : 2) * 2 * 1024 : 0)
-#if KIND != 0 || WAVES > 1
+#if FRONT
+#define SM_LEAST SM_TOKENS
+#define WIDE (ROW == 24)                // (with more texels a row the memory of a compute unit would hold fewer groups)
+#include "front_k64.hlsli"
+#elif KIND != 0 || WAVES > 1
 groupshared uint SM[SM_TOKENS > SM_KV ? SM_TOKENS : SM_KV];
 #endif
 #endif
 
 [WaveSize(64)] [numthreads(64 * WAVES, 1, 1)]
-void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
+void d4r_entry(uint index : SV_GroupIndex, uint3 id : SV_GroupID)
 {
-    lanes(group.xy);
+#if SPLIT
+    const uint3 group = GROUP(id, uint(NH));
+#else
+    const uint3 group = id;
+#endif
+    lanes(id.xy);               // (not the window's: the quotient's upper bits would be known)
     const uint wave = index / 64u, first = wave * uint(WN), tk = SLOT(col);
     tileAt = 32u * col + 2u * cb; vecAt = 2u * cb;
     const int X0 = 8 * int(group.x) - pSx, Y0 = 8 * int(group.y) - pSy;
@@ -66,22 +74,32 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
     uint2 ring[QD][2], g1[NT], bo[NT], x0[WN][NT];
 #if SPLIT
     const uint blocks = tileAt + S_MAIN + 3072u * NT * group.z;
-    const uint windowAt = WINDOW_BYTES * (group.y * (uint(pW + pSx + 7) / 8u) + group.x);
+    const uint windowAt = WINDOW_BYTES * WINDOW;
 #else
     const uint blocks = tileAt + S_MAIN;
 #endif
-#if KIND == 2
+#if KIND == 2 && !SPLIT
 #define EP (NT / 2u * (UXC / 16u))      // pairs of a quarter of the expansion
     uint run = tileAt + S_EXPAND + 1024u * EP * (4u / WAVES) * wave, next;
 #else
     uint run = blocks, next;
+#endif
+#if FRONT
+    // ------------------------------------------------------------ the input stage and the embedding
+    {
+        p = p_buf.Load<Params>(0);
+        uint2 w16[NT], b16[NT], f[4];
+        front(X0, Y0, whole, f);
+        FOR(n, NT) { w16[n] = wb.Load2(tileAt + S_EMBED + 512u * n); b16[n] = VEC(S_EMBED_B + 32u * n); }       // (not before: front_k64.hlsli)
+        FOR(w5, WN) FOR(n5, NT) x0[w5][n5] = h4(max(mul(w16[n5], f[w5], half4_(b16[n5])), 0.0));
+    }
 #endif
     {
         FOR(j, QD) ASK(j, run + j * 1024u)
         FOR(n, NT) { g1[n] = VEC(S_G1 + 32u * n); bo[n] = VEC(S_BO + 32u * n); }
         HERE
     }
-#if KIND == 2
+#if KIND == 2 && !SPLIT
     // ------------------------------------------------------------ the patch expansion and the skip
     {
         float4 e[NT];
@@ -129,12 +147,9 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
         }
         MEET
         FOR(w, WN) FOR(n, NT) x0[w][n] = add16(uint2(SM[SM_AT(w, n)], SM[SM_AT(w, n) + 1u]), skip[w][n]);
-#if SPLIT
-        [branch] if (group.z == 0u) { FOR(n2, NT) scratch.Store2(windowAt + SCRATCH_X0 + 512u * (NT * first + n2) + 8u * lane, x0[0][n2]); }
-#else
         MEET
-#endif
     }
+#elif FRONT
 #elif EMBED
     {
 #if K_CHAIN
@@ -149,6 +164,11 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
             FOR(n, NT) x0[w][n] = h4(max(mul(w16[n], f, half4_(VEC(S_EMBED_B + 32u * n))), 0.0));
         }
     }
+#elif KIND == 2                         // (the patch expansion and the skip: the dispatch before)
+#if K_CHAIN
+    flowWaitParts(index, WINDOW, 0u, GROUPS_E);
+#endif
+    FOR(n, NT) x0[0][n] = scratch.Load2(windowAt + SCRATCH_X0 + 512u * (NT * first + n) + 8u * lane);
 #else
 #if K_CHAIN
     flowWait(index, X0, Y0);
@@ -301,6 +321,9 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
         }
 #if SPLIT
         FOR(m9, 2) scratch.Store2(windowAt + 4096u * group.z + 1024u * first + 512u * m9 + 8u * lane, O[0][m9]);
+#if K_CHAIN
+        flowSignalPart(index, WINDOW, FLAGS_A + group.z);
+#endif
     }
 #else
         FOR(n0, NT) { g2[n0] = VEC(S_G2 + 32u * n0); b2[n0] = VEC(S_B2 + 32u * n0); }     // (for the MLP, in the registers of V)

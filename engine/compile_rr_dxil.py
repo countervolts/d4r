@@ -66,6 +66,19 @@ WAVE64_STAGES = {**{s: 'rr2_x.hlsl' for s in ('enc1', 'enc2', 'dec2_0', 'dec2_1'
 WAVE64_HEADERS = ('w64.hlsli', 'rtx_texture.hlsli', 'rr64.hlsli', 'rr2_gather64.hlsli', 'rr2_tail64.hlsli', 'ags_wmma.hlsli', 'm_wmma.hlsli', 'flow.hlsli', 'rows64.hlsli')
 
 
+def woven(blob, header):
+    """A stage's weights with the 16x16 tiles of its matrices (rr2_pack.py's A and T) four by four side by side, for rr64.hlsli's
+    T4: a lane's words of four tiles are one load. Every matrix keeps its place; the guide head is read tile by tile."""
+    import numpy as np
+    words=np.frombuffer(blob,np.uint32).copy()
+    for name,at,rows,columns in re.findall(r'#define W_(\w+) (\d+)u\s*// [AT] \((\d+), (\d+)\)',header):
+        if name=='WH':continue
+        at,size=int(at)//4,int(rows)*int(columns)//4
+        if size%256:raise ValueError(f'W_{name}: its tiles do not come in fours')
+        words[at:at+size]=words[at:at+size].reshape(-1,4,64).transpose(0,2,1).reshape(-1)
+    return words.tobytes()
+
+
 def compile_wave64(source, output, compiler, name, defs=(), include=None):
     """Queue one of them, skipping an unchanged result."""
     _JOBS.append(_POOL.submit(_compile_wave64, HERE/'d3d12'/source, output, compiler, name, tuple(defs), include))
@@ -449,7 +462,9 @@ def build_f(model, output, lines, compiler):
         if name=='enc0g' and 'enc0' in folded:continue    # its gather is in encoder 0's own shader
         if name in folded:
             work=model/'native-work'/name/'w64';stem=Path(shader).stem;weight_file=Path(weight).stem+'-dx.bin'
-            shutil.copyfile(work/'weights.bin',output/weight_file)
+            blob=(work/'weights.bin').read_bytes()
+            if WAVE64_STAGES[name]!='rr2_d.hlsl':blob=woven(blob,(work/'rr2_stage.h').read_text())
+            (output/weight_file).write_bytes(blob)
             scratch.append(f'weights {name} {weight_file}')
             compile_wave64(WAVE64_STAGES[name],output,compiler,stem,include=work)
             if name in CHAIN_STAGES and os.environ.get('D4R_RR2_CHAIN','1')!='0':

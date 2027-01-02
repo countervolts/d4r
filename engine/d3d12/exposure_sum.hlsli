@@ -17,8 +17,7 @@ globallycoherent RWByteAddressBuffer sums_b : register(u2);     // the workgroup
 // (cuda_reduce_sum_kernel): n values in the grid's reading order take ceil(n / 512) groups of 256 places. A place adds the
 // value there and the one `groups * 256` further on. 32 places add up in a tree, those 16 apart first, then 8, 4, 2 and 1,
 // and so do the group's eight sums, 4, 2 and 1 apart. The groups' sums are the next pass's values, until there is one.
-groupshared float part[64];
-groupshared float values[2048];     // the second pass: four of its groups at a time, both values of each place
+groupshared float part[64];         // (shared memory for the last workgroup alone would keep half of the others waiting)
 groupshared float second[64];       // its sums (enough for a grid of 16.7 million)
 groupshared uint isLastWg;
 
@@ -58,7 +57,8 @@ bool measure(Params p, uint2 wgid, uint t) {
         }
     }
     float v[16];
-    [unroll] for (uint k = 0u; k < 16u; ++k) v[k] = inside[k] ? sampleValue(c[k], p) : 0.0;
+    // (no branches: a load in one would wait for the one before)
+    [unroll] for (uint k = 0u; k < 16u; ++k) v[k] = select(inside[k], sampleValue(c[k], p), 0.0);
     [unroll] for (uint step = 8u; step > 0u; step >>= 1)
         [unroll] for (uint i = 0u; i < step; ++i) v[i] = ADD(v[i], v[i + step]);
     part[t] = v[0];
@@ -82,16 +82,14 @@ bool measure(Params p, uint2 wgid, uint t) {
     const uint groups2 = (groups + 511u) / 512u;
     for (uint first = 0u; first < groups2; first += 4u) {
         GroupMemoryBarrierWithGroupSync();
-        [unroll] for (uint q = 0u; q < 8u; ++q) {
-            const uint g = first + (q >> 1), at = 256u * (g + (q & 1u) * groups2) + 4u * t;
-            const float4 s = asfloat(sums_b.Load4((1u + min(at, groups)) * 4u));
-            [unroll] for (uint i = 0u; i < 4u; ++i) values[256u * q + 4u * t + i] = g < groups2 && at + i < groups ? s[i] : 0.0;
+        // four of the second pass's groups at a time: a lane has every second of 32 places
+        const uint g = first + (t >> 4), place = 256u * g + 32u * ((t >> 1) & 7u) + (t & 1u);
+        float x[32];
+        [unroll] for (uint i = 0u; i < 32u; ++i) {
+            const uint at = place + 2u * (i & 15u) + 256u * groups2 * (i >> 4);
+            x[i] = select(and(g < groups2, at < groups), asfloat(sums_b.Load((1u + min(at, groups)) * 4u)), 0.0);
         }
-        GroupMemoryBarrierWithGroupSync();
-        const uint place = 512u * (t >> 4) + 32u * ((t >> 1) & 7u) + (t & 1u);
-        float x[16];
-        [unroll] for (uint i = 0u; i < 16u; ++i) x[i] = ADD(values[place + 2u * i], values[place + 2u * i + 256u]);
-        [unroll] for (uint step = 8u; step > 0u; step >>= 1)
+        [unroll] for (uint step = 16u; step > 0u; step >>= 1)
             [unroll] for (uint i = 0u; i < step; ++i) x[i] = ADD(x[i], x[i + step]);
         part[t] = x[0];
         GroupMemoryBarrierWithGroupSync();

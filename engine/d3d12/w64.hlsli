@@ -19,14 +19,16 @@ static uint lane, col, cb;
 static uint opaqueWord;      // 0, of which the driver knows no bit: a constant added to a sum with it stays the instruction's offset, not an OR
 static uint opaqueZero;      // 0 (the driver does not know): keeps it from unrolling the loops over heads and branches
 #if ROUNDED
-static float opaque8192, opaqueOne;      // 8192 and 1, the same way: r16, f32
+static float opaque8191, opaque8192, opaqueOne;      // 8191, 8192 and 1, the same way: r16, f32
+#else
+static const float opaque8191 = 8191.0;
 #endif
 void lanes(uint2 group)
 {
     opaqueZero = group.x >> 31;
     opaqueWord = group.x >> 16;
 #if ROUNDED
-    opaque8192 = asfloat(0x46000000u + opaqueZero); opaqueOne = asfloat(0x3F800000u + opaqueZero);
+    opaque8191 = asfloat(0x45FFF800u + opaqueZero); opaque8192 = asfloat(0x46000000u + opaqueZero); opaqueOne = asfloat(0x3F800000u + opaqueZero);
 #endif
     lane = WaveGetLaneIndex(); col = lane & 15u; cb = (((lane & 16u) >> 1) | ((lane & 32u) >> 3)) + opaqueWord;
 }
@@ -40,6 +42,14 @@ void lanes(uint2 group)
 // the lane's word of a 256-byte weight tile (byte address); the tile's constant offset is added to it last, for the
 // load's immediate
 #define RW (16u * col + cb)
+// Four tiles side by side, so that one load brings the lane's words of all four: a SIMD spends about as long on a load of four bytes as on one
+// of sixteen, whose data it waits for anyway (runtime_m_d3d12.cpp layOut puts a stage's tiles in the order of use). RW4: the lane's address in
+// the first four; WORD: its word of the tile t of those that the vectors w hold
+#define RW4 (64u * col + 4u * cb)
+#define WORD(w, t) w[(t) >> 2][(t) & 3u]
+// Two matrices of a loop's step share their registers: half of the first one's are free after the first half of its products. Which half the
+// request for the second one's tiles 4g ... 4g + 3 follows, for NT tiles of channels
+#define HALF(g) (NT > 2u && (g) >= NT / 4u ? 1u : 0u)
 
 // ---------------------------------------------------------------- matrices
 Matrix16 m4(float4 v)
@@ -63,10 +73,18 @@ uint q8sat(float4 v) { return convert(MatrixAcc32, MatrixB8, 0, m4(clamp(v, -448
 float4 e4(uint w) { return f4(convert(MatrixB8, MatrixAcc32, 0, m16(uint2(w, 0u)))); }
 // two pairs of binary16, nearest even (D3D12's own conversions truncate)
 uint2 h4(float4 v) { const Matrix16 r = convert(MatrixAcc32, MatrixAcc16, 0, m4(v)); return uint2(r.reg[0], r.reg[1]); }
+// an f32 value that binary16 holds, to it: a conversion that truncates takes two values an instruction
+uint2 pack16(float4 v) { return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16)); }
 float2 unhalf(uint w) { return float2(f16tof32(w), f16tof32(w >> 16)); }
 // The driver moves a conversion whose result is used in a divergent branch alone into that branch, where it reads lanes
-// that are not running. A reduction over the wave keeps it outside.
+// that are not running. One lane's value read outside of the branch keeps it there.
+// PINNED_BY_ALL: with a reduction over the wave in its place, some 20 instructions more, but in a few layers the driver then copies less
+#ifndef PINNED_BY_ALL
+uint pinned(uint v) { return v | (WaveReadLaneFirst(v) & opaqueZero); }
+#else
 uint pinned(uint v) { return v | (WaveActiveBitOr(v) & opaqueZero); }
+#endif
+uint mul24(uint a, uint b) { return (a & 0xffffffu) * (b & 0xffffffu); }        // (of 32-bit factors a product takes four times as long)
 
 // ---------------------------------------------------------------- activation and softmax
 // The activation x (0.5 + y (0.412109375 - 0.0810546875 |y|)), y = clamp(x, -2, 2), itself: twice of it (../w64_math.glsl) and
@@ -98,21 +116,25 @@ float columnSum(float4 v)
 // An f32 value to binary16's precision, in f32 and two instructions of one cycle each (a conversion there and back takes
 // three): v * 8191 rounds away the bits that the exact v * 8192 minus it then lacks. Right for every f32 mantissa, ties
 // included; for results below binary16's normal range it keeps too many bits, which no sum of FP8 products reaches (they
-// are multiples of 2^-18). The zero, which the driver does not know, keeps it from adding the two factors up.
-float4 r16(float4 v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
-float r16(float v) { return mad(v, 8192.0, mad(v, -8191.0, asfloat(opaqueZero))); }
+// are multiples of 2^-18). The zero, which the driver does not know, keeps it from adding the two factors up. (So it does not
+// know 8191 in the exact sets: as a literal it takes four bytes more each time, a twelfth of all the code of their layers)
+float4 r16(float4 v) { return mad(v, 8192.0, mad(v, -opaque8191, asfloat(opaqueZero))); }
+float r16(float v) { return mad(v, 8192.0, mad(v, -opaque8191, asfloat(opaqueZero))); }
 // An RTX card's tanh and exponential in binary16 cut the rest off, as this driver's conversion does
 float4 cut16(float4 v) { return float4(f16tof32(f32tof16(v.x)), f16tof32(f32tof16(v.y)), f16tof32(f32tof16(v.z)), f16tof32(f32tof16(v.w))); }
-// tanh.approx.f16 in two words: the argument itself up to 1 / 256, one from 8 on. Right for every FP8 value and for half of it, which
-// are all that preset M's head has (99.3% of all others, the rest a last place off)
-uint2 tanh16(float4 v)
+// tanh.approx.f16: the argument itself up to 1 / 256, one from 8 on, the rest cut off. Right for every FP8 value and for half of it, which are
+// all that preset M's head has. Of their magnitudes 7.5 and 8 lie on the two sides of 8: a line between them, limited to one, is above the
+// formula or cut to the same value at the first and one at the second
+float4 tanhCut(float4 v)
 {
-    const float4 a = abs(v), t = select(a >= 8.0, 1.0, select(a <= 0.00390625, a, min(mad(1.0 / (exp2(a * 2.88539) + 1.0), -2.000004, 1.000002), 0.9998)));
-    return uint2(f32tof16(t.x) | (f32tof16(t.y) << 16), f32tof16(t.z) | (f32tof16(t.w) << 16))
-         | uint2((asuint(v.x) >> 31 << 15) | (asuint(v.y) >> 31 << 31), (asuint(v.z) >> 31 << 15) | (asuint(v.w) >> 31 << 31));
+    const float4 a = abs(v), t = max(min(mad(1.0 / (exp2(a * 2.88539) + 1.0), -2.000004, 1.000002), saturate(mad(a, 0.0001220703125, 0.999053955078125))), min(a, 0.00390625));
+    return asfloat((asuint(t) & 0x7FFFE000u) | (asuint(v) & ~0x7FFFE000u));
 }
 
 half2 halves(uint w) { return asfloat16(uint16_t2(uint16_t(w & 0xffffu), uint16_t(w >> 16))); }
+
+// what a limit at FP8's largest value, 448, makes of values that were converted without it: 0x7F, a NaN, is one beyond 448
+uint limited(uint w) { return w - ((((w & 0x7F7F7F7Fu) + 0x01010101u) >> 7) & 0x01010101u); }
 
 #if ROUNDED
 // ---------------------------------------------------------------- NVIDIA's binary16 roundings (nearest even)
@@ -135,11 +157,11 @@ uint2 sub16(uint2 a, uint2 b) { return element16(2u, a, b); }
 uint2 mul16(uint2 a, uint2 b) { return element16(3u, a, b); }
 uint2 mulr16(uint2 a, uint2 b) { return add16(mul16(a, b), uint2(opaqueZero, opaqueZero)); }
 #define TWICE(half) uint2((half) * 0x10001u, (half) * 0x10001u)
+uint low(uint w) { return (w & 0xffffu) | (w << 16); }          // a word's low value in both halves (which costs nothing: element16 takes it from there)
+uint both16(float v) { return low(h4(float4(v, 0.0, 0.0, 0.0)).x); }      // a value in binary16, in both halves
 // binary16 to f32 (exact): as a fused multiply-add, which issues on both vector units, where the conversion does not
 float4 f32(uint2 v) { return mad(float4(unhalf(v.x), unhalf(v.y)), opaqueOne, 0.0); }
 float4 sum32(uint2 a, uint2 b) { return mad(float4(unhalf(a.x), unhalf(a.y)), opaqueOne, float4(unhalf(b.x), unhalf(b.y))); }
-// an f32 value that binary16 holds, to it: a conversion that truncates takes two values an instruction
-uint2 pack16(float4 v) { return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16)); }
 uint exchange(uint v, uint lanes) { return WaveReadLaneAt(v, WaveGetLaneIndex() ^ lanes); }
 // The sums over a matrix column of two words of each lane, in NVIDIA's order: the lane's two, the lanes 32 and 16 further, the pair
 #define COLUMN_SUMS(N) void columnSums16(uint2 v[N], out float r[N]) \
@@ -148,16 +170,15 @@ uint exchange(uint v, uint lanes) { return WaveReadLaneAt(v, WaveGetLaneIndex() 
     FOR(i0, N) s[i0] = add16(uint2(v[i0].x, 0u), uint2(v[i0].y, 0u)).x; \
     FOR(i1, N) s[i1] = add16(uint2(s[i1], 0u), uint2(exchange(s[i1], 32u), 0u)).x; \
     FOR(i2, N) s[i2] = add16(uint2(s[i2], 0u), uint2(exchange(s[i2], 16u), 0u)).x; \
-    FOR(i3, N) r[i3] = f16tof32(add16(uint2(s[i3], 0u), uint2(s[i3] >> 16, 0u)).x); \
+    FOR(i3, N) r[i3] = mad(f16tof32(add16(uint2(s[i3], 0u), uint2(s[i3] >> 16, 0u)).x), opaqueOne, 0.0); \
 }
 COLUMN_SUMS(4) COLUMN_SUMS(2)
-// The softmax's numerator: v = 1.375 + (0.92725 - t t) t, whose bits shifted are its exponential; the even value's carry
-// reaches the odd one, as in NVIDIA's
-uint2 softmax16(uint2 s)
+// The softmax's numerator: v = 1.375 + (0.92725 - t t) t, whose bits shifted are its exponential; the even value's carry reaches the odd
+// one, as in NVIDIA's. t = the score * 0.0972222164273262 / 5.656854152679443, which NVIDIA's code limits to +-0.55615234375; the score limited
+// to 32.375, in front of both roundings, gives the same number
+uint2 softmax16(float4 score)
 {
-    const uint2 u = mulr16(s, TWICE(0x2466u));      // 0.0972222164273262 / 5.656854152679443
-    const float4 c = clamp(f32(u), -0.55615234375, 0.55615234375);
-    const uint2 t = pack16(c);
+    const uint2 t = mulr16(h4(clamp(score, -32.375, 32.375)), TWICE(0x2466u));
     const uint2 v = add16(mul16(t, sub16(TWICE(0x3B6Bu), mul16(t, t))), TWICE(0x3D80u));
     return (v << 5) + 0x7FF88000u;
 }

@@ -1,5 +1,6 @@
 // ../down_m64.comp for AMD's D3D12 driver: presets M's downsample for a 64-lane wave, which that file describes. A
-// workgroup is 64 x 8 output pixels: an invocation filters four columns of a source row, then two rows of an output column.
+// workgroup is 64 x 8 output pixels: an invocation filters eight columns of a source row, then four rows of an output column.
+// (A wave then has the same output rows in all its lanes, and their places are the scalar unit's work.)
 #include "w64.hlsli"
 struct DownParams {
     int2 srcSize, outOrigin, colOrigin, colSize;
@@ -61,68 +62,84 @@ static const float3 UNIT = float3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);    
 static const float3 UNIT = float3(0.0011968734906986356, 0.0011968734906986356, 0.002394916955381632);  // code / (2047 or 1023) / PACK
 #endif
 float16_t3 rgb(uint2 w) { return asfloat16(uint16_t3(uint16_t(w.x), uint16_t(w.x >> 16), uint16_t(w.y))); }
-// (a code of up to 11 bits is, as binary16's bits, code / 2^24)
-float16_t3 unpack(uint w) { return rgb(h4(float4(f16tof32(uint3(w & 2047u, (w >> 11) & 2047u, w >> 22)) * (UNIT * 16777216.0), 0.0))); }
+// Two colours of the packed picture. (A code of up to 11 bits is, as binary16's bits, code / 2^24. The green one is taken as an
+// integer: a field in the middle of a word is one instruction then)
+void unpack(uint a, uint b, out float16_t3 x, out float16_t3 y)
+{
+    const float R = UNIT.r * 16777216.0, B = UNIT.b * 16777216.0;
+    const float2 g = float2(float((a >> 11) & 2047u), float((b >> 11) & 2047u)) * UNIT.g;
+    const uint2 rg = h4(float4(f16tof32(a & 2047u) * R, g.x, f16tof32(b & 2047u) * R, g.y)), bb = h4(float4(f16tof32(a >> 22) * B, f16tof32(b >> 22) * B, 0.0, 0.0));
+    x = float16_t3(halves(rg.x), halves(bb.x).x); y = float16_t3(halves(rg.y), halves(bb.x).y);
+}
+// four outputs from ten texels in a row: centred on the texels 2, 4, 5 and 7, each within the range of its taps
+void filter4(float16_t3 t[10], out float16_t3 v[4])
+{
+    const float16_t3 a0 = min(t[3], t[4]), a1 = min(t[5], t[6]), a2 = min(a0, a1), b0 = max(t[3], t[4]), b1 = max(t[5], t[6]), b2 = max(b0, b1);
+    v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), min(t[2], a0)), max(max(t[0], t[1]), max(t[2], b0)));
+    v[1] = clamp(odds(t[2], t[3], t[4], t[5], t[6]), min(t[2], a2), max(t[2], b2));
+    v[2] = clamp(taps(t[3], t[4], t[5], t[6], t[7]), min(t[7], a2), max(t[7], b2));
+    v[3] = clamp(odds(t[5], t[6], t[7], t[8], t[9]), min(min(t[7], t[8]), min(t[9], a1)), max(max(t[7], t[8]), max(t[9], b1)));
+}
 
-[WaveSize(64)] [numthreads(256, 1, 1)]
+[WaveSize(64)] [numthreads(128, 1, 1)]
 void main(uint3 group : SV_GroupID, uint id : SV_GroupIndex)
 {
     const DownParams p = params.Load<DownParams>(0u);
 #if ROWS_FLOW
     group.y += turn.row;
 #endif
-    const int item = int(id);
-    const int2 lid = int2(id & 63u, id >> 6);
     const int2 base = int2(3 * BLOCK_X / 2, 3 * BLOCK_Y / 2) * int2(group.xy) - 2;
 #if ROWS_FLOW       // the reconstruction's rows of 16x16 pixels under the block's taps
     rowWait(max(base.y, 0) / 16, min(base.y + TILE_H - 1, p.srcSize.y - 1) / 16, uint(p.srcSize.x + 15) / 16u, id);
 #endif
-    // (16 rows of 16 segments: every invocation has one)
+    // (16 rows of 8 segments: every invocation has one, 16 texels for 8 outputs)
     {
-        const int seg = item & (BLOCK_X / 4 - 1), x0 = base.x + 6 * seg, row = clamp(base.y + item / (BLOCK_X / 4), 0, p.srcSize.y - 1) * p.srcSize.x;
-        float16_t3 t[10];
-        // away from the picture's sides the ten codes are one run
-        [branch] if (base.x >= 0 && base.x + 3 * BLOCK_X / 2 + 4 <= p.srcSize.x)
+        uint w[16];
+        // away from the picture's sides the codes are one run. (The row's place is one product of 16 bits with a sum)
+        [branch] if (all(base >= 0) && base.x + 3 * BLOCK_X / 2 + 4 <= p.srcSize.x && base.y + TILE_H <= p.srcSize.y)
         {
-            const uint at = 4u * uint(row + x0);
-            const uint4 w0 = src.Load4(at), w1 = src.Load4(at + 16u);
-            const uint2 w2 = src.Load2(at + 32u);
-            const uint w[10] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y};
-            [unroll] for (uint k = 0u; k < 10u; ++k) t[k] = unpack(w[k]);
+            const uint at = uint(uint16_t(id >> 3)) * uint(uint16_t(4 * p.srcSize.x)) + 48u * (id & 7u) + WaveReadLaneFirst(4u * uint(base.y * p.srcSize.x + base.x));
+            [unroll] for (uint k = 0u; k < 16u; k += 4u) { const uint4 v = src.Load4(at + 4u * k); w[k] = v.x; w[k + 1u] = v.y; w[k + 2u] = v.z; w[k + 3u] = v.w; }
         }
         else
         {
-            [unroll] for (int k = 0; k < 10; ++k) t[k] = unpack(src.Load(4u * uint(row + clamp(x0 + k, 0, p.srcSize.x - 1))));
+            const int x0 = base.x + 12 * int(id & 7u), row = clamp(base.y + int(id >> 3), 0, p.srcSize.y - 1) * p.srcSize.x;
+            [unroll] for (int k = 0; k < 16; ++k) w[k] = src.Load(4u * uint(row + clamp(x0 + k, 0, p.srcSize.x - 1)));
         }
-        // outputs centred on texels 2, 4, 5 and 7, each within the range of its taps
-        const float16_t3 a0 = min(t[3], t[4]), a1 = min(t[5], t[6]), a2 = min(a0, a1), b0 = max(t[3], t[4]), b1 = max(t[5], t[6]), b2 = max(b0, b1);
-        float16_t3 v[4];
-        v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), min(t[2], a0)), max(max(t[0], t[1]), max(t[2], b0)));
-        v[1] = clamp(odds(t[2], t[3], t[4], t[5], t[6]), min(t[2], a2), max(t[2], b2));
-        v[2] = clamp(taps(t[3], t[4], t[5], t[6], t[7]), min(t[7], a2), max(t[7], b2));
-        v[3] = clamp(odds(t[5], t[6], t[7], t[8], t[9]), min(min(t[7], t[8]), min(t[9], a1)), max(max(t[7], t[8]), max(t[9], b1)));
-        [unroll] for (uint q = 0u; q < 4u; ++q) { const uint3 h = asuint16(v[q]); rows[4u * id + q] = uint2(h.x | (h.y << 16), h.z); }
+        float16_t3 t[16], o[8];
+        { [unroll] for (uint k = 0u; k < 16u; k += 2u) unpack(w[k], w[k + 1u], t[k], t[k + 1u]); }
+        [unroll] for (uint s = 0u; s < 2u; ++s)
+        {
+            float16_t3 part[10], v[4];
+            { [unroll] for (uint k = 0u; k < 10u; ++k) part[k] = t[6u * s + k]; }
+            filter4(part, v);
+            { [unroll] for (uint q = 0u; q < 4u; ++q) o[4u * s + q] = v[q]; }
+        }
+        { [unroll] for (uint q = 0u; q < 8u; ++q) { const uint16_t3 h = asuint16(o[q]); rows[8u * id + q] = uint2(uint(h.x) | (uint(h.y) << 16), uint(h.z)); } }
     }
     GroupMemoryBarrierWithGroupSync();
-    const int2 pix = int2(group.xy) * int2(BLOCK_X, BLOCK_Y) + int2(lid.x, 2 * lid.y);
-    if (3 * pix.x + 1 >= 2 * p.srcSize.x || 3 * pix.y + 1 >= 2 * p.srcSize.y) return;        // (1.5 times the output, rounded up)
-    float16_t3 t[7];
-    { [unroll] for (uint k = 0u; k < 7u; ++k) t[k] = rgb(rows[uint(3 * lid.y * BLOCK_X + lid.x) + k * BLOCK_X]); }
-    const float16_t3 lo = min(min(t[2], t[3]), t[4]), hi = max(max(t[2], t[3]), t[4]);
-    float16_t3 v[2];
-    v[0] = clamp(taps(t[0], t[1], t[2], t[3], t[4]), min(min(t[0], t[1]), lo), max(max(t[0], t[1]), hi));
-    v[1] = clamp(odds(t[2], t[3], t[4], t[5], t[6]), min(min(t[5], t[6]), lo), max(max(t[5], t[6]), hi));
-    [unroll] for (int r = 0; r < 2; ++r)
+    // (two waves, each with four output rows of the block's 64 columns)
+    const int2 pix = int2(group.xy) * int2(BLOCK_X, BLOCK_Y) + int2(int(id & 63u), 4 * int(WaveReadLaneFirst(id >> 6) & 1u));
+    const int2 end = (2 * p.srcSize + 1) / 3;       // 3 pix + 1 < 2 srcSize inside: the source is 1.5 times the output, rounded up
+    [branch] if (pix.x < end.x && pix.y < end.y)
     {
-        const int2 q = pix + int2(0, r);
+        float16_t3 t[10], v[4];
+        { [unroll] for (uint k = 0u; k < 10u; ++k) t[k] = rgb(rows[uint(uint16_t(id >> 6)) * (5u * BLOCK_X) + id + k * BLOCK_X]); }      // from row 6 * (id >> 6) on
+        filter4(t, v);
+        // (cut at 0, a position needs no rounding down)
+        const int cx = clamp(int((float(pix.x) + 0.5) * p.out2rnd.x + p.rndOffs.x), 0, p.colSize.x - 1) + p.colOrigin.x;
+        [unroll] for (int r = 0; r < 4; ++r)
+        {
+            const int2 q = pix + int2(0, r);
 #if LDR
-        const float3 lin = float3(v[r]);
+            const float3 lin = float3(v[r]);
 #else
-        // the logarithm's inverse (10^(v / 0.36) - 1) / 100, the exposure
-        const float K = 3.3219281 / 0.36, inv = 0.01 / (p.expo == 0.0 ? 1.0 : p.expo);
-        const float3 lin = mad(exp2(max(float3(v[r]), 1e-4) * K), inv, -inv);
+            // the logarithm's inverse (10^(v / 0.36) - 1) / 100, the exposure. (max(v, 1e-4) K, the constant rounded)
+            const float K = 3.3219281 / 0.36, inv = 0.01 / (p.expo == 0.0 ? 1.0 : p.expo);
+            const float3 lin = mad(exp2(max(float3(v[r]) * K, asfloat(0x3a71e53au))), inv, -inv);
 #endif
-        const int2 c = clamp(int2(floor((float2(q) + 0.5) * p.out2rnd + p.rndOffs)), 0, p.colSize - 1) + p.colOrigin;
-        [branch] if (3 * q.y + 1 < 2 * p.srcSize.y) outImg[p.outOrigin + q] = finalOutputValue(float4(lin, colorTex.Load(int3(c, 0)).a), p.last);
+            const int cy = clamp(int((float(q.y) + 0.5) * p.out2rnd.y + p.rndOffs.y), 0, p.colSize.y - 1) + p.colOrigin.y;
+            [branch] if (q.y < end.y) outImg[p.outOrigin + q] = finalOutputValue(float4(lin, colorTex.Load(int3(cx, cy, 0)).a), p.last);
+        }
     }
 }

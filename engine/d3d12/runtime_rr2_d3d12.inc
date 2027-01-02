@@ -698,6 +698,27 @@ struct R2Engine
 
     uint32_t lw(int level) const { return w0 >> level; }
     uint32_t lh(int level) const { return h0 >> level; }
+    // The columns and rows of a stage's windows that the picture depends on. Nothing reads the decoders' windows that lie wholly in the padding
+    // behind it; each of an encoder's has a token that one of the picture's windows reads. (The halved guide, which a decoder's second stage
+    // reads bilinearly, goes no further than what its first stage reads.)
+    std::pair<uint32_t, uint32_t> windowsOf(unsigned stage, uint32_t f) const
+    {
+        const auto along = [&](uint32_t size, uint32_t render, unsigned at) {
+            unsigned s = stage > R2Enc5 ? R2Dec0B : stage;
+            uint32_t tokens = stage > R2Enc5 ? render : size;
+            for (;; --s)
+            {
+                const uint32_t shift = r2Shift(s, f) >> at & 0xffffu, group = at ? 1 : model.stages[s].group;
+                const uint32_t windows = (std::min(tokens, size >> R2Level[s]) + shift + 7) / 8;
+                if (s == stage)
+                    return windows;
+                tokens = tokensRead((windows + group - 1) / group * group, shift);
+                if (R2Level[s - 1] > R2Level[s]) // (the decoder's first stage reads the lower level's)
+                    tokens = (tokens + 1) / 2;
+            }
+        };
+        return {along(w0, rw, 0), along(h0, rh, 16)};
+    }
     uint32_t tileSlot(size_t i) const
     {
         const uint32_t g = uint32_t(i) / tileGroup, k = uint32_t(i) % tileGroup;
@@ -1762,10 +1783,7 @@ struct R2Engine
         const uint32_t f = frame, cur = f & 1u;
         for (unsigned stage = first; stage < last; ++stage)
         {
-            const int l = R2Level[stage];
-            const uint32_t shift = r2Shift(stage, f), sx = shift & 0xffffu, sy = shift >> 16;
-            const uint32_t gx = (lw(l) + sx + 7) / 8;
-            const uint32_t gy = (lh(l) + sy + 7) / 8;
+            const auto [gx, gy] = windowsOf(stage, f);
             if (stage == R2Enc0)
                 stageDump(list, "00-start");
             if (stage == R2Enc0 && model.gather)
@@ -1779,7 +1797,10 @@ struct R2Engine
             // it too (a package with hip/rr2_enc0.hsaco, d3d12/hip_net_rr.cpp), after the gather pass above.
             if (external && (stage >= 1 ? stage <= 14 : external->network->runs(stage)))
             {
-                external->network->stage(stage, blocks[stage].data(), blocks[stage].size(), gx, gy, shift);
+                const int l = R2Level[stage];
+                const uint32_t shift = r2Shift(stage, f);
+                external->network->stage(stage, blocks[stage].data(), blocks[stage].size(), (lw(l) + (shift & 0xffffu) + 7) / 8,
+                                         (lh(l) + (shift >> 16) + 7) / 8, shift);
                 continue;
             }
             const auto &st = model.stages[stage];

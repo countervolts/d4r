@@ -4,7 +4,7 @@
 
 On RDNA 4 with AMD's driver, `Speed = exact` (the default) now gives NVIDIA's picture, in less time than the HIP layers it
 replaces. The stages are `front_x64.hlsl` (input and expansion), `layer_x64.hlsl` (network), `post_x64.hlsl` and
-`down_x64.hlsl`, built as `*_x64.dxil` (`compile_m.py exact_dxil_stages`). `Speed = fast` still takes `*_w64.dxil`, without the
+`down_x64.hlsl`, built as `*_x64v2.dxil` (`compile_m.py exact_dxil_stages`). `Speed = fast` still takes `*_w64v2.dxil`, without the
 binary16 roundings. vkd3d-proton and packages without the new files run the 32-lane stages as before. Preset L has both sets too,
 since 2026-12-28: [below](#preset-l-for-a-64-lane-wave-2026-12-28).
 
@@ -190,7 +190,7 @@ What still came from a fit or from this card, measured against an RTX 5070 Ti's 
   rounded double is another value there. With the softmax 0.5% (M) and 0.3% (L) less time, and steadier long runs.
 - **Filtered reads of 16-bit float images** (history, motion) give binary16 on an RTX card. A `Texture2D<float16_t4>` does the same here for free.
 - **Merged multiply-adds** (exact): the reconstruction's Gaussian and the features' blend take one product of each sum unrounded.
-- **tanh** in binary16 (`w64.hlsli tanh16`): the argument itself below 1 / 256, 1 from 8 on, cut and not rounded. Right for all FP8 values and
+- **tanh** in binary16 (`w64.hlsli tanhCut`): the argument itself below 1 / 256, 1 from 8 on, cut and not rounded. Right for all FP8 values and
   their halves, which are all that comes there: a table would give the same.
 - **Writes into 8-bit and 10-bit images** and **filtered reads** have the card's rounding (`rtx_texture.hlsli`), and so has the game's
   output if it is of 8 or 10 bits: one code less than before in 1.5% of the values.
@@ -213,6 +213,187 @@ GPU ms in a game's command list, before -> now: M `fast` 1.617 -> 1.628, exact 2
 A trap: AMD's compiler folds `float16_t(asfloat(asuint(x) + 0x1000u))` into a mixed-precision multiply-add that takes x as it was. `h4` (AGS) or a
 mask of the low 13 bits holds. Tried without gain in `fast`: exponentials cut to binary16, the softmax's three roundings in between (0.4% of M's
 time, 0.5% of L's), the reconstruction's exponent in binary16 (1.0%, 0.5%).
+
+## The same pictures in less time (2026-12-31)
+
+Every picture is byte for byte the one of the build before: 38 cases each for M and L in both sets (four recorded Cyberpunk 2077 sequences,
+ratios from 1 to 3, odd sizes, 4K, LDR, outputs of 8, 10 and 11 bits, output-resolution motion, resets, changing render sizes, broken
+texels, `RoundHistory`, without the chain and without the turns). So are more than a
+thousand random sequences: broken values, other formats, exposures, jitters and motion at their limits. (At a jitter of 0.6 pixels, which is more than the
+half a pixel that NVIDIA allows, L `fast` now and then does not repeat its own picture, in the build before as well.)
+
+**All steps together** (2027-01-02) against the build from before the first one (2026-12-31): GPU ms of a frame, RX 9070 XT at AMD's default settings, driver
+32.0.32031, recorded Cyberpunk 2077 frames in compressed textures, each build in a process of its own, by turns. Behind a copy of 192 MB the caches are empty,
+as other passes of a game leave them.
+
+| | `fast` | behind the copy | exact | behind the copy |
+|---|---:|---:|---:|---:|
+| M, 960x540 -> 1920x1080 | 0.654 -> 0.582 (-11.1%) | 0.668 -> 0.595 (-11.0%) | 0.792 -> 0.736 (-7.2%) | 0.803 -> 0.749 (-6.6%) |
+| M, 1280x720 -> 2560x1440 | 1.101 -> 0.964 (-12.4%) | 1.092 -> 0.964 (-11.7%) | 1.368 -> 1.274 (-6.8%) | 1.309 -> 1.218 (-7.0%) |
+| M, 1706x960 -> 2560x1440 | 1.616 -> 1.437 (-11.0%) | 1.566 -> 1.374 (-12.2%) | 2.107 -> 1.960 (-7.0%) | 2.007 -> 1.847 (-8.0%) |
+| M, 1920x1080 -> 3840x2160 | 2.436 -> 2.122 (-12.9%) | 2.375 -> 2.020 (-14.9%) | 3.018 -> 2.823 (-6.5%) | 2.936 -> 2.703 (-7.9%) |
+| L, 960x540 -> 1920x1080 | 0.956 -> 0.858 (-10.3%) | 0.930 -> 0.854 (-8.1%) | 1.178 -> 1.086 (-7.9%) | 1.121 -> 1.038 (-7.3%) |
+| L, 1280x720 -> 2560x1440 | 1.635 -> 1.455 (-11.0%) | 1.545 -> 1.379 (-10.8%) | 2.046 -> 1.885 (-7.9%) | 1.933 -> 1.779 (-8.0%) |
+| L, 1706x960 -> 2560x1440 | 2.510 -> 2.269 (-9.6%) | 2.382 -> 2.153 (-9.6%) | 3.213 -> 2.956 (-8.0%) | 3.074 -> 2.830 (-8.0%) |
+| L, 1920x1080 -> 3840x2160 | 3.609 -> 3.220 (-10.8%) | 3.475 -> 3.084 (-11.3%) | 4.514 -> 4.197 (-7.0%) | 4.391 -> 4.047 (-7.8%) |
+
+The first steps one by one, GPU ms, undervolted (compare within a pair only), both builds by turns in one process:
+
+| | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+|---|---:|---:|---:|
+| network, M `fast` | 1.037 -> 1.012 | 1.551 -> 1.503 | 2.309 -> 2.247 |
+| M exact | 1.278 -> 1.250 | 1.962 -> 1.909 | 2.854 -> 2.792 |
+| L `fast` | 1.539 -> 1.490 | 2.351 -> 2.262 | 3.370 -> 3.262 |
+| L exact | 1.909 -> 1.863 | 2.997 -> 2.902 | 4.226 -> 4.113 |
+| reconstruction, M `fast` | 1.004 -> 0.983 | 1.472 -> 1.447 | 2.234 -> 2.186 |
+| L `fast` | 1.480 -> 1.446 | 2.249 -> 2.223 | 3.257 -> 3.184 |
+| downsample, M `fast` | 0.992 -> 0.985 | 1.479 -> 1.469 | 2.209 -> 2.186 |
+| M exact | 1.244 -> 1.238 | 1.901 -> 1.896 | 2.774 -> 2.752 |
+| L `fast` | 1.460 -> 1.444 | 2.238 -> 2.231 | 3.195 -> 3.176 |
+| L exact | 1.864 -> 1.851 | 2.905 -> 2.896 | 4.113 -> 4.086 |
+
+What changed:
+- **Vectors in f32** (gains, offsets, biases): the runtime widens them once (`widen`), where every wave converted them at each use. Only the
+  norms of the exact set and of the `fast` tube stay binary16 (in f32 the tube takes 255 registers, two waves a SIMD, 8.5% of its time).
+- **Four weight tiles a load** (`layOut`, `RW4`): the tiles lie in the order of use, four side by side. A SIMD spends about as long on a
+  load of 4 bytes as on one of 16. The `v2` in the files' names stands for this order: a DLL or a package from before it does not find
+  its 64-lane set in the other and takes the 32-lane one, which reads the weights as the package has them.
+- **Short loops in fewer turns** (`MLP_STEPS`, `HEAD_STEPS`): at a rolled loop's back edge the driver copies the running sums. Chosen by
+  timing for each layer: past about 48 KB of machine code the instruction cache costs more (50 KB 3 to 6%, 67 KB 17 to 22% of the pass).
+- **The `fast` reconstruction** in 1071 instead of 1468 cycles a wave (L 1327 instead of 1702), **the downsample** with twice as many
+  pixels a thread (847 instead of 1196 cycles for 64 x 8 pixels, exact 910 instead of 1258).
+- **The layers' addresses, norms and limits** (1 to 5% fewer cycles a wave): an address is the lane's own part, worked out once with 24-bit
+  factors, plus one that the wave shares. The expansion stores its tokens without FP8's limit of 448: what lies beyond it becomes a NaN, which the
+  next norm shows, and only such a wave takes them again with the limit (checked on the card for every f32 number). The block's output is
+  limited only where the sum of its squares shows a value beyond 448, which L's weights do reach. The exact softmax limits the score itself, in
+  front of both roundings (the same result for all 65,536 scores). GPU ms at AMD's default settings, in the sizes of the table: M `fast`
+  1.036 -> 1.028, 1.533 -> 1.521, 2.283 -> 2.266; M exact 1.309 -> 1.300, 2.008 -> 1.980, 2.902 -> 2.871; L `fast` 1.544 -> 1.527, 2.377 -> 2.344,
+  3.388 -> 3.354; L exact 1.957 -> 1.919, 3.075 -> 3.015, 4.322 -> 4.245.
+- **The exposure** as K's (`windows-k-tuning.md`): 4 us less, 0.1 to 0.2% of the frame at 1440p.
+- **The `fast` input stage** (`gather_m64.hlsli`) in about 15% fewer cycles a wave, L's first layer with it: the place of the nearest and of the
+  farthest of 3 x 3 pixels is one number through the eight comparisons, and the features are mirrored, replaced and limited pixel by pixel only
+  where one test of the wave finds a block at the picture's edge, a position outside of the previous picture or a value beyond FP8's range. GPU ms
+  as above: M `fast` 1.018 -> 1.010, 1.503 -> 1.495, 2.252 -> 2.242; L `fast` 1.508 -> 1.507, 2.335 -> 2.328, 3.328 -> 3.318.
+- **The `fast` expansion** in a quarter fewer cycles: addresses, limits and the picture's edge as in the layers, and a pixel's words in shared memory
+  at a multiple of its lane. Its tanh (`tanhCut`) has no comparisons: one formula with two limits gives the same bits for every FP8 value and for
+  half of it, which are all that reach it. M `fast` 1.015 -> 1.011, 1.504 -> 1.498, 2.258 -> 2.255.
+- **The exact input stage** in a fifth fewer cycles, in the same way (1100 instead of 1381 for M; L's first layer has it too). NVIDIA's dither adds
+  the noise to a value's binary16 form and cuts that to FP8's three bits: one sum in f32 gives the same bits for every value and every noise,
+  where the conversions there and back took six instructions' time a pair. M exact 1.281 -> 1.266, 1.972 -> 1.952, 2.853 -> 2.840; L exact 1.909
+  -> 1.905, 3.005 -> 2.999, 4.223 -> 4.211.
+- **The exact expansion** in a fifth fewer cycles (751 instead of 923) in the same way; its tanh is `tanhCut` too. Little of that is left in
+  the frame, for the stage waits for memory: it stores 24 bytes a pixel in a buffer that the card does not compress. M exact 1.2586 -> 1.2575,
+  1.9405 -> 1.9389, 2.8164 -> 2.8122.
+- **Behind L's last layer** (`dec0_l`): only the 16 channels that the reconstruction's inputs are made of are converted and stored, and the picture's edge
+  is one question a wave. 2% fewer cycles of the layer. L `fast` 1.503 -> 1.497, 2.316 -> 2.313, 3.324 -> 3.316; L exact 1.905 -> 1.898, 2.993 ->
+  2.991, 4.208 -> 4.199.
+- **A shorter rounding in the exact sets** (`r16`, `w64.hlsli`): a number written into an instruction makes it four bytes longer, and every rounding to
+  binary16 had two of them. 8191 from a register takes a twelfth off the layers' code. A wave of the longest ones runs about 32 KB, which is what the
+  instruction cache holds. M exact 1.2631 -> 1.2626, 1.9487 -> 1.9465, 2.8211 -> 2.8190; L exact 1.898 -> 1.896, 2.990 -> 2.983, 4.202 -> 4.197.
+- **M's input stage inside its first layer** (`FRONT` in `layer_m64.hlsl` and `layer_x64.hlsl`), as L has it. By itself the stage mostly waited for the
+  memory: it reads seven images and wrote 64 bytes a token that the next pass read again. Now the waves that compute fill its waits, and the buffer
+  between the two is gone (26 MB at 1706x960). A wave takes its four windows one after the other through one loop, and asks for all of a window's
+  texels before it computes with any. All four side by side took longer in the exact set (+1.0% of the frame): a wave then runs 49 instead of 30 KB of
+  code. `D4R_ENGINE_M_CHAIN=0`, an external network and a package from before keep the stage by itself.
+
+  A benchmark's frames follow each other, so the card's 64 MB cache still holds the pictures that the stage reads; in a game the game's own passes
+  have replaced them. So both ways were timed: as above, and with 192 MB copied in front of each frame:
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M `fast` | 1.013 -> 1.003 | 1.493 -> 1.473 | 2.246 -> 2.206 |
+  | after the copy | 1.004 -> 0.948 | 1.472 -> 1.389 | 2.211 -> 2.092 |
+  | M exact | 1.280 -> 1.277 | 1.962 -> 1.952 | 2.849 -> 2.820 |
+  | after the copy | 1.244 -> 1.206 | 1.911 -> 1.851 | 2.779 -> 2.690 |
+
+- **The `fast` reconstruction in 48 registers** (`post_m64.hlsl`; M had 60, L 64 to 66), so that 16 waves share a SIMD instead of 12 (L 10). A wave waits
+  for the previous result of one pixel after the other, and only another wave's work can fill that. The arithmetic stayed the same (1078 cycles a wave, L
+  1416). The sixteen sums over the texels are words of two binary16 halves, through AGS's packed operations, which the driver leaves packed; of all places
+  only the even row's centre is kept, and the others are worked out of it again; both rows' motion and their choice of candidates come before the first
+  history; and the colour that stands in for a history from outside the picture is read behind the history, by the few waves that need it. One trap:
+  where a binary16 sum is only widened for an f32 sum or comparison, the driver takes its last multiply-add without the rounding. The packed sums keep
+  it, so `wide` adds the last texel's share once more in f32, and the bits stay as they were.
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M `fast` | 0.982 -> 0.962 | 1.453 -> 1.437 | 2.263 -> 2.217 |
+  | after the copy | 0.993 -> 0.980 | 1.418 -> 1.414 | 2.099 -> 2.070 |
+  | L `fast` | 1.500 -> 1.462 | 2.343 -> 2.324 | 3.380 -> 3.289 |
+  | after the copy | 1.428 -> 1.406 | 2.215 -> 2.183 | 3.247 -> 3.171 |
+
+- **M's `fast` expansion inside its last layer** (`BACK` in `layer_m64.hlsl`), **with a table in place of its exponentials** (`expand_m64.hlsli`,
+  `head_table_m64.hlsl`). By itself the stage read again what the last layer had just stored, 26 MB each way at 1706x960. Now the tokens stay in
+  the wave's registers, and that buffer is gone. And 14 of a render pixel's 17 values each follow from a single FP8 code (a sigmoid, a tanh or the
+  reciprocal root of an exponential), so there are only 256 results of each kind. The card itself works them out once, when the model is loaded, because
+  the last places of its exponential are its own, and a wave looks them up: 11,456 instead of 12,200 cycles for the layer and its four expansion waves.
+  The motion that the expansion needs is what the first layer wrote for the very tokens that this one reads, so the layers' flags cover it.
+  `D4R_ENGINE_M_CHAIN=0`, an external network and a package from before keep the stage by itself, and so does the exact set: there it takes turns with
+  the reconstruction. One trap: a formula that moves into another shader can change its bits. The driver orders the factors of `value * (a * b)` by where
+  they come from, and in the table's shader 34 of the 256 arguments of the covariance's exponential came out one place apart (none of its results in the
+  image). That product is closed there.
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M `fast` | 0.963 -> 0.953 | 1.442 -> 1.422 | 2.238 -> 2.188 |
+  | after the copy | 0.969 -> 0.954 | 1.416 -> 1.381 | 2.075 -> 2.026 |
+
+- **Blocks that nobody reads** (`blocksOf` in `runtime_m_d3d12.cpp`). The grid of tokens is padded to a multiple of 32 render pixels, and every layer
+  ran over all of it. Nothing reads the last two layers' blocks that lie wholly in the padding, so they are not launched any more, as in the Vulkan path
+  (`../vkhip/vkhip_net.cpp` `trimmedGroupsM`); each block of the layers before them has a token that one of the picture's blocks reads. A block
+  must not wait for one that never runs: `tests/test_m_exact_set.py` tries that, with the runtime's own text, for every kind of size. L's first
+  layer also left out the column that it ran in vain in every second frame. What it saves depends on the size: 0.3 to 0.4% of M's frame and 0.1 to
+  0.5% of L's at 1280x720, 1485x835 and 1706x960, nothing at 1920x1080, whose last row of blocks is needed.
+- **A loop of one turn** is straight code now (`HEADS`, `CHUNKS`). The two heads of the layers with 64 and 32 channels, and the MLP of L's own ones, went
+  through in a single turn already, but the driver did not know it: it copied the running sums at the loop's entry and asked for the weights of a turn
+  that never came. L's first layer has 50 copies between registers instead of 117. GPU ms in the sizes of the table: L `fast` 1.469 -> 1.464, 2.289 ->
+  2.282, 3.253 -> 3.243; L exact 1.899 -> 1.895, 2.993 -> 2.986, 4.227 -> 4.225; M `fast` 0 to 0.1% less.
+- **L's last layer** computes behind its MLP only what its head reads. That is never more than the first two of four channels, so the rows that
+  count fit one tile of sixteen where the 32 channels take two (`layOut`, `head`), and half of the MLP's output products are left out. L `fast`
+  1.466 -> 1.453, 2.290 -> 2.266, 3.248 -> 3.219; L exact 1.895 -> 1.878, 2.988 -> 2.955, 4.225 -> 4.188.
+- **Cheaper blocks at the picture's edge** (`pinned` in `w64.hlsli`; what it is for: [windows-k-tuning.md](windows-k-tuning.md)): one lane's value
+  instead of a reduction over the wave. Three of the exact layers keep the reduction (`PINNED_BY_ALL` in `layer_x64.hlsl`: `enc2`, `dec2`, `dec1`):
+  without it the driver gives them a fifth fewer registers and copies more between them, in the larger two 740 to 770 times instead of 416 to 482,
+  and the exact sets take 0.1 to 0.3% longer. GPU ms, and after a copy of 192 MB:
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
+  |---|---:|---:|---:|
+  | M, `fast` | 0.949 -> 0.945 | 1.416 -> 1.410 | 2.096 -> 2.092 |
+  | after the copy | 0.942 -> 0.938 | 1.352 -> 1.346 | 1.993 -> 1.988 |
+  | L, `fast` | 1.447 -> 1.443 | 2.261 -> 2.254 | 3.188 -> 3.183 |
+  | after the copy | 1.368 -> 1.364 | 2.137 -> 2.131 | 3.067 -> 3.063 |
+  | M, exact | 1.257 -> 1.255 | 1.936 -> 1.935 | 2.808 -> 2.807 |
+  | after the copy | 1.198 -> 1.194 | 1.840 -> 1.840 | 2.688 -> 2.684 |
+  | L, exact | 1.872 -> 1.870 | 2.949 -> 2.946 | 4.148 -> 4.148 |
+  | after the copy | 1.773 -> 1.771 | 2.814 -> 2.813 | 4.026 -> 4.025 |
+
+What an instruction costs a 64-lane wave on RDNA 4 (measured with micro-tests, in cycles of the vector unit): 1 for f32 sums, products,
+fused ones, minimum and maximum, for single binary16 ones and for a 32-bit move; 2 for integer sums, shifts, logic, comparisons,
+conversions between binary16 and f32, `floor`, packed 16-bit pairs and 24-bit products; 8 for a 32-bit product (an address `y * width + x`,
+a `/` or `%` by a constant), for `rcp`, `exp2`, `log2` and `rsqrt` (on a unit of their own) and for a product of FP8 matrices, 16 of binary16
+ones; **61 for anything in f64**, which is what a bare `(c ? 2.0 : 1.0) * x` compiles to: write `2.0f`. Two casts to 16 bits in the same
+expression as their product and its sum (`uint(uint16_t(a)) * uint(uint16_t(b)) + c`) make one instruction of 2.
+
+A wave of 32 lanes pays as much for a matrix product as one of 64 (FP8 8 cycles, binary16 16), so smaller waves save nothing.
+
+Tried without gain in the layers (% of the frame): the attention's scores before its values (M `fast` +1.7), the expansion's second pass as a loop
+instead of a copy of the code (M +0.1, L `fast` +0.4); the last layer (and M's expansion) by turns with the reconstruction (M +3 to +6, L +1 to +3: a
+group that finds no room holds up all behind it); in M's first layer two windows a turn (+0.3 to +0.4), or the next window's depths asked for early (0).
+In cycles of the layer: eleven other orders of the running sums in M's middle blocks (-0.05 to +0.7%: 569 to 801 copies between registers instead of
+587), and the block's output limited as FP8 codes instead of f32 values in the layers that store it (`dec2` +26, the tube +53; the merged last layer
+does it). There is nothing to skip in the weights: no 16 x 16 tile of M or L is all zero, and no hidden channel of theirs is dead.
+
+Tried without gain in the reconstruction (% of the frame): the exact sets' in 48 registers too (M +0.5, L -0.1 to +0.7, a draw after the copy); 10, 8
+or 6 of its groups in a compute unit (+0.1 to +7.6); turns of 3 or 6 rows of blocks with the downsample two to four behind, in place of 6 and one (+0.1 to
+-0.7, mostly within 0.3, for 3 to 6 us more of the CPU's time); the packed picture in a ring of 256 to 1024 rows (0); a wave that does not go first
+until it has asked for its texels (0 to +0.4).
+
+Tried without gain (% of the pass): the layers' loops in still fewer turns (exact `enc2` and `dec2` with four chunks a turn +17 to +22, one or four
+MLP chunks a turn in the `fast` tube +1.5); L's own stages with the single tile group asked for later (+0.09 of the frame) or without holding the
+norms (+0.06); in the reconstruction the exponent's factors as f32, one branch for both rows' motion (10 waves a SIMD instead of 12); in the
+downsample shared memory in halves (14 cycles less, no time). What limits the reconstruction is its vector work: without any history reads,
+history stores and packed store it would still take 92% of its time (1706x960), as a mere copy 35%.
+
+What is left to try: [windows-ideas.md](windows-ideas.md).
 
 ## First version (2026-10-23)
 

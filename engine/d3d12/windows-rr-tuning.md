@@ -153,6 +153,75 @@ Traps in the reconstruction's binary16 (AMD's driver): it regroups `(dx * dy) * 
 `float(mad(...))` of halves into a mixed multiply-add without the rounding, adds constants up across a cast, and `precise` reaches back to
 the positions, whose multiply-adds it splits. An XOR with a zero that the driver does not know (`HIDE`) keeps each of the roundings.
 
+## Preset F: the same pictures in less time (RDNA 4, 2026-12-31)
+
+Byte for byte the pictures of the build before (33 cases: six recorded Cyberpunk 2077 sequences, ratios from 1 to 3, odd sizes, 4K, with and without
+the particle layer and the other guides, resets, broken texels, without the chain). So are more than a
+thousand random sequences: broken values, other formats, exposures, jitters and motion at their limits.
+
+**All steps together** (2027-01-02) against the build from before the first one (2026-12-31): GPU ms of a frame, RX 9070 XT at AMD's default settings, driver
+32.0.32031, recorded Cyberpunk 2077 frames in compressed textures, each build in a process of its own, by turns. Behind a copy of 192 MB the caches are empty,
+as other passes of a game leave them.
+
+| | warm caches | behind the copy |
+|---|---:|---:|
+| 960x540 -> 1920x1080 | 1.389 -> 1.330 (-4.3%) | 1.355 -> 1.302 (-3.8%) |
+| 1280x720 -> 2560x1440 | 2.381 -> 2.256 (-5.2%) | 2.279 -> 2.148 (-5.7%) |
+| 1706x960 -> 2560x1440 | 3.744 -> 3.563 (-4.8%) | 3.618 -> 3.442 (-4.8%) |
+| 1920x1080 -> 3840x2160 | 5.194 -> 4.928 (-5.1%) | 5.066 -> 4.793 (-5.3%) |
+
+The first two steps, GPU ms, undervolted (compare within a pair only), both builds by turns in one process, and the mean of the differences
+between neighbouring blocks:
+
+| | before | now | |
+|---|---:|---:|---:|
+| 1280x720 -> 2560x1440 | 2.155 | 2.143 | -1.4% (sum of the passes -0.5%) |
+| 1706x960 -> 2560x1440 | 3.407 | 3.338 | -2.2% |
+| 1920x1080 -> 3840x2160 | 4.833 | 4.739 | -1.9% |
+
+- **Four weight tiles a load** in the 64-lane stages with 32, 64 and 96 channels (`rr2_x.hlsl`, `rr2_w.hlsl`): `compile_rr_dxil.py` weaves the tiles
+  (`woven`), as M's runtime does ([windows-m-tuning.md](windows-m-tuning.md)).
+- **Short loops in fewer turns:** both heads of the 32-channel stages without a loop, two heads and two branches a turn in the decoders.
+- **Windows that nobody reads** (`windowsOf` in `runtime_rr2_d3d12.inc`): the grid is padded to a multiple of 32 render pixels, and the decoders'
+  windows that lie wholly in the padding are not launched any more, as for M. Every window of the encoders has a token that one of the picture's
+  windows reads. `tests/test_rr_windows.py` tries for every kind of size that what runs waits for and reads only what runs. 1485x835 ->
+  2560x1440: 2.913 -> 2.884 ms (-1.4%); counted in windows, 0.3% of the time at 1706x960, 0.6% at 1280x720, 0.1% at 1920x1080 and nothing where
+  both sides are a multiple of 32.
+- **Cheaper windows at the picture's edge** (`pinned` in `w64.hlsli`; what it is for: [windows-k-tuning.md](windows-k-tuning.md)). At AMD's default
+  settings, 1485x835 -> 2560x1440, 1706x960 -> 2560x1440 and 1920x1080 -> 3840x2160: 2.807 -> 2.815, 3.497 -> 3.497 and 4.918 -> 4.904 ms, and behind a
+  copy of 192 MB, which comes closer to a game, 2.767 -> 2.755, 3.439 -> 3.429 and 4.801 -> 4.788 ms.
+- **The output filter** (`rr2_post64.hlsl`) spent much of its time beside its arithmetic: indices in integers, a divided rounding of every 16-bit sum,
+  vectors moved in two numbers where one word holds them, tests for every pixel that only matter at the picture's edge, values kept in registers over
+  the 16 taps that are cheaper to work out again. 1679 cycles for 16 x 8 pixels instead of 2091, and 12 waves a SIMD instead of 10. With the downsample
+  that takes turns with it 0.480 -> 0.443, 0.499 -> 0.463 and 1.128 -> 1.030 ms (1280x720 and 1706x960 -> 2560x1440, 1920x1080 -> 3840x2160). The last
+  sum of a chain has to be the language's own: the driver takes AGS's 16-bit product and sum apart where the result leaves the block.
+- **The features before the first layer** (`rr2_gather64.hlsli`). A window that lies in the picture, and nearly all do, skips what only matters at the
+  sides: mirrored places, what stands in for a missing history, limits of values that are bounded already. The 3 x 3 depth search has a copy of its code
+  for each form of the keys and carries a step as one number, and one test a wave finds the values that are not finite. 6669 cycles a window of the
+  layer instead of 7124: 0.674 -> 0.641 and 0.858 -> 0.813 ms (1706x960 -> 2560x1440, 1920x1080 -> 3840x2160).
+- **The tail behind the last layer** (`rr2_tail64.hlsli`): inside the picture the half-size guide's four texels are two pairs side by side, so two
+  loads, and their weights one of two words instead of a computed pair. 5051 cycles a window instead of 5156: 0.475 -> 0.469 and 0.605 -> 0.594 ms.
+- **Cheaper addresses** in the network (`rr2_x.hlsl`, `rr2_d.hlsl`): 24-bit products, a lane's own part of an address worked out once and the slice's,
+  which all lanes share, added to it, and the mirrored margin on its own side of a branch. 3.656 -> 3.641 and 5.053 -> 5.035 ms for the frame, its
+  stages one after the other.
+- **The downsample in one wave a block** (`rr2_down64.hlsl`) of 16 x 16 pixels instead of two. Neighbouring outputs share most of their texels: a lane
+  now makes eight of sixteen texels of a source row, where it made four of ten, and four of ten rows of a column instead of two of seven. With a
+  particle layer (`DLSSD.ColorBeforeParticles`) the block decides from the layer's texels as they are read whether anything lies over its pixels, before
+  they go to shared memory, and where something does, a lane asks for the samples and the motion of its four pixels at once, then for their four of the
+  frame before. 1396 cycles a block under particles instead of 2184, 805 instead of 1664 where there are none. At AMD's default settings 1280x720 ->
+  2560x1440 2.249 -> 2.231, 1706x960 -> 2560x1440 3.573 -> 3.556, 1920x1080 -> 3840x2160 4.948 -> 4.905 ms, and without a particle layer 2.230 -> 2.218
+  ms (1280x720 -> 2560x1440); behind a copy of 192 MB, which comes closer to a game, 2.153 -> 2.136, 3.452 -> 3.434, 4.826 -> 4.786 and 2.116 -> 2.110
+  ms. Another 13% of its instructions away brought nothing more: what is left of its time goes to memory.
+
+Tried without gain (% of the pass): the same in encoder 1 (+0.9) and encoder 2 (+0.2 to +2.1); encoder 0's branches without a loop (+1.6); fewer
+registers for more waves (encoder 0 with six +3.4, decoder 0 with seven +2.0); decoder 0's output matrix asked for earlier (+0.4 to +1.2);
+the downsample's four samples one pixel after the other (+0.6 to +1.0% of the frame with barriers); waiting for a window by loads instead of atomics
+(0.0%); the weights or the shader code of the deep layers fetched ahead beside the layers before them (0 to +0.2%). Without its four deepest stages
+altogether the frame would be 1.6 to 3.4% shorter, and most of that is their arithmetic: dividing their few windows over more of the GPU, as K's layers
+are, cannot bring more than about half a percent.
+
+What is left to try: [windows-ideas.md](windows-ideas.md).
+
 ## Preset F: memory of the network's layers
 
 The layers run without barriers between them (`flow.hlsli`), and layers that may run at the same time cannot share memory. One

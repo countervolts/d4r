@@ -1,6 +1,7 @@
 #include "k_frame.h"
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -231,6 +232,68 @@ std::array<std::array<uint32_t, 2>, KLayers> kLayerGroups(const Shape& shape, bo
     return groups;
 }
 
+// On an RX 9070 XT, 4096 lanes (windows-k-tuning.md): up to 2 % less from 2304x1296 to 3072x1728, and 1 to 4 % where the caches hold something else
+// before. Narrower outputs have too few columns to divide, and too little work in the outer layers to fill the GPU twice; with larger ones it has
+// little idle time left
+bool kTwoPartsPay(const Shape& shape, uint32_t lanes) {
+    const uint64_t pixels = uint64_t(shape.outputWidth) * shape.outputHeight;
+    return lanes == 4096 && shape.outputWidth >= 2304 && pixels >= 2700000 && pixels <= 5400000;
+}
+std::vector<KPiece> kTwoParts(const Shape& shape, const std::array<std::array<uint32_t, 2>, KLayers>& groups) {
+    // Layer, phase, part, and the rows from and to, in 24ths of the layer's. This order was searched for on that GPU, by its time alone: the layers
+    // of the middle are launched one by one between pieces of the outer ones, each just before the GPU would run out of work
+    struct Step { uint8_t layer, phase, part, from, to; };
+    static constexpr Step Order[] = {
+        {0, 0, 0, 8, 11}, {0, 0, 0, 16, 24}, {0, 0, 0, 11, 16}, {0, 0, 0, 0, 8}, {1, 0, 0, 0, 24}, {0, 0, 1, 0, 4}, {2, 0, 0, 0, 24},
+        {3, 0, 0, 0, 24}, {0, 0, 1, 12, 16}, {4, 0, 0, 0, 24}, {0, 0, 1, 16, 20}, {0, 0, 1, 8, 12}, {4, 1, 0, 0, 24}, {4, 2, 0, 0, 24},
+        {0, 0, 1, 20, 24}, {5, 0, 0, 0, 24}, {0, 0, 1, 4, 8}, {5, 1, 0, 0, 24}, {6, 0, 0, 0, 24}, {6, 1, 0, 0, 24}, {6, 2, 0, 0, 24},
+        {1, 0, 1, 0, 24}, {7, 0, 0, 0, 24}, {2, 0, 1, 0, 24}, {8, 0, 0, 0, 24}, {3, 0, 1, 0, 24}, {9, 0, 0, 0, 24}, {4, 0, 1, 0, 24},
+        {4, 1, 1, 0, 24}, {4, 2, 1, 0, 24}, {10, 0, 0, 0, 24}, {5, 0, 1, 0, 24}, {11, 0, 0, 8, 12}, {5, 1, 1, 0, 24}, {11, 0, 0, 12, 16},
+        {6, 0, 1, 0, 24}, {6, 1, 1, 0, 24}, {11, 0, 0, 4, 8}, {6, 2, 1, 0, 24}, {11, 0, 0, 16, 20}, {7, 0, 1, 0, 24}, {11, 0, 0, 20, 24},
+        {11, 0, 0, 0, 4}, {8, 0, 1, 0, 24}, {9, 0, 1, 0, 24}, {10, 0, 1, 0, 24}, {11, 0, 1, 0, 24}};
+    const auto& layers = shape.layers;
+    // the first and the last column of layer i - 1 that column c of layer i waits for (flowRange in d3d12/flow.hlsli)
+    auto waits = [&](unsigned i, int c) {
+        const int half = i > 5, size = layers[i].w >> half, a = (8 * c - layers[i].sx) >> half, b = (8 * c - layers[i].sx + 7) >> half;
+        int lo = std::max(a, 0), hi = std::min(b, size - 1);
+        if (a < 0) hi = std::max(hi, std::min(-a, size - 1));
+        if (b > size - 1) lo = std::min(lo, std::max(2 * size - 2 - b, 0));
+        if (!half) { lo = 2 * lo; hi = 2 * hi + 1; }
+        return std::array<int, 2>{(lo + layers[i - 1].sx) >> 3, (hi + layers[i - 1].sx) >> 3};
+    };
+    auto columns = [&](unsigned i) { return i < KLayers ? int(groups[i][0]) : int(shape.outputWidth + 15) / 16; };
+    // The first part has the columns of the deepest layer, from the right or from the left, whose tokens come nearest to two fifths of the picture
+    const int deep = columns(5), width = std::min(layers[5].w, 8 * deep - layers[5].sx);
+    int least = INT_MAX, ahead = deep; bool right = false;
+    for (bool side : {true, false})
+        for (int n = 1; n < deep; ++n) {
+            const int tokens = side ? width - (8 * (deep - n) - layers[5].sx) : 8 * n - layers[5].sx, distance = std::abs(5 * tokens - 2 * width);
+            if (distance < least) { least = distance; ahead = n; right = side; }
+        }
+    std::array<std::array<int, 2>, KLayers + 1> first;      // its columns in each layer, from and to
+    first[5] = right ? std::array<int, 2>{deep - ahead, deep} : std::array<int, 2>{0, ahead};
+    for (unsigned i = 5; i > 0; --i)            // the encoders': all that the next layer's wait for
+        first[i - 1] = right ? std::array<int, 2>{waits(i, first[i][0])[0], columns(i - 1)}
+                             : std::array<int, 2>{0, std::min(waits(i, first[i][1] - 1)[1] + 1, columns(i - 1))};
+    for (unsigned i = 6; i < KLayers; ++i) {    // the decoders': those that wait for no other
+        int from = right ? columns(i) : 0, to = from;
+        while (right && from > 0 && waits(i, from - 1)[0] >= first[i - 1][0]) --from;
+        while (!right && to < columns(i) && waits(i, to)[1] < first[i - 1][1]) ++to;
+        first[i] = {from, to};
+    }
+    // (group g of the output stage waits for column (g + 1) / 2 of the last layer)
+    const auto& last = first[KLayers - 1]; const int out = columns(KLayers);
+    first[KLayers] = right ? std::array<int, 2>{std::clamp(2 * last[0] - 1, 0, out), out} : std::array<int, 2>{0, std::clamp(2 * last[1] - 1, 0, out)};
+    std::vector<KPiece> pieces;
+    for (const Step& s : Order) {
+        const auto& f = first[s.layer]; const bool network = s.layer < KLayers;
+        const int from = s.part ? (right ? 0 : f[1]) : f[0], to = s.part ? (right ? f[0] : columns(s.layer)) : f[1];
+        const uint32_t rows = network ? uint32_t(layers[s.layer].h + layers[s.layer].sy + 7) / 8 : (shape.outputHeight + 15) / 16;
+        const uint32_t some = network ? groups[s.layer][1] : rows, y = std::min((s.from * rows + 12) / 24, some), end = std::min((s.to * rows + 12) / 24, some);
+        if (to > from && end > y) pieces.push_back({s.layer, s.phase, uint32_t(from), y, uint32_t(to - from), end - y});
+    }
+    return pieces;
+}
 Shape makeKShape(uint32_t width, uint32_t height, uint32_t smallest) {
     if (width < smallest || height < smallest || width > 8192 || height > 8192)
         throw std::runtime_error("standard K output dimensions must be " + std::to_string(smallest) + "..8192");
@@ -259,6 +322,34 @@ uint32_t kReconstructionTable(uint32_t outputWidth, uint32_t outputHeight, uint3
     const double position = (ratio - 0.5) * 28.0 / 3.0;                 // table index on NGX's ratio grid
     const double even = 2.0 * std::floor(position * 0.5 + 0.5);         // nearest even table; a tie takes the upper
     return uint32_t(std::clamp(even, 0.0, 14.0));
+}
+std::vector<char> kPreparedTables(const std::vector<char>& tables) {
+    const auto value = [](uint16_t h) {
+        const double v = h & 0x7C00 ? std::ldexp(1024.0 + (h & 1023), (h >> 10 & 31) - 25) : std::ldexp(double(h & 1023), -24);
+        return h & 0x8000 ? -v : v;
+    };
+    const auto nearest = [](double v) {             // (below 65504)
+        const int e = v == 0 ? -14 : std::max(std::ilogb(v), -14);
+        return uint16_t((std::signbit(v) ? 0x8000 : 0) | (((e + 14) << 10) + int(std::nearbyint(std::ldexp(std::abs(v), 10 - e)))));
+    };
+    std::vector<char> out(tables.size());
+    for (size_t at = 0; at + 16 <= tables.size(); at += 16) {
+        uint16_t h[8]; std::memcpy(h, tables.data() + at, 16);
+        const double e0 = value(h[0]), e1 = value(h[1]), e2 = value(h[2]), lean = -0.5 * e2 / e1;
+        bool usual = e0 < 0 && e1 < 0 && e2 * e2 < 4 * e0 * e1 && std::abs(lean) < 1024 && h[4] < 2 && !(h[5] & 0x8000);
+        for (uint16_t v : h) usual = usual && (v & 0x7C00) != 0x7C00;
+        if (!usual) throw std::runtime_error("unexpected values in the K reconstruction tables");
+        // A tap further than `clear` from its row's peak has an exponent below -24.25, which is below -24 after all of the shader's
+        // roundings: the weight, cut to binary16, is 0. The row's third tap is a texel or more from the peak at the pixel's centre, and a
+        // sub-pixel lies up to a quarter of an output pixel away from that on either axis (0.02: the roundings of the positions). -80: a
+        // reach of up to 0.45, so that the third tap is never a sub-pixel's strongest one either
+        const double ratio = std::max(0.5 + (double(at / KTableBytes) - 1) * 3 / 28, 1.0);      // the table's least (kReconstructionTable)
+        const double reach = 0.25 / ratio + 0.02, clear = 1 - reach * (1 + std::abs(lean));
+        const bool two = clear > 0 && std::min(-e1, 80.0) * clear * clear > 24.25;
+        const uint16_t to[8] = {h[1], h[0], h[2], h[3], uint16_t(16 * h[4]), uint16_t(h[5] | (two ? 0 : 0x8000)), h[6], nearest(lean)};
+        std::memcpy(out.data() + at, to, 16);
+    }
+    return out;
 }
 FrameParams makeKFrameParams(const Shape& shape, const FrameSettings& settings) {
     if (!settings.renderWidth || !settings.renderHeight || settings.renderWidth > shape.outputWidth || settings.renderHeight > shape.outputHeight)

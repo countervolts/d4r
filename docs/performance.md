@@ -22,6 +22,14 @@ RX 9070 XT at AMD's default clocks, driver 32.0.32031, since 2026-12-26. GPU med
 | 2560x1440 | 2.69 | **1.90** | 1.52 |
 | 3840x2160 | 5.72 | **4.12** | 3.29 |
 
+Since 2027-01-02 the same pictures take less time, bit for bit: GPU ms of a frame before and after, Performance mode, with recorded Cyberpunk 2077 frames behind a copy of 192 MB, which empties the caches as a game's other passes do. Another program measured these than the tables above, so compare within a pair only. What was changed is in the same pages, and what is left to try in [windows-ideas.md](../engine/d3d12/windows-ideas.md).
+
+| Output | K | K, `Speed = fast` | M | M, `Speed = fast` | L | L, `Speed = fast` | RR F |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1920x1080 | 0.60 -> **0.52** | 0.50 -> **0.41** | 0.80 -> **0.75** | 0.67 -> **0.59** | 1.12 -> **1.04** | 0.93 -> **0.85** | 1.35 -> **1.30** |
+| 2560x1440 | 0.96 -> **0.83** | 0.81 -> **0.65** | 1.31 -> **1.22** | 1.09 -> **0.96** | 1.93 -> **1.78** | 1.54 -> **1.38** | 2.28 -> **2.15** |
+| 3840x2160 | 2.01 -> **1.73** | 1.69 -> **1.32** | 2.94 -> **2.70** | 2.38 -> **2.02** | 4.39 -> **4.05** | 3.48 -> **3.08** | 5.07 -> **4.79** |
+
 | Output | K, RTX 5070 | K, RTX 5080 | M, RTX 5070 | M, RTX 5080 | RR F, RTX 5070 |
 |---|---:|---:|---:|---:|---:|
 | 1920x1080 | 0.64 | 0.46 | 0.75 | 0.49 | 1.59 |

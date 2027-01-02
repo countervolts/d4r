@@ -47,7 +47,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     lanes(group.xy);
     const uint pw = WaveReadLaneFirst(index >> 6);
     const uint own64 = 256u * pw + opaqueWord;
-    const int ex = int(PRM(0u)), ey = int(PRM(1u)), hx = ex / 2, hy = ey / 2;
+    const int ex = int(PRM(0u)), ey = int(PRM(1u)), hx = ex >> 1, hy = ey >> 1;
     const uint inOff = PRM(2u), skOff = PRM(4u), outOff = PRM(8u), mrgOff = PRM(10u), shift = PRM(20u);
     const uint gInOff = PRM(12u), gEncOff = PRM(14u), gOutOff = PRM(16u), gHalfOff = PRM(18u);
     const float2 s01 = unhalf(PRM(23u)), s23 = unhalf(PRM(24u));
@@ -77,19 +77,23 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // ---------------------------------------------------------------- the block's input, [16-token slice][channel tile]
     uint x[4][MT];
 #if KIND != 2
-    FOR(wv, 4) {
-        const uint tb = 4u * win_at[wv] + inOff + cb;
-        FOR(m, MT) x[wv][m] = arena.Load(tb + (m >> 1) * plane + 16u * (m & 1u));
-    }
+    uint tb[4];
+    win_read(inOff, tb);
+#define INPUT(wv, m) arena.Load(tb[wv] + ((m) >> 1) * plane + 16u * ((m) & 1u))
+    FOR(wv, 4) FOR(m, MT) x[wv][m] = INPUT(wv, m);
 #else
     // (e stays in X until the sum over the heads starts from it; x goes through O)
 #define EXPANDED(wv) AT_X + ((WIN_LY * 2u + (WIN_LX >> 1)) * uint(C) + (WIN_LX & 1u) * (uint(C) / 4u) + cb / 4u) + ((WIN_DY(wv) >> 1) * 4u * uint(C) + (WIN_DY(wv) & 1u) * (uint(C) / 2u))
-#define SKIP(wv, m) arena.Load(4u * win_at[wv] + skOff + cb + ((m) >> 1) * plane + 16u * ((m) & 1u))
+#define SKIP(wv, m) arena.Load(sb[wv] + ((m) >> 1) * plane + 16u * ((m) & 1u))
+    uint sb[4];
+    win_read(skOff, sb);
     // a decoder's first kernel: the 16 low tokens expanded to four sub-positions, x = dq(e) + dq(skip) * s3
     {
         const int X0 = x0 >> 1, Y0 = y0 >> 1;
         uint lb[CL / 16], sk[4][MO];
-        const uint lt = inOff + uint(mirror(Y0 + int(col >> 2), hy) * hx + mirror(X0 + int(col & 3u), hx)) * 32u + cb;
+        uint lt;
+        [branch] if (win_whole) lt = mul24(col >> 2, 32u * uint(hx)) + 32u * (col & 3u) + cb + (inOff + 32u * uint(Y0 * hx + X0));
+        else lt = inOff + uint(mirror(Y0 + int(col >> 2), hy) * hx + mirror(X0 + int(col & 3u), hx)) * 32u + cb;
         FOR(kt, CL / 16) lb[kt] = arena.Load(lt + (kt >> 1) * lplane + 16u * (kt & 1u));
         FOR(wv, 4) FOR(j, MO) sk[wv][j] = SKIP(wv, P * j + pw);
         const uint we = RW + 16u * uint(CL) * pw;
@@ -153,7 +157,7 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         uint ex_[4][MO];
         FOR(wv, 4) { const uint eb = EXPANDED(wv); FOR(j, MO) { xo[wv][j] = SKIP(wv, P * j + pw); ex_[wv][j] = SM[eb + 4u * (P * j + pw)]; } }
 #else
-        FOR(wv, 4) FOR(j, MO) { const uint m = P * j + pw; xo[wv][j] = arena.Load(4u * win_at[wv] + inOff + cb + (m >> 1) * plane + 16u * (m & 1u)); }
+        FOR(wv, 4) FOR(j, MO) xo[wv][j] = INPUT(wv, P * j + pw);
 #endif
         uint uo = ow, so = lane + opaqueWord;
 #define ASK_O { FOR(h, HC) FOR(j, MO) FOR(c, 2) wo[h][j][c] = TA(uo, W_WO0 + HEAD * h, 32, P * j, c); HOLD(FOR(h, HC) FOR(j, MO) FOR(c, 2) keep ^= wo[h][j][c];) }
@@ -225,19 +229,18 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
 
     // ---------------------------------------------------------------- the stage's tokens; the merge's rows
-    uint row[4];
+    // (the merge's rows: the four tokens of a 2x2 group side by side)
+    const uint row = (col >> 1) * uint(C) + (col & 1u) * (uint(C) / 4u) + cb / 4u;
+#define ROW(wv) (AT_X + 8u * uint(C) * ((wv) >> 1) + uint(C) / 2u * ((wv) & 1u))
     FOR(wv, 4) {
-        const uint t = inter(16u * wv + col), tx2 = t & 7u, ty2 = t >> 3;
-        const uint o = 4u * win_at[wv] + outOff + cb;   // (a token inside the picture is not mirrored)
-        const uint mr = (ty2 >> 1) < 2u ? 2u * (tx2 >> 1) + (ty2 >> 1) : 8u + 2u * (tx2 >> 1) + (ty2 >> 1) - 2u;
-        row[wv] = AT_X + mr * uint(C) + (2u * (ty2 & 1u) + (tx2 & 1u)) * (uint(C) / 4u) + cb / 4u;
+        const uint o = win_at(wv, outOff);   // (a token inside the picture is not mirrored)
         FOR(j, MO) OWN(j) {
             const uint m = P * j + pw;
             uint w = q8(ML[wv][j] * f2);
             [branch] if (win_whole) arena.Store(o + (m >> 1) * plane + 16u * (m & 1u), w);
-            else { w = pinned(w); if (win_in[wv]) arena.Store(o + (m >> 1) * plane + 16u * (m & 1u), w); }
+            else { w = pinned(w); if (win_in(wv)) arena.Store(o + (m >> 1) * plane + 16u * (m & 1u), w); }
 #if KIND != 2
-            SM[row[wv] + 4u * m] = w;
+            SM[row + 4u * m + ROW(wv)] = w;
 #endif
         }
     }
@@ -252,40 +255,61 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         FOR(wv, 4) [branch] if (wv % P == pw) {
             float4 v = bh;
             uint w[MT];
-            FOR(kt, MT) w[kt] = SM[row[wv] + 4u * kt];
+            FOR(kt, MT) w[kt] = SM[row + (ROW(wv) + 4u * kt)];
             [unroll] for (uint kt = 0u; kt < MT; kt += 2u) v = r16(k32(v, wh[kt], w[kt], wh[kt + 1u], w[kt + 1u]));
-            v = asfloat(uint4(asuint(v)) | opaqueZero);
-            const uint t = inter(16u * wv + col);
-            if (lane < 16u) FOR(i, 4) SM[AT_H + 4u * t + i] = asuint(v[i]);
+            if (lane < 16u) FOR(i, 4) FOURWORDS(AT_H + 32u * (wv & 1u) + 128u * (wv >> 1), WIN_LX + 8u * WIN_LY, i) = asuint(v[i]);
         }
         GROUP_SYNC
     }
     // ---------------------------------------------------------------- the guide image, one token per lane
     [branch] if (pw == 0u)
     {
-        const int tx = x0 + int(lane & 7u), ty = y0 + int(lane >> 3);
-        const bool in_ = win_whole || (tx >= 0 && ty >= 0 && tx < ex && ty < ey);
+        // the lane's part of its token's place, and the window's
+        const uint l = mul24(lane >> 3, 8u * uint(ex)) + 8u * (lane & 7u), u = 8u * uint(y0 * ex + x0), o = l + (u + gOutOff);
+        const int2 at0 = int2(x0, y0), p = at0 + int2(lane & 7u, lane >> 3);
         float4 h;
-        FOR(i, 4) h[i] = asfloat(SM[AT_H + 4u * lane + i]);
-        const half4 s = sigmoid16(h);
+        FOR(i, 4) h[i] = asfloat(FOURWORDS(AT_H, lane, i));
+        const half4 s = sigmoidCut(h);
         const half3 gate = times(s.xyz, (half3)halves(PRM(23u)).x);
-        const uint here = 8u * uint(ty * ex + tx);
 #if KIND == 3
-        const half3 g = min(mad(guide3(gEncOff + here), (half3)(half(1.0) - s.w), times(times(upsampled(gInOff, int2(tx, ty), int2(hx, hy)), gate), (half3)s.w)), GUIDE_MAX);
+        half3 low;
+        [branch] if (upsampledInside(at0, int2(hx, hy))) low = upsampled4(gInOff, uint2(p), uint(hx));
+        else low = upsampled(gInOff, p, int2(hx, hy));
+        const uint2 w = words(min(mad(guide3(l + (u + gEncOff)), (half3)(half(1.0) - s.w), times(times(low, gate), (half3)s.w)), GUIDE_MAX));
 #else
-        const half3 g = min(guide3(gInOff + here) * gate, GUIDE_MAX);
+        const uint2 w = words(min(guide3(l + (u + gInOff)) * gate, GUIDE_MAX));
 #endif
-        const uint2 w = in_ ? words(g) : 0u;
-        [branch] if (in_) arena.Store2(gOutOff + here, w);
+        [branch] if (win_whole)
+        {
+            arena.Store2(o, w);
 #if CM
-        FOR(i, 2) SM[AT_H + 4u * lane + i] = w[i];
+            FOR(j, 2) FOURWORDS(AT_H, lane, j) = w[j];
+#endif
+        }
+        else
+        {
+            const bool in_ = and(all(p >= 0), all(p < int2(ex, ey)));
+            if (in_) arena.Store2(o, w);
+#if CM
+            FOR(j, 2) FOURWORDS(AT_H, lane, j) = in_ ? w[j] : 0u;
+#endif
+        }
+#if CM
         GroupMemoryBarrier();       // the wave's own
-        const uint mx = lane & 3u, my = (lane >> 2) & 3u, t00 = AT_H + 4u * (16u * my + 2u * mx);
-        const int gx = x0 + 2 * int(mx), gy = y0 + 2 * int(my);
-        half3 q[4];
-        FOR(k, 4) { const uint at = t00 + 4u * ((k & 1u) + 8u * (k >> 1)); q[k] = three(uint2(SM[at], SM[at + 1u])); }
-        const uint2 hm = words(mean4(q[0], q[1], q[2], q[3]));
-        if (lane < 16u && gx >= 0 && gy >= 0 && gx < ex && gy < ey) arena.Store2(gHalfOff + uint((gy / 2) * hx + gx / 2) * 8u, hm);
+        if (lane < 16u)
+        {
+            const uint mx = lane & 3u, my = lane >> 2, t00 = 16u * my + 2u * mx;
+            half3 q[4];
+            FOR(k, 4) q[k] = three(uint2(FOURWORDS(AT_H + 4u * (k & 1u) + 32u * (k >> 1), t00, 0u), FOURWORDS(AT_H + 4u * (k & 1u) + 32u * (k >> 1), t00, 1u)));
+            const uint2 hm = words(mean4(q[0], q[1], q[2], q[3]));
+            const uint to = mul24(my, (8u * uint(hx)) | opaqueZero) + 8u * mx + (gHalfOff + 8u * uint((y0 >> 1) * hx + (x0 >> 1)));
+            [branch] if (win_whole) arena.Store2(to, hm);
+            else
+            {
+                const int gx = x0 + 2 * int(mx), gy = y0 + 2 * int(my);
+                if (gx >= 0 && gy >= 0 && gx < ex && gy < ey) arena.Store2(to, hm);
+            }
+        }
 #endif
     }
 #endif
@@ -295,20 +319,23 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         const uint MM = uint(CM) / 16u, MG = (MM + P - 1u) / P;
         float4 a[MG];
         FOR(j, MG) a[j] = bias(ob + (W_BM_F + 64u * P * j));
-        const uint at = AT_X + col * uint(C) + cb / 4u;
+        uint at = col * uint(C) + cb / 4u;
         uint mw = RW + 64u * uint(C) * pw, w[MG][4];
 #define ASK_M { FOR(j, MG) FOR(ks, 4) w[j][ks] = TA(mw, W_WM, 4 * C, P * j, ks); HOLD(FOR(j, MG) FOR(ks, 4) keep ^= w[j][ks];) }
         ASK_M
         ROLLED(kq, C / 16) {      // four of the group's channel tiles at a time
             uint g[4];
-            FOR(ks, 4) g[ks] = SM[at + 16u * kq + 4u * ks];
+            FOR(ks, 4) g[ks] = SM[at + (AT_X + 4u * ks)];
+            at += 16u;
             FOR(j, MG) [branch] if (MM % P == 0u || j + 1u < MG || P * j + pw < MM) a[j] = k32(k32(a[j], w[j][0], g[0], w[j][1], g[1]), w[j][2], g[2], w[j][3], g[3]);
             mw += 1024u;
             ASK_M
         }
-        const uint2 mxy = col < 8u ? uint2(col >> 1, col & 1u) : uint2((col - 8u) >> 1, 2u + (col & 1u));
-        const int X = x0 / 2 + int(mxy.x), Y = y0 / 2 + int(mxy.y);
-        const uint o = mrgOff + uint(Y * hx + X) * 32u + cb;
+        // the group's token in the lower level
+        const int X0 = x0 >> 1, Y0 = y0 >> 1;
+        const uint mX = (col >> 1) & 3u, mY = 2u * (col >> 3) + (col & 1u);
+        const int X = X0 + int(mX), Y = Y0 + int(mY);
+        const uint o = mul24(mY, (32u * uint(hx)) | opaqueZero) + 32u * mX + cb + (mrgOff + 32u * uint(Y0 * hx + X0));
         FOR(j, MG) [branch] if (MM % P == 0u || j + 1u < MG || P * j + pw < MM) {
             const uint m = P * j + pw;
             uint q = q8(a[j]);
