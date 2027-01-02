@@ -312,6 +312,8 @@ between the exposure and the first layer (0 to -0.3%, with the wrong exposure); 
 it without work (-0.5 to -0.8% at 1440p, 0 at 4K); a raised priority for the whole life of the middle layers' waves (-0.2 to +0.8%);
 the exact set's picture in two parts (+1.0 to +1.5% in the `fast` set's order, +0.1 to +0.2% after a short search for one of its own).
 
+What is left to try: [windows-ideas.md](windows-ideas.md).
+
 ## Two faults of the compilers (2027-01-02)
 
 Both change values without a word, and the first one only now and then: a few recorded frames do not show it.

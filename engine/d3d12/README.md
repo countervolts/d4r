@@ -8,6 +8,9 @@ K's [full-frame native D3D12 backend](windows-k-tuning.md) is packaged by
 `compile_k.py --dxil yes` alongside Vulkan's kernels and replayed with
 `d4r-k-d3d12`. It includes all encoder/decoder layers and reconstruction.
 
+What is [left to try](windows-ideas.md) for more speed on RDNA 4 with the same pictures
+(K, M, L and F) is a page of its own.
+
 `--d3d12-target vkd3d` builds the package for vkd3d-proton on RADV, which needs
 the patched vkd3d-proton (`patches/vkd3d-proton` 0006 and 0007). Both targets
 filter every subpixel exactly; the centre Gaussian estimate the Windows target

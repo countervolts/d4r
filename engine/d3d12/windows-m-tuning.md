@@ -376,6 +376,8 @@ norms (+0.06); in the reconstruction the exponent's factors as f32, one branch f
 downsample shared memory in halves (14 cycles less, no time). What limits the reconstruction is its vector work: without any history reads,
 history stores and packed store it would still take 92% of its time (1706x960), as a mere copy 35%.
 
+What is left to try: [windows-ideas.md](windows-ideas.md).
+
 ## First version (2026-10-23)
 
 2026-10-23, RX 9070 XT, AMD D3D12 driver 32.0.32015. Replay runner `d4r-m-d3d12` on the Linux handoff's

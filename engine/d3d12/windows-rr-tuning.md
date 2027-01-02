@@ -206,6 +206,8 @@ the downsample's four samples one pixel after the other (+0.6 to +1.0% of the fr
 altogether the frame would be 1.6 to 3.4% shorter, and most of that is their arithmetic: dividing their few windows over more of the GPU, as K's layers
 are, cannot bring more than about half a percent.
 
+What is left to try: [windows-ideas.md](windows-ideas.md).
+
 ## Preset F: memory of the network's layers
 
 The layers run without barriers between them (`flow.hlsli`), and layers that may run at the same time cannot share memory. One
