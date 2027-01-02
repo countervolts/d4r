@@ -1,4 +1,4 @@
-"""Preset K's sets for RDNA 4 on Windows: the exact one's stages, weight file and input stage's sizes, and the fast one's deep layers."""
+"""Preset K's sets for RDNA 4 on Windows: the exact one's stages, weight file and input stage's sizes, and the fast one's outer and deep layers."""
 from pathlib import Path
 import re
 import sys
@@ -149,6 +149,69 @@ class DeepLayerTests(unittest.TestCase):
     def test_a_layer_without_its_dispatches_reads_the_plain_weights(self):
         """D4R_K_NO_SPLIT=1, or a driver that refuses one: the whole layer knows nothing of the stream"""
         self.assertIn('if (m.streamed[i] && !m.split[i].active && fileExists(splitMeta)) m.streamed[i] = false;', RUNTIME)
+
+
+def number(expression, **names):
+    """a shader's integer expression in Python"""
+    return eval(re.sub(r'(?<=\d)u\b', '', expression).replace('/', '//'), {'mul24': lambda a, b: a * b, **names})
+
+
+class WideLayerTests(unittest.TestCase):
+    """the fast set's layers in one 64-lane wave a window (layer_k_w64.hlsli): a lane holds the rows cb ... cb + 3 of a matrix's column col"""
+    LANES = [(lane, lane & 15, (lane & 16) >> 1 | (lane & 32) >> 3) for lane in range(64)]
+
+    def test_which_layers(self):
+        index, wide = minimal_index(), lambda flags=(): [name for name in index if compile_k.wide_layer(name, flags)]
+        with unittest.mock.patch.dict('os.environ', {'K_LAYERS_64': '1'}):
+            self.assertEqual(wide(), ['enc1', 'dec1', 'dec0'])
+            self.assertEqual(wide(['-DK_QK16=1']), [])          # (queries and keys in another order)
+        with unittest.mock.patch.dict('os.environ', {'K_LAYERS_64': '0'}): self.assertEqual(wide(), [])
+        for name in ('enc1', 'dec1'):
+            self.assertIn(name, compile_k.STREAM_LAYERS)
+            self.assertEqual((index[name]['C'], index[name]['H']), (64, 2))
+        for source in {*compile_k.WIDE_LAYERS.values(), 'layer_k_front.hlsl'}:
+            self.assertIn('#include "layer_k_w64.hlsli"', (ENGINE / 'd3d12' / source).read_text(encoding='utf-8'), source)
+
+    def test_four_tokens_and_their_merged_one(self):
+        """layer_k_w64.hlsl sorts the window's 8 x 8 tokens by groups of 2 x 2, for the merge and behind the expansion"""
+        text = (ENGINE / 'd3d12/layer_k_w64.hlsl').read_text(encoding='utf-8')
+        group = int(re.search(r'#define GROUP (\d+)u\n', text).group(1))
+        base, token = re.search(r'const uint groupAt = (.*);\n#define GROUP_AT\(s, n\) (.*)\n', text).groups()
+        merged, = set(re.findall(r'const uint (?:from|to) = (col \* GROUP .*);\n', text))
+        self.assertIn('SM[to + (16u * q1 + 8u * n2)] = e[q1][n2].x;', text)
+        self.assertIn('b[q][2u * h + n1] = uint2(SM[from + (16u * q + 8u * n1)], ', text)
+        seen = set()
+        for _, col, cb in self.LANES:
+            for s in range(4):
+                x, y = col & 7, 2 * s + (col >> 3)
+                for n in range(2):
+                    at = number(token, s=s, n=n, GROUP=group, groupAt=number(base, col=col, cb=cb, GROUP=group))
+                    self.assertEqual(at, number(merged, col=x // 2 + y // 2 * 4, cb=cb, GROUP=group) + 16 * (x % 2 + y % 2 * 2) + 8 * n)
+                    seen |= {at, at + 1}
+        self.assertEqual((len(seen), max(seen) < 16 * group), (64 * 16, True))
+
+    def test_the_last_layer_s_inputs(self):
+        """layer_k_back.hlsl: matrix q holds the tokens that the expansion makes of part q, the attention reads them in rows"""
+        text = (ENGINE / 'd3d12/layer_k_back.hlsl').read_text(encoding='utf-8')
+        row, size = int(re.search(r'#define SV (\d+)u\n', text).group(1)), re.search(r'groupshared uint SM\[(.*)\];', text).group(1)
+        to, store = re.search(r'const uint to = (.*);', text).group(1), re.search(r'SM\[to \+ (.*)\] = v\[j\];', text).group(1)
+        source = re.search(r'const uint from = (.*);\n#define INPUT\(n, k\) uint2\(SM\[from \+ (.*)\], SM\[from \+ (.*)\]\)', text).groups()
+        held = {}
+        for lane, col, cb in self.LANES:
+            for p in range(2):
+                for n in range(2):
+                    for j in range(4):
+                        at = number(to, lane=lane, cb=cb, SV=row) + number(store, p=p, n=n, j=j, SV=row)
+                        self.assertNotIn(at, held)
+                        held[at] = 16 * n + cb + j, [(2 * (col & 3) + q % 2, 2 * (col >> 2) + q // 2) for q in (2 * p, 2 * p + 1)]
+        self.assertEqual((len(held), max(held) < number(size, SV=row)), (64 * 16, True))
+        for _, col, cb in self.LANES:
+            for k in range(4):
+                for n in range(2):
+                    for w, word in enumerate(source[1:]):
+                        first = 16 * k + cb + 2 * w
+                        at = number(source[0], col=col, cb=cb, SV=row) + number(word, n=n, k=k, SV=row)
+                        self.assertEqual(held[at], (16 * n + col, [(t % 8, t // 8) for t in (first, first + 1)]))
 
 
 LEAST = np.float32(np.uint32(0x3EFFFFFF).view(np.float32))

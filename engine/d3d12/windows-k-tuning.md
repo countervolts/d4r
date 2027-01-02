@@ -194,6 +194,22 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   | after the copy | 0.697 -> 0.697 | 0.733 -> 0.732 | 1.429 -> 1.415 | 0.831 -> 0.827 |
   | exact | 0.882 -> 0.877 | 0.897 -> 0.891 | 1.871 -> 1.862 | 0.962 -> 0.956 |
   | after the copy | 0.856 -> 0.854 | 0.893 -> 0.890 | 1.768 -> 1.756 | 0.984 -> 0.980 |
+- **The `fast` set's outer layers in one 64-lane wave a window** (`layer_k_w64.hlsl`: `enc1`, `dec1`; `layer_k_back.hlsl`: `dec0`) instead of four of 32
+  lanes, as the first layer already is. A matrix product takes as long in both, so a window's products are the same work; but each tile of weights
+  is asked for once instead of four times, and nothing has to go from wave to wave. Keys, queries, values and scores stay in registers: a matrix
+  that a sum leaves with tokens as its columns is, read as a left operand, the one with tokens as its rows. Shared memory only sorts the tokens for
+  the merge and behind the expansion, and in `dec0`, whose expansion hands its tokens on in an order of its own, for the attention alone.
+  13808 cycles a window instead of 14336 in `enc1`, 18508 instead of 18912 in `dec1`, 4710 instead of 4840 in `dec0`, and waits for two loads where
+  there were 169. Three forms that the driver compiles to another rounding than in the 32-lane layers, each seen as some thousand wrong pixels a
+  frame: a binary16 product with a factor that was just cut to binary16 (it takes the uncut one: cut a whole word and hide it behind an unknown 0),
+  the reciprocal of a binary16 number (its own 16-bit instruction: cut the f32 one as a word), and two squares added one after the other (one
+  instruction for both: turn the second one's sign round twice). DXC's `-O3` takes up to half a minute for such a layer where `-O2` takes a second,
+  and the driver makes the same code of both.
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K | 2560x1440 -> 1440p |
+  |---|---:|---:|---:|---:|
+  | `fast` | 0.682 -> 0.662 | 0.698 -> 0.679 | 1.416 -> 1.377 | 0.776 -> 0.758 |
+  | after the copy | 0.666 -> 0.645 | 0.707 -> 0.687 | 1.378 -> 1.334 | 0.803 -> 0.787 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
@@ -204,7 +220,9 @@ branches a turn of the middle layers' loops, or all of them (within 0.1% of the 
 blocks of 8 x 8 texels, which the card compresses by (+0.1 to +0.3%), and a way of its own for waves whose kernels take one texel alone (nothing); the last
 layer and the output stage by turns, band by band (0 to +3%); the input stage and the first layer by turns (-0.5 to -1.0% at best, less than the merge);
 the output stage's priority given up earlier, behind the first requests or behind the histories' (0 to +0.4%), and six groups a compute unit with it (-0.4 to
-+0.7%); the same priority in the `fast` set's middle layers, held to four different places (0 to +0.5%).
++0.7%); the same priority in the `fast` set's middle layers, held to four different places (0 to +0.5%); their queues of weights twice as deep (+0.1 to
++0.4%) or half as deep (0, -0.2% after the copy); the `fast` set's inner layers in 64-lane waves too: `enc2` and `dec2` in one a window (+1.1 to +1.5% at
+1440p, -0.3 to -0.7% at 4K) or in two (0 to +0.4%), `enc3` and `dec3` in two (+0.2 to +1.7%), because a compute unit has only one or two of their windows.
 
 ## First version (2026-10-22)
 

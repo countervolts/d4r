@@ -498,6 +498,16 @@ def fold_ends(index, weights, gelu=1.0):
 
 # the layers of d3d12/layer_k_stream.hlsl
 STREAM_LAYERS = ('enc1', 'enc2', 'enc3', 'dec3', 'dec2', 'dec1')
+# Those with so many windows that one 64-lane wave for each pays (d3d12/layer_k_w64.hlsli), with the same weights and bindings.
+# K_LAYERS_64=0: four waves of 32 lanes a window, as in the others. (enc0: d3d12/layer_k_front.hlsl)
+WIDE_LAYERS = {'enc1': 'layer_k_w64.hlsl', 'dec1': 'layer_k_w64.hlsl', 'dec0': 'layer_k_back.hlsl'}
+
+
+def wide_layer(name, flags=()):
+    """the source of a layer of the fast set in 64-lane waves, or None. FLAGS: stream_weights' for it (K_QK16=1 has another order)"""
+    return WIDE_LAYERS.get(name) if os.environ.get('K_LAYERS_64', '1') != '0' and '-DK_QK16=1' not in flags else None
+
+
 # and those of d3d12/layer_k_deep.hlsl, in several dispatches each, with the waves of a group that share its channels out: TW in the
 # projection with the MLP (and its branches), MW in the patch merge, EW in the patch expansion
 DEEP_LAYERS = {'enc4': {'TW': 4, 'MW': 2}, 'dec5': {'TW': 10}, 'dec4': {'TW': 4, 'EW': 2}}
@@ -853,17 +863,20 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
             old.unlink(missing_ok=True)
         if name in transposed_schedule:
             pk, pn, kt_extra = transposed_schedule[name]
-            source = 'layer_k_stream.hlsl' if name in stream else 'layer_k_t.hlsl'
+            source, level = 'layer_k_stream.hlsl' if name in stream else 'layer_k_t.hlsl', '-O3'
             extra = (['-DD4R_WAVE_SIZE=32'] + rounding + [f'-DD4R_ACCUMULATE_F16={acc_f16}',
                      f'-DPREFETCH_K={pk}', f'-DPREFETCH_N={pn}'] + kt_extra +
                      (['-DD4R_DEC0_TOKOUT=1'] if name == 'dec0' else []) + stream_offsets.get(name, []) + layer_ov)
-            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+            wide64 = wide_layer(name, stream_offsets.get(name, [])) if lean and (name in stream or name == 'dec0') else None
+            if wide64:      # (-O2: DXC's unrolling takes up to half a minute at -O3, and the driver makes the same code of both)
+                source, level, extra = wide64, '-O2', stream_offsets.get(name, []) + layer_ov
+            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', level,
                              '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra),
                              str(HERE / 'd3d12' / source), '-Fo', str(output / (name + '.dxil'))])
             # the same layer without barriers to its neighbours (d3d12/flow.hlsli); K_CHAIN=0: none
             (output / (name + '_chain.dxil')).unlink(missing_ok=True)
             if os.environ.get('K_CHAIN', '1') != '0':
-                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+                shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', level,
                                  '-I', str(HERE), '-I', str(HERE / 'd3d12'), *defines(e, extra + ['-DK_CHAIN=1']),
                                  str(HERE / 'd3d12' / source), '-Fo', str(output / (name + '_chain.dxil'))])
             continue
@@ -957,7 +970,8 @@ def build_dxil(index, output, ldr, target='windows', arch='', exact=None):
             for store, flags in (('', []), ('_rgb10', ['-DOUTPUT_RGB10=1'])):
                 stages.append((f'output_k{store}{suffix}', 'output_k64.hlsl', flags + blend))
         for stem, source, flags in stages:
-            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types', '-O3',
+            shader_pool.run([dxc, '-nologo', '-T', 'cs_6_6', '-E', 'd4r_entry', '-HV', '2021', '-enable-16bit-types',
+                             '-O2' if source == 'layer_k_front.hlsl' else '-O3',        # (as for WIDE_LAYERS)
                              '-I', str(HERE), '-I', str(HERE / 'd3d12'), *flags, *(['-DLDR=1'] if ldr else []),
                              str(HERE / 'd3d12' / source), '-Fo', str(output / (stem + '.dxil'))])
     else:

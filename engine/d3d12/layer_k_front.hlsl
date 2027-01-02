@@ -1,32 +1,17 @@
-// Preset K's input stage and the first layer of its fast set in one (RDNA 4): a 64-lane wave for a window of 8 x 8 tokens. front_k64.hlsli has the
-// input stage's formulas, layer_k_t.hlsl (K_LEAN, enc0) the layer's. The values are theirs bit for bit: a product that sums in binary16
-// rounds alike in waves of 32 and of 64 lanes, and everything between the products is written in the order in which the driver adds it there.
-// The window's tokens are four matrices of sixteen columns (mt), its 32 channels two of sixteen rows (n). A lane holds four rows of a column.
-#define ROUNDED 1
-#define D4R_ACCUMULATE_F16 1
-#include "w64.hlsli"
+// Preset K's input stage and the first layer of its fast set in one (RDNA 4): a 64-lane wave for a window (layer_k_w64.hlsli). front_k64.hlsli has
+// the input stage's formulas, layer_k_t.hlsl (K_LEAN, enc0) the layer's.
+// The window's tokens are four matrices of sixteen columns (mt), its 32 channels two of sixteen rows (n).
+#define K_CHAIN 1
+#include "layer_k_w64.hlsli"
 #define NH 2
 #define NT 2u
 #define S4 66u                          // shared memory of a 2 x 2 group of tokens for the merge, in words (two more keep its columns on banks of their own)
 #define SV 34u                          // and of a channel of the window's tokens
-struct LayerConstants { int4 shape; uint4 offsets[27]; uint4 flow[2]; };
-ConstantBuffer<LayerConstants> layerConstants : register(b0);
-#define pW layerConstants.shape.x
-#define pH layerConstants.shape.y
-#define pSx layerConstants.shape.z
-#define pSy layerConstants.shape.w
 ByteAddressBuffer wb : register(t12);
 globallycoherent RWByteAddressBuffer out0 : register(u9);
 globallycoherent RWByteAddressBuffer out1 : register(u10);
 globallycoherent RWByteAddressBuffer flowFlags : register(u11);
-#define FLOW_FLAGS flowFlags
-#define FLOW_WORD(i) layerConstants.flow[(i) / 4u][(i) % 4u]
-#define FLOW_W pW
-#define FLOW_H pH
 #include "flow.hlsli"
-// (layer_k_fast.hlsli)
-#define MAD24(mask, factor, shift, c) ((lane & (mask)) * ((uint(factor) << (shift)) & 0xffffffu) + (c))
-int mirror(int v, int n) { v = abs(v); return min(v, 2 * n - 2 - v); }
 #define NATURAL 1
 #define SLOT(i) (i)
 #define SM_LEAST (32 * SV)
@@ -38,26 +23,6 @@ static uint own32, own64, ownRow;       // the lane's place in a matrix of 32 an
 #define W32(at) wb.Load2(own32 + (at))
 #define W64(at) wb.Load2(own64 + (at))
 #define VEC(at) wb.Load2(ownRow + (at))
-// c + a b, every sum rounded to binary16
-uint2 mm(uint2 a, uint2 b, uint2 c)
-{
-    const Matrix16 r = matrixMultiplyAdd(m16(uint4(a, 0u, 0u)), m16(uint4(b, 0u, 0u)), m16(uint4(c, 0u, 0u)));
-    return uint2(r.reg[0], r.reg[1]);
-}
-#define pair(w) halves(w)
-uint word(half2 v) { return uint(asuint16(v.x)) | (uint(asuint16(v.y)) << 16); }
-// Twice the GELU, as layer_k_fast.hlsli has it: x + |x| m (2 a - 2 b m), m = min(|x|, 2). (The halves one by one: in a wave of 64 lanes that
-// takes no longer than the operations on pairs, and those have no |x| of their own)
-uint2 gelu2(uint2 x)
-{
-    uint2 r;
-    FOR(j, 2)
-    {
-        const float16_t2 X = pair(x[j]), A = abs(X), M = min(A, float16_t(2.0));
-        r[j] = word(mad(A, M * mad(M, float16_t(-0.1621621549129486), float16_t(0.8243243098258972)), X));
-    }
-    return r;
-}
 // a matrix's numbers one by one into shared memory, rows beside each other (the transposed order)
 void sharedStore(uint at, uint stride, uint2 v)
 {
@@ -67,7 +32,6 @@ void sharedStore(uint at, uint stride, uint2 v)
     matrixIn(0x2e, 1, 0, m16(uint4(v, 0u, 0u)));
     amdOp(0x2e, 2, MatrixAcc16, hook, 0);
 }
-#define KEEP(v) keep ^= (v).x ^ (v).y;
 #define HOLD4(w) HOLD(FOR(hh, 4) { KEEP(w[hh]) })
 
 [WaveSize(64)] [numthreads(64, 1, 1)]
@@ -77,7 +41,7 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
     own32 = 64u * col + 2u * cb; own64 = 128u * col + 2u * cb; ownRow = 2u * cb;
     const int X0 = 8 * int(group.x) - pSx, Y0 = 8 * int(group.y) - pSy;
     const bool whole = X0 >= 0 && Y0 >= 0 && X0 + 8 <= pW && Y0 + 8 <= pH;      // the window lies in the picture (the same on every lane)
-    const uint none = uint(int(group.x) >> 16);                                 // (0, of which the driver knows no bit)
+    const uint none = UNKNOWN_ZERO(group);
     p = p_buf.Load<Params>(0);
     uint2 f[4];
     front(X0, Y0, whole, f);
@@ -95,14 +59,9 @@ void d4r_entry(uint index : SV_GroupIndex, uint3 group : SV_GroupID)
     // ------------------------------------------------------------ the norm
     FOR(m1, 4)
     {
-        float sq[2] = { 0.0, 0.0 };
+        float2 sq = 0.0;
         FOR(n, NT) FOR(i, 2) { const float16_t2 w = pair(x[m1][n][i]); sq[i] = dot2add(w, w, sq[i]); }
-        // (of a column's half the lanes 0 ... 31 hold the words 0 and 1, the others 2 and 3: ((0 + 1) + 2) + 3)
-        const float ahead = WaveReadLaneAt(sq[0] + sq[1], WaveGetLaneIndex() ^ 32u), all = ADD(ADD(ahead, sq[0]), sq[1]);
-        const float back = WaveReadLaneAt(all, WaveGetLaneIndex() ^ 32u);
-        float s = select(lane < 32u, back, all);
-        s += WaveReadLaneAt(s, WaveGetLaneIndex() ^ 16u);
-        const float16_t r = float16_t(rsqrt(float(float16_t(s))));
+        const float16_t r = float16_t(rsqrt(float(columnTotal(sq))));
         const uint factor = word(float16_t2(r, r));
         FOR(n2, NT) sharedStore(8u * m1 + 16u * SV * n2, SV, mul16(x[m1][n2], uint2(factor, factor)));
     }
