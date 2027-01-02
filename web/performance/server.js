@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { CODE, STYLE_HASH, chartsPage, choicesOf, codeOf, isId, isPossible, missingPage, privacyPage, rdnaName, readReport, readResult, reportPage, summarize, tablePage } from './lib.js';
+import { CODE, STYLE_HASH, chartsPage, choicesOf, comparable, comparePage, codeOf, isId, isPossible, missingPage, privacyPage, rdnaName, readReport, readResult, reportPage, summarize, tablePage } from './lib.js';
 
 const BODY = 2048;          // bytes
 const ROWS = 300;           // results per report
@@ -22,8 +22,10 @@ export function openDatabase(file) {
       preset TEXT NOT NULL, speed TEXT NOT NULL, rw INTEGER NOT NULL, rh INTEGER NOT NULL, ow INTEGER NOT NULL, oh INTEGER NOT NULL,
       phase TEXT NOT NULL, -- unused, always 'start'
       frames INTEGER NOT NULL, median REAL NOT NULL, worst REAL NOT NULL, day TEXT NOT NULL,
+      stages TEXT, -- JSON, name: microseconds
       PRIMARY KEY (code, build, os, gpu, preset, speed, rw, rh, ow, oh, phase)) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS hidden (code TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;`);
+  if (!db.prepare('PRAGMA table_info(results)').all().some((column) => column.name === 'stages')) db.exec('ALTER TABLE results ADD COLUMN stages TEXT');
   return db;
 }
 
@@ -76,8 +78,8 @@ class Tickets {
 export function createSite(db, { now = Date.now } = {}) {
   const limits = new Limits(now), tickets = new Tickets(now);
   const known = db.prepare('SELECT COUNT(*) AS rows FROM results WHERE code = ?');
-  const save = db.prepare(`INSERT OR REPLACE INTO results (code, build, os, gpu, driver, preset, speed, rw, rh, ow, oh, phase, frames, median, worst, day)
-    VALUES (:code, :build, :os, :gpu, :driver, :preset, :speed, :rw, :rh, :ow, :oh, 'start', :frames, :median, :worst, :day)`);
+  const save = db.prepare(`INSERT OR REPLACE INTO results (code, build, os, gpu, driver, preset, speed, rw, rh, ow, oh, phase, frames, median, worst, day, stages)
+    VALUES (:code, :build, :os, :gpu, :driver, :preset, :speed, :rw, :rh, :ow, :oh, 'start', :frames, :median, :worst, :day, :stages)`);
   const own = db.prepare('SELECT * FROM results WHERE code = ?');
   const remove = db.prepare('DELETE FROM results WHERE code = ?');
   const all = db.prepare('SELECT * FROM results WHERE code NOT IN (SELECT code FROM hidden)');
@@ -167,6 +169,11 @@ export function createSite(db, { now = Date.now } = {}) {
         const key = path + JSON.stringify(filters) + (asked('all') === '1');
         if (path === '/') return html(res, 200, kept(key, () => tablePage(found, filters, versions, groups(filters.d4r))), FRESH);
         return html(res, 200, kept(key, () => chartsPage(found, { ...filters, model: ['K', 'M', 'L'].includes(filters.model) ? filters.model : '', all: asked('all') === '1' ? '1' : '' }, versions, groups(filters.d4r))), FRESH);
+      }
+      if (path === '/compare') {
+        const found = groups(), names = comparable([...found.values()]), asked = (name) => (names.includes(url.searchParams.get(name)) ? url.searchParams.get(name) : '');
+        const a = asked('a'), b = asked('b') === a ? '' : asked('b');
+        return html(res, 200, kept(path + JSON.stringify([a, b]), () => comparePage(found, { a, b })), FRESH);
       }
       if (path === '/privacy') return html(res, 200, privacyPage(), FRESH);
       if (path === '/rules.json') return answer(res, 200, 'application/speculationrules+json', RULES, { 'Cache-Control': 'public, max-age=3600' });

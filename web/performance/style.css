@@ -1,5 +1,5 @@
-:root { --bg: #fbfbfa; --fg: #1b1c1e; --dim: #63666b; --line: #dedfdc; --soft: #f1f1ee; --panel: #fff; --hover: #f5f5f2; --axis: #b9bbb7; --accent: #b3261e; --warn: #fdf1e4; --amd: #b3261e; --nvidia: #76b900; }
-@media (prefers-color-scheme: dark) { :root { --bg: #141517; --fg: #e9e9e6; --dim: #9a9da3; --line: #2c2e32; --soft: #1c1e21; --panel: #191b1e; --hover: #212327; --axis: #4a4d52; --accent: #ff8a7a; --warn: #33271a; --amd: #cf363b; --nvidia: #70b000; } }
+:root { --bg: #fbfbfa; --fg: #1b1c1e; --dim: #63666b; --line: #dedfdc; --soft: #f1f1ee; --panel: #fff; --hover: #f5f5f2; --axis: #b9bbb7; --accent: #b3261e; --warn: #fdf1e4; --amd: #b3261e; --pale: #e3b0ab; --nvidia: #76b900; }
+@media (prefers-color-scheme: dark) { :root { --bg: #141517; --fg: #e9e9e6; --dim: #9a9da3; --line: #2c2e32; --soft: #1c1e21; --panel: #191b1e; --hover: #212327; --axis: #4a4d52; --accent: #ff8a7a; --warn: #33271a; --amd: #cf363b; --pale: #6b2b2f; --nvidia: #70b000; } }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, sans-serif; }
 header, main, footer { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
@@ -87,62 +87,97 @@ table { width: 100%; border-collapse: collapse; font-size: 15px; }
 th { text-align: left; font-weight: 550; font-size: 13.5px; color: var(--dim); }
 th, td { padding: 9px 16px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; white-space: nowrap; }
 td small { display: block; }
-.times { table-layout: fixed; }
-.times thead th { position: sticky; top: 0; padding: 8px 0; vertical-align: bottom; color: var(--fg); font-size: 15px; font-weight: 650; background: var(--bg); box-shadow: inset 0 -1px var(--line); border: 0; }
-.times thead small { display: block; font-weight: 400; }
-.many thead small { display: none; }
-.times thead th:first-child { width: 400px; }
-.times.alone thead th:first-child { width: 470px; }
-.times.cards-table thead th:first-child { width: 520px; }
-.times :is(td, thead th) { text-align: right; font-variant-numeric: tabular-nums; }
-.times :is(td, tbody th) { padding: 6px 0; border: solid var(--line); border-width: 1px 0 0; }
-.times .same-mode > * { border-top-color: transparent; }
-.times .part th, .times.alone tbody tr:first-child > * { border: 0; }
-.times td { white-space: normal; }
-.times td span { display: flex; flex-direction: row-reverse; align-items: baseline; gap: 8px; }
-:is(.many .times, .alone) td span { flex-direction: column; align-items: end; gap: 0; }
-.times td :is(b, i) { font-weight: 600; font-style: normal; }
-.times td i { font-weight: 400; color: var(--line); }
-.times tbody th { font-size: 15px; font-weight: 400; color: var(--fg); }
-.times .part th { padding: 22px 0 6px; font-size: 13.5px; font-weight: 550; color: var(--dim); }
-.times tbody tr:not(.part):hover { background: var(--soft); }
-.setting { display: grid; grid-template-columns: 104px 1fr 90px; gap: 0 12px; }
-.cards-table .setting { grid-template-columns: 168px 84px 1fr 66px; }
-.cards-table .setting a { font-weight: 600; color: var(--fg); white-space: normal; }
-.setting > :last-child { color: var(--dim); }
+.card { margin: 0 0 30px; }
+.card h2 { margin: 0 0 4px; font-size: 18px; }
+.card h2 a { color: var(--fg); text-decoration-color: var(--axis); text-underline-offset: 3px; }
+.card h2 a:hover { text-decoration-color: currentcolor; }
+.card h2 small { margin-left: 4px; }
+.card .small { margin: 8px 0 0; }
+.legend .high { background: var(--pale); }
+.one b { font-weight: 500; color: var(--dim); }
+.legend .one:not(:first-child) { margin-left: 10px; }
+.legend + .card { margin-top: 22px; }
+.list { table-layout: fixed; }
+.list :is(th, td) { padding: 3px 12px 3px 0; border: 0; border-top: 1px solid var(--line); font-size: 15px; line-height: 22px; }
+.list .same-size > * { border-top-color: transparent; }
+.list th { width: 176px; color: var(--fg); font-weight: 650; }
+.list th small { font-weight: 400; }
+.list small { display: inline; font-size: 13px; }
+.list .size { width: 112px; }
+.list .system { width: 84px; color: var(--dim); }
+.list .modes { width: 400px; padding-right: 0; white-space: normal; }
+.list .modes span { display: inline-block; margin-right: 12px; white-space: nowrap; }
+.list .mode { width: 262px; }
+.list b { font-weight: 650; font-variant-numeric: tabular-nums; }
+.list tr:hover { background: var(--soft); }
+.same-size .size, .same-model th, .same-model th small { color: transparent; }
+.bar svg { height: 12px; vertical-align: middle; background: var(--amd); }
+.bar svg:last-of-type { border-radius: 0 4px 4px 0; }
+.bar .high { background: var(--pale); }
+.bar .cut { border-radius: 0; mask: linear-gradient(90deg, #000 calc(100% - 9px), #0000 calc(100% - 9px) calc(100% - 6px), #000 calc(100% - 6px) calc(100% - 3px), #0000 calc(100% - 3px)); }
+.alone .bar { padding-right: 190px; } /* room for the label */
+.alone .bar span { display: flex; align-items: center; white-space: nowrap; }
+.alone .bar svg { flex: none; }
+.alone .bar b { margin: 0 8px; }
+.versus { table-layout: fixed; margin: 0 0 14px; }
+.versus :is(th, td) { padding: 2px 12px 2px 0; border: 0; font-size: 15px; line-height: 22px; }
+.versus tbody { border-top: 1px solid var(--line); }
+.versus tr:first-child > * { padding-top: 9px; }
+.versus tr:last-child > *, .versus th[rowspan] { padding-bottom: 9px; }
+.versus th[rowspan] { width: 230px; color: var(--fg); font-weight: 500; }
+.versus th span { display: block; }
+.versus th[scope=row] { width: 130px; color: var(--fg); font-weight: 400; }
+.versus th.wins[scope=row] { font-weight: 650; }
+.versus small { display: inline; font-size: 13px; }
+.versus b { font-weight: 650; font-variant-numeric: tabular-nums; }
+.versus .bar { padding-right: 250px; } /* room for the label */
+.versus .bar span { display: flex; align-items: center; white-space: nowrap; }
+.versus .bar svg { flex: none; }
+.versus .bar b { margin: 0 8px; }
+.versus .nvidia svg { background: var(--nvidia); }
+.versus .less { width: 92px; }
+.links a { margin-right: 14px; }
+@media (max-width: 760px) { /* the setting, then each card with its bar below */
+  .versus, .versus tbody { display: block; }
+  .versus tbody { padding: 8px 0; }
+  .versus tr { display: grid; grid-template-columns: 1fr auto; }
+  .versus tr > :is(th, td):is(*, [rowspan], [scope=row], .less) { width: auto; padding: 0; }
+  .versus th[rowspan], .versus tr > .bar { grid-column: 1 / 3; }
+  .versus th span { display: inline; margin-left: 8px; }
+  .versus tr > .bar { padding-right: 210px; }
+}
+.stages { margin: 0 0 8px; padding: 9px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; max-width: 760px; }
+.stages summary { cursor: pointer; font-size: 15px; font-weight: 550; }
+.stages small { display: inline; font-weight: 400; }
+.stages table { table-layout: fixed; margin: 8px 0 2px; }
+.stages :is(th, td) { padding: 2px 12px 2px 0; border: 0; font-size: 14px; line-height: 20px; }
+.stages th { width: 150px; color: var(--fg); font-weight: 400; }
+.stages .n { width: 76px; }
+.stages .n + .n { width: 54px; color: var(--dim); }
+.stages .bar { padding-right: 0; }
+.wide + .stages { margin-top: 16px; }
+@media (max-width: 560px) { .stages th { width: 116px; } .stages .n { width: 66px; } .stages :is(th, td) { padding-right: 8px; } }
 .rest { margin-top: 22px; }
-.rest summary { width: max-content; cursor: pointer; color: var(--accent); }
-.setting small { margin-left: 4px; }
+.rest summary { width: max-content; margin-bottom: 8px; cursor: pointer; color: var(--accent); }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-@media (min-width: 1080px) { :is(.same-size, .same-mode) .setting > :first-child, .same-mode .setting > :nth-child(2), .same-mode .setting small { color: transparent; } }
-@media (max-width: 1079px) {
-  :is(.times, .times.alone, .times.cards-table) thead th:first-child { width: 200px; }
-  .times thead small { display: none; }
-  .times td { padding-left: 6px; }
-  .times td { font-size: 14.5px; }
-  .times td span { flex-direction: column; align-items: end; gap: 0; }
-  .times td small { font-size: 12px; line-height: 1.25; }
-  .setting { grid-template-columns: auto 1fr; gap: 0 8px; }
-  .setting > :nth-last-child(2) { grid-row: 2; grid-column: 1 / 3; font-size: 13.5px; color: var(--dim); }
-  .cards-table .setting { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; }
-  .cards-table .setting span { order: 2; font-size: 12.5px; color: var(--dim); }
-  .cards-table .setting > :last-child { order: 1; }
-  .setting > :last-child { font-size: 13.5px; align-self: center; }
-  .setting small { display: block; margin: 0; }
+@media (max-width: 1000px) { /* each row: what it is, the bar, the times */
+  .list, .list tbody { display: block; }
+  .list tr { display: grid; grid-template-columns: 1fr auto; padding: 5px 0; border-top: 1px solid var(--line); }
+  .list .same-size { border-top: 0; }
+  .list :is(th, td), .alone .bar { width: auto; padding: 0; border: 0; }
+  .list :is(.size, .mode, .system, .modes) { width: auto; }
+  .list :is(.size, .bar, .modes) { grid-column: 1 / 3; }
+  .list .size { font-size: 13.5px; color: var(--dim); }
+  .list .same-size .size, .alone .same-model th { display: none; }
+  .list:not(.alone) .same-model :is(th, th small) { color: inherit; }
+  .list:not(.alone) .same-model th small { color: var(--dim); }
+  .list .system { font-size: 13.5px; text-align: right; }
+  .alone th { grid-column: 1 / 3; }
+  .alone .bar { padding-right: 176px; }
 }
 @media (max-width: 720px) {
-  :is(.times, .times.alone, .times.cards-table) thead th:first-child { width: 148px; }
   .own :is(th, td) { padding-right: 10px; white-space: normal; }
   .own :is(th, td):last-child { padding-right: 0; }
-  .many { overflow-x: auto; margin: 0 -20px; padding: 0 20px; }
-  .many .times { min-width: 620px; }
-}
-@media (max-width: 385px) {
-  :is(.times, .times.alone, .times.cards-table) thead th:first-child { width: 118px; }
-  .times td small { font-size: 11px; }
-  .setting { grid-template-columns: 1fr; }
-  .setting > :nth-last-child(n) { grid-row: auto; grid-column: auto; }
-  .setting > :nth-last-child(2) { font-size: 13px; }
 }
 h1 code { display: inline-block; white-space: normal; }
 h2 small { font-weight: 400; }
