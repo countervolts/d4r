@@ -52,7 +52,10 @@ RWTexture2D<float> histAOut : register(u15);
 static Params p;
 // The stage waits for memory longer than it computes. What no earlier read decides is asked for first, and while that is under way the stage
 // does what does not need it. The driver moves a read down to its use, but not past a branch that reads it: HOLD is one that is never taken,
-// which the driver cannot know
+// which the driver cannot know.
+// Until all is asked for a wave should go before those that compute: the driver raises its priority at the start and lowers it behind the first
+// load outside of every loop with about a hundred vector instructions in one piece behind it. Here that is the load of the kernels' table,
+// the last one, as long as no HOLD cuts the arithmetic behind it too early, and no texel of the footprint is loaded in a loop
 #define HOLD(x) [branch] if (opaqueZero != 0u) { uint keep = 0u; x histAOut[uint2(0u, 0u)] = asfloat(keep); }
 
 #define ROW 24
@@ -291,14 +294,11 @@ bool history(Around n, bool odd, float limit, float2 fr, out float4 Hq)
         float2 R[5];
         {
             const Axis w = axis(saturate(fr.x));
-            [unroll] for (uint r = 0; r < 5; ++r)
-            {
-                float t[5];
-                [unroll] for (uint c = 0; c < 5; ++c) t[c] = float(T[r][c]);
-                R[r] = firstPass(t, w, false);
-            }
+#define FIRST_PASS(r) { float t[5]; [unroll] for (uint c = 0; c < 5; ++c) t[c] = float(T[r][c]); R[r] = firstPass(t, w, false); }
+            { [unroll] for (uint r = 0; r < 2; ++r) FIRST_PASS(r) }
+            HOLD([unroll] for (uint r = 0; r < 2; ++r) keep ^= asuint(R[r].x) ^ asuint(R[r].y);)     // (the other axis' weights behind it: registers)
+            { [unroll] for (uint r = 2; r < 5; ++r) FIRST_PASS(r) }
         }
-        HOLD([unroll] for (uint r = 0; r < 5; ++r) keep ^= asuint(R[r].x) ^ asuint(R[r].y);)         // (the other axis' weights behind it: registers)
         Hq = secondPass(R, axis(saturate(fr.y)), wide(least), wide(most));
 #if !LDR
         // The history was compressed with last frame's exposure: v -> compress(ratio * expand(v))
@@ -532,7 +532,8 @@ void d4r_entry(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float broken = 0.0;
     put(g, at0, c0, broken);
     [branch] if (first <= g.last) put(g, at1, c1, broken);
-    [loop] for (float i = 512.0; i + first - 256.0 <= g.last; i += 256.0) { const float2 at = cell(g, float(index) + i); put(g, at, texelOf(g, at), broken); }
+    // (near a ratio of 1 a few take a third: there are at most 23 x 23)
+    [branch] if (first + 256.0 <= g.last) { const float2 at = cell(g, float(index) + 512.0); put(g, at, texelOf(g, at), broken); }
     unbounded[quadrant] = broken;
     GroupMemoryBarrierWithGroupSync();
 

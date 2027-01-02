@@ -183,6 +183,17 @@ The steps since then, GPU ms in the sizes of the table, at AMD's default setting
   | after the copy | 0.709 -> 0.696 | 0.744 -> 0.736 | 1.477 -> 1.428 | 0.844 -> 0.829 |
   | exact | 0.897 -> 0.887 | 0.918 -> 0.900 | 1.897 -> 1.867 | 1.016 -> 0.965 |
   | after the copy | 0.878 -> 0.846 | 0.917 -> 0.875 | 1.865 -> 1.766 | 1.020 -> 0.975 |
+- **The output stage goes first** until it has asked for everything. It never got that priority: a wave's further texels stood in a loop, which hides
+  all loads before it from the rule above, and behind the kernels' table, its last load, a `HOLD` cut the arithmetic into pieces that are too short. The
+  loop is a branch now, because at most 23 x 23 texels lie under a group's 256 lanes, so that a lane has three at most; and the `HOLD` stands behind
+  the first two rows of taps. 1210 cycles, 57 registers. Both ways:
+
+  | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K | 2560x1440 -> 1440p |
+  |---|---:|---:|---:|---:|
+  | `fast` | 0.693 -> 0.687 | 0.706 -> 0.702 | 1.440 -> 1.428 | 0.786 -> 0.780 |
+  | after the copy | 0.697 -> 0.697 | 0.733 -> 0.732 | 1.429 -> 1.415 | 0.831 -> 0.827 |
+  | exact | 0.882 -> 0.877 | 0.897 -> 0.891 | 1.871 -> 1.862 | 0.962 -> 0.956 |
+  | after the copy | 0.856 -> 0.854 | 0.893 -> 0.890 | 1.768 -> 1.756 | 0.984 -> 0.980 |
 
 Tried without gain: reading the histories into the card's large cache beforehand (beside the network +2.7 to +4.0% of the frame, right before the output
 stage +0.6 to +7.1%); other layouts of the luma history (one value a texel, four, pairs of a column, differences, high and low bytes apart: 76.6 to 88.0 us for
@@ -191,7 +202,9 @@ pixel (+3.7 us in the input stage, +11.1 at 4K); skipping the strongest tap's bo
 branches a turn of the middle layers' loops, or all of them (within 0.1% of the frame); `enc3` and `dec3` of the `fast` set in several dispatches too
 (-0.2 to +0.4% at 1440p, +0.6 to +1.1% at 4K); `enc2` and `dec2` of the exact one (+1.1 to +1.6%); in the output stage the luma history stored in whole
 blocks of 8 x 8 texels, which the card compresses by (+0.1 to +0.3%), and a way of its own for waves whose kernels take one texel alone (nothing); the last
-layer and the output stage by turns, band by band (0 to +3%); the input stage and the first layer by turns (-0.5 to -1.0% at best, less than the merge).
+layer and the output stage by turns, band by band (0 to +3%); the input stage and the first layer by turns (-0.5 to -1.0% at best, less than the merge);
+the output stage's priority given up earlier, behind the first requests or behind the histories' (0 to +0.4%), and six groups a compute unit with it (-0.4 to
++0.7%); the same priority in the `fast` set's middle layers, held to four different places (0 to +0.5%).
 
 ## First version (2026-10-22)
 
