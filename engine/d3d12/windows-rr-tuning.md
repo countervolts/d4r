@@ -156,8 +156,22 @@ the positions, whose multiply-adds it splits. An XOR with a zero that the driver
 ## Preset F: the same pictures in less time (RDNA 4, 2026-12-31)
 
 Byte for byte the pictures of the build before (33 cases: six recorded Cyberpunk 2077 sequences, ratios from 1 to 3, odd sizes, 4K, with and without
-the particle layer and the other guides, resets, broken texels, without the chain). GPU ms, RX 9070 XT, undervolted (compare within a pair only), both
-builds by turns in one process, and the mean of the differences between neighbouring blocks:
+the particle layer and the other guides, resets, broken texels, without the chain). So are more than a
+thousand random sequences: broken values, other formats, exposures, jitters and motion at their limits.
+
+**All steps together** (2027-01-02) against the build from before the first one (2026-12-31): GPU ms of a frame, RX 9070 XT at AMD's default settings, driver
+32.0.32031, recorded Cyberpunk 2077 frames in compressed textures, each build in a process of its own, by turns. Behind a copy of 192 MB the caches are empty,
+as other passes of a game leave them.
+
+| | warm caches | behind the copy |
+|---|---:|---:|
+| 960x540 -> 1920x1080 | 1.389 -> 1.330 (-4.3%) | 1.355 -> 1.302 (-3.8%) |
+| 1280x720 -> 2560x1440 | 2.381 -> 2.256 (-5.2%) | 2.279 -> 2.148 (-5.7%) |
+| 1706x960 -> 2560x1440 | 3.744 -> 3.563 (-4.8%) | 3.618 -> 3.442 (-4.8%) |
+| 1920x1080 -> 3840x2160 | 5.194 -> 4.928 (-5.1%) | 5.066 -> 4.793 (-5.3%) |
+
+The first two steps, GPU ms, undervolted (compare within a pair only), both builds by turns in one process, and the mean of the differences
+between neighbouring blocks:
 
 | | before | now | |
 |---|---:|---:|---:|

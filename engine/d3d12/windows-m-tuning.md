@@ -218,9 +218,26 @@ time, 0.5% of L's), the reconstruction's exponent in binary16 (1.0%, 0.5%).
 
 Every picture is byte for byte the one of the build before: 38 cases each for M and L in both sets (four recorded Cyberpunk 2077 sequences,
 ratios from 1 to 3, odd sizes, 4K, LDR, outputs of 8, 10 and 11 bits, output-resolution motion, resets, changing render sizes, broken
-texels, `RoundHistory`, without the chain and without the turns).
+texels, `RoundHistory`, without the chain and without the turns). So are more than a
+thousand random sequences: broken values, other formats, exposures, jitters and motion at their limits. (At a jitter of 0.6 pixels, which is more than the
+half a pixel that NVIDIA allows, L `fast` now and then does not repeat its own picture, in the build before as well.)
 
-GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by turns in one process, each step measured by itself:
+**All steps together** (2027-01-02) against the build from before the first one (2026-12-31): GPU ms of a frame, RX 9070 XT at AMD's default settings, driver
+32.0.32031, recorded Cyberpunk 2077 frames in compressed textures, each build in a process of its own, by turns. Behind a copy of 192 MB the caches are empty,
+as other passes of a game leave them.
+
+| | `fast` | behind the copy | exact | behind the copy |
+|---|---:|---:|---:|---:|
+| M, 960x540 -> 1920x1080 | 0.654 -> 0.582 (-11.1%) | 0.668 -> 0.595 (-11.0%) | 0.792 -> 0.736 (-7.2%) | 0.803 -> 0.749 (-6.6%) |
+| M, 1280x720 -> 2560x1440 | 1.101 -> 0.964 (-12.4%) | 1.092 -> 0.964 (-11.7%) | 1.368 -> 1.274 (-6.8%) | 1.309 -> 1.218 (-7.0%) |
+| M, 1706x960 -> 2560x1440 | 1.616 -> 1.437 (-11.0%) | 1.566 -> 1.374 (-12.2%) | 2.107 -> 1.960 (-7.0%) | 2.007 -> 1.847 (-8.0%) |
+| M, 1920x1080 -> 3840x2160 | 2.436 -> 2.122 (-12.9%) | 2.375 -> 2.020 (-14.9%) | 3.018 -> 2.823 (-6.5%) | 2.936 -> 2.703 (-7.9%) |
+| L, 960x540 -> 1920x1080 | 0.956 -> 0.858 (-10.3%) | 0.930 -> 0.854 (-8.1%) | 1.178 -> 1.086 (-7.9%) | 1.121 -> 1.038 (-7.3%) |
+| L, 1280x720 -> 2560x1440 | 1.635 -> 1.455 (-11.0%) | 1.545 -> 1.379 (-10.8%) | 2.046 -> 1.885 (-7.9%) | 1.933 -> 1.779 (-8.0%) |
+| L, 1706x960 -> 2560x1440 | 2.510 -> 2.269 (-9.6%) | 2.382 -> 2.153 (-9.6%) | 3.213 -> 2.956 (-8.0%) | 3.074 -> 2.830 (-8.0%) |
+| L, 1920x1080 -> 3840x2160 | 3.609 -> 3.220 (-10.8%) | 3.475 -> 3.084 (-11.3%) | 4.514 -> 4.197 (-7.0%) | 4.391 -> 4.047 (-7.8%) |
+
+The first steps one by one, GPU ms, undervolted (compare within a pair only), both builds by turns in one process:
 
 | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
 |---|---:|---:|---:|

@@ -110,7 +110,8 @@ here appeared only with random input. What has found one at least once, or nearl
 - values that are not finite in the colour, its alpha, the motion, the depth and the history that they leave behind
 - a 32-bit float colour texture with values beyond binary16; 10-bit and 8-bit outputs (they have shaders of their own, as have HDR and LDR)
 - motion at the output's size; tied depths; motion that does not change at all, so that every sum of two equal numbers shows
-- a jitter of exactly 0, 0.5 and -0.5; the ratios 1, 1.3, 1.5, 2 and 3; odd sizes; resets, and the first frames behind one
+- a jitter of exactly 0, 0.5 and -0.5 (at 0.6 L `fast` does not always repeat its own picture, and from about 0.75 on M, L and F read beside their windows);
+  the ratios 1, 1.3, 1.5, 2 and 3; odd sizes; resets, and the first frames behind one
 - a game's own exposure texture, with 0 and negative values in it; extreme pre-exposures
 - thousands of frames with several programs at once, in LDR as well: a fault of the compiler showed in 95 of 12000 frames and nowhere else
 - the program's name: AMD's driver has settings of its own for some games (`Cyberpunk2077.exe`)

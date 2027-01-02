@@ -115,9 +115,24 @@ binary16 (-0.06 dB).
 ## The same pictures in less time (2026-12-31)
 
 Every picture is byte for byte the one of the build before (39 cases in both sets: four recorded Cyberpunk 2077 sequences, ratios from 1 to 3,
-odd sizes, 4K, LDR, outputs of 8, 10 and 11 bits, output-resolution motion, resets, changing render sizes, broken texels, `RoundHistory`).
+odd sizes, 4K, LDR, outputs of 8, 10 and 11 bits, output-resolution motion, resets, changing render sizes, broken texels, `RoundHistory`). So are more than a
+thousand random sequences: broken values, other formats, exposures, jitters and motion at their limits.
 
-GPU ms, RX 9070 XT, undervolted (compare within a pair only), both builds by turns in one process, each step measured by itself:
+**All steps together** (2027-01-02) against the build from before the first one (2026-12-31): GPU ms of a frame, RX 9070 XT at AMD's default settings, driver
+32.0.32031, recorded Cyberpunk 2077 frames in compressed textures, each build in a process of its own, by turns. Behind a copy of 192 MB the caches are empty,
+as other passes of a game leave them.
+
+| | `fast` | behind the copy | exact | behind the copy |
+|---|---:|---:|---:|---:|
+| 960x540 -> 1920x1080 | 0.490 -> 0.401 (-18.1%) | 0.498 -> 0.415 (-16.7%) | 0.596 -> 0.525 (-11.9%) | 0.600 -> 0.522 (-12.8%) |
+| 1280x720 -> 2560x1440 | 0.812 -> 0.655 (-19.4%) | 0.809 -> 0.650 (-19.6%) | 0.975 -> 0.867 (-11.1%) | 0.961 -> 0.834 (-13.1%) |
+| 1706x960 -> 2560x1440 | 0.840 -> 0.665 (-20.8%) | 0.843 -> 0.675 (-19.9%) | 1.003 -> 0.878 (-12.4%) | 0.999 -> 0.849 (-14.9%) |
+| 1920x1080 -> 3840x2160 | 1.691 -> 1.366 (-19.2%) | 1.687 -> 1.324 (-21.4%) | 2.057 -> 1.831 (-11.0%) | 2.010 -> 1.730 (-13.9%) |
+
+With warm caches, `fast` and exact: 2560x1440 -> 2560x1440 0.930 -> 0.732 and 1.091 -> 0.929, 2293x960 -> 3440x1440 1.104 -> 0.878 and 1.324 -> 1.161. The
+build before against its own copy differs by 0.05% at most.
+
+The first steps one by one, GPU ms, undervolted (compare within a pair only), both builds by turns in one process:
 
 | | 1280x720 -> 1440p | 1706x960 -> 1440p | 1920x1080 -> 4K |
 |---|---:|---:|---:|
