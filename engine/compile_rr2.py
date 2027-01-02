@@ -118,10 +118,16 @@ os.environ['D4R_RR2_LAYOUT'] = '1' if LAYOUT else '0'   # (engine/rr/gen_rr2_enc
 if LAYOUT:
     os.environ['D4R_RR2_BLOCK_DIR'] = str(RRSRC)   # (engine/rr/gen_rr2_enc0.py's block for the hybrid stages)
 # FOLD: rank-16 queries / keys in these stages (their Wqk have 98.5-99.6% of their energy in 16
-# dimensions; rr2_pack.py rotates the weights, rr2_w.comp / rr2_m.comp RR2_QK16 skips the other half).
+# dimensions; rr2_pack.py rotates the weights, rr2_w.comp / rr2_m.comp RR2_QK16 skips the other half). An approximation:
+# RDNA3's fast model does without it.
 if FOLD:
-    os.environ.setdefault('D4R_RR2_QK16', 'enc0 dec0_0 dec0_1')
+    os.environ.setdefault('D4R_RR2_QK16', '' if ULTRA else 'enc0 dec0_0 dec0_1')
 QK16 = set(os.environ.get('D4R_RR2_QK16', '').split()) if FOLD else set()
+# ultra: these stages' Wqk rotated so that one 16 x 16 tile per head is zero (rr2_pack.py qk_triangular: the same scores,
+# nothing dropped); ultra/rr2_m.comp RR2_QKTRI skips its product. The variable is rr2_pack.py's too: it names only stages
+# whose shader expects it.
+QKTRI = set(os.environ.get('D4R_RR2_QKTRI', _U_KVS).split()) - QK16 if ULTRA else set()
+os.environ['D4R_RR2_QKTRI'] = ' '.join(sorted(QKTRI))
 # ultra / RDNA4 fast: encoder 0's gather and block dispatched in bands of window rows ("bN" stage option,
 # runtime_rr2.inc; gen_rr2_enc0.py reads D4R_RR2_BANDS=1 too: the block's grid from its parameters)
 # Both D4R_RR2_BANDS and the 12-word gather records (D4R_RR2_XF12) leave the values as they are: the exact RDNA3 build
@@ -297,6 +303,7 @@ def gfx11_defs(stage, allow_int8=True):
         ([f'-DRR_G11_KPAD={os.environ["D4R_RR_G11_KPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_KPAD') else []) + \
         ([f'-DRR_G11_VPAD={os.environ["D4R_RR_G11_VPAD"]}'] if GFX11 and os.environ.get('D4R_RR_G11_VPAD') else []) + \
         (['-DRR2_QK16'] if stage in QK16 else []) + \
+        (['-DRR2_QKTRI'] if stage in QKTRI else []) + \
         (['-DRR2_VO'] if stage in VO else []) + \
         (['-DRR2_CUBIC_ALU'] if CUBIC_ALU and stage != 'dec1_0' else []) + \
         (['-DRR2_NO_SOFTMAX_DIV'] if NO_SOFTMAX_DIV else []) + \

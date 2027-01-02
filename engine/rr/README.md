@@ -901,12 +901,32 @@ The first switch to fast loads and compiles that model on its own thread, as the
 
 What the profile builds (`compile_rr2.py` `ULTRA`):
 
-- Rank-16 queries / keys at level 0 (enc0, dec0_0, dec0_1; `D4R_RR2_QK16`): a head's scores are q . q^T with
+- Queries / keys rotated in every stage (`D4R_RR2_QKTRI`, since 2026-12-29): a head's scores are q . q^T with q = x . Wqk, so
+  Wqk R gives the same scores for any orthogonal R. `rr2_pack.py qk_triangular` takes the R that leaves zeros where the first
+  16 inputs meet the last 16 outputs; `RR2_QKTRI` neither loads nor multiplies that tile. Nothing is dropped: the output is
+  byte-identical to the same weights with the tile multiplied (32 Alan Wake 2 frames).
+- Until 2026-12-29 instead of that, and still in the RDNA4 models: rank-16 queries / keys at level 0 (enc0, dec0_0, dec0_1; `D4R_RR2_QK16`): a head's scores are q . q^T with
   q = x . Wqk, and those Wqk keep 98.9-99.7% of their energy in 16 dimensions, so `rr2_pack.py` stores x . U S (the
   SVD's first 16 columns, in the head's first channel tile) and `RR2_QK16` skips the other tile's projection, store,
   load and half of the score product. B 12.93 -> 12.38 ms (Q -3.6%, P -3.8%, UP -3.0%); 34.74 dB vs exact at frame 16
   (34.81 before). Rank 16 at level 1 (27.8 dB), rank 8 (27.2 dB), MLP pruning (22-26 dB) and dropping a head
   (18-27 dB) were rejected: only these projections have slack.
+  This was the profile's only approximation (docs/approximations.md's test: a narrower format than NVIDIA's, or another
+  function). What is left is wider formats and roundings in other places. One limit is missing: queries, keys and values are
+  stored in binary16 without FP8's clamp at +-448. Clamping them at 448, 224, 112 or 56 changed no byte of the 32 frames
+  nor of 8 frames with 3% of the pixels at 60000 and 3% at 0; 14 did.
+
+  RX 7700 XT, RADV (Mesa 26.3.3), Alan Wake 2 capture, 2560x1440 output, 6 interleaved rounds (ms; the 1707x960 input is
+  the 1280x720 one resampled):
+
+  | mode | exact | rank 16 | neither | rotated |
+  |---|---:|---:|---:|---:|
+  | Quality (1707x960) | 17.63 | 14.52 | 15.06 | 14.96 |
+  | Performance (1280x720) | 10.43 | 8.73 | 9.02 | 8.93 |
+
+  From NVIDIA's output through ZLUDA (Performance, 22 frames): 46.05 dB with rank 16, 46.10 rotated, 46.37 exact; from exact
+  53.05 and 53.32. Not measured on Windows. Tried, no gain: each wave's own queries from registers instead of shared
+  memory (the same bytes, Quality +0.8%).
 - Unscaled weights (`RR2_WU`, `widen_weights.py --unscaled`): the position copy holds the weights times 2^8 instead
   of 2^-8 (|w| <= 7.5 outside dec0_1's translated head), so weight products carry no scale and their accumulators
   lose the 2^-16 / 2^16 multiplies; biases come from the plain float32 copy. Q 15.69 -> 15.31 ms, same dB.
@@ -1114,7 +1134,7 @@ build plus `D4R_RR_ULTRA=1`, without `D4R_RR_GFX11`. It is an approximation; the
 byte-identical with and without this change. What the profile does:
 
 - the C = 32 stages (enc0, dec0_0, dec0_1) use rank-16 queries / keys (`RR2_QK16`) and one folded value-and-output
-  matrix per head (`RR2_VO`), as RDNA3's fast model does;
+  matrix per head (`RR2_VO`; RDNA3's fast model has only the second);
 - encoder 0's gather and block run in four bands of window rows, with 12-word gather records (`RR2_XF12`);
 - the softmax cubic is computed in the ALU instead of read from the table (`RR2_CUBIC_ALU`, every stage but dec1_0), and
   its division is deferred (`RR2_NO_SOFTMAX_DIV`).

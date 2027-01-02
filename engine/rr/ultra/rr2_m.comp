@@ -190,6 +190,19 @@ shared uint XL[4 * 128];   // [wave][positions 0 - 7, 8 - 15][lane & 15][4 words
 #if defined(RR2_VO) && (!defined(RR2_WU) || !defined(G11_RELAX) || MT != 2 || RR2_PHASE != 0)
 #error RR2_VO is for the ultra build's C = 32 stages (unscaled weights, relaxed, one phase)
 #endif
+// RR2_QKTRI (compile_rr2.py): the head's QK weights are rotated so that the tile of token channels 0 - 15 and head channels
+// 16 - 31 is zero (rr2_pack.py qk_triangular): neither loaded nor multiplied
+#ifdef RR2_QKTRI
+#if !defined(RR2_WU) || !defined(G11_RELAX) || defined(RR2_QK16) || defined(RR_G11_QKV_ROLLED)
+#error RR2_QKTRI is for the ultra build (unscaled weights, relaxed) without RR2_QK16
+#endif
+#define QK_LD0(dst, c, kt) if ((c) != 1u || (kt) != 0u) LDA(dst, W_WQK0 + HEAD * hd, C, c, kt);
+#define QK_K32E(c, kt, last, acc, a0, b0, a1, b1) { if ((c) == 1u && (kt) == 0u) (acc) = coopMatMulAdd((a1), (b1), (acc)); \
+    else K32E(last, acc, a0, b0, a1, b1) }
+#else
+#define QK_LD0(dst, c, kt) LDA(dst, W_WQK0 + HEAD * hd, C, c, kt);
+#define QK_K32E(c, kt, last, acc, a0, b0, a1, b1) K32E(last, acc, a0, b0, a1, b1)
+#endif
 #ifdef RR2_WU
 // ultra: the position copy holds the weights times 2^8 (widen_weights.py --unscaled), the activation operands carry
 // 2^-8, so a weight product is the value itself: the accumulators of weight products start from the plain bias and
@@ -1208,7 +1221,7 @@ void main()
             B8 wu[2 * MT];
 #define QKV_LD(s) if ((s) < MT) { const uint c_ = (s) & 1u, k_ = (s) & ~1u; \
                 LDB(wu[2u * (s)], W_WV0 + HEAD * hd, 32u, k_, c_); LDB(wu[2u * (s) + 1u], W_WV0 + HEAD * hd, 32u, k_ + 1u, c_); \
-                LDA(wq[2u * (s)], W_WQK0 + HEAD * hd, C, c_, k_); LDA(wq[2u * (s) + 1u], W_WQK0 + HEAD * hd, C, c_, k_ + 1u); }
+                QK_LD0(wq[2u * (s)], c_, k_) LDA(wq[2u * (s) + 1u], W_WQK0 + HEAD * hd, C, c_, k_ + 1u); }
             QKV_LD(0u)
 #endif
 #if defined(RR_G11_QKV_ROLLED) && MT > 4
@@ -1243,7 +1256,7 @@ void main()
                     const uint s1 = kt + c, s2 = s1 + 1u;
                     QKV_LD(s2)
                     RR2_STEP
-                    K32E(QKV_LAST, a[c], wq[2u * s1], xb0, wq[2u * s1 + 1u], xb1)
+                    QK_K32E(c, kt, QKV_LAST, a[c], wq[2u * s1], xb0, wq[2u * s1 + 1u], xb1)
                     K32E(QKV_LAST, v[c], xa0, wu[2u * s1], xa1, wu[2u * s1 + 1u])
 #else
                     B8 wv0, wv1;
@@ -1255,8 +1268,8 @@ void main()
 #endif
                     {
                         A8 wk0, wk1;
-                        LDA(wk0, W_WQK0 + HEAD * hd, C, c, kt); LDA(wk1, W_WQK0 + HEAD * hd, C, c, kt + 1u);
-                        K32E(QKV_LAST, a[c], wk0, xb0, wk1, xb1)   // (from zero: the scaled zero is zero)
+                        QK_LD0(wk0, c, kt) LDA(wk1, W_WQK0 + HEAD * hd, C, c, kt + 1u);
+                        QK_K32E(c, kt, QKV_LAST, a[c], wk0, xb0, wk1, xb1)   // (from zero: the scaled zero is zero)
                     }
                     K32E(QKV_LAST, v[c], xa0, wv0, xa1, wv1)
 #endif

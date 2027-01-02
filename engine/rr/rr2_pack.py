@@ -74,6 +74,17 @@ def qk_rank_env():
     return set(os.environ.get('D4R_RR_G10_QK16', '').split()) if os.environ.get('D4R_RR_GFX10_INT8') == '1' else set()
 
 
+def qk_triangular(wqk):
+    """D4R_RR2_QKTRI: a head's Wqk (C x 32) times an orthogonal matrix that leaves zeros where the first 16 inputs meet the
+    last 16 outputs. The scores are q . q^T with q = x . Wqk, and (Wqk R)(Wqk R)^T = Wqk Wqk^T: the same scores with one
+    16 x 16 tile less to multiply."""
+    r, _ = np.linalg.qr(wqk[:16].T, mode='complete')
+    t = wqk @ r
+    assert np.abs(t[:16, 16:]).max() < 1e-9 and np.abs(t @ t.T - wqk @ wqk.T).max() < 1e-9
+    t[:16, 16:] = 0.0
+    return t
+
+
 def qk_low_rank(dll, stage, r=16):
     """Opt-in lossy (D4R_RR_G10_QK16): each head's scores are q.q with q = Wqk x, i.e. x^T (Wqk^T Wqk) x. Replace
     Wqk (32 x C, binary16 in the DLL image) by its rank-r part S_r V_r^T, which gives the same scores up to the dropped
@@ -178,6 +189,7 @@ def main():
     # widen_weights.py --pos)
     f16pos = {}
     vo = fold and stage in os.environ.get('D4R_RR2_VO', '').split()
+    tri = fold and stage in os.environ.get('D4R_RR2_QKTRI', '').split()   # (its weights take the same way as VO's)
     if stage in EXPAND:
         C, CL, NH, NB = EXPAND[stage]
         kind, CM, guide = 2, 0, 0
@@ -271,7 +283,11 @@ def main():
         wvo = [e4m3(w['wv'][h]).astype(np.float64)[:, I32] @ (wo_f[h] if wo_f is not None else e4m3(w['wo'][h]).astype(np.float64))
                for h in range(NH)]
     for h in range(NH):
-        e[f'wqk{h}'] = ('A', w['wqk'][h][:, I32])
+        if tri:
+            f16pos[f'wqk{h}'] = qk_triangular(e4m3(w['wqk'][h]).astype(np.float64)[:, I32])
+            e[f'wqk{h}'] = ('A', q8(f16pos[f'wqk{h}']))
+        else:
+            e[f'wqk{h}'] = ('A', w['wqk'][h][:, I32])
         if vo:
             e[f'wv{h}'] = ('B', q8(wvo[h][:, IC]))
             f16pos[f'wv{h}'] = wvo[h][:, IC]

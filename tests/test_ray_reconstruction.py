@@ -259,7 +259,7 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
             "D4R_RR_G10_INT8_WOFOLD": "", "D4R_RR_G10_INT8_GRP8": "all",
             "D4R_RR_G10_WIDE_XT": "", "D4R_RR_G10_WIDE_KVS": "",
             "D4R_RR_G11_KPAD": "3", "D4R_RR_G11_VPAD": "4", "D4R_RR_G11_QKV_ROLLED": "1",
-            "D4R_RR2_QK16": "all", "D4R_RR2_VO": "all", "D4R_RR2_MLPK": "dec0_0:64",
+            "D4R_RR2_QK16": "all", "D4R_RR2_QKTRI": "all", "D4R_RR2_VO": "all", "D4R_RR2_MLPK": "dec0_0:64",
             "D4R_RR2_MLPCAL": "/nonexistent", "D4R_RR2_HEADS": "dec0_0:0",
             "D4R_RR2_HEADCAL": "/nonexistent", "D4R_RR2_XF12": "0", "D4R_RR2_BANDS": "0",
             "D4R_RR2_BANDS_N": "9", "D4R_RR2_BLOCK_DIR": "/nonexistent", "D4R_RR2_PHASES": "0",
@@ -386,6 +386,32 @@ class ModelBuildEnvironmentTests(unittest.TestCase):
             for stage, defs in result["DEFS"].items():
                 for lever in absent:
                     self.assertNotIn(lever, defs, stage)
+
+    def test_rdna3_fast_recipe_keeps_every_query_dimension(self):
+        for name, value in ((None, None), ("D4R_RR2_QKTRI", "all")):
+            fast = self.probe("RR_F_GFX11_FAST_FLAGS", {**self.hostile_environment(), **({name: value} if name else {})})
+            for stage, defs in fast["DEFS"].items():
+                self.assertNotIn("-DRR2_QK16", defs, stage)   # rank 16 drops part of the scores
+                self.assertIn("-DRR2_QKTRI", defs, stage)     # the rotation keeps them
+        for recipe in ("RR_F_GFX11_FLAGS", "RR_F_FP8_FLAGS", "RR_F_FAST_FLAGS", "RR_F_GFX10_FLAGS", "RR_F_GFX10_FAST_FLAGS"):
+            for stage, defs in self.probe(recipe, self.hostile_environment())["DEFS"].items():
+                self.assertNotIn("-DRR2_QKTRI", defs, f"{recipe} {stage}")
+
+    def test_rotated_query_weights_give_the_same_scores(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is not installed")
+        code = ("import sys; sys.path.insert(0, 'engine/rr')\n"
+                "import numpy as np\n"
+                "from rr2_pack import qk_triangular\n"
+                "rng = np.random.default_rng(1)\n"
+                "for c in (32, 64, 96, 128, 160):\n"
+                "    w, x = rng.normal(size=(c, 32)), rng.normal(size=(64, c))\n"
+                "    t = qk_triangular(w.copy())\n"
+                "    assert not t[:16, 16:].any() and t[16:, 16:].any()\n"
+                "    assert np.allclose((x @ t) @ (x @ t).T, (x @ w) @ (x @ w).T, rtol=0, atol=1e-9)\n")
+        subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True)
 
     def test_rdna4_fast_model_is_built_and_listed_everywhere(self):
         builder = (ROOT / "packaging/build_engine_models.sh").read_text()
